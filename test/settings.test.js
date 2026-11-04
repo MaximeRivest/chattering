@@ -7,6 +7,7 @@ const {
   normalizeSettings, buildPiArgs, modelLabel, resolveContextTokens, DEFAULT_SETTINGS,
   hasClaudeCodeCredential, usageContextTokens,
 } = require('../settings.js');
+const settings = require('../settings.js');
 
 const TABLE = [
   'provider      model                                                     context  max-out  thinking  images',
@@ -257,4 +258,22 @@ test('quiet work: 20 minutes by default, 0 is off, whole minutes from 5 to 1440;
   assert.equal(settingsInputError({}), null);
   assert.match(settingsInputError({ quietMinutes: 2 }), /5 to 1440/);
   assert.match(settingsInputError({ quietMinutes: 12.5 }), /whole minutes/);
+});
+
+test('a settings write never erases secrets the page was shown as blanks', () => {
+  const saved = { machines: [{ name: 'lambda', url: 'https://lambda.example', token: 'tok-l', publicKey: 'KEY-L' }, { name: 'pc', url: 'http://pc:7433', token: 'tok-p', publicKey: '' }],
+    tailscaleApiKey: 'tskey', sso: { issuer: 'https://x.example', clientSecret: 'shh' } };
+  const page = { machines: [{ name: 'lambda', url: 'https://lambda.example/', token: '', publicKey: 'KEY-L', hasToken: true }, { name: 'pc', url: 'http://pc:7433', token: 'new-tok' }, { name: 'new', url: 'http://new:7433', token: '' }],
+    tailscaleApiKey: '', sso: { issuer: 'https://y.example', clientSecret: '' } };
+  const out = settings.normalizeSettings(settings.keepHiddenSecrets(page, saved));
+  const by = n => out.machines.find(m => m.name === n);
+  assert.equal(by('lambda').token, 'tok-l', 'a blank token keeps the saved one');
+  assert.equal(by('pc').token, 'new-tok', 'a typed token replaces it');
+  assert.equal(by('new').token, '', 'a new machine has what it was given');
+  assert.equal(out.machines.some(m => m.url === 'gone'), false);
+  assert.equal(out.tailscaleApiKey, 'tskey');
+  assert.equal(out.sso.clientSecret, 'shh');
+  assert.equal(out.sso.issuer, 'https://y.example', 'everything else is the page\'s');
+  // A machine left out of the list is removed, token and all.
+  assert.equal(settings.normalizeSettings(settings.keepHiddenSecrets({ machines: [] }, saved)).machines.length, 0);
 });

@@ -243,3 +243,20 @@ test('one person, every machine: paired as "its owner is me", the owner is the o
   const again = await (await post(a.local + '/api/machines/connect', { link: b.remote + '/?token=install-tok', sameOwner: true })).json();
   assert.equal(again.error, undefined, again.error);
 });
+
+test('a page opened as a member and saved after its person became the owner keeps the other machines\' tokens', { skip: !lanIp() && 'no LAN address' }, async t => {
+  const a = await boot(t), b = await boot(t);
+  await post(a.local + '/api/machines/connect', { link: b.remote + '/?token=install-tok' });
+  // B's owner jumps to A and arrives as a member: their page gets settings without tokens.
+  const hand = await (await fetch(b.local + '/api/handoff?i=0')).json();
+  const cookie = cookieOf(await fetch(hand.url, { redirect: 'manual' }));
+  const pageCopy = (await (await fetch(a.remote + '/api/settings', as(cookie))).json()).settings;
+  assert.equal(pageCopy.machines[0].token, '');
+  // The owner merges them into the owner; the same page then saves a setting.
+  const me = (await usersOf(a.remote, cookie)).me;
+  await post(a.local + '/api/users/merge', { keep: (await usersOf(a.local)).me.id, drop: me.id });
+  const saved = await fetch(a.remote + '/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ ...pageCopy, doneSound: 'off' }) });
+  assert.equal(saved.status, 200, await saved.text());
+  const probe = await (await fetch(a.local + '/api/machines/probe?i=0')).json();
+  assert.equal(probe.ok, true, 'B still answers: ' + probe.why);
+});

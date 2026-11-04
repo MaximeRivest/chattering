@@ -38,7 +38,12 @@ async function peopleRefreshIdentity() {
     peopleState.walls = data.walls || null;
     peopleState.users = data.users || peopleState.users;
     peopleState.groups = data.groups || peopleState.groups;
-    peopleState.me = data.me; window.chatteringMe = data.me;
+    const wasTier = peopleState.tier;
+    peopleState.me = data.me; window.chatteringMe = data.me; peopleState.tier = data.tier || peopleState.tier;
+    // New rights (a merge made this person the owner): the settings this
+    // page holds were cut to the old ones. Saving them would write the
+    // cut copy back, so fetch the full one now.
+    if (wasTier && data.tier && wasTier !== data.tier && typeof loadSettings === 'function') loadSettings();
     peopleIdentityChanged();
   } catch {} // Live identity still works when the roster request is unavailable.
 }

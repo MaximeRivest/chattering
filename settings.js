@@ -669,6 +669,25 @@ function resolveContextTokens(settings, models, piDefault) {
   return s.contextTokens || DEFAULT_CONTEXT_TOKENS;
 }
 
+// A settings write from a page: secrets that page was shown as blanks
+// (settingsResponse for a member) must not erase the saved ones. Mutates
+// and returns `incoming`.
+function keepHiddenSecrets(incoming, saved) {
+  if (!incoming || typeof incoming !== 'object' || !saved) return incoming;
+  const key = u => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+  const before = new Map((saved.machines || []).map(m => [key(m.url), m]));
+  if (Array.isArray(incoming.machines)) {
+    incoming.machines = incoming.machines.map(m => {
+      const old = m && typeof m === 'object' && before.get(key(m.url));
+      if (!old) return m;
+      return { ...m, ...(String(m.token || '').trim() ? {} : { token: old.token || '' }), ...(m.publicKey ? {} : { publicKey: old.publicKey || '' }) };
+    });
+  }
+  if (!incoming.tailscaleApiKey && saved.tailscaleApiKey) incoming.tailscaleApiKey = saved.tailscaleApiKey;
+  if (saved.sso && saved.sso.clientSecret && incoming.sso && typeof incoming.sso === 'object' && !incoming.sso.clientSecret) incoming.sso = { ...incoming.sso, clientSecret: saved.sso.clientSecret };
+  return incoming;
+}
+
 function applyResolvedContext(settings, models, piDefault) {
   const s = normalizeSettings(settings);
   s.contextTokens = resolveContextTokens(s, models, piDefault);
@@ -676,6 +695,7 @@ function applyResolvedContext(settings, models, piDefault) {
 }
 
 module.exports = {
+  keepHiddenSecrets,
   DEFAULT_CONTEXT_TOKENS,
   DEFAULT_RESUME_PROMPT,
   DEFAULT_SETTINGS,

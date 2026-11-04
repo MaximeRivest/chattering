@@ -25580,6 +25580,12 @@ async function handleRequest(req, res) {
         return json(res, 400, { error: 'unknown model for context summaries: ' + cs.provider + '/' + cs.model });
       }
       const prevSemTarget = (appSettings.semanticUrl || '') + '|' + semNs();
+      // Secrets the page may never have been shown come back blank (a page
+      // opened as a member, saved after its person became the owner): a
+      // blank keeps what is saved. A machine's token goes with the machine
+      // (removed with it, replaced by pairing again); the Tailscale key has
+      // its own route; the company secret is replaced by typing a new one.
+      settingsLib.keepHiddenSecrets(parsed, appSettings);
       const prevLan = lanWanted();
       appSettings = settingsLib.applyResolvedContext(parsed, listed, piDefault);
       saveAppSettings();
