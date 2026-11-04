@@ -456,6 +456,12 @@ body.conv #convHeadExtra { display: inline-flex; flex-shrink: 0; }
 #machineBtn[hidden] { display: none; }
 #machinePop { position: absolute; top: calc(var(--header-h) - 4px); right: var(--sp-3); z-index: 30; background: var(--surface-1); border: 1px solid var(--border-strong); min-width: 220px; max-width: calc(100vw - 24px); padding: var(--sp-1) 0; }
 #machinePop[hidden] { display: none; }
+.phone-computer { display: flex; align-items: center; gap: var(--sp-3); margin: 0 0 var(--sp-4); padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface-1); }
+.phone-computer .pc-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.phone-computer .pc-label { font-size: var(--fs-micro); color: var(--text-faint); }
+.phone-computer b { font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-computer .pc-note { font-size: var(--fs-label); color: var(--text-dim); }
+.phone-computer button { flex: 0 0 auto; min-height: 44px; padding: 0 16px; }
 #machinePop .mach-head { padding: 4px 10px; font-size: var(--fs-label); color: var(--text-faint); border-bottom: 1px solid var(--border); }
 #machinePop button { display: flex; width: 100%; justify-content: space-between; gap: var(--sp-3); padding: 6px 10px; border: 0; background: transparent; color: var(--text); text-align: left; }
 #machinePop button:hover { background: var(--surface-2); }
@@ -3813,7 +3819,32 @@ function renderMachineBtn() {
   btn.title = 'This is ' + (host || 'this machine') + ' — switch to another Chattering machine';
   if (typeof paintSideRail === 'function' && $('railMachine')) paintSideRail();
 }
-function toggleMachinePop(show) {
+// The phone layout has no header switcher: the You screen (settings →
+// profile) says which computer this is and opens the switcher from there.
+// Also in a phone-sized browser, where the header button is hidden too.
+function phoneComputerRow() {
+  if (!phoneShellOn()) return '';
+  const host = (settingsState && settingsState.hostname) || 'this computer';
+  const phone = phoneComputers();
+  const others = phone ? phone.homes().filter(x => !x.active).length : machineCount();
+  const device = /iPad|Tablet/i.test(navigator.userAgent) ? 'tablet' : 'phone';
+  const note = others ? `${others} other${others > 1 ? 's' : ''} to switch to`
+    : phone ? `the only computer on this ${device} so far` : 'no other computer connected yet';
+  return `<div class="phone-computer"><div class="pc-text"><span class="pc-label">Computer</span><b>${esc(host)}</b><span class="pc-note">${esc(note)}</span></div>
+    <button type="button" id="phoneComputerSwitch" aria-haspopup="menu">${others ? 'Switch' : 'Add one'}</button></div>`;
+}
+function bindPhoneComputerRow(root) {
+  const b = root.querySelector('#phoneComputerSwitch');
+  if (!b) return;
+  b.onclick = e => {
+    e.stopPropagation();
+    const phone = phoneComputers();
+    if (phone) return toggleMachinePop(undefined, b);
+    if (!machineCount()) return showSettingsPane('machines');
+    toggleMachinePop(undefined, b);
+  };
+}
+function toggleMachinePop(show, anchorEl) {
   const pop = $('machinePop');
   pop.hidden = show !== undefined ? !show : !pop.hidden;
   if (pop.hidden) return;
@@ -3825,9 +3856,10 @@ function toggleMachinePop(show) {
   const phone = phoneComputers();
   if (phone) {
     const homes = phone.homes();
-    pop.innerHTML = `<div class="mach-head">you are on ${esc(host)} · go to</div>` +
+    const device = /iPad|Tablet/i.test(navigator.userAgent) ? 'tablet' : 'phone';
+    pop.innerHTML = `<div class="mach-head">${homes.length > 1 ? `you are on ${esc(host)} · go to` : `only ${esc(host)} is on this ${device} so far`}</div>` +
       homes.filter(x => !x.active).map(x => `<button type="button" data-home="${esc(x.id)}"><span>${esc(x.name)}</span><span class="mach-url">encrypted link</span></button>`).join('') +
-      `<button type="button" data-computers><span>${homes.length > 1 ? 'Your computers…' : 'Add a computer…'}</span><span class="mach-url">on this ${/iPad|Tablet/i.test(navigator.userAgent) ? 'tablet' : 'phone'}</span></button>`;
+      `<button type="button" data-computers><span>${homes.length > 1 ? 'Your computers…' : 'Add a computer…'}</span><span class="mach-url">${homes.length > 1 ? 'on this ' + device : 'scan its code'}</span></button>`;
     pop.querySelectorAll('button[data-home]').forEach(b => b.onclick = () => { toggleMachinePop(false); phone.switchTo(b.dataset.home); });
     pop.querySelector('button[data-computers]').onclick = () => { toggleMachinePop(false); phone.openSheet(); };
   } else pop.innerHTML = `<div class="mach-head">you are on ${esc(host)} · go to</div>` +
@@ -3855,7 +3887,7 @@ function toggleMachinePop(show) {
     if (r.ok && r.port) { location.href = location.protocol + '//' + location.hostname + ':' + r.port + '/'; return; }
     b.disabled = false; url.textContent = r.why || 'not reachable';
   });
-  const anchor = sideLayoutOn() ? $('railMachine') : $('machineBtn');
+  const anchor = anchorEl || (sideLayoutOn() ? $('railMachine') : $('machineBtn'));
   const rect = anchor.offsetParent ? anchor.getBoundingClientRect() : { left: (innerWidth - pop.offsetWidth) / 2, bottom: 56 };
   pop.style.maxHeight = Math.max(80, innerHeight - rect.bottom - 14) + 'px';
   pop.style.left = Math.max(8, Math.min(rect.left, innerWidth - pop.offsetWidth - 8)) + 'px';
@@ -18127,12 +18159,13 @@ function renderSettings() {
       <button type="button" data-go="usage" title="Tokens, cost estimates, and subscription value">usage and cost →</button>
       <div class="brand">Chattering, by <a href="https://rockfrog.ai" target="_blank" rel="noopener">Rockfrog</a></div>
     </nav>
-    <section class="settings-pane">${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
+    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
   </div>`;
   const root = $('settingsRoot');
   root.querySelectorAll('.settings-nav [data-pane]').forEach(b => b.onclick = () => showSettingsPane(b.dataset.pane));
   root.querySelector('[data-go=usage]').onclick = () => showUsageDashboard();
   if (settingsState) bind(root);
+  bindPhoneComputerRow(root);
   if (profileFocus) {
     const next = $(profileFocus.id);
     if (next && !next.disabled) {
@@ -18789,7 +18822,7 @@ $('phoneMore').onclick = e => {
     !current?.draft && (current?.messages || []).some(m => m.role === 'tool') ? ['Review all changes', () => openConversationReview(current.key)] : null,
     !current?.draft && agentOf(current?.source) !== 'claude' ? ['Compact conversation…', () => openCompactDialog(activeRel)] : null,
     inProject ? ['Browse project files', () => $('conversationFiles').click()] : null,
-    !$('machineBtn').hidden ? ['Switch machine', () => $('machineBtn').click()] : null,
+    !$('machineBtn').hidden ? ['Switch computer', () => toggleMachinePop(undefined, $('phoneMore'))] : null,
   ].filter(Boolean);
   const menu = document.createElement('div');
   menu.className = 'file-action-menu ag-menu phone-more-menu';

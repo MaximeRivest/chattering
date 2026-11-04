@@ -119,8 +119,16 @@ test('a phone switches between its computers from the app, and adds one there', 
   // knows for others; with one computer, a way to add one.
   await evaluate(`${app}.toggleMachinePop(true), 1`);
   const one = await evaluate(`[...${app}.document.querySelectorAll('#machinePop button')].map(b => b.innerText.replace(/\\s+/g, ' ').trim())`);
-  assert.deepEqual(one, ['Add a computer… on this phone']);
+  assert.deepEqual(one, ['Add a computer… scan its code']);
   await shot('switch-0-one.png');
+  // The You screen says which computer this is, and that it is the only one;
+  // its button opens the same switcher (the header's is hidden on a phone).
+  await evaluate(`${app}.toggleMachinePop(false), ${app}.showSettings('profile'), 1`);
+  await until(`${app}.document.querySelector('#phoneComputerSwitch')`, 'the computer row on the You screen');
+  assert.equal(await evaluate(`${app}.document.querySelector('.phone-computer').innerText.replace(/\\s+/g, ' ').trim()`), 'Computer lambda the only computer on this phone so far Add one');
+  await shot('switch-0-you.png');
+  await tapAt(`${app}.document.querySelector('#phoneComputerSwitch')`);
+  await until(`!${app}.document.getElementById('machinePop').hidden`, 'the switcher from the You screen');
   await tapAt(`${app}.document.querySelector('#machinePop [data-computers]')`);
   await until(`document.getElementById('sheet').hidden === false && document.getElementById('sheetPaste')`, 'the computers sheet, with a way to add one');
   await shot('switch-1-sheet.png');
@@ -136,6 +144,9 @@ test('a phone switches between its computers from the app, and adds one there', 
   await shot('switch-2-two.png');
   await tapAt(`${app}.document.querySelector('#machinePop [data-home]')`);
   await until(`${hostIn} === 'lambda'`, 'back on lambda', 60000);
+  await evaluate(`${app}.showSettings('profile'), 1`);
+  await until(`${app}.document.querySelector('#phoneComputerSwitch')`, 'the computer row, back on lambda');
+  assert.equal(await evaluate(`${app}.document.querySelector('.phone-computer').innerText.replace(/\\s+/g, ' ').trim()`), 'Computer lambda 1 other to switch to Switch');
   // Settings → machines lists them too, and opens the other one.
   await evaluate(`${app}.showSettings('machines'), 1`);
   await until(`${app}.document.querySelector('#setPhoneComputers [data-phone-home]')`, 'the computers in settings');
