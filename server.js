@@ -7966,6 +7966,10 @@ async function readTranscriptText(absPath) {
 }
 try { if (!fs.existsSync(USERS_FILE)) saveRoster(); } catch {}
 const installKey = usersLib.loadInstallKey(INSTALL_KEY_FILE);
+// A signed "this person is on their way" for another install, carrying the
+// other ids they are known by here, so a "same person" link made on either
+// install is honoured on both (design/46, "One person, every machine").
+const mintHandoffFor = user => usersLib.mintHandoff(installKey, user, { ttlMs: 30000, aka: usersLib.idsOf(roster, user.id) });
 // The other Chattering installs on this computer: the Windows app and the
 // ones inside WSL (design/84, localmachines.js). Elsewhere, none.
 // CHATTERING_LOCAL_APPDATA names the Windows account's LocalAppData as this
@@ -9143,8 +9147,25 @@ async function remoteJson(base, route, token, opts = {}) {
   } finally { clearTimeout(t); }
 }
 
+// The ids the other install's owner goes by there: theirs and the ids
+// merged or linked into them. Asked with that install's token, which is
+// its owner's own credential.
+async function remoteOwnerIds(url, token) {
+  const r = await remoteJson(url, '/api/users', token);
+  const owner = (r.users || []).find(x => x && x.role === 'owner');
+  if (!owner || typeof owner.id !== 'string') throw new Error('that machine did not say who its owner is');
+  const aliases = r.aliases && typeof r.aliases === 'object' ? r.aliases : {};
+  const resolve = id => { let cur = id; for (let i = 0; i < 10 && typeof aliases[cur] === 'string'; i++) cur = aliases[cur]; return cur; };
+  return { owner, ids: [owner.id, ...Object.keys(aliases).filter(a => resolve(a) === owner.id)] };
+}
+
 // One paste: verify the other machine, remember it, and ask it to remember us.
-async function connectMachine(link) {
+// `sameOwner`: the person pairing says that machine's owner is them. Its
+// owner's ids then name them here, so arriving from there is arriving as
+// themselves; the first jump from here tells that machine the same (the
+// handoff carries these ids). Without it, that owner arrives as a new
+// person: right when the machine is someone else's (Lilly's PC).
+async function connectMachine(link, { sameOwner = false, person = null } = {}) {
   const parsed = parseConnectLink(link);
   if (!parsed) throw new Error('paste the connect link from the other machine (http://host:7433/?token=…)');
   const remote = await remoteJson(parsed.url, '/api/settings', parsed.token);
@@ -9152,6 +9173,17 @@ async function connectMachine(link) {
   // The same install answered (its signing key is ours). A name says
   // nothing: the Linux side of a PC is called like its Windows side.
   if (remote.publicKey && remote.publicKey === installKey.publicKey) throw new Error('that link points at this Chattering');
+  // Checked before anything is saved: a refusal leaves both machines as
+  // they were.
+  let theirs = null;
+  if (sameOwner) {
+    if (!person || !usersLib.findUser(roster, person.id)) throw new Error('sign in as yourself to say that machine is yours');
+    theirs = await remoteOwnerIds(parsed.url, parsed.token);
+    for (const id of theirs.ids) {
+      const here = usersLib.findUser(roster, id);
+      if (here && here.id !== usersLib.resolveId(roster, person.id)) throw new Error(`${name}'s owner is already ${here.name} here, not you; if you are the same person, merge them in settings → people`);
+    }
+  }
   // Its signing key comes back with its settings: from now on a person
   // signed in here arrives there as themselves (handoff), no paste.
   upsertMachine({ name, url: parsed.url, token: parsed.token, publicKey: String(remote.publicKey || '') });
@@ -9167,7 +9199,14 @@ async function connectMachine(link) {
       registeredBack = true;
     } catch (e) { why = e.message; }
   }
-  return { name, url: parsed.url, registeredBack, why, myUrl };
+  let linked = null;
+  if (theirs) {
+    for (const id of theirs.ids) usersLib.linkId(roster, id, person.id);
+    saveRoster();
+    broadcast({ type: 'users', users: publicUsers(), groups: roster.groups });
+    linked = usersLib.publicUser(usersLib.findUser(roster, person.id));
+  }
+  return { name, url: parsed.url, registeredBack, why, myUrl, linked };
 }
 
 // ---- Chattering Anywhere (design/85): a phone reaches this computer from
@@ -9238,7 +9277,7 @@ async function linkWayBack(req, res, link) {
   const places = [
     { id: 'self', name: MACHINE_NAME, where: whereOf(LOCAL_KIND, wslDistroName()), go: () => `http://${hostName}:${PORT}/` },
     ...locals.map(m => ({ id: 'local:' + m.id, name: m.name, where: whereOf(m.kind, m.distro),
-      go: () => `http://${hostName}:${m.port}/?handoff=` + encodeURIComponent(usersLib.mintHandoff(installKey, identity.user, { ttlMs: 30000 })) })),
+      go: () => `http://${hostName}:${m.port}/?handoff=` + encodeURIComponent(mintHandoffFor(identity.user)) })),
     ...linksFor(identity).filter(l => l.id !== link.id).map(l => ({ id: 'link:' + l.id, name: l.name, where: 'encrypted link', go: () => `http://${hostName}:${l.port}/` })),
   ];
   if (u.pathname === '/_chattering/here' && req.method === 'GET') {
@@ -22965,7 +23004,7 @@ async function handleRequest(req, res) {
           // its owner is this install's owner (design/84). Anyone else
           // arrives as on any paired install.
           const sameComputerOwner = claim.user.role === 'owner' && localMachines.isLocalKey(claim.iss) ? usersLib.ownerOf(roster) : null;
-          const { user } = sameComputerOwner ? { user: sameComputerOwner } : usersLib.upsertHandoffUser(roster, claim.user);
+          const { user } = sameComputerOwner ? { user: sameComputerOwner } : usersLib.upsertHandoffUser(roster, claim.user, { aka: claim.aka });
           if (user.disabled) throw new Error('this person is disabled here');
           const { secret } = usersLib.issueCredential(roster, user.id, { kind: 'session', label: 'handoff' });
           saveRoster();
@@ -25351,7 +25390,7 @@ async function handleRequest(req, res) {
       const m = localMachines.find(String(u.searchParams.get('local') || ''));
       if (!m) return json(res, 404, { error: 'that Chattering is no longer on this computer' });
       if (m.blocked) return json(res, 200, { ...publicLocalMachine(m), path: null });
-      const token = usersLib.mintHandoff(installKey, identity.user, { ttlMs: 30000 });
+      const token = mintHandoffFor(identity.user);
       json(res, 200, { ...publicLocalMachine(m), path: '/?handoff=' + encodeURIComponent(token), as: usersLib.publicUser(identity.user) });
     } else if (u.pathname === '/api/handoff' && req.method === 'GET') {
       // The switcher asks for the address that lands the current person on
@@ -25361,7 +25400,7 @@ async function handleRequest(req, res) {
       const m = (appSettings.machines || [])[Number(u.searchParams.get('i'))];
       if (!m) return json(res, 404, { error: 'no such machine' });
       if (m.publicKey && identity.user) {
-        const token = usersLib.mintHandoff(installKey, identity.user, { ttlMs: 30000 });
+        const token = mintHandoffFor(identity.user);
         return json(res, 200, { url: m.url + '/?handoff=' + encodeURIComponent(token), as: usersLib.publicUser(identity.user), handoff: true });
       }
       json(res, 200, { url: m.url + '/' + (m.token ? '?token=' + encodeURIComponent(m.token) : ''), handoff: false, why: m.publicKey ? 'not signed in' : 'that machine was paired before keys existed — pair it again to arrive as yourself' });
@@ -25494,8 +25533,8 @@ async function handleRequest(req, res) {
       if (!usersLib.canManageUsers(identity)) return json(res, 403, { error: 'only the owner or an admin can connect machines' });
       let body = '';
       for await (const chunk of req) body += chunk;
-      const { link } = JSON.parse(body || '{}');
-      try { json(res, 200, { ...(await connectMachine(link)), ...settingsResponse(identity) }); }
+      const { link, sameOwner } = JSON.parse(body || '{}');
+      try { json(res, 200, { ...(await connectMachine(link, { sameOwner: sameOwner === true, person: identity.user })), ...settingsResponse(identity) }); }
       catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/machines/probe' && req.method === 'GET') {
       // Before the switcher jumps, ask whether that install answers. The

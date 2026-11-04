@@ -17913,6 +17913,8 @@ function paneMachines() {
         <div class="set-help">Found on that machine under settings → machines, once its switch above is on. One paste links both ways.</div>
       </div>
       <div class="set-status" id="setMachStatus"></div>
+      <label class="set-check"><input id="setMachMine" type="checkbox"> that machine's owner is me${typeof peopleState !== 'undefined' && peopleState.me ? ' (' + esc(peopleState.me.name) + ')' : ''}</label>
+      <div class="set-help">Tick it for your own computers: going between them, you stay yourself, owner of each. Leave it off for someone else's computer, so its owner stays their own person here.</div>
     </div>
     ${locals.length ? `<div class="set-group">
       <h3>on this computer</h3>
@@ -17944,12 +17946,12 @@ function bindPaneMachines(root) {
     st.textContent = 'connecting…';
     $('setMachConnect').disabled = true;
     try {
-      const r = await fetch('/api/machines/connect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ link: v }) });
+      const r = await fetch('/api/machines/connect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ link: v, sameOwner: !!($('setMachMine') && $('setMachMine').checked) }) });
       const d = await r.json();
       if (d.error) { st.textContent = d.error; return errToast(d.error); }
       settingsState = d;
       renderMachineBtn();
-      toast('connected to ' + d.name + (d.registeredBack ? ' — both ways' : ''));
+      toast('connected to ' + d.name + (d.registeredBack ? ' — both ways' : '') + (d.linked ? ' — you are its owner there and here' : ''));
       renderSettings();
       if (!d.registeredBack) $('setMachStatus').textContent = d.name + ' is added here, but could not register this machine back: ' + d.why + '. Paste this machine\'s link there to finish.';
     } finally { if ($('setMachConnect')) $('setMachConnect').disabled = false; }

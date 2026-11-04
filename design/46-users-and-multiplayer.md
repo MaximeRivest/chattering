@@ -181,6 +181,8 @@ Two independently created "Maxime" entries (installs paired late) need a
 "same person" merge in settings → users. Rare; keep the merge but do not
 design around it.
 
+(Not rare, it turned out: see "One person, every machine" below.)
+
 ### Authorization tiers
 
 | tier | who | can |
@@ -479,6 +481,37 @@ presence, handoff), `people-app` (two people in a real browser).
   credential (six kept per person).
 - Trade-off: bearer credentials, not device keys — one paste per person
   per machine, mostly replaced by handoff. Stated in the thinking above.
+
+### One person, every machine (2026-11-04)
+
+The "rare" case above is every new machine: each install creates its own
+owner with its own random id, so the owner of a new machine (the DGX
+Spark, the laptop before it) arrived on lambda as an unknown person, and
+`upsertHandoffUser` makes an arriving owner a *member* because the
+receiving install already has one. A merge fixed it, but only on the
+install where it was done: the other direction still met a stranger.
+
+- **A handoff carries the person's other ids** (`aka`: every id merged or
+  linked into them on the issuing install, `idsOf`). The receiving install
+  checks the arriving id first, then each `aka`; a known one means "that
+  person", and the arriving id is linked to them (`linkId`, an alias) for
+  next time. So one "same person" statement, on either install, holds
+  both ways from the next jump.
+- **Pairing can say it** (settings → machines → "that machine's owner is
+  me"): the other install's owner ids (read with its token from
+  `/api/users`) are linked here to the person pairing. Their first jump
+  from here carries those ids, so the other install learns it too.
+  Refused, with nothing saved, when one of those ids already names someone
+  else here: that is a merge for a person to decide.
+- `linkId` never folds two existing people together; only an explicit
+  merge does.
+- Trade-off: trusting `aka` from a paired install grants nothing new — it
+  could already name anyone here by sending their id — but it is now one
+  more way to say it. The checkbox is off by default: a wrong "same
+  owner" (an administrator pairing a family member's computer) would make
+  that family member arrive as the administrator, which is worse than a
+  duplicate that a merge removes. Pairing one's own machines needs the
+  tick.
 - Trade-off: settings writes are owner/admin only; members read settings
   without other machines' tokens. A member cannot change the memory model
   of a machine that is not theirs; their appearance choices stay local.

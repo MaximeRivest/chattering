@@ -181,3 +181,65 @@ test('people, sharing, presence and handoff on one install', { skip: !lanIp() &&
   assert.equal(out.status, 302);
   assert.match(out.headers.get('set-cookie'), /Max-Age=0/);
 });
+
+const usersOf = async (base, cookie) => (await fetch(base + '/api/users', cookie ? as(cookie) : {})).json();
+async function jump(from, to) {
+  const hand = await (await fetch(from.local + '/api/handoff?i=0')).json();
+  assert.equal(hand.handoff, true, JSON.stringify(hand));
+  const r = await fetch(hand.url, { redirect: 'manual' });
+  assert.equal(r.status, 302, await r.text());
+  return usersOf(to.remote, cookieOf(r));
+}
+
+test('one person, every machine: a same-person merge on one install is honoured by the other', { skip: !lanIp() && 'no LAN address' }, async t => {
+  const a = await boot(t), b = await boot(t);
+  const ownerA = (await usersOf(a.local)).me, ownerB = (await usersOf(b.local)).me;
+  assert.notEqual(ownerA.id, ownerB.id, 'each install made its own owner');
+  // Paired without saying whose machine B is: A's owner arrives on B as a
+  // new member (right for someone else's machine).
+  const paired = await (await post(a.local + '/api/machines/connect', { link: b.remote + '/?token=install-tok' })).json();
+  assert.equal(paired.registeredBack, true, paired.why || paired.error);
+  assert.equal(paired.linked, null);
+  const first = await jump(a, b);
+  assert.equal(first.me.id, ownerA.id);
+  assert.equal(first.tier, 'member');
+  // "Its owner is me" now: refused, since A's owner is already someone else
+  // on B; nothing changes.
+  const refused = await (await post(b.local + '/api/machines/connect', { link: a.remote + '/?token=install-tok', sameOwner: true })).json();
+  assert.match(refused.error || '', /already .* here, not you.*merge/);
+  assert.deepEqual((await usersOf(b.local)).aliases, {});
+  // The person merges the two on B only, as was done for the Spark.
+  const merged = await (await post(b.local + '/api/users/merge', { keep: ownerB.id, drop: ownerA.id })).json();
+  assert.equal(merged.error, undefined);
+  // B → A: A never heard of B's owner, but the handoff carries A's own id.
+  const atA = await jump(b, a);
+  assert.equal(atA.me.id, ownerA.id);
+  assert.equal(atA.tier, 'owner');
+  assert.equal(atA.users.length, 1, 'no second owner-as-member');
+  assert.equal(atA.aliases[ownerB.id], ownerA.id, 'A learned B\'s id for its owner');
+  // And A → B is the owner there too.
+  const atB = await jump(a, b);
+  assert.equal(atB.me.id, ownerB.id);
+  assert.equal(atB.tier, 'owner');
+});
+
+test('one person, every machine: paired as "its owner is me", the owner is the owner on both from the first jump', { skip: !lanIp() && 'no LAN address' }, async t => {
+  const a = await boot(t), b = await boot(t);
+  const ownerA = (await usersOf(a.local)).me, ownerB = (await usersOf(b.local)).me;
+  const paired = await (await post(a.local + '/api/machines/connect', { link: b.remote + '/?token=install-tok', sameOwner: true })).json();
+  assert.equal(paired.error, undefined, JSON.stringify(paired));
+  assert.equal(paired.registeredBack, true, paired.why);
+  assert.equal(paired.linked.id, ownerA.id);
+  const atA = await jump(b, a);
+  assert.equal(atA.me.id, ownerA.id);
+  assert.equal(atA.tier, 'owner');
+  assert.equal(atA.users.length, 1);
+  const atB = await jump(a, b);
+  assert.equal(atB.me.id, ownerB.id);
+  assert.equal(atB.tier, 'owner');
+  assert.equal(atB.users.length, 1);
+  assert.equal(atB.aliases[ownerA.id], ownerB.id);
+  // Pairing again with the same answer changes nothing and is not refused.
+  const again = await (await post(a.local + '/api/machines/connect', { link: b.remote + '/?token=install-tok', sameOwner: true })).json();
+  assert.equal(again.error, undefined, again.error);
+});

@@ -440,9 +440,41 @@ function loadInstallKey(file) {
   return { publicKey, privateKey: pair.privateKey };
 }
 
+// Every id that names this person here: theirs, and the ids merged or
+// linked into it (other installs' ids for them).
+function idsOf(roster, id) {
+  const cur = resolveId(roster, id);
+  return [cur, ...Object.keys(roster.aliases || {}).filter(a => a !== cur && resolveId(roster, a) === cur)];
+}
+
+const MAX_AKA = 64;
+const isId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+
+// From now on another install's id for a person names them here too, so
+// arrivals with that id are them. An id that already names someone else
+// here is refused: two people stay two until a person merges them.
+function linkId(roster, fromId, toId) {
+  const to = findUser(roster, toId);
+  if (!to) throw new Error('no such user');
+  if (!isId(fromId)) throw new Error('not a person id');
+  const already = findUser(roster, fromId);
+  if (already) {
+    if (already.id === to.id) return to;
+    throw new Error(`that id already names ${already.name} here; merge them in settings → people if they are the same person`);
+  }
+  roster.aliases = roster.aliases || {};
+  roster.aliases[fromId] = to.id;
+  return to;
+}
+
 const b64u = buf => Buffer.from(buf).toString('base64url');
-function mintHandoff(key, user, { ttlMs = 30000, now = Date.now() } = {}) {
-  const payload = { v: 1, iss: key.publicKey, user: publicUser(user), iat: now, exp: now + ttlMs };
+// `aka`: the other ids this person is known by on the issuing install
+// (idsOf). A receiving install that knows one of them knows who arrives,
+// though it has never seen this id: a "same person" statement made on one
+// install travels with the person, in both directions.
+function mintHandoff(key, user, { ttlMs = 30000, now = Date.now(), aka = [] } = {}) {
+  const others = [...new Set(aka)].filter(id => isId(id) && id !== user.id).slice(0, MAX_AKA);
+  const payload = { v: 1, iss: key.publicKey, user: publicUser(user), iat: now, exp: now + ttlMs, ...(others.length ? { aka: others } : {}) };
   const data = Buffer.from(JSON.stringify(payload));
   const sig = crypto.sign(null, data, key.privateKey);
   return 'h1.' + b64u(data) + '.' + b64u(sig);
@@ -458,15 +490,23 @@ function verifyHandoff(token, { trustedPublicKeys, now = Date.now() }) {
   const pub = crypto.createPublicKey({ key: Buffer.from(payload.iss, 'base64'), format: 'der', type: 'spki' });
   if (!crypto.verify(null, data, pub, Buffer.from(parts[2], 'base64url'))) throw new Error('handoff signature does not check out');
   if (typeof payload.exp !== 'number' || payload.exp < now) throw new Error('this handoff has expired');
-  return { user: payload.user, iss: payload.iss };
+  const aka = Array.isArray(payload.aka) ? payload.aka.filter(id => isId(id) && id !== payload.user.id).slice(0, MAX_AKA) : [];
+  return { user: payload.user, iss: payload.iss, aka };
 }
 
 // A person arriving by handoff joins this roster if they are new. An
 // existing entry keeps its local name, role and groups: the other install
-// does not manage this one.
-function upsertHandoffUser(roster, claimed) {
+// does not manage this one. Known by another of their ids (`aka`), they
+// are that person, and this id is linked to them for next time. Trusting
+// `aka` grants nothing new: a paired install may already name anyone here
+// by sending their id (design/46, "Handoff between paired installs").
+function upsertHandoffUser(roster, claimed, { aka = [] } = {}) {
   let u = findUser(roster, claimed.id);
   if (u) return { user: u, created: false };
+  for (const id of aka) {
+    const known = isId(id) && findUser(roster, id);
+    if (known) return { user: linkId(roster, claimed.id, known.id), created: false, linked: true };
+  }
   if (claimed.role === 'owner' && ownerOf(roster)) claimed = { ...claimed, role: 'member' };
   // A guest stays a guest across the pair; a household person stays household.
   u = makeUser({ name: claimed.name, role: claimed.role === 'admin' ? 'admin' : 'member', groups: claimed.groups, id: claimed.id, scope: claimed.scope === 'guest' ? 'guest' : 'household' });
@@ -483,5 +523,5 @@ module.exports = {
   addUser, updateUser, transferOwnership, removeUser, mergeUsers, resolveId,
   issueCredential, revokeCredential, userForSecret, identify, canManageUsers, isOwnerTier, isWalled, findUserBySso,
   issueProjectInvite, findInvite, inviteState, claimInvite, revokeInvite, publicInvite, INVITE_TTL_MS,
-  loadInstallKey, mintHandoff, verifyHandoff, upsertHandoffUser,
+  loadInstallKey, mintHandoff, verifyHandoff, upsertHandoffUser, idsOf, linkId,
 };

@@ -144,6 +144,53 @@ test('handoff: a paired install can assert who is arriving, for thirty seconds, 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('one person, every machine: a "same person" link made on one install is honoured by the other, both ways', () => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'users-aka-')));
+  const lambdaKey = users.loadInstallKey(path.join(dir, 'lambda.json'));
+  const sparkKey = users.loadInstallKey(path.join(dir, 'spark.json'));
+  // Each install made its own owner, with its own id.
+  const lambda = users.createRoster({ ownerName: 'Maxime' }), spark = users.createRoster({ ownerName: 'Maxime' });
+  const meL = users.ownerOf(lambda), meS = users.ownerOf(spark);
+  assert.notEqual(meL.id, meS.id);
+  // Without a link, the Spark's owner is a stranger on lambda: a member.
+  const loose = users.createRoster({ ownerName: 'Maxime' });
+  const plain = users.verifyHandoff(users.mintHandoff(sparkKey, meS, { aka: users.idsOf(spark, meS.id) }), { trustedPublicKeys: [sparkKey.publicKey] });
+  assert.deepEqual(plain.aka, []);
+  assert.equal(users.upsertHandoffUser(loose, plain.user, { aka: plain.aka }).user.role, 'member');
+  // The link is said once, on the Spark only (lambda's id names its owner).
+  users.linkId(spark, meL.id, meS.id);
+  assert.deepEqual(users.idsOf(spark, meS.id), [meS.id, meL.id]);
+  // Spark → lambda: the handoff carries lambda's id; lambda knows it.
+  const toLambda = users.verifyHandoff(users.mintHandoff(sparkKey, meS, { aka: users.idsOf(spark, meS.id) }), { trustedPublicKeys: [sparkKey.publicKey] });
+  assert.deepEqual(toLambda.aka, [meL.id]);
+  const arrived = users.upsertHandoffUser(lambda, toLambda.user, { aka: toLambda.aka });
+  assert.equal(arrived.user.id, meL.id, 'arrives as lambda\'s owner, not a new member');
+  assert.equal(arrived.created, false);
+  assert.equal(arrived.linked, true);
+  assert.equal(lambda.users.length, 1);
+  // Learned: the Spark's id now names lambda's owner, and survives a reload.
+  assert.equal(users.findUser(users.normalizeRoster(JSON.parse(JSON.stringify(lambda)), {}), meS.id).id, meL.id);
+  // Lambda → Spark: the same, and with lambda's other links along.
+  const toSpark = users.verifyHandoff(users.mintHandoff(lambdaKey, meL, { aka: users.idsOf(lambda, meL.id) }), { trustedPublicKeys: [lambdaKey.publicKey] });
+  assert.equal(users.upsertHandoffUser(spark, toSpark.user, { aka: toSpark.aka }).user.id, meS.id);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('linking ids: never folds two people together, and junk ids are refused', () => {
+  const r = users.createRoster({ ownerName: 'Maxime' });
+  const owner = users.ownerOf(r);
+  const lilly = users.addUser(r, { name: 'Lilly' });
+  assert.throws(() => users.linkId(r, lilly.id, owner.id), /already names Lilly/);
+  assert.equal(users.linkId(r, owner.id, owner.id).id, owner.id, 'its own id: nothing to do');
+  assert.throws(() => users.linkId(r, '../x', owner.id), /not a person id/);
+  assert.throws(() => users.linkId(r, 'u_1', 'u_nobody'), /no such user/);
+  // An arrival whose own id is someone here stays that someone, whatever it claims.
+  const key = users.loadInstallKey(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'users-aka2-')), 'k.json'));
+  const claim = users.verifyHandoff(users.mintHandoff(key, lilly, { aka: [owner.id, '../bad', 'x'.repeat(65)] }), { trustedPublicKeys: [key.publicKey] });
+  assert.deepEqual(claim.aka, [owner.id], 'malformed ids dropped');
+  assert.equal(users.upsertHandoffUser(r, claim.user, { aka: claim.aka }).user.id, lilly.id);
+});
+
 test('publicUser never leaks credentials; glyphs and colors are stable', () => {
   const r = users.createRoster({ ownerName: 'Maxime Rivest' });
   const pub = users.publicUser(users.ownerOf(r));
