@@ -29,7 +29,7 @@ const settingsLib = require('./settings.js');
 const watchIgnore = require('./watch-ignore.js');
 const snippetsLib = require('./snippets.js');
 const memoryFingerprint = require('./memory-fingerprint.js');
-const { openSearchIndex, SearchIndex } = require('./searchindex.js');
+const { openSearchIndex, SearchIndex, parseQuery } = require('./searchindex.js');
 const foldsLib = require('./projectfolds.js');
 const inkNotes = require('./ink-notes.js');
 const folderIndexLib = require('./folder-index.js');
@@ -2582,6 +2582,42 @@ async function legacySearch(q, limit = 100) {
   return { total: groups.length, groupCount: groups.length, groups: groups.slice(0, limit) };
 }
 
+// Which projects a record in the notes tree (a project's memory, an epic,
+// a distilled note) belongs to, and who may read it: asked of its
+// conversations now, never stored (record-projects.js). The notes' headers
+// it needs are read as the index sync reads every document.
+const recordProjects = require('./record-projects.js').createRecordProjects({
+  index: () => index,
+  epics: () => epics,
+  projectOf: key => (index[key] ? projectOfEntry(index[key], key) : null),
+  projectOfDir: dir => { const p = projectNameOf(dir); return p && p !== '?' ? p : null; },
+  projectOfMemorySlug: slug => memoryProjectOfSlug(slug),
+  memorySlugOf: project => projectMemorySlug(project),
+});
+// Whether this person may read a record of the notes tree (notes-relative path).
+function recordVisibleTo(identity, rel) {
+  return recordProjects.visible(rel, {
+    seesAll: !identity || accessLib.seesAll(identity),
+    keyVisible: key => keyVisible(identity, key),
+    projectVisible: name => projectVisible(identity, name),
+  });
+}
+// The indexed search, with a project's records matched as its own: the
+// query's project: filter and the boosted project take their notes, epics
+// and memory along, and each record found says which projects it is in.
+// Every caller of the index goes through here (the finder, the search
+// dialog, the records API).
+function searchRecords(q, opts = {}, how = {}) {
+  const want = parseQuery(q).filters.project || '';
+  const o = { ...opts };
+  if (want) o.projectDocs = recordProjects.docsOf(want);
+  if (opts.boostProject) o.boostDocs = opts.boostProject === want ? o.projectDocs : recordProjects.docsOf(opts.boostProject);
+  return searchService.search(q, o, how).then(out => {
+    for (const g of (out && out.groups) || []) recordProjects.place(g, want || opts.boostProject || '');
+    return out;
+  });
+}
+
 // Feed changed conversations and markdown memory into the FTS index.
 // Runs after boot and after every notes-tree change; each step yields the
 // event loop so indexing never blocks a request.
@@ -2613,7 +2649,9 @@ async function syncSearchIndex() {
       seenMd.add(rel);
       try {
         const stat = await fsp.stat(path.join(NOTES_DIR, rel));
-        if (searchIdx.putMarkdown(rel, await fsp.readFile(path.join(NOTES_DIR, rel), 'utf8'), stat)) docs++;
+        const text = await fsp.readFile(path.join(NOTES_DIR, rel), 'utf8');
+        recordProjects.learn(rel, text);
+        if (searchIdx.putMarkdown(rel, text, stat)) docs++;
       } catch {}
       await new Promise(r => setImmediate(r));
     }
@@ -2622,7 +2660,7 @@ async function syncSearchIndex() {
       if (!index[key]) try { searchIdx.removeConversation(key); } catch {}
     }
     for (const rel of searchIdx.listSrcs('md:').keys()) {
-      if (!seenMd.has(rel)) try { searchIdx.removeSrc('md:' + rel); } catch {}
+      if (!seenMd.has(rel)) { recordProjects.forget(rel); try { searchIdx.removeSrc('md:' + rel); } catch {} }
     }
   } finally {
     searchSyncRunning = false;
@@ -2716,7 +2754,8 @@ function scheduleSemanticSync(delay = 5000) {
 setInterval(() => scheduleSemanticSync(1000), 5 * 60 * 1000);
 
 // Reshape GPU hits into the grouped format the client renders.
-function semanticGroups(hits) {
+// prefer: the project asked about, named first for a record in several.
+function semanticGroups(hits, prefer = '') {
   const groups = new Map();
   for (const h of hits) {
     const m = h.meta || {};
@@ -2746,9 +2785,9 @@ function semanticGroups(hits) {
   for (const g of list) {
     if (g.key && index[g.key]) {
       const e = index[g.key];
-      g.title = e.title; g.cwd = e.cwd; g.source = e.source;
+      g.title = e.title; g.cwd = e.cwd; g.source = e.source; g.project = projectOfEntry(e, g.key);
       g.firstTs = e.firstTs; g.lastTs = e.lastTs; g.notePath = e.notePath || null;
-    }
+    } else if (!g.key) recordProjects.place(g, prefer);
   }
   return list;
 }
@@ -7179,8 +7218,8 @@ function normalizeContextItems(raw) {
     if (item.type === 'chat') return !!index[item.key] && keyVisible(who, item.key);
     if (item.type === 'file') { try { assertPathAccess(who, item.path, 'see'); return true; } catch { return false; } }
     if (item.type === 'note') return true;
-    // The records' notes and epics span projects: for those who see all.
-    if (item.type === 'doc') return false;
+    // The records' notes and epics: whoever may read what they were made from.
+    if (item.type === 'doc') return recordVisibleTo(who, item.file);
     return projectVisible(who, item.project);
   }) : out;
   return gated.slice(0, 24);
@@ -13765,7 +13804,7 @@ function recordsApi() {
     projectMemoryDocument, areaMemoryDocument, epicMemoryDocument, declaredAreasFor,
     trustLabel, existingEvidenceFor,
     searchIdx: () => searchIdx,
-    search: searchService ? (q, opts) => searchService.search(q, opts) : null,
+    search: searchService ? (q, opts) => searchRecords(q, opts) : null,
     semanticEnabled, semFetch, semNs, semanticGroups,
     runningKeys: () => new Set(runningAgentKeys()),
     notesDir: NOTES_DIR, port: PORT,
@@ -19419,8 +19458,13 @@ async function contextSummaryFor(key, { person = null, force = false } = {}) {
 // One box for every source: conversations, project memory, the records'
 // notes and epics, files. Without words, it starts with what is probably
 // wanted: what is related to the message being written, the project's
-// recent work, its memory, the files worked on.
-const FIND_TYPES = ['chat', 'memory', 'doc', 'file'];
+// recent work, its memory, its epics, the files worked on.
+// Types (the chips): chat, memory, doc (distilled notes), epic, file. A
+// note's or an epic's row is a 'doc' either way: attached, read and sent
+// the same.
+const FIND_TYPES = ['chat', 'memory', 'doc', 'epic', 'file'];
+// The search index's unit kinds for the chosen types.
+const FIND_KINDS = { chat: ['title', 'message'], memory: ['memory'], doc: ['note'], epic: ['epic'], file: [] };
 let memorySlugs = { rev: -1, map: new Map() };
 // A memory file's folder → its project.
 function memoryProjectOfSlug(slug) {
@@ -19442,8 +19486,10 @@ function recordSourceOf(file) {
   }
   if (parts[0] === 'projects') return null; // area memory and other files: not yet
   if (isPersonNoteRel(file)) return null;
-  return { type: 'doc', file };
+  return { type: 'doc', file, find: recordProjects.of(file).kind === 'epic' ? 'epic' : 'doc' };
 }
+// A source's finder type (its chip): a record says whether it is an epic.
+const findTypeOf = src => (src.type === 'doc' ? src.find : src.type);
 // A document's size and sections, kept until it changes.
 const docInfoCache = new Map(); // abs → { mtimeMs, size, info }
 async function docInfo(abs) {
@@ -19474,14 +19520,21 @@ async function memoryRow(project, kind, { matches = [], why = null } = {}) {
     sections: matched, sizes: { link: linkTokens + info.outline.length * 8, ...(matched.length ? { excerpt } : {}), full: info.tokens }, depth,
     item: { project, kind } };
 }
-async function docRow(file, { matches = [], why = null } = {}) {
+// prefer: the project the finder is in, named for a record in several.
+async function docRow(file, { matches = [], why = null, prefer = '' } = {}) {
   let abs, info;
   try { abs = recordDocPath(file); info = await docInfo(abs); } catch { return null; }
   const matched = [...new Set(matches.map(m => sectionOfTitle(m.title)).filter(h => info.sections.some(x => x.heading === h)))];
   const excerpt = info.sections.filter(x => matched.includes(x.heading)).reduce((n, x) => n + x.tokens, 0);
-  const epic = file.startsWith('epics/');
-  const title = (epic && epics[path.basename(file, '.md')] && epics[path.basename(file, '.md')].title) || info.title || path.basename(file, '.md');
-  return { id: 'doc:' + file, type: 'doc', title, when: info.updatedAt, ai: true, meta: (epic ? 'epic' : 'note') + ' · ' + info.sections.length + ' sections', why,
+  const rec = recordProjects.of(file);
+  const epic = rec.kind === 'epic' ? epics[rec.epicId] : null;
+  // An epic's own memory document reads as the epic's: "Its title · intent".
+  const memDoc = rec.kind === 'epic' && path.basename(path.dirname(abs)) === rec.epicId + '-mem' ? path.basename(file, '.md') : '';
+  const title = epic && epic.title ? epic.title + (memDoc ? ' · ' + memDoc : '') : info.title || path.basename(file, '.md');
+  const project = prefer && rec.projects.includes(prefer) ? prefer : (rec.projects[0] || null);
+  const what = rec.kind === 'epic' ? (memDoc ? 'epic memory' : 'epic' + (epic ? ' of ' + epic.sessionIds.length + ' conversations' : '')) : 'note';
+  return { id: 'doc:' + file, type: 'doc', find: rec.kind === 'epic' ? 'epic' : 'doc', title, project, projects: rec.projects,
+    when: info.updatedAt, ai: true, meta: what + ' · ' + info.sections.length + ' sections', why,
     snippet: (matches[0] && matches[0].snippet) || '', sections: matched,
     sizes: { link: linkTokens + info.outline.length * 8, ...(matched.length ? { excerpt } : {}), full: info.tokens },
     depth: info.tokens <= ctxFinder.RECOMMENDED_TOKENS ? 'full' : matched.length ? 'excerpt' : 'link', item: { type: 'doc', file, title } };
@@ -19501,8 +19554,7 @@ function chatRow(key, size, { matches = [], why = null } = {}) {
     item: { type: 'chat', key, title: String(entry.title || entry.timelineTitle || '').slice(0, 80) } };
 }
 // Rows from the search's groups, the ones this person may see.
-async function rowsFromGroups(identity, groups, { why = null, whyOf = null } = {}) {
-  const seesAll = accessLib.seesAll(identity);
+async function rowsFromGroups(identity, groups, { why = null, whyOf = null, prefer = '' } = {}) {
   const convKeys = groups.filter(g => g.key && index[g.key] && keyVisible(identity, g.key)).map(g => g.key);
   const sizes = searchService && convKeys.length ? await searchService.sizes(convKeys.map(k => 'conv:' + k)).catch(() => ({})) : {};
   const rows = [];
@@ -19519,10 +19571,23 @@ async function rowsFromGroups(identity, groups, { why = null, whyOf = null } = {
       if (!projectVisible(identity, src.project)) continue;
       const r = await memoryRow(src.project, src.kind, { matches: g.matches || [], why: reason });
       if (r) rows.push(r);
-    } else if (seesAll) {
-      const r = await docRow(src.file, { matches: g.matches || [], why: reason });
+    } else if (recordVisibleTo(identity, src.file)) {
+      const r = await docRow(src.file, { matches: g.matches || [], why: reason, prefer });
       if (r) rows.push(r);
     }
+  }
+  return rows;
+}
+// A project's epics, newest first, the ones this person may read.
+async function epicRows(identity, project, limit = 6) {
+  const meta = projectMetaFor(project);
+  const rows = [];
+  for (const e of (meta && meta.epics) || []) {
+    const file = path.join('epics', e.id + '.md');
+    if (!recordVisibleTo(identity, file)) continue;
+    const r = await docRow(file, { prefer: project });
+    if (r) rows.push(r);
+    if (rows.length >= limit) break;
   }
   return rows;
 }
@@ -19586,11 +19651,11 @@ async function fileRowsByName(identity, q, { key, project, signal }) {
 // The search, as the finder asks it.
 // channel: one finder's (the page names it): its newer search replaces its
 // older one still waiting; signal: the request, dropped when the page gives up.
+// A project's records (memory, epics, notes) match as its own: searchRecords.
 function finderSearch(identity, query, { kinds, project, inProject, after, exclude, any = false, limit = 30, channel, signal }) {
   const filters = (inProject ? ' project:' + JSON.stringify(project) : '') + (after ? ' after:' + after : '');
-  return searchService.search(query + filters, {
+  return searchRecords(query + filters, {
     kinds, roles: ['user', 'assistant'], exclude, any, limit, boostProject: project || '',
-    memoryDir: inProject ? 'projects/' + projectMemorySlug(project) + '/' : undefined,
   }, { channel: channel ? 'find:' + channel : null, signal });
 }
 async function contextFind(identity, body, signal) {
@@ -19603,8 +19668,8 @@ async function contextFind(identity, body, signal) {
   const inProject = !!body.inProject && !!project;
   const sinceDays = Math.min(3650, Math.max(0, Number(body.sinceDays) || 0));
   const after = sinceDays ? new Date(Date.now() - sinceDays * 86400000).toISOString() : '';
-  const seesAll = accessLib.seesAll(identity);
-  const kinds = [...(types.has('chat') ? ['title', 'message'] : []), ...(types.has('memory') ? ['memory'] : []), ...(types.has('doc') && seesAll ? ['note', 'epic'] : [])];
+  // Records are kept to those this person may read as their rows are made.
+  const kinds = [...types].flatMap(t => FIND_KINDS[t]);
   const exclude = key && index[key] ? [key] : [];
   const finder = /^[\w-]{6,40}$/.test(String(body.channel || '')) ? String(body.channel) : null;
   const how = { kinds, project, inProject, after, exclude, signal };
@@ -19621,9 +19686,9 @@ async function contextFind(identity, body, signal) {
     const wanted = semanticGroups(hits).filter(g => {
       if (g.key) return types.has('chat') && !exclude.includes(g.key) && (!inProject || (index[g.key] && projectOfEntry(index[g.key], g.key) === project)) && (!after || String((index[g.key] || {}).lastTs || '') >= after);
       const src = g.file ? recordSourceOf(g.file) : null;
-      return !!src && types.has(src.type) && (!inProject || src.project === project);
+      return !!src && types.has(findTypeOf(src)) && (!inProject || recordProjects.of(g.file).projects.includes(project));
     }).slice(0, q ? 12 : 6);
-    const rows = await rowsFromGroups(identity, wanted, { why: q ? 'Close in meaning to your words' : 'Close in meaning to your message' });
+    const rows = await rowsFromGroups(identity, wanted, { why: q ? 'Close in meaning to your words' : 'Close in meaning to your message', prefer: project });
     return { groups: rows.length ? [{ id: q ? 'matches' : 'related', title: q ? 'Matches' : 'Related to your message', rows }] : [], semantic: true, tookMs: Date.now() - t0 };
   }
   if (q.length >= 2) {
@@ -19631,7 +19696,7 @@ async function contextFind(identity, body, signal) {
       const r = await finderSearch(identity, q, { ...how, limit: 30, channel: finder && finder + ':q' });
       if (r.superseded || r.cancelled) return { superseded: true };
       repairing = r.repairing || null; ranking = r.ranking || ranking;
-      groups.push({ id: 'matches', title: 'Matches', rows: await rowsFromGroups(identity, r.groups || []) });
+      groups.push({ id: 'matches', title: 'Matches', rows: await rowsFromGroups(identity, r.groups || [], { prefer: project }) });
     }
     if (types.has('file')) groups.push({ id: 'files', title: 'Files named like it', rows: await fileRowsByName(identity, q, { key, project, signal }) });
   } else {
@@ -19641,7 +19706,7 @@ async function contextFind(identity, body, signal) {
       if (r.superseded || r.cancelled) return { superseded: true };
       repairing = r.repairing || null;
       const whyOf = g => { const w = [...new Set((g.matches || []).flatMap(m => ctxFinder.markedWords(m.snippet)))].slice(0, 4); return w.length ? 'Shares words with your message: ' + w.join(', ') : 'Related to your message'; };
-      groups.push({ id: 'related', title: 'Related to your message', rows: await rowsFromGroups(identity, r.groups || [], { whyOf }) });
+      groups.push({ id: 'related', title: 'Related to your message', rows: await rowsFromGroups(identity, r.groups || [], { whyOf, prefer: project }) });
     }
     if (types.has('chat')) groups.push({ id: 'recent', title: project ? 'Recent in ' + project : 'Recent conversations', rows: await recentConversationRows(identity, { project, exclude: key, after, limit: 8 }) });
     if (types.has('memory') && project && projectVisible(identity, project)) {
@@ -19649,6 +19714,7 @@ async function contextFind(identity, body, signal) {
       for (const kind of MEMORY_DOC_KINDS) { const r = await memoryRow(project, kind); if (r) rows.push(r); }
       groups.push({ id: 'memory', title: project + ' memory', rows });
     }
+    if (types.has('epic') && project && projectVisible(identity, project)) groups.push({ id: 'epics', title: 'Epics in ' + project, rows: await epicRows(identity, project) });
     if (types.has('file')) groups.push({ id: 'files', title: 'Files worked on' + (project ? ' in ' + project : ''), rows: await recentFileRows(identity, project, 6) });
   }
   // A source shows once, in its first group.
@@ -19682,7 +19748,7 @@ async function contextSource(identity, id) {
       if (!MEMORY_DOC_KINDS.includes(docKind) || !projectVisible(identity, project)) throw Object.assign(new Error('not found'), { status: 404 });
       abs = projectMemoryPaths(project)[docKind]; title = project + ' · ' + docKind;
     } else {
-      if (!accessLib.seesAll(identity)) throw Object.assign(new Error('not found'), { status: 404 });
+      if (!recordVisibleTo(identity, rest)) throw Object.assign(new Error('not found'), { status: 404 });
       abs = recordDocPath(rest); title = null;
     }
     const info = await docInfo(abs);
@@ -23390,7 +23456,7 @@ async function handleRequest(req, res) {
       let out;
       try {
         out = searchService
-          ? await searchService.search(q, {
+          ? await searchRecords(q, {
               limit: Number(u.searchParams.get('limit')) || 40,
               offset: Number(u.searchParams.get('offset')) || 0,
               boostProject: u.searchParams.get('boost') || '',
@@ -23402,7 +23468,9 @@ async function handleRequest(req, res) {
       }
       if (out.superseded || out.cancelled) return json(res, 200, { q, superseded: true, total: 0, groups: [] });
       // Conversation groups carry fresh index metadata (titles can change).
-      out.groups = out.groups.filter(g => !g.key || keyVisible(identity, g.key));
+      // A record (memory, note, epic) shows to whoever may read what it was
+      // made from (record-projects.js).
+      out.groups = out.groups.filter(g => g.key ? keyVisible(identity, g.key) : !!g.file && recordVisibleTo(identity, g.file));
       for (const g of out.groups) {
         if (g.key && index[g.key]) {
           const e = index[g.key];
@@ -23420,7 +23488,7 @@ async function handleRequest(req, res) {
       const t0 = Date.now();
       try {
         const r = await semFetch('/search', { ns: semNs(), q, limit: 30 }, 8000);
-        json(res, 200, { q, semantic: true, tookMs: Date.now() - t0, groups: semanticGroups(r.hits || []).filter(g => !g.key || keyVisible(identity, g.key)) });
+        json(res, 200, { q, semantic: true, tookMs: Date.now() - t0, groups: semanticGroups(r.hits || []).filter(g => g.key ? keyVisible(identity, g.key) : !!g.file && recordVisibleTo(identity, g.file)) });
       } catch (e) {
         json(res, 200, { q, semantic: true, groups: [], error: 'semantic stage unreachable' });
       }

@@ -271,9 +271,10 @@ function createRecords(deps) {
         const r = await semFetch('/search', { ns: semNs(), q: q0, limit: 30 }, 8000);
         const seen = new Set(groups.map(g => g.key ? 'c:' + g.key : 'f:' + g.file));
         const extra = [];
-        for (const g of semanticGroups(r.hits || [])) {
+        for (const g of semanticGroups(r.hits || [], project || boost)) {
           if (g.key && exclude.has(g.key)) continue;
-          if (project && g.project && g.project !== project) continue;
+          // A record (note, epic, memory) can be in several projects.
+          if (project && !(g.projects || (g.project ? [g.project] : [])).includes(project)) continue;
           const gid = g.key ? 'c:' + g.key : 'f:' + g.file;
           if (seen.has(gid)) continue;
           seen.add(gid);

@@ -391,8 +391,13 @@ const RANK_ROWS = 2000;
 // its own; tests use the writer's).
 // opts: { limit (groups), offset (groups), boostProject, any (OR the words),
 //   kinds: ['title','message','memory','note','epic'] (unit kinds),
-//   roles: message roles kept, memoryDir: 'projects/<slug>/' (with a
-//   project: filter, the project's memory documents match too),
+//   roles: message roles kept,
+//   projectDocs: { prefixes, files } the notes-tree documents that belong
+//     to the project: filter's project (record-projects.js docsOf). A
+//     document's project is not stored in the index (it follows from its
+//     conversations, which move): without this, project: matches
+//     conversations only.
+//   boostDocs: the same for boostProject,
 //   exclude: [conversation keys], snippets (default true) }
 // Returns { total, totalCapped, groupCount, kindCounts, groups: [{ kind,
 //   key|file, title, project, source, score, matchCount, matches: [{ i,
@@ -405,8 +410,9 @@ function searchDb(db, rawQ, opts = {}) {
   const where = ['units_fts MATCH ?'];
   const args = [expr];
   if (f.project) {
-    if (opts.memoryDir) { where.push("(u.project = ? OR (u.kind = 'memory' AND u.file LIKE ? || '%'))"); args.push(f.project, opts.memoryDir); }
-    else { where.push('u.project = ?'); args.push(f.project); }
+    const docs = docsMatch(opts.projectDocs);
+    where.push('(u.project = ?' + (docs ? ' OR ' + docs.sql : '') + ')');
+    args.push(f.project, ...(docs ? docs.args : []));
   }
   if (f.role) { where.push('u.role = ?'); args.push(f.role); }
   if (f.source) { where.push('u.source = ?'); args.push(f.source); }
@@ -447,12 +453,13 @@ function searchDb(db, rawQ, opts = {}) {
   }
   const now = Date.now();
   const groups = new Map();
+  const boostDoc = docTest(opts.boostDocs);
   for (const r of rows) {
     const weight = r.kind === 'message' ? (ROLE_WEIGHT[r.role] || 1) : (KIND_WEIGHT[r.kind] || 1);
     let score = -r.b * weight;
     const age = r.ts ? Math.max(0, (now - Date.parse(r.ts)) / 86400000) : 365;
     score *= 1 + 0.25 * Math.exp(-age / 14);              // fresh work matters a bit more
-    if (opts.boostProject && r.project === opts.boostProject) score *= 1.2;
+    if (opts.boostProject && (r.project === opts.boostProject || (r.file && boostDoc(r.file)))) score *= 1.2;
     if (r.off) score *= 0.9;                               // off the active branch path
     const gid = r.key ? 'c:' + r.key : 'f:' + r.file;
     let g = groups.get(gid);
@@ -499,6 +506,26 @@ function searchDb(db, rawQ, opts = {}) {
   }
   for (const g of page) for (const m of g.matches) delete m.id;
   return { total: Math.min(counted, COUNT_CAP), totalCapped: counted > COUNT_CAP, ranking, groupCount: list.length, kindCounts, groups: page };
+}
+
+// A project's documents ({ prefixes, files }) as an SQL condition on a
+// unit's file, or null when there are none.
+function docsMatch(docs) {
+  const prefixes = docs && Array.isArray(docs.prefixes) ? docs.prefixes.filter(p => typeof p === 'string' && p) : [];
+  const files = docs && Array.isArray(docs.files) ? docs.files.filter(f => typeof f === 'string' && f) : [];
+  if (!prefixes.length && !files.length) return null;
+  const parts = [], args = [];
+  // substr, not LIKE: a file name's own % and _ are not wildcards.
+  for (const p of prefixes) { parts.push('substr(u.file, 1, ?) = ?'); args.push(p.length, p); }
+  if (files.length) { parts.push('u.file IN (SELECT value FROM json_each(?))'); args.push(JSON.stringify(files)); }
+  return { sql: '(u.file IS NOT NULL AND (' + parts.join(' OR ') + '))', args };
+}
+// The same, as a test on one file name.
+function docTest(docs) {
+  const prefixes = docs && Array.isArray(docs.prefixes) ? docs.prefixes : [];
+  const files = new Set(docs && Array.isArray(docs.files) ? docs.files : []);
+  if (!prefixes.length && !files.size) return () => false;
+  return file => files.has(file) || prefixes.some(p => file.startsWith(p));
 }
 
 // What a source would weigh if attached: for a conversation, its user and

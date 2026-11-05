@@ -250,6 +250,30 @@ Everything in phases 0 to 3, with these decisions taken while building:
   when attached context passes half the window or what the conversation has
   left; the line under the chips warns past the recommended size.
 - **Who may do what.** The finder's rows are gated in the handler: the
-  conversations, projects and files a person may see; the records' notes and
-  epics for those who see all; file names listed as the person (their own
-  account: their host). Writing a summary is a model call: not for guests.
+  conversations, projects and files a person may see; a record (a note, an
+  epic, a project's memory) for whoever may read everything it was made
+  from (below); file names listed as the person (their own account: their
+  host). Writing a summary is a model call: not for guests.
+- **A record's projects (2026-11-05, `record-projects.js`).** Notes and
+  epics were indexed with no project, so "this project" (on by default)
+  hid every one of them, and the opening list had no epics. A record's
+  projects are now asked of its conversations at search time, never stored:
+  a project's memory by its folder, an epic by its conversations (all of
+  their projects, the one with most conversations first), a distilled note
+  by the conversation its header names (`- **Session:**`; when that
+  conversation is gone, the `Directory:` it ran in). Stored, they went
+  stale with every move, fold and epic rebuild; asked, they cannot. The
+  only stored fact is what never changes: a note's source, read from its
+  header as the index sync reads every document. Every search of the index
+  goes through `searchRecords` (the finder, the search dialog, the records
+  API): `project:` and the boosted project take their records along, and
+  each record found says its projects. The opening list shows the project's
+  epics; epics have their own chip, apart from notes.
+- **Who may read a record.** Whoever sees all; otherwise a project's memory
+  needs the project, a note its conversation, an epic every one of its
+  conversations (it tells all of their stories). A record whose sources are
+  not all known here (a deleted conversation, a note written by hand, an
+  unknown memory folder) stays with those who see all: it fails closed.
+  This replaced "notes and epics for those who see all" in the finder, and
+  closed a leak in the search dialog, which showed every record to anyone
+  allowed to search, guests included.

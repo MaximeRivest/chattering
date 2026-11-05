@@ -76,7 +76,7 @@ function fill(db, n = 50) {
   }
 }
 
-test('the finder\u2019s search: kinds, roles, a project\u2019s memory folder, excluded keys, OR for a draft', t => {
+test('the finder\u2019s search: kinds, roles, a project\u2019s records (memory, epics, notes), its boost, excluded keys, OR for a draft', t => {
   const dir = tmp(t);
   const db = openSearchIndex(path.join(dir, 's.db'));
   t.after(() => db.close());
@@ -87,10 +87,32 @@ test('the finder\u2019s search: kinds, roles, a project\u2019s memory folder, ex
   const r1 = searchDb(db.db, 'zebra', { kinds: ['title', 'message'], roles: ['user', 'assistant'], limit: 50 });
   assert.equal(r1.groups.length, 6);
   assert.ok(r1.groups.every(g => g.matches.every(m => m.role === 'assistant')));
-  // A project filter keeps its conversations and its memory documents.
-  const r2 = searchDb(db.db, 'zebra project:odd', { kinds: ['title', 'message', 'memory'], roles: ['user', 'assistant'], memoryDir: 'projects/odd-12345678/', exclude: ['k1'] });
-  assert.deepEqual(r2.groups.map(g => g.key || g.file).sort(), ['k3', 'k5', 'projects/odd-12345678/intent.md']);
-  assert.equal(r2.groups.find(g => g.file).matches[0].title, 'Odd intent › Zebra section');
+  // A project filter keeps its conversations and the documents that belong
+  // to it: its memory folder, its epics (and their memory), its notes.
+  db.putMarkdown('epics/e1.md', '# Zebra epic\n\nzebra story', { mtimeMs: 1, size: 1 });
+  db.putMarkdown('epics/e1-mem/overview.md', '# Epic overview\n\nzebra overview', { mtimeMs: 1, size: 1 });
+  db.putMarkdown('epics/e2.md', '# Other epic\n\nzebra elsewhere', { mtimeMs: 1, size: 1 });
+  db.putMarkdown('2026-10-01-a-note.md', '# A note\n\nzebra noted', { mtimeMs: 1, size: 1 });
+  db.putMarkdown('2026-10-02-100%_note.md', '# Wildcard-named note\n\nzebra wild', { mtimeMs: 1, size: 1 });
+  const docs = { prefixes: ['projects/odd-12345678/', 'epics/e1-mem/'], files: ['epics/e1.md', '2026-10-01-a-note.md'] };
+  const r2 = searchDb(db.db, 'zebra project:odd', { kinds: ['title', 'message', 'memory', 'note', 'epic'], roles: ['user', 'assistant'], projectDocs: docs, exclude: ['k1'] });
+  assert.deepEqual(r2.groups.map(g => g.key || g.file).sort(),
+    ['2026-10-01-a-note.md', 'epics/e1-mem/overview.md', 'epics/e1.md', 'k3', 'k5', 'projects/odd-12345678/intent.md']);
+  assert.equal(r2.groups.find(g => g.file === 'projects/odd-12345678/intent.md').matches[0].title, 'Odd intent › Zebra section');
+  // Without its documents, project: matches conversations only.
+  const bare = searchDb(db.db, 'zebra project:odd', { kinds: ['title', 'message', 'memory', 'note', 'epic'], roles: ['user', 'assistant'] });
+  assert.deepEqual(bare.groups.map(g => g.key || g.file).sort(), ['k1', 'k3', 'k5']);
+  // A prefix is a folder name, not a pattern: % and _ match only themselves.
+  const odd = searchDb(db.db, 'zebra project:odd', { kinds: ['note'], projectDocs: { prefixes: ['2026-10-02-100%'], files: [] } });
+  assert.deepEqual(odd.groups.map(g => g.file), ['2026-10-02-100%_note.md']);
+  const none = searchDb(db.db, 'zebra project:odd', { kinds: ['note'], projectDocs: { prefixes: ['2026-10-0_-'], files: [] } });
+  assert.deepEqual(none.groups, []);
+  // A boosted project's documents rank as its conversations do.
+  const plain = searchDb(db.db, 'zebra', { kinds: ['epic'] });
+  const boosted = searchDb(db.db, 'zebra', { kinds: ['epic'], boostProject: 'odd', boostDocs: docs });
+  const scoreOf = (r, f) => r.groups.find(g => g.file === f).score;
+  assert.ok(scoreOf(boosted, 'epics/e1.md') > scoreOf(plain, 'epics/e1.md'));
+  assert.equal(scoreOf(boosted, 'epics/e2.md'), scoreOf(plain, 'epics/e2.md'));
   // OR: a draft's words need not all be in one passage.
   const r3 = searchDb(db.db, '"quokka" "zebra"', { any: true, kinds: ['memory'] });
   assert.equal(r3.groups.length, 2);

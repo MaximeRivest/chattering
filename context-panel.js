@@ -5,7 +5,7 @@
    dialog over it. Opening it (the composer's Context button, or @ outside
    the text box) already lists what is probably wanted: what is related to
    the message being written, the project's recent conversations, its
-   memory, the files worked on. Typing searches everything at once; chips
+   memory, its epics, the files worked on. Typing searches everything at once; chips
    narrow it. Each source is one row, at a depth with its size:
      Link     the agent reads it only if it needs it (a few lines)
      Summary  AI-written once per version of a conversation, read here first
@@ -26,12 +26,13 @@
     excerpt: 'Only the messages or sections you tick in the preview.',
     full: 'All of it, word for word.',
   };
-  const TYPE_ICON = { chat: '💬', memory: '◆', doc: '✎', file: '▤' };
+  const TYPE_ICON = { chat: '💬', memory: '◆', doc: '✎', epic: '❖', file: '▤' };
   const CHIPS = [
     { id: 'inProject', label: 'this project', needsProject: true },
     { id: 'recent', label: 'last 2 weeks' },
     { id: 'chat', label: 'conversations', type: true },
     { id: 'memory', label: 'memory', type: true },
+    { id: 'epic', label: 'epics', type: true },
     { id: 'doc', label: 'notes', type: true },
     { id: 'file', label: 'files', type: true },
   ];
@@ -87,7 +88,7 @@
       <div class="cf-head">
         <label class="cf-search"><span aria-hidden="true">⌕</span>
           <input type="search" role="combobox" aria-expanded="true" aria-controls="cfList" aria-autocomplete="list" autocomplete="off" spellcheck="false"
-            placeholder="Search conversations, memory, notes, files…" aria-label="Search for context"></label>
+            placeholder="Search conversations, memory, epics, notes, files…" aria-label="Search for context"></label>
         <div class="cf-chips" role="group" aria-label="Narrow the search"></div>
         <div class="cf-status" aria-live="polite"></div>
       </div>
@@ -125,7 +126,7 @@
         const b = document.createElement('button');
         b.type = 'button'; b.className = 'cf-chip'; b.setAttribute('aria-pressed', String(on));
         b.textContent = c.id === 'inProject' ? st.project : c.label;
-        if (c.id === 'inProject') b.title = 'Only ' + st.project + ' (its conversations and memory)';
+        if (c.id === 'inProject') b.title = 'Only ' + st.project + ' (its conversations, memory, epics and notes)';
         b.onclick = () => {
           if (c.type) { if (st.chips.types.has(c.id)) st.chips.types.delete(c.id); else st.chips.types.add(c.id); }
           else st.chips[c.id] = !st.chips[c.id];
@@ -348,9 +349,9 @@
       const meta = [];
       if (row.type === 'chat') { if (row.project && row.project !== st.project) meta.push(row.project); meta.push(ago(row.when)); if (row.messages) meta.push(row.messages + ' messages'); }
       else if (row.type === 'file') meta.push(row.meta, row.when ? ago(row.when) : '');
-      else meta.push(row.meta, 'updated ' + ago(row.when));
+      else { if (row.type === 'doc' && row.project && row.project !== st.project) meta.push(row.project); meta.push(row.meta, 'updated ' + ago(row.when)); }
       const hitsNote = row.type === 'chat' && row.hits && row.hits.length > 1 ? ` <span class="cf-more">+${row.hits.length - 1} more matching</span>` : '';
-      el.innerHTML = `<div class="cf-ic" aria-hidden="true">${TYPE_ICON[row.type] || '◧'}</div>
+      el.innerHTML = `<div class="cf-ic" aria-hidden="true">${TYPE_ICON[row.find || row.type] || '◧'}</div>
         <div class="cf-t"><span class="cf-title">${esc(row.title)}</span>${row.ai ? '<span class="cf-ai" title="Written by AI from your conversations; nobody has reviewed it">AI-written</span>' : ''}<em>${att.length ? '✓ added' : ''}</em></div>
         <div class="cf-m">${esc(meta.filter(Boolean).join(' · '))}</div>
         ${row.why ? `<div class="cf-why">↳ ${esc(row.why)}</div>` : ''}
