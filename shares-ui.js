@@ -91,16 +91,16 @@
     const pub = current && current.pub;
     const link = shares.length ? best(shares[0]) : null;
     if (pub && pub.url) {
-      return `<p>Links open from anywhere, at <b>${escHtml(pub.url.replace(/^https:\/\//, ''))}</b>, while this computer is on. The address is yours; the relay passes the connection along without being able to read it.${pub.owner ? ' <button class="linklike" data-act="pub-off">Turn the public address off</button> · <button class="linklike" data-act="pub-keys" title="If one of its keys may have been seen: new certificates, then the old ones revoked">Replace its keys</button>' : ''}</p>`
+      return `<p>Links open from anywhere, at <b>${escHtml(pub.url.replace(/^https:\/\//, ''))}</b>, while this computer is on. The address is yours; the relay passes the connection along without being able to read it.${pub.owner ? ' <button class="linklike" data-act="pub-off">Turn the public address off</button> · <button class="linklike" data-act="pub-keys" title="If one of its keys may have been seen: new certificates, then the old ones revoked">Replace its keys</button>' + (isApps() ? '' : ' · <button class="linklike" data-act="apps" title="A web app running on this computer, opened to someone by a link">Share a running app…</button>') : ''}</p>`
         + (current.keysNote ? `<p class="sh-ui-small">${escHtml(current.keysNote)}</p>` : '')
         + (pub.owner && pub.retiring ? '<p class="sh-ui-small">Old keys are still being revoked; this computer keeps trying by itself.</p>' : '')
         + (pub.ctWarning ? `<p class="sh-ui-error">A certificate this computer did not ask for exists for this address (issued ${escHtml(pub.ctWarning.notBefore || '')} by ${escHtml(pub.ctWarning.issuer || 'someone')}). Someone may be able to pose as it: tell Rockfrog.</p>` : '');
     }
-    const net = isPub() ? 'For now, it opens only on this computer (at .pub.localhost).' : link && link.where === 'tailnet' ? 'For now, links open for people on your Tailscale network.' : 'For now, links open on your home network only.';
-    if (!pub || !pub.owner) return `<p>${net} This computer’s owner can give it a public address, so ${isPub() ? 'publications' : 'links'} open from anywhere.</p>`;
+    const net = isPub() || isApps() ? 'For now, it opens only on this computer (at .pub.localhost).' : link && link.where === 'tailnet' ? 'For now, links open for people on your Tailscale network.' : 'For now, links open on your home network only.';
+    if (!pub || !pub.owner) return `<p>${net} This computer’s owner can give it a public address, so ${isPub() ? 'publications' : isApps() ? 'apps' : 'links'} open from anywhere.</p>`;
     const busy = pub.on && PHASE[pub.phase];
     const why = pub.on && ['error', 'refused'].includes(pub.phase) && pub.error ? `<p class="sh-ui-error">${escHtml(pub.error)}</p>` : '';
-    return `<p>${net} To open ${isPub() ? 'it' : 'them'} from anywhere, give this computer a public address:</p>
+    return `<p>${net} To open ${isPub() || isApps() ? 'it' : 'them'} from anywhere, give this computer a public address:</p>
       <div class="sh-ui-pub"><span>https://</span><input id="shPubName" value="${escHtml(pub.name || '')}" placeholder="yourname" maxlength="30" autocomplete="off" spellcheck="false" aria-label="The name of this computer's public address"><span>.${escHtml(pub.domain || 'rockfrog.site')}</span>
       <button id="shPubOn" class="primary"${busy ? ' disabled' : ''}>${busy ? escHtml(busy) : 'Turn on'}</button></div>${why}
       <p class="sh-ui-small">Visitors connect to this computer through Rockfrog’s relay, encrypted all the way: the certificate lives here, so the relay cannot read or change what they see. Links work while this computer is on.</p>`;
@@ -120,7 +120,7 @@
       pollPub();
     }, 1500);
   }
-  function renderWhere() { const el = overlay && overlay.querySelector('#shWhere'); if (el && current) el.innerHTML = isPub() ? pubWhereHtml() : whereHtml(current.shares || []); }
+  function renderWhere() { const el = overlay && overlay.querySelector('#shWhere'); if (el && current) el.innerHTML = isPub() || isApps() ? pubWhereHtml() : whereHtml(current.shares || []); }
   function fail(e) {
     const el = overlay && overlay.querySelector('#shError');
     if (!el) return;
@@ -129,6 +129,7 @@
   }
   async function refresh() {
     if (isPub()) return refreshPub();
+    if (isApps()) return refreshApps();
     const out = await call('/api/shares?' + (isConv() ? 'key=' + encodeURIComponent(current.key) : 'path=' + encodeURIComponent(current.path)));
     current.shares = out.shares;
     render();
@@ -245,14 +246,131 @@
   let certTimer = 0;
   function watchCerts() {
     clearTimeout(certTimer);
-    if (!isPub() || !(current.shares || []).some(s => pendingCert(s) && !(s.certificate && s.certificate.error))) return;
+    if (!(isPub() || isApps()) || !(current.shares || []).some(s => pendingCert(s) && !(s.certificate && s.certificate.error))) return;
     const mine = current;
     certTimer = setTimeout(() => {
       if (current !== mine) return;
       // Not while a new address is being typed: a refresh would redraw the form.
       if (mine.adding) return watchCerts();
-      refreshPub().catch(() => watchCerts());
+      (isApps() ? refreshApps() : refreshPub()).catch(() => watchCerts());
     }, 2000);
+  }
+
+  // ---- running apps shared by link (app-proxy.js) ----
+  // A web app running on this computer, opened to one person through a link
+  // at its own address. Only the computer's owner, from this page, makes one.
+  const isApps = () => current && current.kind === 'apps';
+  const ago = at => {
+    const m = Math.round((Date.now() - at) / 60000);
+    return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : new Date(at).toLocaleDateString();
+  };
+  function appRowHtml(s) {
+    const link = best(s);
+    const waiting = pendingCert(s);
+    const cert = s.certificate && !s.certificate.ready && s.certificate.error ? ' · its certificate failed: ' + escHtml(s.certificate.error) + ' (tried again within the hour)' : '';
+    const now = s.people ? (s.people === 1 ? '1 person on it now' : s.people + ' people on it now') : '';
+    const opened = s.lastOpenAt ? 'last opened ' + ago(s.lastOpenAt) : 'not opened yet';
+    const ended = !s.active ? ' · <b>ended</b>' : '';
+    const log = (s.openLog || []).length ? `<details class="sh-ui-files"><summary>Who opened it</summary><ul>${s.openLog.map(o => `<li>${escHtml(new Date(o.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))} · ${escHtml(o.ip || 'unknown address')} · device ${escHtml(o.visitor || '?')}</li>`).join('')}</ul></details>` : '';
+    return `<div class="sh-ui-row" data-id="${escHtml(s.id)}">
+      <div class="sh-ui-line"><b>${escHtml(s.slug)}</b><span class="sh-ui-small">port ${escHtml(s.target.port)}${s.target.host === '::1' ? ' (::1)' : ''} · ${s.forName ? 'for <b>' + escHtml(s.forName) + '</b>' : 'for anyone with it'}${s.forName && s.identityHeader ? ', told to the app in ' + escHtml(s.identityHeader) : ''}</span></div>
+      <div class="sh-ui-line">
+        <input class="sh-ui-url" readonly value="${escHtml(link ? link.url : '')}" aria-label="Its link" data-act="select">
+        <button class="primary" data-act="copy"${waiting || !s.active ? ' disabled' : ''}${waiting ? ' title="The link works once its certificate is here"' : ''}>${waiting ? (cert ? 'Not ready' : 'Getting ready…') : 'Copy link'}</button>
+      </div>
+      <div class="sh-ui-meta"><span>${escHtml(link ? link.who : '')}${cert}${s.expiresAt ? ' · ' + escHtml(when(s.expiresAt)) : ' · no end date'}${ended}${now ? ' · ' + escHtml(now) : ''} · ${escHtml(opened)}</span>
+        <span class="sh-ui-actions"><button data-act="replace" title="A new link; the old one stops working at once">New link</button><button data-act="revoke" class="danger" title="Its address stops answering at once; whoever is on it is disconnected">Turn off</button></span></div>
+      ${log}
+    </div>`;
+  }
+  function appFormHtml() {
+    const pub = current.pub, f = current.form || {};
+    const domain = pub && pub.url ? '.' + pub.name + '.' + (pub.domain || 'rockfrog.site') : '.pub.localhost';
+    if (current.canShareApps === false) return '<p class="sh-ui-small">Only this computer\u2019s owner shares a running app, from Chattering in their browser.</p>';
+    const end = f.end ?? '7';
+    return `<div class="sh-ui-pubform sh-ui-appform">
+      <div class="sh-ui-line"><label>Port <input id="appPort" type="number" min="1" max="65535" value="${escHtml(f.port || '')}" placeholder="3080" aria-label="The port the app runs on, on this computer"></label>
+        <label>For <input id="appFor" value="${escHtml(f.forName || '')}" placeholder="megan" maxlength="40" autocomplete="off" spellcheck="false" aria-label="Who this link is for"></label></div>
+      <div class="sh-ui-pub"><span>${pub && pub.url ? 'https://' : 'http://'}</span><input id="appSlug" value="${escHtml(f.slug || '')}" placeholder="myapp" maxlength="30" autocomplete="off" spellcheck="false" aria-label="The name in its address"><span>${escHtml(domain)}</span></div>
+      <details class="sh-ui-files"${f.more ? ' open' : ''} id="appMore"><summary>More</summary>
+        <div class="sh-ui-line"><label>Opens at <input id="appStart" value="${escHtml(f.startPath || '')}" placeholder="/" autocomplete="off" spellcheck="false" aria-label="The page the link opens"></label></div>
+        <div class="sh-ui-line"><label>Tell the app who it is, in the header <input id="appHeader" value="${escHtml(f.identityHeader || '')}" placeholder="X-Quiver-User" autocomplete="off" spellcheck="false" aria-label="The header that carries the person's name to the app"></label></div>
+        <div class="sh-ui-line"><label>Uploads up to <input id="appUpload" type="number" min="1" max="4096" value="${escHtml(f.maxUploadMb || 25)}" aria-label="Largest upload, in megabytes"> MB each</label></div>
+      </details>
+      <div class="sh-ui-line"><select id="appEnd" aria-label="When the link ends"><option value="1"${end === '1' ? ' selected' : ''}>ends in a day</option><option value="7"${end === '7' ? ' selected' : ''}>ends in a week</option><option value="30"${end === '30' ? ' selected' : ''}>ends in a month</option><option value=""${end === '' ? ' selected' : ''}>no end date</option></select>
+        <button id="appGo" class="primary">Share</button></div>
+      <p class="sh-ui-small">One link per person: each is turned off on its own, and the app is told the name you give here (never one a visitor types). Whoever holds the link can do what the app lets a visitor do.</p>
+    </div>`;
+  }
+  function renderApps() {
+    // What is being typed survives a redraw (the public address getting ready, a certificate arriving).
+    if (overlay.querySelector('#appPort')) readAppForm();
+    const shares = current.shares || [];
+    overlay.querySelector('.dialog').innerHTML = `
+      <h3>Running apps shared by link</h3>
+      <p class="sh-ui-hint">Let someone try a web app running on this computer, from anywhere, with a link: no VPN, no account. Every request goes through this computer to the app; turning a link off cuts it at once.</p>
+      ${shares.length ? `<div class="sh-ui-list">${shares.map(appRowHtml).join('')}</div>${current.adding || current.canShareApps === false ? '' : '<p><button type="button" data-act="another" class="linklike">Share another app, or the same app with someone else</button></p>'}` : ''}
+      ${!shares.length || current.adding ? appFormHtml() : ''}
+      <div class="sh-ui-where" id="shWhere">${pubWhereHtml()}</div>
+      <p class="sh-ui-error" id="shError" role="alert" hidden></p>
+      <div class="btnrow"><button id="shClose">Done</button></div>`;
+  }
+  function readAppForm() {
+    const v = id => { const el = overlay.querySelector('#' + id); return el ? el.value.trim() : ''; };
+    if (!overlay.querySelector('#appPort')) return current.form || {};
+    current.form = { port: v('appPort'), forName: v('appFor'), slug: v('appSlug').toLowerCase(), startPath: v('appStart'), identityHeader: v('appHeader'), maxUploadMb: v('appUpload'), end: overlay.querySelector('#appEnd').value, more: overlay.querySelector('#appMore').open };
+    return current.form;
+  }
+  async function refreshApps() {
+    const out = await call('/api/shares?apps=1');
+    current.shares = out.shares; current.canShareApps = out.canShareApps;
+    renderApps();
+    watchCerts();
+  }
+  async function openApps() {
+    ensureOverlay();
+    current = { kind: 'apps', title: 'running apps', shares: [], form: null };
+    const mine = current;
+    overlay.hidden = false;
+    overlay.querySelector('.dialog').innerHTML = '<p class="sh-ui-hint">Loading…</p>';
+    try { await loadPub(); await refreshApps(); pollPub(); } catch (e) { if (current === mine) { renderApps(); fail(e); } }
+  }
+  async function onAppsClick(b, row, id, share) {
+    const act = b.dataset.act;
+    if (b.id === 'appGo') {
+      const f = readAppForm();
+      if (!f.port) throw new Error('Which port does the app run on?');
+      if (!f.slug) throw new Error('Choose a name for its address.');
+      const days = Number(f.end || 0);
+      b.disabled = true; b.textContent = 'Checking the app…';
+      try {
+        const out = await call('/api/shares', { kind: 'app', port: Number(f.port), slug: f.slug, forName: f.forName, startPath: f.startPath, identityHeader: f.identityHeader,
+          maxUploadMb: f.maxUploadMb ? Number(f.maxUploadMb) : undefined, expiresAt: days ? Date.now() + days * DAY : null, title: f.slug });
+        current.adding = false; current.form = null;
+        await refreshApps();
+        const fresh = overlay.querySelector(`.sh-ui-row[data-id="${out.share.id}"] [data-act="copy"]`);
+        if (fresh && best(out.share) && !pendingCert(out.share)) copy(best(out.share).url, fresh);
+      } finally { if (b.isConnected) { b.disabled = false; b.textContent = 'Share'; } }
+      return true;
+    }
+    if (act === 'another') { current.adding = true; current.form = null; renderApps(); overlay.querySelector('#appPort')?.focus(); return true; }
+    if (!share) return false;
+    if (act === 'revoke') {
+      if (!confirm(`Turn off ${share.slug}${share.forName ? ' for ' + share.forName : ''}? Its address stops answering at once, and whoever is on it now is disconnected.`)) return true;
+      await call('/api/shares/revoke', { id });
+      await refreshApps();
+      return true;
+    }
+    if (act === 'replace') {
+      if (!confirm('Make a new link? The current one stops working at once, and whoever is on it now is disconnected.')) return true;
+      await call('/api/shares/change', { id, newSecret: true });
+      await refreshApps();
+      const again = overlay.querySelector(`.sh-ui-row[data-id="${id}"] [data-act="copy"]`);
+      const s2 = current.shares.find(s => s.id === id);
+      if (again && s2 && !pendingCert(s2)) copy(best(s2).url, again);
+      return true;
+    }
+    return false;
   }
   async function loadPreview() {
     current.preview = await call('/api/publications/preview', { type: current.type, ...current.source });
@@ -355,6 +473,9 @@
     if (isPub() && b.id !== 'shClose' && b.dataset.act !== 'copy' && b.dataset.act !== 'select' && b.id !== 'shPubOn' && b.dataset.act !== 'pub-off' && b.dataset.act !== 'pub-keys') {
       try { if (await onPubClick(b, row, id, share)) return; } catch (err) { return fail(err); }
     }
+    if (isApps() && b.id !== 'shClose' && b.dataset.act !== 'copy' && b.dataset.act !== 'select' && b.id !== 'shPubOn' && b.dataset.act !== 'pub-off' && b.dataset.act !== 'pub-keys') {
+      try { if (await onAppsClick(b, row, id, share)) return; } catch (err) { return fail(err); }
+    }
     try {
       if (b.id === 'shClose') return close();
       if (b.id === 'shPubOn') {
@@ -373,6 +494,7 @@
         } finally { renderWhere(); }
         return;
       }
+      if (b.dataset.act === 'apps') return openApps();
       if (b.dataset.act === 'pub-off') {
         if (!confirm('Turn the public address off? Links stop opening from outside your networks until it is on again.')) return;
         current.pub = await call('/api/public-links', { on: false });
@@ -414,6 +536,7 @@
   }
   async function onChange(e) {
     if (isPub()) { try { await onPubChange(e); } catch (err) { fail(err); } return; }
+    if (isApps()) return;
     const sel = e.target.closest('select[data-act="role"], select[data-act="mode"]');
     if (!sel) return;
     const id = sel.closest('.sh-ui-row').dataset.id;
@@ -424,6 +547,7 @@
     if (!overlay || overlay.hidden) return;
     if (e.key === 'Escape') { e.stopPropagation(); close(); }
     else if (e.key === 'Enter' && e.target && e.target.id === 'shPubName') { e.preventDefault(); overlay.querySelector('#shPubOn')?.click(); }
+    else if (e.key === 'Enter' && e.target && e.target.closest && e.target.closest('.sh-ui-appform') && e.target.tagName === 'INPUT') { e.preventDefault(); overlay.querySelector('#appGo')?.click(); }
   }
 
   function ensureOverlay() {
@@ -468,5 +592,5 @@
     open(ws.path, ws.path.split(/[\\/]/).pop());
   });
 
-  window.SharesUI = { open, openConversation, openPublication, close };
+  window.SharesUI = { open, openConversation, openPublication, openApps, close };
 })();

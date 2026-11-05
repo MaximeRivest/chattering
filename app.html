@@ -17937,6 +17937,10 @@ function paneMachines() {
         : '<div class="set-help">Off: only this computer can open it. Turn it on to get a link for your other devices. If you are reading this from another device, turning it off will cut you off.</div>'}
     </div>
     ${settingsState && settingsState.canManageUsers ? `<div class="set-group" id="setDoors"><h3>doors through Tailscale</h3><div class="set-help" id="setDoorsBody">asking tailscale…</div></div>` : ''}
+    ${typeof peopleIsOwner === 'function' && peopleIsOwner() && window.SharesUI && SharesUI.openApps ? `<div class="set-group" id="setApps"><h3>running apps shared by link</h3>
+      <div class="set-help">Let someone try a web app running on this computer (a port, like 3080) from anywhere, with a link: no VPN, no account. One link per person, each turned off on its own.</div>
+      <div class="set-help" id="setAppsNow"></div>
+      <div class="any-actions"><button type="button" id="setAppsOpen">Share a running app…</button></div></div>` : ''}
     <div class="set-group">
       <h3>connect to another machine</h3>
       <div class="set-field">
@@ -17991,6 +17995,13 @@ function bindPaneMachines(root) {
   $('setMachConnect').onclick = connect;
   link.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); connect(); } };
   if ($('setDoors') && typeof renderDoors === 'function') renderDoors();
+  if ($('setApps')) {
+    $('setAppsOpen').onclick = () => SharesUI.openApps();
+    fetch('/api/shares?apps=1').then(r => r.json()).then(d => {
+      const on = (d.shares || []).filter(x => x.active);
+      if ($('setAppsNow')) $('setAppsNow').textContent = on.length ? 'Shared now: ' + on.map(x => x.slug + (x.forName ? ' (for ' + x.forName + ')' : '')).join(', ') + '.' : '';
+    }).catch(() => {});
+  }
   if ($('setAnywhere') && window.AnywhereUI) AnywhereUI.mount();
   root.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => { try { await copyText(b.dataset.copy); flashCopied(b); } catch (e) { errToast(e.message); } });
   const saved = settingsOf().machines || [];

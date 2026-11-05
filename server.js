@@ -27328,6 +27328,12 @@ async function resolveShare(share) {
     if (owner.user.scope === 'guest') throw Object.assign(new Error('This publication is no longer offered.'), { status: 410 });
     return { owner: { name: owner.user.name || 'Someone' } };
   }
+  // A running app is shared by this computer's owner only, and stops when
+  // its maker no longer is one.
+  if (share.kind === 'app') {
+    if (!policy.isOwnerTier(owner)) throw Object.assign(new Error('This app is no longer shared.'), { status: 410 });
+    return { owner: { name: owner.user.name || 'Someone' } };
+  }
   if (share.kind === 'conversation') {
     if (share.mode === 'snapshot') {
       if (!fs.existsSync(shareSnapshotFile(share.id))) throw Object.assign(new Error('This copy of the conversation is gone.'), { status: 410 });
@@ -27457,6 +27463,28 @@ function shareAppFile(pathname) {
   if (/\.apk$/.test(f.file)) return null;
   return { send: (req, res) => sendStatic(req, res, path.join(__dirname, f.file), f.type, f.cache, { compress: f.compress !== false }) };
 }
+// "Anyone with the link" at an address of its own (publications, running
+// apps): one gate, one limiter for wrong secrets.
+const linkGate = require('./publication-gate.js').createLinkGate({
+  store: shareStore, limiter: shareLimiter, isSecure: req => !!req.socket.encrypted,
+  clientAddress: req => req.socket.visitorIp || authGuard.clientAddress(req),
+});
+// A running app on this computer, shared by link (app-proxy.js, design/92).
+const appProxy = require('./app-proxy.js');
+const appGate = appProxy.createAppGate({
+  store: shareStore, link: linkGate, isSecure: req => !!req.socket.encrypted,
+  clientAddress: req => req.socket.visitorIp || authGuard.clientAddress(req),
+  resolve: share => resolveShare(share), uid: share => appUidOf(share),
+  refuseUpgrade, log: msg => console.error(msg),
+});
+// The account an app must run as: its sharer's (their own account, when
+// they have one; else this server's). null where that cannot be known.
+// An account that cannot be found matches no program: refused, not waved through.
+function appUidOf(share) {
+  if (typeof process.getuid !== 'function') return null;
+  const own = ownAccountOf(usersLib.findUser(roster, usersLib.resolveId(roster, share.createdBy)));
+  return own ? appProxy.accountUid(own) ?? -1 : process.getuid();
+}
 const shareGate = sharesLib.createShareGate({
   store: shareStore, collab, resolve: resolveShare, limiter: shareLimiter,
   clientAddress: req => req.socket.visitorIp || authGuard.clientAddress(req),
@@ -27466,7 +27494,7 @@ const shareGate = sharesLib.createShareGate({
   serveFile: fileMedia.serveFile, mimeOf: previewLib.mimeOf, staticFile: shareStaticFile,
   acceptWebSocket, refuseUpgrade, log: msg => console.error(msg),
   conversation: sharedConversation, viewerPage: shareViewerPage, appFile: shareAppFile,
-  publicationOfHost: h => publicationOfHost(h), publicationGate: { handle: (req, res, share) => publicationGate.handle(req, res, share) },
+  publicationOfHost: h => publicationOfHost(h), publicationGate: { handle: (req, res, share) => publicationGate.handle(req, res, share) }, appGate,
   conversationMedia: async (share, params, req, res) => {
     await resolveShare(share);
     try {
@@ -27487,7 +27515,10 @@ const siteHome = require('./site-home.js').createSiteHome({
   desiredName: () => (appSettings.publicLinks && appSettings.publicLinks.name) || '',
   homeKey: () => anywhere.homeKey(),
   // Every publication has its own address and certificate (design/92).
-  subHosts: () => shareStore.list(s => s.kind === 'publication' && !!shareStore.active(s.id)).map(s => s.slug),
+  subHosts: () => shareStore.list(s => (s.kind === 'publication' || s.kind === 'app') && !!shareStore.active(s.id)).map(s => s.slug),
+  // A running app's uploads may take long: they are watched for silence
+  // (app-proxy.js), not timed whole.
+  longRequest: req => { const at = publicationOfHost(req.headers.host); return !!(at && at.share && at.share.kind === 'app'); },
   acmeDirectory: process.env.CHATTERING_ACME_DIRECTORY || undefined,
   // Tests: the test authority's own TLS certificate (Pebble).
   acmeCa: process.env.CHATTERING_ACME_CA_FILE ? fs.readFileSync(process.env.CHATTERING_ACME_CA_FILE) : undefined,
@@ -27664,16 +27695,18 @@ function publicationOfHost(hostHeader) {
     }
   }
   if (!slug) return null;
-  const share = shareStore.list(s => s.kind === 'publication' && s.slug === slug && !!shareStore.active(s.id))[0];
+  const share = shareStore.list(s => (s.kind === 'publication' || s.kind === 'app') && s.slug === slug && !!shareStore.active(s.id))[0];
   return share ? { share } : { missing: true };
 }
 function publicationLinks(share) {
   const secret = share.access === 'link' ? '#k=' + shareStore.secretOf(share) : '';
+  // A running app's link lands on the page its owner chose.
+  const start = share.kind === 'app' ? share.startPath || '/' : '/';
   const out = [];
   const pub = siteHome.hostUrl(share.slug);
-  if (pub) out.push({ where: 'public', url: pub + '/' + secret, who: share.access === 'public' ? 'Anyone at this address' : 'Anyone with the link, from anywhere' });
-  else if (publicationHost(share.slug)) out.push({ where: 'public-pending', url: 'https://' + publicationHost(share.slug) + '/' + secret, who: 'Getting its certificate (about a minute); the link works once it is here' });
-  out.push({ where: 'local', url: `http://${share.slug}.pub.localhost:${PREVIEW_PORT}/` + secret, who: 'Only this computer' });
+  if (pub) out.push({ where: 'public', url: pub + start + secret, who: share.access === 'public' ? 'Anyone at this address' : 'Anyone with the link, from anywhere' });
+  else if (publicationHost(share.slug)) out.push({ where: 'public-pending', url: 'https://' + publicationHost(share.slug) + start + secret, who: 'Getting its certificate (about a minute); the link works once it is here' });
+  out.push({ where: 'local', url: `http://${share.slug}.pub.localhost:${PREVIEW_PORT}` + start + secret, who: 'Only this computer' });
   return out;
 }
 
@@ -27820,7 +27853,7 @@ const programRuntime = {
   },
 };
 const publicationGate = require('./publication-gate.js').createPublicationGate({
-  store: shareStore, pubStore, resolve: share => resolveShare(share), signer: publicationSigner,
+  store: shareStore, pubStore, resolve: share => resolveShare(share), signer: publicationSigner, link: linkGate,
   isSecure: req => !!req.socket.encrypted, clientAddress: req => req.socket.visitorIp || authGuard.clientAddress(req),
   limiter: shareLimiter, serveFile: fileMedia.serveFile, program: {
     info: s => programRuntime.info(s), describe: s => programRuntime.describe(s), run: (s, v, o) => programRuntime.run(s, v, o),
@@ -27872,10 +27905,30 @@ function shareView(share) {
       ownerPays: share.type === 'program' ? ownerPaysState(share) : null, spent: share.type === 'program' ? spentOf(share.id) : null,
       host: publicationHost(share.slug), certificate: (siteHome.status().hosts || {})[publicationHost(share.slug)] || null,
     } : {}),
-    links: share.revokedAt ? [] : share.kind === 'publication' ? publicationLinks(share) : shareLinks(share) };
+    ...(share.kind === 'app' ? {
+      slug: share.slug, access: 'link', target: share.target, forName: share.forName, identityHeader: share.identityHeader, maxUploadMb: share.maxUploadMb, startPath: share.startPath,
+      host: publicationHost(share.slug), certificate: (siteHome.status().hosts || {})[publicationHost(share.slug)] || null,
+      people: appGate.people(share.id), openLog: (share.openLog || []).slice(-30).reverse(),
+    } : {}),
+    links: share.revokedAt ? [] : share.kind === 'publication' || share.kind === 'app' ? publicationLinks(share) : shareLinks(share) };
 }
 // Who may manage a share: the person who made it, and this machine's owners.
 function canManageShare(identity, share) { return policy.isOwnerTier(identity) || share.createdBy === identity.user.id; }
+// Who may share a running app: this computer's owner, from Chattering's own
+// page in a browser (signed in by its cookie, the request started by the
+// page itself). Not a bearer token: that is what scripts and agents use.
+// What this cannot stop, stated: a program running as the owner can read
+// the token and pose as a browser; this keeps the ordinary ways closed.
+function appShareRefusal(identity, req) {
+  if (!policy.isOwnerTier(identity)) return 'Only this computer\u2019s owner can share a running app.';
+  if (!['cookie', 'console'].includes(identity.via) || req.headers['sec-fetch-site'] !== 'same-origin')
+    return 'A running app is shared from Chattering\u2019s page, by its owner: not by a script or an agent.';
+  return null;
+}
+// The ports this Chattering answers on: never an app's.
+function chatteringPorts() {
+  return new Set([PORT, PREVIEW_PORT, TLS_PORT, PREVIEW_TLS_PORT, PREVIEW_TAILNET_PORT].filter(n => Number.isInteger(n) && n > 0));
+}
 async function sharesApi(identity, req, u) {
   const body = req.method === 'POST' ? await readJsonBody(req, 8192) : null;
   if (req.method === 'GET') {
@@ -27891,9 +27944,28 @@ async function sharesApi(identity, req, u) {
     const pubPath = u.searchParams.get('published') ? path.resolve(expandHomePath(u.searchParams.get('published'))) : null;
     const pubProgram = u.searchParams.get('program') || null;
     if (pubPath || pubProgram) return { shares: shareStore.list(s => s.kind === 'publication' && !s.revokedAt && canManageShare(identity, s) && (pubProgram ? s.source.program === pubProgram : s.source.abs === pubPath || s.source.path === pubPath)).map(shareView) };
+    // Running apps shared by link, and what may be made (the owner, from
+    // Chattering's page).
+    if (u.searchParams.get('apps')) return { shares: shareStore.list(s => s.kind === 'app' && !s.revokedAt && canManageShare(identity, s)).map(shareView), canShareApps: appShareRefusal(identity, req) === null };
     return { shares: shareStore.list(s => s.kind !== 'publication' && !s.revokedAt && canManageShare(identity, s) && (!want || s.path === want) && (!wantKey || s.key === wantKey)).map(shareView) };
   }
   const at = u.pathname;
+  if (at === '/api/shares' && body.kind === 'app') {
+    // A running app: the most powerful link there is (a server of this
+    // computer, open to whoever holds it), so its owner makes it, here.
+    const refusal = appShareRefusal(identity, req);
+    if (refusal) throw Object.assign(new Error(refusal), { status: 403 });
+    const draft = { slug: String(body.slug || '').trim().toLowerCase(), target: appProxy.parseTarget(body.target ?? body.port), forName: body.forName, identityHeader: body.identityHeader, maxUploadMb: body.maxUploadMb, startPath: body.startPath };
+    if (!sharesLib.validSlug(draft.slug)) throw Object.assign(new Error('An address name is 1 to 30 lowercase letters, digits or single dashes (not at the start or end), and a few names are kept.'), { status: 400 });
+    if (shareStore.slugTaken(draft.slug)) throw Object.assign(new Error(draft.slug + ' is already the address of something else shared here. Choose another name.'), { status: 409 });
+    const checked = await appProxy.checkTarget(draft.target, { uid: appUidOf({ createdBy: identity.user.id }), refusedPorts: chatteringPorts() });
+    // A week unless said otherwise: a link to a running app does not stay open by forgetting it.
+    const expiresAt = body.expiresAt === undefined ? Date.now() + 7 * 86400e3 : body.expiresAt;
+    const share = shareStore.create({ kind: 'app', title: String(body.title || draft.slug).trim().slice(0, 200), createdBy: identity.user.id, expiresAt, app: { ...draft, target: checked.target } });
+    siteHome.hostsChanged();
+    console.log(`[apps] ${identity.user.name} shared port ${share.target.port} at ${share.slug}${share.forName ? ' for ' + share.forName : ''}`);
+    return { share: shareView(share), slow: checked.slow, ownerChecked: checked.ownerKnown };
+  }
   if (at === '/api/shares' && body.kind === 'publication') {
     // Publish: a frozen copy, signed, at its own address.
     if (identity.user.scope === 'guest') throw Object.assign(new Error('Guests cannot publish from this computer.'), { status: 403 });
@@ -27948,6 +28020,22 @@ async function sharesApi(identity, req, u) {
     console.log(`[publications] ${identity.user.name} changed ${share.slug}${patch.root ? ' to ' + patch.root.slice(0, 12) : ''}`);
     return { share: shareView(share) };
   }
+  if (at === '/api/shares/change' && share.kind === 'app') {
+    // Turning it off, a new link, or an earlier end: whoever manages it.
+    // Anything that opens it wider (another port, what it tells the app,
+    // bigger uploads, a later end): as when it was made.
+    const later = body.expiresAt !== undefined && (body.expiresAt === null || !share.expiresAt || Number(body.expiresAt) > share.expiresAt);
+    const wider = later || ['target', 'port', 'identityHeader', 'startPath'].some(k => body[k] !== undefined) || (body.maxUploadMb !== undefined && Number(body.maxUploadMb) > share.maxUploadMb);
+    if (wider) { const refusal = appShareRefusal(identity, req); if (refusal) throw Object.assign(new Error(refusal), { status: 403 }); }
+    const patch = { expiresAt: body.expiresAt, identityHeader: body.identityHeader, maxUploadMb: body.maxUploadMb, startPath: body.startPath, title: body.title };
+    if (body.target !== undefined || body.port !== undefined) {
+      patch.target = (await appProxy.checkTarget(appProxy.parseTarget(body.target ?? body.port), { uid: appUidOf(share), refusedPorts: chatteringPorts() })).target;
+    }
+    shareStore.change(share.id, { ...patch, newSecret: !!body.newSecret });
+    if (body.newSecret || patch.target || patch.identityHeader !== undefined) shareGate.closeShare(share.id, body.newSecret ? 'this link was replaced' : 'this link changed');
+    console.log(`[apps] ${identity.user.name} changed ${share.slug}${body.newSecret ? ' (new link)' : ''}`);
+    return { share: shareView(share) };
+  }
   if (at === '/api/shares/change') {
     if (share.kind === 'file' && body.role === 'edit' && share.role !== 'edit') assertPathAccess(identity, share.path, 'act');
     const roleChanged = body.role !== undefined && body.role !== share.role;
@@ -27965,6 +28053,7 @@ async function sharesApi(identity, req, u) {
     shareStore.revoke(share.id);
     if (share.kind === 'conversation') fsp.rm(shareSnapshotFile(share.id), { force: true }).catch(() => {});
     if (share.kind === 'publication') { siteHome.hostsChanged(); publicationsGc().catch(e => console.error('[publications] gc: ' + e.message)); }
+    if (share.kind === 'app') siteHome.hostsChanged();
     shareGate.closeShare(share.id, 'this link was turned off');
     console.log(`[shares] ${identity.user.name} turned off ${share.id}`);
     return { share: shareView(share) };

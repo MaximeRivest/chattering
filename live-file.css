@@ -134,3 +134,11 @@
 .sh-ui .dialog .sh-ui-pay input[type=number] { width: 7ch; margin: 0; }
 .sh-ui .dialog .sh-ui-pay input#payModel, .sh-ui .dialog .sh-ui-pay input#payKey { flex: 1; margin: 0; }
 .sh-ui-meta select { font-size: var(--fs-label); }
+/* Running apps shared by link (shares-ui.js openApps) */
+.sh-ui-appform .sh-ui-line { flex-wrap: wrap; margin: 6px 0; gap: var(--sp-3); }
+.sh-ui .dialog .sh-ui-appform label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: var(--fs-label); }
+.sh-ui .dialog .sh-ui-appform label input { margin: 0; }
+.sh-ui .dialog .sh-ui-appform #appPort { width: 9ch; }
+.sh-ui .dialog .sh-ui-appform #appFor, .sh-ui .dialog .sh-ui-appform #appHeader { width: 18ch; }
+.sh-ui .dialog .sh-ui-appform #appStart { width: 22ch; }
+.sh-ui .dialog .sh-ui-appform #appUpload { width: 8ch; }

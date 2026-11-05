@@ -30,6 +30,10 @@
 //                 mode 'live' follows it as it grows, 'snapshot' shows it as
 //                 it was when the link was made (a copy kept here). Anything
 //                 that looks like a secret is hidden before it leaves.
+//   publication   a frozen copy at its own address (publication-gate.js)
+//   app           a web server running on this computer, at its own address,
+//                 every request passed through to its port (app-proxy.js);
+//                 made by the computer's owner only, for one person each
 //
 // Sessions: a signed cookie naming the share, its generation and a random
 // visitor id. Stateless, but checked against the share on every request:
@@ -41,7 +45,8 @@ const path = require('node:path');
 
 const ID_RE = /^[a-z2-7]{16}$/;
 const ROLES = ['view', 'edit'];
-const KINDS = ['file', 'conversation', 'publication'];
+const KINDS = ['file', 'conversation', 'publication', 'app'];
+const appProxy = require('./app-proxy.js');
 const PUB_TYPES = ['site', 'program'];
 const ACCESS = ['link', 'public'];
 // A publication's own address: <slug>.<computer's name>.<domain>.
@@ -129,14 +134,18 @@ class ShareStore {
   get(id) { return this.shares.get(String(id || '')) || null; }
   list(filter = () => true) { return [...this.shares.values()].filter(filter).sort((a, b) => b.createdAt - a.createdAt); }
 
-  create({ kind = 'file', path: abs, key, mode, title, role, createdBy, expiresAt = null, publication = null }) {
-    if (!KINDS.includes(kind)) throw httpError(400, 'Files, conversations and publications can be shared.');
-    if (kind === 'publication') {
-      const p = publication || {};
-      if (!PUB_TYPES.includes(p.type)) throw httpError(400, 'A web page or an AI program can be published.');
+  // An address of its own (publications and apps share the names): taken
+  // until its share is turned off.
+  slugTaken(slug) { return this.list(s => (s.kind === 'publication' || s.kind === 'app') && !s.revokedAt && s.slug === slug).length > 0; }
+  create({ kind = 'file', path: abs, key, mode, title, role, createdBy, expiresAt = null, publication = null, app = null }) {
+    if (!KINDS.includes(kind)) throw httpError(400, 'Files, conversations, publications and running apps can be shared.');
+    if (kind === 'publication' || kind === 'app') {
+      const p = (kind === 'app' ? app : publication) || {};
+      if (kind === 'publication' && !PUB_TYPES.includes(p.type)) throw httpError(400, 'A web page or an AI program can be published.');
       if (!validSlug(p.slug)) throw httpError(400, 'An address name is 1 to 30 lowercase letters, digits or single dashes (not at the start or end), and a few names are kept.');
-      if (this.list(s => s.kind === 'publication' && !s.revokedAt && s.slug === p.slug).length) throw httpError(409, p.slug + ' is already the address of another publication here. Choose another name.');
-      if (!/^[0-9a-f]{64}$/.test(String(p.root || ''))) throw httpError(400, 'Which version?');
+      if (this.slugTaken(p.slug)) throw httpError(409, p.slug + ' is already the address of something else shared here. Choose another name.');
+      if (kind === 'publication' && !/^[0-9a-f]{64}$/.test(String(p.root || ''))) throw httpError(400, 'Which version?');
+      if (kind === 'app') app = { slug: p.slug, ...cleanApp(p) };
       role = 'view';
     } else if (kind === 'file') {
       if (!ROLES.includes(role)) throw httpError(400, 'A link can view or edit.');
@@ -149,8 +158,8 @@ class ShareStore {
     if (!createdBy) throw httpError(400, 'Who is sharing?');
     let id;
     do { id = newShareId(); } while (this.shares.has(id));
-    const pub = kind === 'publication' ? { ...publication, versions: [{ root: publication.root, at: this.now(), sig: publication.sig || null }] } : {};
-    const share = normalizeShare({ id, kind, path: abs, key, mode, ...pub, title: title || (abs ? path.basename(abs) : kind === 'publication' ? publication.slug : 'Conversation'), role, createdBy, createdAt: this.now(), expiresAt: cleanExpiry(expiresAt, this.now()), gen: 1, snapshotAt: kind === 'conversation' && mode === 'snapshot' ? this.now() : null });
+    const pub = kind === 'publication' ? { ...publication, versions: [{ root: publication.root, at: this.now(), sig: publication.sig || null }] } : kind === 'app' ? { ...app, access: 'link' } : {};
+    const share = normalizeShare({ id, kind, path: abs, key, mode, ...pub, title: title || (abs ? path.basename(abs) : kind === 'publication' ? publication.slug : kind === 'app' ? app.slug : 'Conversation'), role, createdBy, createdAt: this.now(), expiresAt: cleanExpiry(expiresAt, this.now()), gen: 1, snapshotAt: kind === 'conversation' && mode === 'snapshot' ? this.now() : null });
     this.shares.set(id, share);
     this.save();
     return share;
@@ -178,6 +187,13 @@ class ShareStore {
       if (patch.pay !== undefined) s.pay = normalizePay(patch.pay);
       if (patch.title !== undefined) s.title = String(patch.title || s.slug).slice(0, 200);
     }
+    // A running app: where it is and what it is told. Not whom it is for: a
+    // link stays one person's (a new person gets a new link).
+    if (s.kind === 'app') {
+      const next = cleanApp({ ...s, ...Object.fromEntries(['target', 'identityHeader', 'maxUploadMb', 'startPath'].filter(k => patch[k] !== undefined).map(k => [k, patch[k]])) });
+      Object.assign(s, { target: next.target, identityHeader: next.identityHeader, maxUploadMb: next.maxUploadMb, startPath: next.startPath });
+      if (patch.title !== undefined) s.title = String(patch.title || s.slug).slice(0, 200);
+    }
     if (patch.expiresAt !== undefined) s.expiresAt = cleanExpiry(patch.expiresAt, this.now());
     if (patch.newSecret) s.gen += 1;
     s.changedAt = this.now();
@@ -190,7 +206,15 @@ class ShareStore {
     if (!s.revokedAt) { s.revokedAt = this.now(); this.save(); }
     return s;
   }
-  noteOpen(s) { s.opens = (s.opens || 0) + 1; s.lastOpenAt = this.now(); this.saveSoon(); }
+  // A link proved: counted; for a running app also who, when and from where
+  // (the last LIMITS.openLog), never anything they did there.
+  noteOpen(s, { ip = '', visitor = '' } = {}) {
+    s.opens = (s.opens || 0) + 1; s.lastOpenAt = this.now();
+    if (s.kind === 'app') {
+      s.openLog = (s.openLog || []).concat({ at: this.now(), ip: String(ip).slice(0, 64), visitor: String(visitor).slice(0, 16) }).slice(-appProxy.LIMITS.openLog);
+    }
+    this.saveSoon();
+  }
   saveSoon() {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => { this.saveTimer = null; try { this.save(); } catch {} }, 2000);
@@ -233,8 +257,11 @@ function normalizeShare(s) {
   if (kind === 'file' && !s.path) return null;
   if (kind === 'conversation' && (!s.key || !MODES.includes(s.mode))) return null;
   if (kind === 'publication' && (!PUB_TYPES.includes(s.type) || !validSlug(s.slug) || !/^[0-9a-f]{64}$/.test(String(s.root || '')))) return null;
+  let app = null;
+  if (kind === 'app') { if (!validSlug(s.slug)) return null; try { app = cleanApp(s); } catch { return null; } }
   const where = kind === 'file' ? { path: String(s.path) }
     : kind === 'conversation' ? { key: String(s.key), mode: s.mode, snapshotAt: Number(s.snapshotAt) || null }
+    : kind === 'app' ? { slug: s.slug, access: 'link', ...app, openLog: (Array.isArray(s.openLog) ? s.openLog : []).filter(o => o && Number(o.at)).slice(-appProxy.LIMITS.openLog).map(o => ({ at: Number(o.at), ip: String(o.ip || '').slice(0, 64), visitor: String(o.visitor || '').slice(0, 16) })) }
     : { type: s.type, slug: s.slug, root: s.root, access: ACCESS.includes(s.access) ? s.access : 'link',
         versions: (Array.isArray(s.versions) ? s.versions : []).filter(v => v && /^[0-9a-f]{64}$/.test(String(v.root))).map(v => ({ root: v.root, at: Number(v.at) || 0, sig: v.sig ? String(v.sig) : null })),
         source: s.source && typeof s.source === 'object' ? { path: s.source.path ? String(s.source.path) : null, key: s.source.key ? String(s.source.key) : null, program: s.source.program ? String(s.source.program) : null } : {},
@@ -243,6 +270,11 @@ function normalizeShare(s) {
     createdBy: String(s.createdBy), createdAt: Number(s.createdAt) || 0, expiresAt: Number(s.expiresAt) || null,
     revokedAt: Number(s.revokedAt) || null, changedAt: Number(s.changedAt) || null, gen: Math.max(1, Number(s.gen) || 1),
     opens: Number(s.opens) || 0, lastOpenAt: Number(s.lastOpenAt) || null };
+}
+// A running app's fields, checked (app-proxy.js says what each may be).
+function cleanApp(p) {
+  return { target: appProxy.parseTarget(p.target), forName: appProxy.cleanForName(p.forName), identityHeader: appProxy.cleanIdentityHeader(p.identityHeader),
+    maxUploadMb: appProxy.cleanUploadMb(p.maxUploadMb), startPath: appProxy.cleanStartPath(p.startPath) };
 }
 // Who pays for a published program's answers (design/92). The visitor, with
 // their own key in their own browser: always offered. The owner, with a key
@@ -325,12 +357,14 @@ function createShareGate(deps) {
   }
 
   async function handle(req, res) {
-    // A publication's own address answers with that publication and
-    // nothing else (publication-gate.js).
+    // An address of its own answers with what is shared there and nothing
+    // else: a publication (publication-gate.js) or a running app
+    // (app-proxy.js).
     const pub = deps.publicationOfHost ? deps.publicationOfHost(req.headers.host) : null;
     if (pub) {
-      if (pub.share) await deps.publicationGate.handle(req, res, pub.share);
-      else { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); res.end('Nothing is published at this address.'); }
+      if (pub.share && pub.share.kind === 'app') await deps.appGate.handle(req, res, pub.share);
+      else if (pub.share) await deps.publicationGate.handle(req, res, pub.share);
+      else { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }); res.end('Nothing is shared at this address.'); }
       return true;
     }
     const u = new URL(req.url, 'http://share.invalid');
@@ -514,7 +548,9 @@ function createShareGate(deps) {
 
   // ws(s)://<preview>/s/<id>/collab?name=… : the shared text of the file.
   async function upgrade(req, socket, head) {
-    if (deps.publicationOfHost && deps.publicationOfHost(req.headers.host)) { deps.refuseUpgrade(socket, 404, 'Not Found'); return true; }
+    const at = deps.publicationOfHost ? deps.publicationOfHost(req.headers.host) : null;
+    if (at && at.share && at.share.kind === 'app') { await deps.appGate.upgrade(req, socket, head, at.share); return true; }
+    if (at) { deps.refuseUpgrade(socket, 404, 'Not Found'); return true; }
     const u = new URL(req.url, 'http://share.invalid');
     const m = /^\/s\/([a-z2-7]{16})\/collab$/.exec(u.pathname);
     if (!m) return false;
@@ -596,9 +632,10 @@ function createShareGate(deps) {
     for (const c of [...(live.get(id) || [])]) { try { c.close(4403, why); n++; } catch {} }
     for (const res of [...(conversationStreams.get(id) || [])]) { try { res.write('event: ended\ndata: ' + JSON.stringify({ why }) + '\n\n'); res.end(); n++; } catch {} }
     conversationStreams.delete(id);
+    if (deps.appGate) n += deps.appGate.close(id);
     return n;
   }
-  function liveCount(id) { return (live.get(id) || new Set()).size + (conversationStreams.get(id) || new Set()).size; }
+  function liveCount(id) { return (live.get(id) || new Set()).size + (conversationStreams.get(id) || new Set()).size + (deps.appGate ? deps.appGate.liveCount(id) : 0); }
   // Called every minute: a share that expired, or whose maker lost the
   // right to it, closes its live connections too, not only new requests.
   async function sweep() {
@@ -607,6 +644,7 @@ function createShareGate(deps) {
       if (!s) { closeShare(id, 'this link has ended'); continue; }
       try { await deps.resolve(s); } catch { closeShare(id, 'this link has ended'); }
     }
+    if (deps.appGate) await deps.appGate.sweep();
   }
   return { handle, upgrade, closeShare, liveCount, sweep, conversationChanged };
 }

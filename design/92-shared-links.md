@@ -308,6 +308,99 @@ of their address, never the address, so it is judged like any other call.
   price.
 - **Slides** need Chattering's viewer and are not publishable yet.
 
+### Running apps: a web server here, shared by link (built 2026-11-05)
+
+The job: "I am building a web app on my computer and want a colleague to
+try it: let me send her a link, like a Google Doc. She opens it from
+anywhere, no VPN, no account. I can turn it off at once." First use: Megan
+(a designer) trying two Next.js apps on lambda, `poser` (port 3080) and
+`quiver` (port 7480).
+
+A fourth kind of share, `app` (`shares.js`, `app-proxy.js`): its own address
+like a publication's (`<slug>.<name>.rockfrog.site`, its own certificate;
+`<slug>.pub.localhost:<preview port>` here; publications and apps share the
+names), behind the same link gate (`publication-gate.js` `createLinkGate`:
+the open page, `#k=` proved once, the `__Host-chattering_pub` cookie, the
+limiter for wrong secrets, "new link" ending every session). Past the gate,
+every request is passed to the app's port instead of served from files.
+
+The record: `slug`, `target` (`127.0.0.1` or `::1` and a port, nothing
+else), `forName` (the person the link is for; fixed for the life of the
+link), `identityHeader` (optional, e.g. `X-Quiver-User`), `maxUploadMb`
+(25), `startPath` (where the link lands, e.g. `/poser`), `expiresAt` (a
+week unless chosen), `access: 'link'`, and `openLog` (the last 100 opens:
+when, from which address, which device; never what they did).
+
+Who makes one: the computer's owner tier, from Chattering's page (signed in
+by cookie, `Sec-Fetch-Site: same-origin`), never with a bearer token, the
+way scripts and agents call. Anything that opens it wider later (another
+port, the header, a later end, bigger uploads) asks the same; turning it
+off, a new link, or an earlier end, whoever manages it. Before it is saved
+the app is checked: something answers (`OPTIONS *`), in HTTP, run by the
+sharer's own account (the kernel's socket tables, `/proc/net/tcp*`), and not
+by Chattering (its configured and default ports, and any socket this process
+holds). The account is checked again on every request (cached 3 s): a port
+freed and taken by someone else's program is not reached by an old link.
+
+The pass-through, as a reverse proxy should: every method; bodies streamed
+both ways, never held whole; ranges untouched; server-sent events and slow
+answers never timed by Chattering; WebSockets passed through after the same
+session check and an `Origin` that must be the share's own address. `Host`
+stays the public name (a signed link the app makes for it stays valid).
+Added: `X-Forwarded-For` (the relay's word for the visitor, else the
+connection's own address, never a header the visitor wrote),
+`X-Forwarded-Proto/-Host/-Port`, and `forName` in the identity header.
+Removed: Chattering's cookies (from `Cookie`), every
+`X-Forwarded-*`/`Forwarded`/`X-Real-IP`-like header, `Tailscale-*`,
+`X-Chattering-*`, hop-by-hop headers, and the visitor's own copy of the
+identity header (always, even when the link names nobody: then none is
+sent). Back to the visitor: `Domain=` taken out of every `Set-Cookie`
+(no cookies for sister addresses), cookies named like Chattering's dropped,
+a redirect to the app's inside address turned into its public one,
+`X-Robots-Tag: noindex, nofollow`, HSTS over https; the app's own policy
+and headers left alone. The app not running: a calm 502 page that tries
+again by itself. `/_chattering/…` is the gate's; every other path the app's.
+
+Turning it off, a new link, a changed port or header: open requests and
+sockets are closed at once (`closeShare` → `appGate.close`); expiry within
+the minute (`sweep`). Restarts: shares, sessions (signed cookies) and
+certificates come back; connections open at that moment drop.
+
+The relay's 90-second `idleMs` (`anywhere/site.js`) is only for the
+home's control connection, which is pinged every 25 seconds; a visitor's
+tunnel has no idle limit there, and HAProxy's is 2 hours of silence. On
+lambda the public address's server gave a request 60 seconds to arrive
+whole: a running app's request is exempt (`longRequest`), and is cut only
+after 60 seconds without a byte of its body.
+
+#### Trade-offs, stated
+
+- **Whoever holds the link has what the app gives an unsigned visitor.** For
+  an app without its own sign-in (Quiver), that is everything. Hence one
+  link per person, a name the visitor cannot change, an end date by
+  default, and the owner only.
+- **"Not agents" is a speed bump, not a wall.** An agent runs as the owner
+  and can read the owner's token and pose as a browser; it can also read
+  existing links. The rule closes the ordinary way (the token); Linux
+  cannot tell the two apart.
+- **All its traffic passes through Chattering's process**: a restart
+  interrupts open pages and sockets for a moment (the next request works).
+- **One connection to the app per request** (no keep-alive to it): no
+  stale-connection races, at a cost that is nothing on loopback.
+- **HTTP/1.1 only to visitors** (as for every shared address): a browser
+  opens at most six connections per address, so an app that holds more than
+  a few event streams open in one tab can stall its own requests.
+- **On this computer, `X-Forwarded-Proto` is `http`** at `.pub.localhost`
+  (what the browser really uses), `https` on the public address.
+- **Each running app's address takes a certificate**, one of the domain's
+  50 a week until rockfrog.site is on the Public Suffix List; turning a
+  share off drops its certificate, and sharing the same name again asks
+  for a new one. "New link" keeps it.
+- **The account check is Linux-only**; elsewhere only Chattering's own
+  ports are refused.
+- **Not done**: public access with no link, own domains, sign-in with real
+  accounts, h2.
+
 ## The public address (built 2026-10-02)
 
 `https://<name>.rockfrog.site` reaches one computer. Modules: relay

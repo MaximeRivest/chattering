@@ -25,16 +25,40 @@ const SESSION_MS = 30 * 24 * 3600e3;
 const BODY_MAX = 256 * 1024;
 const RECORD_MAX = 512 * 1024;
 
-function createPublicationGate(deps) {
+// "Anyone with the link" at an address of its own, for a publication or a
+// running app (app-proxy.js): the page that proves the link, the proof
+// (rate-limited), and the session it gives, a cookie of this address only.
+// deps: { store, limiter, clientAddress(req), isSecure(req) }
+const OPEN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Opening…</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#111412;color:#dce3dd}main{max-width:420px;padding:24px}h1{font-size:18px;margin:0 0 8px}p{color:#98a29a;margin:0}</style>
+</head><body><main id="m"><p>Opening…</p></main><script src="/_chattering/open.js"></script></body></html>`;
+const OPEN_JS = `(async () => {
+  const m = document.getElementById('m');
+  const say = (t, p) => { m.innerHTML = '<h1></h1><p></p>'; m.querySelector('h1').textContent = t; m.querySelector('p').textContent = p; };
+  const k = /^#k=([A-Za-z0-9_-]{22})/.exec(location.hash);
+  if (!k) return say('This page needs the whole link', 'It was shared with a secret part after #k=. Ask for the link again.');
+  try {
+    const r = await fetch('/_chattering/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: k[1] }), credentials: 'same-origin' });
+    if (r.ok) { location.replace(location.pathname + location.search); return; }
+    const e = await r.json().catch(() => ({}));
+    say('This link does not open', e.error || 'It may have been turned off or replaced.');
+  } catch { say('The computer sharing this is not reachable', 'It is online when its owner\\u2019s computer is. Try again later.'); }
+})();`;
+const OPEN_PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+function createLinkGate(deps) {
   const send = (res, status, body, type, headers = {}) => {
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
     res.writeHead(status, { 'Content-Type': type || 'text/plain; charset=utf-8', 'Content-Length': buf.length, 'X-Content-Type-Options': 'nosniff', ...headers });
-    res.end(buf);
+    res.end(headOnly(res) ? undefined : buf);
   };
   const json = (res, status, obj, headers = {}) => send(res, status, JSON.stringify(obj), 'application/json; charset=utf-8', { 'Cache-Control': 'no-store', ...headers });
   const cookieName = (share, secure) => secure ? '__Host-chattering_pub' : 'chattering_pub_' + share.id;
+  // The session of this request, or null. Over https only the __Host-
+  // cookie counts: a sister address can set a plain one in its place for
+  // the whole domain, never that one.
   function session(req, share) {
-    const names = new Set([cookieName(share, true), cookieName(share, false)]);
+    const names = deps.isSecure(req) ? new Set([cookieName(share, true)]) : new Set([cookieName(share, true), cookieName(share, false)]);
     for (const part of String(req.headers.cookie || '').split(';')) {
       const p = part.trim(), eq = p.indexOf('=');
       if (eq < 0 || !names.has(p.slice(0, eq))) continue;
@@ -43,11 +67,55 @@ function createPublicationGate(deps) {
     }
     return null;
   }
-  async function readBody(req, max) {
-    const chunks = []; let n = 0;
-    for await (const c of req) { n += c.length; if (n > max) throw Object.assign(new Error('too large'), { status: 413 }); chunks.push(c); }
-    return Buffer.concat(chunks).toString('utf8');
+  // /_chattering/open.js and POST /_chattering/open; false for anything else.
+  async function open(req, res, share) {
+    const p = new URL(req.url, 'http://link.invalid').pathname;
+    if (p === '/_chattering/open.js' && (req.method === 'GET' || req.method === 'HEAD')) { send(res, 200, OPEN_JS, 'text/javascript; charset=utf-8', { 'Cache-Control': 'no-cache' }); return true; }
+    if (p !== '/_chattering/open' || req.method !== 'POST') return false;
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') { json(res, 403, { error: 'This link opens from its own page.' }); return true; }
+    const ip = deps.clientAddress(req);
+    const gate = deps.limiter.check(ip);
+    if (!gate.ok) { json(res, 429, { error: 'Too many wrong links from your network. Try again later.' }, gate.retryAfterMs ? { 'Retry-After': String(Math.ceil(gate.retryAfterMs / 1000)) } : {}); return true; }
+    if (gate.slowMs) await new Promise(r => setTimeout(r, gate.slowMs));
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 4096) || '{}'); } catch {}
+    const ok = deps.store.verifySecret(share.id, body.secret);
+    if (!ok) { deps.limiter.fail(ip, Date.now(), share.id + ':' + body.secret); json(res, 404, { error: 'This link does not open anything. It may have been turned off or replaced.' }); return true; }
+    deps.limiter.succeed(ip);
+    const issued = deps.store.issueSession(share);
+    deps.store.noteOpen(share, { ip, visitor: issued.visitorId });
+    const secure = deps.isSecure(req);
+    const cookie = [cookieName(share, secure) + '=' + issued.value, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=' + Math.floor(SESSION_MS / 1000)];
+    if (secure) cookie.push('Secure');
+    json(res, 200, { ok: true }, { 'Set-Cookie': cookie.join('; ') });
+    return true;
   }
+  // No session: a page asked for by a browser gets the page that proves the
+  // link; anything else, 401. Nothing behind the gate is reached.
+  function refuse(req, res, what = 'This publication') {
+    const p = new URL(req.url, 'http://link.invalid').pathname;
+    if ((req.method === 'GET' || req.method === 'HEAD') && /text\/html/.test(String(req.headers.accept || '')) && !p.startsWith('/_chattering/'))
+      return send(res, 200, OPEN_PAGE, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store', 'Content-Security-Policy': OPEN_PAGE_CSP, 'X-Robots-Tag': 'noindex', 'Referrer-Policy': 'no-referrer' });
+    return json(res, 401, { error: what + ' opens with its link.' });
+  }
+  return { open, session, refuse, cookieName };
+}
+const headOnly = res => !!(res.req && res.req.method === 'HEAD');
+async function readBody(req, max) {
+  const chunks = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > max) throw Object.assign(new Error('too large'), { status: 413 }); chunks.push(c); }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function createPublicationGate(deps) {
+  const send = (res, status, body, type, headers = {}) => {
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+    res.writeHead(status, { 'Content-Type': type || 'text/plain; charset=utf-8', 'Content-Length': buf.length, 'X-Content-Type-Options': 'nosniff', ...headers });
+    res.end(buf);
+  };
+  const json = (res, status, obj, headers = {}) => send(res, status, JSON.stringify(obj), 'application/json; charset=utf-8', { 'Cache-Control': 'no-store', ...headers });
+  const link = deps.link || createLinkGate(deps);
 
   // The policy every answer of a program's page carries: its own scripts
   // only, and network calls only to this address and to the AI providers its
@@ -68,53 +136,14 @@ function createPublicationGate(deps) {
     return h;
   }
 
-  // "Anyone with the link": the page that proves it, then reloads.
-  const OPEN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Opening…</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#111412;color:#dce3dd}main{max-width:420px;padding:24px}h1{font-size:18px;margin:0 0 8px}p{color:#98a29a;margin:0}</style>
-</head><body><main id="m"><p>Opening…</p></main><script src="/_chattering/open.js"></script></body></html>`;
-  const OPEN_JS = `(async () => {
-  const m = document.getElementById('m');
-  const say = (t, p) => { m.innerHTML = '<h1></h1><p></p>'; m.querySelector('h1').textContent = t; m.querySelector('p').textContent = p; };
-  const k = /^#k=([A-Za-z0-9_-]{22})/.exec(location.hash);
-  if (!k) return say('This page needs the whole link', 'It was shared with a secret part after #k=. Ask for the link again.');
-  try {
-    const r = await fetch('/_chattering/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: k[1] }), credentials: 'same-origin' });
-    if (r.ok) { location.replace(location.pathname + location.search); return; }
-    const e = await r.json().catch(() => ({}));
-    say('This link does not open', e.error || 'It may have been turned off or replaced.');
-  } catch { say('The computer sharing this is not reachable', 'It is online when its owner\\u2019s computer is. Try again later.'); }
-})();`;
-
   async function handle(req, res, share) {
     const u = new URL(req.url, 'http://publication.invalid');
     const p = u.pathname;
     const get = req.method === 'GET' || req.method === 'HEAD';
     try {
       await deps.resolve(share);
-      if (p === '/_chattering/open.js' && get) return send(res, 200, OPEN_JS, 'text/javascript; charset=utf-8', { 'Cache-Control': 'no-cache' });
-      if (p === '/_chattering/open' && req.method === 'POST') {
-        const site = req.headers['sec-fetch-site'];
-        if (site && site !== 'same-origin' && site !== 'none') return json(res, 403, { error: 'This link opens from its own page.' });
-        const ip = deps.clientAddress(req);
-        const gate = deps.limiter.check(ip);
-        if (!gate.ok) return json(res, 429, { error: 'Too many wrong links from your network. Try again later.' });
-        let body = {};
-        try { body = JSON.parse(await readBody(req, 4096) || '{}'); } catch {}
-        const ok = deps.store.verifySecret(share.id, body.secret);
-        if (!ok) { deps.limiter.fail(ip, Date.now(), share.id + ':' + body.secret); return json(res, 404, { error: 'This link does not open anything. It may have been turned off or replaced.' }); }
-        deps.limiter.succeed(ip);
-        const issued = deps.store.issueSession(share);
-        deps.store.noteOpen(share);
-        const secure = deps.isSecure(req);
-        const cookie = [cookieName(share, secure) + '=' + issued.value, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=' + Math.floor(SESSION_MS / 1000)];
-        if (secure) cookie.push('Secure');
-        return json(res, 200, { ok: true }, { 'Set-Cookie': cookie.join('; ') });
-      }
-      if (share.access === 'link' && !session(req, share)) {
-        if (get && /text\/html/.test(String(req.headers.accept || '')) && !p.startsWith('/_chattering/'))
-          return send(res, 200, OPEN_PAGE, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'", 'X-Robots-Tag': 'noindex', 'Referrer-Policy': 'no-referrer' });
-        return json(res, 401, { error: 'This publication opens with its link.' });
-      }
+      if (await link.open(req, res, share)) return;
+      if (share.access === 'link' && !link.session(req, share)) return link.refuse(req, res, 'This publication');
       const manifest = deps.pubStore.manifest(share.root);
       if (!manifest) return send(res, 410, 'This publication is gone.');
       if (p === '/.well-known/chattering-publication.json' && get) {
@@ -176,4 +205,4 @@ function createPublicationGate(deps) {
   return { handle };
 }
 
-module.exports = { createPublicationGate };
+module.exports = { createPublicationGate, createLinkGate };

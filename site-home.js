@@ -68,8 +68,10 @@ function createSiteHome(opts) {
     wanted = () => false,           // () => the owner turned it on
     desiredName = () => '',         // () => the name they chose
     homeKey,                        // async () => { homeId, spki, sign(bytes) }
-    subHosts = () => [],            // () => ['game', …]: publications, each at <label>.<name>.<domain>
+    subHosts = () => [],            // () => ['game', …]: publications and running apps, each at <label>.<name>.<domain>
     handler,                        // (req, res) for visitors
+    longRequest = () => false,      // (req) => true: may take longer than requestMs to arrive (a running app's upload)
+    requestMs = 60000,              // a request has this long to arrive whole (headers and body)
     upgrade = (req, socket) => socket.destroy(),
     acmeDirectory = acmeLib.LETS_ENCRYPT,
     acmeCa,                         // tests: the test authority's TLS root
@@ -93,10 +95,22 @@ function createSiteHome(opts) {
   const contexts = new Map();
   const RETRY_FAILED_MS = 3600e3;
   const tunnels = new Set();
-  const server = http.createServer(handler);
+  // A request has requestMs to arrive whole, as Node's requestTimeout gives,
+  // except a running app's (longRequest): a large upload on a slow line may
+  // take longer, and is watched for silence instead (app-proxy.js). Headers
+  // always have headersTimeout. Answers are never timed: a stream may stay
+  // open as long as the visitor and the app keep it.
+  const server = http.createServer((req, res) => {
+    if (!req.complete && !longRequest(req)) {
+      const t = setTimeout(() => { if (!req.complete) { try { req.socket.destroy(); } catch {} } }, requestMs);
+      if (t.unref) t.unref();
+      res.once('close', () => clearTimeout(t));
+    }
+    handler(req, res);
+  });
   server.on('upgrade', upgrade);
   server.on('clientError', (e, socket) => { try { socket.destroy(); } catch {} });
-  server.headersTimeout = 20000; server.requestTimeout = 60000; server.keepAliveTimeout = 30000;
+  server.headersTimeout = 20000; server.requestTimeout = 0; server.keepAliveTimeout = 30000;
 
   function load() {
     try { const s = JSON.parse(fs.readFileSync(file, 'utf8')); return s && typeof s === 'object' ? s : {}; } catch { return {}; }
