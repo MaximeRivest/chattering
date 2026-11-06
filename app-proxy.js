@@ -24,6 +24,14 @@
 // named like Chattering's, and the app's internal address in a redirect.
 //
 // /_chattering/… is the gate's own; every other path is the app's.
+//
+// A program may use the link instead of a browser: the secret (the part
+// after #k=) in an X-Chattering-Link header on every request. It is let
+// through like a visitor with a session (the same pinned name, the same
+// end when turned off or replaced, the same record of opens and limit on
+// wrong secrets), never shown the open page, and the header never reaches
+// the app (X-Chattering-* is removed, as above). When it is there, it alone
+// decides: a cookie beside it is not looked at.
 const http = require('node:http');
 const fs = require('node:fs');
 const { pipeline } = require('node:stream');
@@ -299,6 +307,13 @@ function createAppGate(deps) {
       'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", ...extra });
     res.end(req.method === 'HEAD' ? undefined : buf);
   }
+  // A program's wrong or limited link: said in JSON, never the open page,
+  // and without WWW-Authenticate (a client would take it for a sign-in to start).
+  function machineRefusal(res, status, error, extra = {}) {
+    const buf = Buffer.from(JSON.stringify({ error }));
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex', ...extra });
+    res.end(res.req && res.req.method === 'HEAD' ? undefined : buf);
+  }
   const notRunning = (req, res) => calm(req, res, 502, 'This app is not running right now', 'Try again in a moment.', { 'Retry-After': '5' });
   // Who is asking, as the app is told: the relay's word for a visitor from
   // the internet, else the connection's own address. Never a header the
@@ -309,8 +324,10 @@ function createAppGate(deps) {
   async function handle(req, res, share) {
     try { await deps.resolve(share); }
     catch (e) { return calm(req, res, e.status || 410, 'This link has ended', 'Ask the person who sent it for a new one.'); }
-    if (await deps.link.open(req, res, share)) return;
-    const sess = deps.link.session(req, share);
+    const viaHeader = await deps.link.byHeader(req, share);
+    if (viaHeader && viaHeader.refusal) { const f = viaHeader.refusal; return machineRefusal(res, f.status, f.error, f.headers); }
+    if (!viaHeader && await deps.link.open(req, res, share)) return;
+    const sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
     if (!sess) return deps.link.refuse(req, res, 'This app');
     if (!/^\//.test(req.url)) return calm(req, res, 400, 'Bad address', 'This address is not one of this app\u2019s.');
     if (req.url.startsWith('/_chattering/')) return calm(req, res, 404, 'Not found', 'Nothing is here.');
@@ -369,9 +386,13 @@ function createAppGate(deps) {
     const refuse = (status, text) => deps.refuseUpgrade(socket, status, String(text || 'Refused').replace(/[^\x20-\x7e]/g, '').slice(0, 60) || 'Refused');
     try { await deps.resolve(share); } catch { return refuse(410, 'Gone'); }
     const ctx = context(req);
+    // A program's socket, with the link in its header: a browser's page
+    // cannot add that header to a socket, so it carries no cookie risk.
+    const viaHeader = await deps.link.byHeader(req, share);
+    if (viaHeader && viaHeader.refusal) return refuse(viaHeader.refusal.status, viaHeader.refusal.status === 429 ? 'Too Many Requests' : 'Forbidden');
     // A page of another site cannot open the app's sockets with the visitor's cookie.
-    if (String(req.headers.origin || '') !== (ctx.secure ? 'https://' : 'http://') + ctx.host) return refuse(403, 'Forbidden');
-    const sess = deps.link.session(req, share);
+    if (!viaHeader && String(req.headers.origin || '') !== (ctx.secure ? 'https://' : 'http://') + ctx.host) return refuse(403, 'Forbidden');
+    const sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
     if (!sess) return refuse(401, 'Unauthorized');
     if (String(req.headers.upgrade || '').toLowerCase() !== 'websocket' || !/^\//.test(req.url) || req.url.startsWith('/_chattering/')) return refuse(400, 'Bad Request');
     if (!ownerOk(share)) return refuse(502, 'Bad Gateway');

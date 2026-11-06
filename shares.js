@@ -208,10 +208,10 @@ class ShareStore {
   }
   // A link proved: counted; for a running app also who, when and from where
   // (the last LIMITS.openLog), never anything they did there.
-  noteOpen(s, { ip = '', visitor = '' } = {}) {
+  noteOpen(s, { ip = '', visitor = '', via = 'link' } = {}) {
     s.opens = (s.opens || 0) + 1; s.lastOpenAt = this.now();
     if (s.kind === 'app') {
-      s.openLog = (s.openLog || []).concat({ at: this.now(), ip: String(ip).slice(0, 64), visitor: String(visitor).slice(0, 16) }).slice(-appProxy.LIMITS.openLog);
+      s.openLog = (s.openLog || []).concat({ at: this.now(), ip: String(ip).slice(0, 64), visitor: String(visitor).slice(0, 16), via: via === 'header' ? 'header' : 'link' }).slice(-appProxy.LIMITS.openLog);
     }
     this.saveSoon();
   }
@@ -261,7 +261,7 @@ function normalizeShare(s) {
   if (kind === 'app') { if (!validSlug(s.slug)) return null; try { app = cleanApp(s); } catch { return null; } }
   const where = kind === 'file' ? { path: String(s.path) }
     : kind === 'conversation' ? { key: String(s.key), mode: s.mode, snapshotAt: Number(s.snapshotAt) || null }
-    : kind === 'app' ? { slug: s.slug, access: 'link', ...app, openLog: (Array.isArray(s.openLog) ? s.openLog : []).filter(o => o && Number(o.at)).slice(-appProxy.LIMITS.openLog).map(o => ({ at: Number(o.at), ip: String(o.ip || '').slice(0, 64), visitor: String(o.visitor || '').slice(0, 16) })) }
+    : kind === 'app' ? { slug: s.slug, access: 'link', ...app, openLog: (Array.isArray(s.openLog) ? s.openLog : []).filter(o => o && Number(o.at)).slice(-appProxy.LIMITS.openLog).map(o => ({ at: Number(o.at), ip: String(o.ip || '').slice(0, 64), visitor: String(o.visitor || '').slice(0, 16), via: o.via === 'header' ? 'header' : 'link' })) }
     : { type: s.type, slug: s.slug, root: s.root, access: ACCESS.includes(s.access) ? s.access : 'link',
         versions: (Array.isArray(s.versions) ? s.versions : []).filter(v => v && /^[0-9a-f]{64}$/.test(String(v.root))).map(v => ({ root: v.root, at: Number(v.at) || 0, sig: v.sig ? String(v.sig) : null })),
         source: s.source && typeof s.source === 'object' ? { path: s.source.path ? String(s.source.path) : null, key: s.source.key ? String(s.source.key) : null, program: s.source.program ? String(s.source.program) : null } : {},

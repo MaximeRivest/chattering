@@ -366,6 +366,26 @@ sockets are closed at once (`closeShare` → `appGate.close`); expiry within
 the minute (`sweep`). Restarts: shares, sessions (signed cookies) and
 certificates come back; connections open at that moment drop.
 
+A program may use the link too (added 2026-11-06): the secret (the part of
+the link after `#k=`) in an `X-Chattering-Link` header on every request.
+The reason: claude.ai's custom connectors call from Anthropic's servers and
+can only add fixed headers (up to four), not open a link first. Such a
+request is let through like a visitor with a session: the pinned name in
+the identity header, "Turn off" and "New link" at once (the secret is
+checked against the share as it is now, every request), the same limiter
+for wrong secrets as the open page (one count for both ways in). It is
+never answered with the open page: a wrong or missing secret is a 403 in
+JSON (429 when limited), without `WWW-Authenticate`, which a client would
+take as a sign-in to start. The header never reaches the app (all
+`X-Chattering-*` is removed). When it is there it alone decides; a cookie
+beside it is not looked at. A socket with it needs no `Origin` (a browser's
+page cannot put a header on a socket, so it carries no cookie risk). The
+record of opens says "a program (header)", once per calling address, then
+again after an hour (not once per request). In claude.ai: the address
+(e.g. `https://quiver.maxime.rockfrog.site/mcp`), Authentication "No
+sign-in", and the header `X-Chattering-Link` with the value from "Copy
+header value".
+
 The relay's 90-second `idleMs` (`anywhere/site.js`) is only for the
 home's control connection, which is pinged every 25 seconds; a visitor's
 tunnel has no idle limit there, and HAProxy's is 2 hours of silence. On
@@ -396,6 +416,13 @@ after 60 seconds without a byte of its body.
   50 a week until rockfrog.site is on the Public Suffix List; turning a
   share off drops its certificate, and sharing the same name again asks
   for a new one. "New link" keeps it.
+- **A program's link is a password in someone else's keeping.** A
+  connector's header is stored by Anthropic; anyone it reaches can act as
+  the link's person. One link per program, named for it (e.g.
+  `claude-maxime`), so it is turned off on its own.
+- **Programs from one shared address share one limit**: wrong guesses from
+  any connector on Anthropic's servers can make a right one wait (up to
+  15 minutes after 10 wrong ones from that address).
 - **The account check is Linux-only**; elsewhere only Chattering's own
   ports are refused.
 - **Not done**: public access with no link, own domains, sign-in with real

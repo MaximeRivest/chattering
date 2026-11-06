@@ -137,8 +137,10 @@
   async function copy(text, button) {
     try { await navigator.clipboard.writeText(text); }
     catch {
-      const input = button.closest('.sh-ui-row').querySelector('.sh-ui-url');
-      input.select(); document.execCommand('copy');
+      // Without the clipboard API (plain http on another device): the text itself, through a hidden field.
+      const t = document.createElement('textarea');
+      t.value = text; t.setAttribute('readonly', ''); t.style.position = 'fixed'; t.style.opacity = '0';
+      document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove();
     }
     const was = button.textContent;
     button.textContent = 'Copied';
@@ -271,7 +273,11 @@
     const now = s.people ? (s.people === 1 ? '1 person on it now' : s.people + ' people on it now') : '';
     const opened = s.lastOpenAt ? 'last opened ' + ago(s.lastOpenAt) : 'not opened yet';
     const ended = !s.active ? ' · <b>ended</b>' : '';
-    const log = (s.openLog || []).length ? `<details class="sh-ui-files"><summary>Who opened it</summary><ul>${s.openLog.map(o => `<li>${escHtml(new Date(o.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))} · ${escHtml(o.ip || 'unknown address')} · device ${escHtml(o.visitor || '?')}</li>`).join('')}</ul></details>` : '';
+    const log = (s.openLog || []).length ? `<details class="sh-ui-files"><summary>Who opened it</summary><ul>${s.openLog.map(o => `<li>${escHtml(new Date(o.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))} · ${escHtml(o.ip || 'unknown address')} · ${o.via === 'header' ? 'a program (header)' : 'device ' + escHtml(o.visitor || '?')}</li>`).join('')}</ul></details>` : '';
+    // For a program that cannot open a link (a Claude connector): the same
+    // secret, sent in a header on every request.
+    const program = s.active && link ? `<div class="sh-ui-meta"><span>For a program (a Claude connector, a script): header <code>X-Chattering-Link</code> with this link\u2019s secret. It acts as ${s.forName ? escHtml(s.forName) : 'anyone with the link'}.</span>
+        <span class="sh-ui-actions"><button data-act="copyheader" title="Copies the header's value: the part of the link after #k=">Copy header value</button></span></div>` : '';
     return `<div class="sh-ui-row" data-id="${escHtml(s.id)}">
       <div class="sh-ui-line"><b>${escHtml(s.slug)}</b><span class="sh-ui-small">port ${escHtml(s.target.port)}${s.target.host === '::1' ? ' (::1)' : ''} · ${s.forName ? 'for <b>' + escHtml(s.forName) + '</b>' : 'for anyone with it'}${s.forName && s.identityHeader ? ', told to the app in ' + escHtml(s.identityHeader) : ''}</span></div>
       <div class="sh-ui-line">
@@ -280,7 +286,7 @@
       </div>
       <div class="sh-ui-meta"><span>${escHtml(link ? link.who : '')}${cert}${s.expiresAt ? ' · ' + escHtml(when(s.expiresAt)) : ' · no end date'}${ended}${now ? ' · ' + escHtml(now) : ''} · ${escHtml(opened)}</span>
         <span class="sh-ui-actions"><button data-act="replace" title="A new link; the old one stops working at once">New link</button><button data-act="revoke" class="danger" title="Its address stops answering at once; whoever is on it is disconnected">Turn off</button></span></div>
-      ${log}
+      ${program}${log}
     </div>`;
   }
   function appFormHtml() {
@@ -354,6 +360,7 @@
       return true;
     }
     if (act === 'another') { current.adding = true; current.form = null; renderApps(); overlay.querySelector('#appPort')?.focus(); return true; }
+    if (act === 'copyheader' && share) { const l = best(share); if (l) await copy(l.url.split('#k=')[1] || '', b); return true; }
     if (!share) return false;
     if (act === 'revoke') {
       if (!confirm(`Turn off ${share.slug}${share.forName ? ' for ' + share.forName : ''}? Its address stops answering at once, and whoever is on it now is disconnected.`)) return true;

@@ -412,6 +412,86 @@ test('through the gate: nothing before the link; then the app as itself, streame
   assert.match(JSON.parse(r.body).error, /not running/);
 });
 
+test('a program with the link in a header (a Claude connector): let through like a visitor, never shown the open page, and the header never reaches the app', { timeout: 60000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-share-header-'));
+  const app = await fakeApp();
+  const g = gateFor(dir);
+  const front = frontFor(g.shareGate);
+  const fp = await listen(front);
+  t.after(async () => { front.closeAllConnections?.(); front.close(); await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const share = g.store.create({ kind: 'app', createdBy: 'u_me', app: { slug: 'quiver', target: { host: '127.0.0.1', port: app.port }, forName: 'claude-max', identityHeader: 'X-Quiver-User' } });
+  const host = 'quiver.pub.localhost:' + fp;
+  const secret = g.store.secretOf(share);
+  const mcp = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+
+  // Let through, as the name on the link; the header itself never reaches the app.
+  let r = await req(fp, host, '/echo', { method: 'POST', headers: { ...mcp, 'X-Chattering-Link': secret, 'X-Quiver-User': 'maxime' }, body: '{"jsonrpc":"2.0","id":1,"method":"initialize"}' });
+  assert.equal(r.status, 200, r.body.toString());
+  const told = JSON.parse(r.body).headers;
+  assert.equal(told['x-quiver-user'], 'claude-max');
+  assert.equal(told['x-chattering-link'], undefined, 'the secret stays here');
+  assert.ok(!JSON.stringify(told).includes(secret), 'nowhere in what the app is told');
+  assert.equal(told.host, host);
+  // Long answers stream, as for a browser.
+  r = await req(fp, host, '/sse?quiet=500', { headers: { 'X-Chattering-Link': secret, Accept: 'text/event-stream' } });
+  assert.match(r.body.toString(), /data: first[\s\S]*data: second/);
+  // Recorded once for this caller, not once per request.
+  for (let i = 0; i < 5; i++) await req(fp, host, '/echo', { headers: { 'X-Chattering-Link': secret } });
+  const log = g.store.get(share.id).openLog;
+  assert.equal(log.length, 1, JSON.stringify(log));
+  assert.equal(log[0].via, 'header');
+  assert.equal(log[0].ip, '127.0.0.1');
+  assert.equal(g.appGate.people(share.id), 1);
+
+  // A wrong secret: refused in JSON, never with the open page, and no sign-in to start.
+  const heard = app.seen.length;
+  r = await req(fp, host, '/echo', { headers: { 'X-Chattering-Link': 'A'.repeat(22), Accept: 'text/html' } });
+  assert.equal(r.status, 403);
+  assert.doesNotMatch(r.body.toString(), /Opening|<html/i);
+  assert.match(JSON.parse(r.body).error, /does not open anything/);
+  assert.equal(r.headers['www-authenticate'], undefined);
+  r = await req(fp, host, '/', { headers: { 'X-Chattering-Link': '', Accept: 'text/html' } });
+  assert.equal(r.status, 403, 'an empty header is a wrong one, not a browser without its link');
+  // The header decides: a valid cookie beside a wrong header does not pass.
+  const cookie = await openLink(fp, host, g.store, share);
+  assert.equal((await req(fp, host, '/echo', { headers: { Cookie: cookie, 'X-Chattering-Link': 'B'.repeat(22) } })).status, 403);
+  assert.equal(app.seen.length, heard, 'the app heard none of the refused requests');
+
+  // Sockets: the header instead of a page's origin and cookie.
+  const ws = wsOpen(fp, { host, 'x-chattering-link': secret });
+  await ws.ready;
+  ws.send('ping');
+  await until(() => ws.got.includes('echo:ping'), 'the socket answers');
+  assert.equal(app.last().headers['x-chattering-link'], undefined);
+  assert.equal(app.last().headers['x-quiver-user'], 'claude-max');
+  await assert.rejects(wsOpen(fp, { host, 'x-chattering-link': 'C'.repeat(22) }).ready, /refused: 403/);
+
+  // A new link: the old secret stops at once, and the open socket with it.
+  g.store.change(share.id, { newSecret: true });
+  g.shareGate.closeShare(share.id, 'this link was replaced');
+  await until(() => ws.state.closed, 'the socket closes');
+  assert.equal((await req(fp, host, '/echo', { headers: { 'X-Chattering-Link': secret } })).status, 403);
+  const fresh = g.store.secretOf(g.store.get(share.id));
+  assert.equal((await req(fp, host, '/echo', { headers: { 'X-Chattering-Link': fresh } })).status, 200);
+  assert.deepEqual(g.store.get(share.id).openLog.map(o => o.via), ['header', 'link', 'header'], 'the new link is a new open (the cookie\u2019s open between)');
+  // Turned off: at once.
+  g.store.revoke(share.id);
+  g.shareGate.closeShare(share.id);
+  assert.equal((await req(fp, host, '/echo', { headers: { 'X-Chattering-Link': fresh } })).status, 404);
+
+  // Wrong guesses count against the same limit as the open page: then even the right one waits.
+  const s2 = g.store.create({ kind: 'app', createdBy: 'u_me', app: { slug: 'poser', target: { host: '127.0.0.1', port: app.port } } });
+  const h2 = 'poser.pub.localhost:' + fp;
+  let last;
+  for (let i = 0; i < 10; i++) last = await req(fp, h2, '/echo', { headers: { 'X-Chattering-Link': String(i).padStart(22, 'x') } });
+  assert.equal(last.status, 403);
+  r = await req(fp, h2, '/echo', { headers: { 'X-Chattering-Link': g.store.secretOf(s2) } });
+  assert.equal(r.status, 429);
+  assert.ok(Number(r.headers['retry-after']) > 0);
+  r = await req(fp, h2, '/_chattering/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: g.store.secretOf(s2) }) });
+  assert.equal(r.status, 429, 'one limit for both ways in');
+});
+
 test('through the public address\u2019s own server: an event stream quiet for over two minutes still gets its next event; a slow upload is not cut', { timeout: 240000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-share-long-'));
   const app = await fakeApp();
@@ -657,11 +737,26 @@ test('the whole way, with Pebble: a visitor from the internet, through the relay
   const opened = (await api('/api/shares?apps=1', null, page)).body.shares[0];
   assert.equal(opened.openLog[0].ip, '198.51.100.7');
 
+  // A Claude connector: from Anthropic's servers (another address), the link in a header, no cookie.
+  const fromAnthropic = () => { const raw = net.connect(sitePort, '127.0.0.1'); raw.write(proxyV2('203.0.113.50')); return tls.connect({ socket: raw, servername: name, ca: root, ALPNProtocols: ['http/1.1'] }); };
+  r = await new Promise((resolve, reject) => {
+    const q = https.request({ createConnection: fromAnthropic, method: 'POST', path: '/echo', headers: { host: name, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-chattering-link': secret } }, s => {
+      const b = []; s.on('data', c => b.push(c)); s.on('end', () => resolve({ status: s.statusCode, body: Buffer.concat(b) }));
+    });
+    q.on('error', reject); q.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}');
+  });
+  assert.equal(r.status, 200, r.body.toString());
+  assert.equal(JSON.parse(r.body).headers['x-quiver-user'], 'megan');
+  assert.equal(JSON.parse(r.body).headers['x-forwarded-for'], '203.0.113.50');
+  assert.equal(JSON.parse(r.body).headers['x-chattering-link'], undefined);
+  const byProgram = (await api('/api/shares?apps=1', null, page)).body.shares[0].openLog[0];
+  assert.deepEqual([byProgram.ip, byProgram.via], ['203.0.113.50', 'header']);
+
   // Turned off: her socket closes, the address stops answering.
   assert.equal((await api('/api/shares/revoke', { id: made.body.share.id }, page)).status, 200);
   await until(() => ws.state.closed, 'her socket closes');
   // Its address loses its certificate with it: a browser cannot even connect.
   r = await visit('/echo', { headers: { Cookie: cookie } }).catch(e => ({ status: 'no connection', e }));
   assert.ok(r.status === 'no connection' || r.status === 404, String(r.status));
-  assert.equal(app.seen.filter(x => x.url === '/echo').length, 1, 'the app heard Megan once, when she had the link, and nobody else');
+  assert.equal(app.seen.filter(x => x.url === '/echo').length, 2, 'the app heard Megan and her connector, each once, and nobody else');
 });

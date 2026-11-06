@@ -44,6 +44,8 @@ const OPEN_JS = `(async () => {
     say('This link does not open', e.error || 'It may have been turned off or replaced.');
   } catch { say('The computer sharing this is not reachable', 'It is online when its owner\\u2019s computer is. Try again later.'); }
 })();`;
+const LINK_HEADER = 'x-chattering-link';
+const NOTE_HEADER_MS = 3600e3;
 const OPEN_PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 function createLinkGate(deps) {
@@ -91,6 +93,39 @@ function createLinkGate(deps) {
     json(res, 200, { ok: true }, { 'Set-Cookie': cookie.join('; ') });
     return true;
   }
+  // A program's way in (a running app only, app-proxy.js): the link's
+  // secret in the X-Chattering-Link header of every request, for callers
+  // that can add fixed headers but cannot open a link first (claude.ai's
+  // custom connectors call from Anthropic's servers). Proved on every
+  // request, in constant time, against the share as it is now: turning it
+  // off or a new link stops it at once. Wrong secrets count against the
+  // same limit as on the open page. Never answered with the open page: the
+  // caller is not a browser that could use it.
+  // null: no such header; { sess }: let through; { refusal: { status, error, headers } }.
+  const noted = new Map(); // share id, link generation, address → when an open was last recorded
+  async function byHeader(req, share) {
+    const raw = req.headers[LINK_HEADER];
+    if (raw === undefined) return null;
+    const ip = deps.clientAddress(req);
+    const gate = deps.limiter.check(ip);
+    if (!gate.ok) return { refusal: { status: 429, error: 'Too many wrong links from your network. Try again later.', headers: { 'Retry-After': String(Math.ceil((gate.retryAfterMs || 60e3) / 1000)) } } };
+    if (gate.slowMs) await new Promise(r => setTimeout(r, gate.slowMs));
+    const secret = String(raw).trim();
+    const ok = deps.store.verifySecret(share.id, secret);
+    if (!ok) { deps.limiter.fail(ip, Date.now(), share.id + ':' + secret); return { refusal: { status: 403, error: 'This link does not open anything. It may have been turned off or replaced.' } }; }
+    deps.limiter.succeed(ip);
+    // One caller, one device in the record: its address, under this link.
+    const visitor = 'p' + crypto.createHash('sha256').update(share.id + '\0' + ip).digest('base64url').slice(0, 11);
+    // Every request carries the header: an open is recorded the first time
+    // an address uses it, then again after an hour of not being recorded.
+    const key = share.id + ':' + share.gen + ':' + ip, last = noted.get(key) || 0;
+    if (Date.now() - last > NOTE_HEADER_MS) {
+      noted.delete(key); noted.set(key, Date.now());
+      if (noted.size > 1000) noted.delete(noted.keys().next().value);
+      deps.store.noteOpen(share, { ip, visitor, via: 'header' });
+    }
+    return { sess: { share: ok, visitorId: visitor, via: 'header' } };
+  }
   // No session: a page asked for by a browser gets the page that proves the
   // link; anything else, 401. Nothing behind the gate is reached.
   function refuse(req, res, what = 'This publication') {
@@ -99,7 +134,7 @@ function createLinkGate(deps) {
       return send(res, 200, OPEN_PAGE, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store', 'Content-Security-Policy': OPEN_PAGE_CSP, 'X-Robots-Tag': 'noindex', 'Referrer-Policy': 'no-referrer' });
     return json(res, 401, { error: what + ' opens with its link.' });
   }
-  return { open, session, refuse, cookieName };
+  return { open, session, refuse, cookieName, byHeader };
 }
 const headOnly = res => !!(res.req && res.req.method === 'HEAD');
 async function readBody(req, max) {
@@ -205,4 +240,4 @@ function createPublicationGate(deps) {
   return { handle };
 }
 
-module.exports = { createPublicationGate, createLinkGate };
+module.exports = { createPublicationGate, createLinkGate, LINK_HEADER };
