@@ -32,9 +32,15 @@
 // wrong secrets), never shown the open page, and the header never reaches
 // the app (X-Chattering-* is removed, as above). When it is there, it alone
 // decides: a cookie beside it is not looked at.
+// Callers that may send only common header names (claude.ai's approved
+// list) put the same secret where an API key goes: Authorization (Bearer),
+// X-API-Key or X-Project-Key. Those may be the app's own, so they count
+// only on a request without a session cookie, and are removed on the way
+// to the app only when they hold the link's secret.
 const http = require('node:http');
 const fs = require('node:fs');
 const { pipeline } = require('node:stream');
+const { KEY_HEADERS, keyOf } = require('./publication-gate.js');
 
 const LIMITS = {
   uploadMb: 25,                // per request, unless the owner sets another
@@ -209,12 +215,15 @@ function withoutOurCookies(header) {
   return header.split(';').map(s => s.trim()).filter(p => p && !OUR_COOKIE.test(p.split('=')[0].trim())).join('; ');
 }
 // The request as the app receives it. ctx: { ip, secure, host }
+// The link's secret, wherever a caller put it (Authorization, X-API-Key,
+// X-Project-Key), stays here; the app's own keys there pass.
 function toApp(req, share, ctx) {
   const named = connectionTokens(req.headers.connection);
   const idh = share.identityHeader ? share.identityHeader.toLowerCase() : null;
   const out = {};
   for (const [k, vs] of Object.entries(req.headersDistinct)) {
     if (HOP.has(k) || named.has(k) || NOT_FROM_VISITOR.has(k) || NOT_FROM_VISITOR_PREFIX.test(k) || k === idh) continue;
+    if (ctx.linkSecret && KEY_HEADERS.includes(k) && vs.some(v => keyOf(k, v) === ctx.linkSecret)) continue;
     if (k === 'cookie') { const c = withoutOurCookies(vs.join('; ')); if (c) out.cookie = c; continue; }
     out[k] = vs.length === 1 ? vs[0] : vs;
   }
@@ -319,22 +328,23 @@ function createAppGate(deps) {
   // the internet, else the connection's own address. Never a header the
   // visitor sent (on this computer, X-Forwarded-For is anyone's to write).
   const visitorIp = req => String(req.socket.visitorIp || req.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 64);
-  const context = req => ({ ip: visitorIp(req), secure: !!deps.isSecure(req), host: String(req.headers.host || '').toLowerCase() });
+  const context = (req, share) => ({ ip: visitorIp(req), secure: !!deps.isSecure(req), host: String(req.headers.host || '').toLowerCase(), linkSecret: share ? deps.store.secretOf(share) : null });
 
   async function handle(req, res, share) {
     try { await deps.resolve(share); }
     catch (e) { return calm(req, res, e.status || 410, 'This link has ended', 'Ask the person who sent it for a new one.'); }
-    const viaHeader = await deps.link.byHeader(req, share);
-    if (viaHeader && viaHeader.refusal) { const f = viaHeader.refusal; return machineRefusal(res, f.status, f.error, f.headers); }
+    let viaHeader = await deps.link.byHeader(req, share);
     if (!viaHeader && await deps.link.open(req, res, share)) return;
-    const sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
+    let sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
+    if (!sess && !viaHeader) { viaHeader = await deps.link.byKey(req, share); if (viaHeader) sess = viaHeader.sess; }
+    if (viaHeader && viaHeader.refusal) { const f = viaHeader.refusal; return machineRefusal(res, f.status, f.error, f.headers); }
     if (!sess) return deps.link.refuse(req, res, 'This app');
     if (!/^\//.test(req.url)) return calm(req, res, 400, 'Bad address', 'This address is not one of this app\u2019s.');
     if (req.url.startsWith('/_chattering/')) return calm(req, res, 404, 'Not found', 'Nothing is here.');
     saw(share.id, sess.visitorId);
     if (!ownerOk(share)) return notRunning(req, res);
     if (full(share.id)) return calm(req, res, 503, 'Too busy', 'Too many connections to this app at once. Try again in a moment.', { 'Retry-After': '5' });
-    const ctx = context(req);
+    const ctx = context(req, share);
     const cap = (share.maxUploadMb || LIMITS.uploadMb) * 1048576;
     const declared = req.headers['content-length'] !== undefined ? Number(req.headers['content-length']) : 0;
     if (declared > cap) return calm(req, res, 413, 'Too large to send', `This link takes up to ${share.maxUploadMb || LIMITS.uploadMb} MB at a time.`, { Connection: 'close' });
@@ -385,14 +395,15 @@ function createAppGate(deps) {
     socket.on('error', () => {});
     const refuse = (status, text) => deps.refuseUpgrade(socket, status, String(text || 'Refused').replace(/[^\x20-\x7e]/g, '').slice(0, 60) || 'Refused');
     try { await deps.resolve(share); } catch { return refuse(410, 'Gone'); }
-    const ctx = context(req);
+    const ctx = context(req, share);
     // A program's socket, with the link in its header: a browser's page
     // cannot add that header to a socket, so it carries no cookie risk.
-    const viaHeader = await deps.link.byHeader(req, share);
+    let viaHeader = await deps.link.byHeader(req, share);
+    let sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
+    if (!sess && !viaHeader) { viaHeader = await deps.link.byKey(req, share); if (viaHeader) sess = viaHeader.sess; }
     if (viaHeader && viaHeader.refusal) return refuse(viaHeader.refusal.status, viaHeader.refusal.status === 429 ? 'Too Many Requests' : 'Forbidden');
     // A page of another site cannot open the app's sockets with the visitor's cookie.
     if (!viaHeader && String(req.headers.origin || '') !== (ctx.secure ? 'https://' : 'http://') + ctx.host) return refuse(403, 'Forbidden');
-    const sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
     if (!sess) return refuse(401, 'Unauthorized');
     if (String(req.headers.upgrade || '').toLowerCase() !== 'websocket' || !/^\//.test(req.url) || req.url.startsWith('/_chattering/')) return refuse(400, 'Bad Request');
     if (!ownerOk(share)) return refuse(502, 'Bad Gateway');

@@ -383,8 +383,17 @@ page cannot put a header on a socket, so it carries no cookie risk). The
 record of opens says "a program (header)", once per calling address, then
 again after an hour (not once per request). In claude.ai: the address
 (e.g. `https://quiver.maxime.rockfrog.site/mcp`), Authentication "No
-sign-in", and the header `X-Chattering-Link` with the value from "Copy
+sign-in", and the header `x-project-key` with the value from "Copy
 header value".
+
+claude.ai accepts only header names on its approved list (asking for
+another takes Anthropic's support), and `X-Chattering-Link` is not on it.
+So the same secret is also read where an API key usually goes:
+`Authorization: Bearer <secret>`, `X-API-Key` and `X-Project-Key` (on
+claude.ai's list). Those may be the app's own, so they count only on a
+request with no session cookie (a browser's own requests keep its cookie
+and pass them to the app untouched), and they are removed on the way to the
+app only when they hold the link's secret.
 
 The relay's 90-second `idleMs` (`anywhere/site.js`) is only for the
 home's control connection, which is pinged every 25 seconds; a visitor's

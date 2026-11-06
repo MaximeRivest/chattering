@@ -479,6 +479,33 @@ test('a program with the link in a header (a Claude connector): let through like
   g.shareGate.closeShare(share.id);
   assert.equal((await req(fp, host, '/echo', { headers: { 'X-Chattering-Link': fresh } })).status, 404);
 
+  // Where an API key usually goes (claude.ai lets a connector send only approved names).
+  const s3 = g.store.create({ kind: 'app', createdBy: 'u_me', app: { slug: 'keys', target: { host: '127.0.0.1', port: app.port }, forName: 'claude-max', identityHeader: 'X-Quiver-User' } });
+  const h3 = 'keys.pub.localhost:' + fp, k3 = g.store.secretOf(s3);
+  for (const [name, value] of [['X-Project-Key', k3], ['X-API-Key', k3], ['Authorization', 'Bearer ' + k3]]) {
+    r = await req(fp, h3, '/echo', { method: 'POST', headers: { ...mcp, [name]: value }, body: '{}' });
+    assert.equal(r.status, 200, name + ': ' + r.body);
+    const got = JSON.parse(r.body).headers;
+    assert.equal(got['x-quiver-user'], 'claude-max', name);
+    assert.equal(got[name.toLowerCase()], undefined, name + ': the secret stays here');
+    assert.ok(!JSON.stringify(got).includes(k3), name);
+  }
+  r = await req(fp, h3, '/echo', { headers: { Authorization: 'Bearer ' + 'D'.repeat(22), Accept: 'text/html' } });
+  assert.equal(r.status, 403, 'a wrong key: refused in JSON, never the open page');
+  assert.doesNotMatch(r.body.toString(), /Opening/);
+  // With a session cookie, those headers are the app's own: passed as they are.
+  const c3 = await openLink(fp, h3, g.store, s3);
+  r = await req(fp, h3, '/echo', { headers: { Cookie: c3, Authorization: 'Bearer app-own-token', 'X-API-Key': 'app-key' } });
+  assert.equal(r.status, 200);
+  assert.equal(JSON.parse(r.body).headers.authorization, 'Bearer app-own-token');
+  assert.equal(JSON.parse(r.body).headers['x-api-key'], 'app-key');
+  // A socket with the key, no page origin.
+  const ws3 = wsOpen(fp, { host: h3, 'x-project-key': k3 });
+  await ws3.ready;
+  assert.equal(app.last().headers['x-project-key'], undefined);
+  g.store.revoke(s3.id); g.shareGate.closeShare(s3.id);
+  await until(() => ws3.state.closed, 'its socket closes when turned off');
+
   // Wrong guesses count against the same limit as the open page: then even the right one waits.
   const s2 = g.store.create({ kind: 'app', createdBy: 'u_me', app: { slug: 'poser', target: { host: '127.0.0.1', port: app.port } } });
   const h2 = 'poser.pub.localhost:' + fp;
@@ -740,7 +767,7 @@ test('the whole way, with Pebble: a visitor from the internet, through the relay
   // A Claude connector: from Anthropic's servers (another address), the link in a header, no cookie.
   const fromAnthropic = () => { const raw = net.connect(sitePort, '127.0.0.1'); raw.write(proxyV2('203.0.113.50')); return tls.connect({ socket: raw, servername: name, ca: root, ALPNProtocols: ['http/1.1'] }); };
   r = await new Promise((resolve, reject) => {
-    const q = https.request({ createConnection: fromAnthropic, method: 'POST', path: '/echo', headers: { host: name, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-chattering-link': secret } }, s => {
+    const q = https.request({ createConnection: fromAnthropic, method: 'POST', path: '/echo', headers: { host: name, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-project-key': secret } }, s => {
       const b = []; s.on('data', c => b.push(c)); s.on('end', () => resolve({ status: s.statusCode, body: Buffer.concat(b) }));
     });
     q.on('error', reject); q.end('{"jsonrpc":"2.0","id":1,"method":"initialize"}');
@@ -748,7 +775,7 @@ test('the whole way, with Pebble: a visitor from the internet, through the relay
   assert.equal(r.status, 200, r.body.toString());
   assert.equal(JSON.parse(r.body).headers['x-quiver-user'], 'megan');
   assert.equal(JSON.parse(r.body).headers['x-forwarded-for'], '203.0.113.50');
-  assert.equal(JSON.parse(r.body).headers['x-chattering-link'], undefined);
+  assert.equal(JSON.parse(r.body).headers['x-project-key'], undefined);
   const byProgram = (await api('/api/shares?apps=1', null, page)).body.shares[0].openLog[0];
   assert.deepEqual([byProgram.ip, byProgram.via], ['203.0.113.50', 'header']);
 
