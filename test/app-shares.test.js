@@ -275,6 +275,7 @@ test('through the gate: nothing before the link; then the app as itself, streame
   const wsNo = wsOpen(fp, { host, origin: 'http://' + host });
   await assert.rejects(wsNo.ready, /refused: 401/);
   assert.equal(app.seen.length, before, 'the app heard nothing before the link was proved');
+  assert.ok(g.appGate.recent(share.id).some(q => q.status === 401 && /no link/.test(q.why)), 'turned-away requests are listed for the owner');
 
   // ---- with it
   const cookie = await openLink(fp, host, g.store, share);
@@ -493,6 +494,14 @@ test('a program with the link in a header (a Claude connector): let through like
   r = await req(fp, h3, '/echo', { headers: { Authorization: 'Bearer ' + 'D'.repeat(22), Accept: 'text/html' } });
   assert.equal(r.status, 403, 'a wrong key: refused in JSON, never the open page');
   assert.doesNotMatch(r.body.toString(), /Opening/);
+  // The owner can see why a program was turned away, never the secret it sent.
+  const seenNow = g.appGate.recent(s3.id);
+  const wrong = seenNow.find(q => q.status === 403);
+  assert.ok(wrong, JSON.stringify(seenNow));
+  assert.match(wrong.why, /wrong secret/);
+  assert.deepEqual(wrong.headers, ['authorization']);
+  assert.ok(seenNow.some(q => q.status === 200 && /a program/.test(q.why) && q.headers.includes('x-project-key')));
+  assert.ok(!JSON.stringify(seenNow).includes(k3) && !JSON.stringify(seenNow).includes('DDDD'), 'never a value');
   // With a session cookie, those headers are the app's own: passed as they are.
   const c3 = await openLink(fp, h3, g.store, s3);
   r = await req(fp, h3, '/echo', { headers: { Cookie: c3, Authorization: 'Bearer app-own-token', 'X-API-Key': 'app-key' } });

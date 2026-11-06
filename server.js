@@ -27908,7 +27908,7 @@ function shareView(share) {
     ...(share.kind === 'app' ? {
       slug: share.slug, access: 'link', target: share.target, forName: share.forName, identityHeader: share.identityHeader, maxUploadMb: share.maxUploadMb, startPath: share.startPath,
       host: publicationHost(share.slug), certificate: (siteHome.status().hosts || {})[publicationHost(share.slug)] || null,
-      people: appGate.people(share.id), openLog: (share.openLog || []).slice(-30).reverse(),
+      people: appGate.people(share.id), openLog: (share.openLog || []).slice(-30).reverse(), recent: appGate.recent(share.id),
     } : {}),
     links: share.revokedAt ? [] : share.kind === 'publication' || share.kind === 'app' ? publicationLinks(share) : shareLinks(share) };
 }

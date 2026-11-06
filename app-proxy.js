@@ -56,6 +56,7 @@ const LIMITS = {
 // Chattering's own ports, as installed by default: never an app's, even when
 // this one runs on others (another Chattering may use them).
 const CHATTERING_DEFAULT_PORTS = [7433, 7435, 7443, 7445];
+const TRACE_MAX = 40;
 
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 
@@ -331,14 +332,25 @@ function createAppGate(deps) {
   const context = (req, share) => ({ ip: visitorIp(req), secure: !!deps.isSecure(req), host: String(req.headers.host || '').toLowerCase(), linkSecret: share ? deps.store.secretOf(share) : null });
 
   async function handle(req, res, share) {
+    // What the owner may see of requests that were not a browser's with its
+    // session: why each was turned away, or that a program came in.
+    let why = 'no link: no session cookie and no key header';
+    const t0 = now();
+    const record = () => { if (why) trace(share.id, req, res.statusCode, why, now() - t0); };
+    res.once('finish', record); res.once('close', () => { if (!res.writableFinished) { why = why && why + ' (cut off)'; record(); why = null; } });
     try { await deps.resolve(share); }
-    catch (e) { return calm(req, res, e.status || 410, 'This link has ended', 'Ask the person who sent it for a new one.'); }
+    catch (e) { why = 'the link has ended'; return calm(req, res, e.status || 410, 'This link has ended', 'Ask the person who sent it for a new one.'); }
     let viaHeader = await deps.link.byHeader(req, share);
-    if (!viaHeader && await deps.link.open(req, res, share)) return;
+    if (!viaHeader && await deps.link.open(req, res, share)) { why = null; return; }
     let sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
     if (!sess && !viaHeader) { viaHeader = await deps.link.byKey(req, share); if (viaHeader) sess = viaHeader.sess; }
-    if (viaHeader && viaHeader.refusal) { const f = viaHeader.refusal; return machineRefusal(res, f.status, f.error, f.headers); }
+    if (viaHeader && viaHeader.refusal) {
+      const f = viaHeader.refusal;
+      why = f.status === 429 ? 'too many wrong secrets from this address' : 'a key header with the wrong secret';
+      return machineRefusal(res, f.status, f.error, f.headers);
+    }
     if (!sess) return deps.link.refuse(req, res, 'This app');
+    why = viaHeader ? 'a program, with the link in a header' : null;
     if (!/^\//.test(req.url)) return calm(req, res, 400, 'Bad address', 'This address is not one of this app\u2019s.');
     if (req.url.startsWith('/_chattering/')) return calm(req, res, 404, 'Not found', 'Nothing is here.');
     saw(share.id, sess.visitorId);
@@ -401,10 +413,11 @@ function createAppGate(deps) {
     let viaHeader = await deps.link.byHeader(req, share);
     let sess = viaHeader ? viaHeader.sess : deps.link.session(req, share);
     if (!sess && !viaHeader) { viaHeader = await deps.link.byKey(req, share); if (viaHeader) sess = viaHeader.sess; }
-    if (viaHeader && viaHeader.refusal) return refuse(viaHeader.refusal.status, viaHeader.refusal.status === 429 ? 'Too Many Requests' : 'Forbidden');
+    if (viaHeader && viaHeader.refusal) { trace(share.id, req, viaHeader.refusal.status, 'socket: a key header with the wrong secret', 0); return refuse(viaHeader.refusal.status, viaHeader.refusal.status === 429 ? 'Too Many Requests' : 'Forbidden'); }
     // A page of another site cannot open the app's sockets with the visitor's cookie.
-    if (!viaHeader && String(req.headers.origin || '') !== (ctx.secure ? 'https://' : 'http://') + ctx.host) return refuse(403, 'Forbidden');
-    if (!sess) return refuse(401, 'Unauthorized');
+    if (!viaHeader && String(req.headers.origin || '') !== (ctx.secure ? 'https://' : 'http://') + ctx.host) { trace(share.id, req, 403, 'socket: not from this address\u2019s own page', 0); return refuse(403, 'Forbidden'); }
+    if (!sess) { trace(share.id, req, 401, 'socket: no link', 0); return refuse(401, 'Unauthorized'); }
+    if (viaHeader) trace(share.id, req, 101, 'socket: a program, with the link in a header', 0);
     if (String(req.headers.upgrade || '').toLowerCase() !== 'websocket' || !/^\//.test(req.url) || req.url.startsWith('/_chattering/')) return refuse(400, 'Bad Request');
     if (!ownerOk(share)) return refuse(502, 'Bad Gateway');
     if (full(share.id)) return refuse(503, 'Service Unavailable');
@@ -435,6 +448,20 @@ function createAppGate(deps) {
     up.end();
   }
 
+  // Requests the owner may look at (memory only, the last TRACE_MAX per
+  // share): when, from where, what (method and path, never the query or a
+  // body), the names of the credential headers it carried (never their
+  // values), its program's name (User-Agent), the answer and why.
+  const traces = new Map();
+  function trace(id, req, status, why, ms) {
+    const list = traces.get(id) || [];
+    const u = String(req.url || '').split('?')[0].slice(0, 120);
+    const creds = ['x-chattering-link', ...KEY_HEADERS, 'cookie'].filter(h => req.headers[h] !== undefined);
+    list.push({ at: now(), ip: visitorIp(req), method: req.method, path: u, status, why, ms, headers: creds, agent: String(req.headers['user-agent'] || '').slice(0, 80) });
+    if (list.length > TRACE_MAX) list.splice(0, list.length - TRACE_MAX);
+    traces.set(id, list);
+  }
+  const recent = id => (traces.get(id) || []).slice().reverse();
   // Turned off, expired, or its link replaced: what is open now closes.
   function close(id) {
     let n = 0;
@@ -459,7 +486,7 @@ function createAppGate(deps) {
       try { await deps.resolve(s); } catch { close(id); }
     }
   }
-  return { handle, upgrade, close, liveCount, people, sweep, ownerOk };
+  return { handle, upgrade, close, liveCount, people, sweep, ownerOk, recent };
 }
 
 module.exports = {

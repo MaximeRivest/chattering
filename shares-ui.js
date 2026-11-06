@@ -274,6 +274,8 @@
     const opened = s.lastOpenAt ? 'last opened ' + ago(s.lastOpenAt) : 'not opened yet';
     const ended = !s.active ? ' · <b>ended</b>' : '';
     const log = (s.openLog || []).length ? `<details class="sh-ui-files"><summary>Who opened it</summary><ul>${s.openLog.map(o => `<li>${escHtml(new Date(o.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }))} · ${escHtml(o.ip || 'unknown address')} · ${o.via === 'header' ? 'a program (header)' : 'device ' + escHtml(o.visitor || '?')}</li>`).join('')}</ul></details>` : '';
+    // Requests turned away, and programs' requests: why a connector does not connect.
+    const recent = (s.recent || []).length ? `<details class="sh-ui-files"><summary>Programs and turned-away requests (${s.recent.length})</summary><ul>${s.recent.map(q => `<li>${escHtml(new Date(q.at).toLocaleTimeString())} · ${escHtml(q.ip)} · <code>${escHtml(q.method + ' ' + q.path)}</code> → ${escHtml(q.status)} · ${escHtml(q.why)}${q.headers.length ? ' · sent ' + escHtml(q.headers.join(', ')) : ''}${q.agent ? ' · ' + escHtml(q.agent) : ''}</li>`).join('')}</ul></details>` : '';
     // For a program that cannot open a link (a Claude connector): the same
     // secret, sent in a header on every request.
     const program = s.active && link ? `<div class="sh-ui-meta"><span>For a program (a Claude connector, a script): this link\u2019s secret in a header, <code>X-Project-Key</code> (in claude.ai: \u201cNo sign-in\u201d, then that header), <code>X-API-Key</code>, <code>Authorization: Bearer \u2026</code> or <code>X-Chattering-Link</code>. It acts as ${s.forName ? escHtml(s.forName) : 'anyone with the link'}.</span>
@@ -286,7 +288,7 @@
       </div>
       <div class="sh-ui-meta"><span>${escHtml(link ? link.who : '')}${cert}${s.expiresAt ? ' · ' + escHtml(when(s.expiresAt)) : ' · no end date'}${ended}${now ? ' · ' + escHtml(now) : ''} · ${escHtml(opened)}</span>
         <span class="sh-ui-actions"><button data-act="replace" title="A new link; the old one stops working at once">New link</button><button data-act="revoke" class="danger" title="Its address stops answering at once; whoever is on it is disconnected">Turn off</button></span></div>
-      ${program}${log}
+      ${program}${log}${recent}
     </div>`;
   }
   function appFormHtml() {
