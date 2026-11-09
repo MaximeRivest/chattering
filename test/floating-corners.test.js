@@ -37,6 +37,7 @@ test('floating corners cover no button on any view; the voice button has a home'
     ['file', `openLiveFile(${JSON.stringify(path.join(b.work, 'doc.md'))}, { project: null })`, `viewKind==='file' && !!document.querySelector('.live-file-head #docStatus')`],
     ['project', `location.hash='#project=work'`, `viewKind==='project'`],
     ['usage', `location.hash='#usage'`, `viewKind==='usage'`],
+    ['reading', `location.hash='#reading'`, `viewKind==='reading' && !!document.querySelector('.rl-add')`],
   ];
   // The voice button follows the layout on a timer (700 ms).
   const settle = () => new Promise(r => setTimeout(r, 900));

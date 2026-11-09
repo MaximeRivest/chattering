@@ -282,6 +282,14 @@ OPS['snippets.create'] = async ({ scope, cwd, ...fields }) => {
 // A new note, or an empty note changing kind (ink-notes.js), made as them.
 OPS['notes.create'] = async opts => require('./ink-notes.js').create({ ...opts, folder: abs(opts.folder) });
 OPS['notes.convert'] = async opts => require('./ink-notes.js').convert({ ...opts, path: abs(opts.path) });
+// Their reading list (reading.js, design/111): the library is in their home,
+// kept as them. method: one of the store's (list, get, create, put, update,
+// mark, remove, restore, notesFolder); root: their library's folder.
+OPS['reading'] = async (method, root, ...args) => {
+  const lib = require('./reading-store.js');
+  if (!lib.STORE_METHODS.includes(method)) throw Object.assign(new Error('unknown reading operation ' + method), { code: 'ENOSYS' });
+  return lib.store[method](abs(root), ...args);
+};
 // The Files browser's operations in a folder of theirs, as them; what they
 // delete waits in their own "recently deleted" (in their home), never in
 // anyone else's. `roots`: the project's folders a restore may go back into.

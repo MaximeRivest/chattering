@@ -181,6 +181,11 @@ const ROUTES = {
   '/api/records/*': 'member',
   // Public paper records for citation cards: nothing private goes out.
   'GET /api/papers': 'guest',
+  // The reading list (design/111): each person's own library, never a
+  // guest's (it is kept outside their walls). The handler reaches only the
+  // requester's library; linking a browser makes it the requester's.
+  '/api/reading': 'member',
+  '/api/reading/*': 'member',
   '/api/notes': 'member',
   '/api/notefile': 'member',
   '/api/evidence': 'member',
@@ -432,7 +437,10 @@ const ROUTES = {
 const BEFORE_SIGN_IN = ['/api/sync/join', '/api/file/preview-assets/*',
   // A computer's hotkey helper (design/93): asking for a code, then its own credential.
   '/api/hotkeys/pair', '/api/hotkeys/pair/poll', '/api/hotkeys/device', '/api/hotkeys/device/*', '/api/hotkeys/device/status', '/api/hotkeys/device/run',
-  '/api/hotkeys/device/ask', '/api/hotkeys/device/rate', '/api/hotkeys/device/frog'];
+  '/api/hotkeys/device/ask', '/api/hotkeys/device/rate', '/api/hotkeys/device/frog',
+  // The browser extension (design/111): asking for a code, then its own credential.
+  '/api/browser/pair', '/api/browser/pair/poll', '/api/browser/device', '/api/browser/device/*',
+  '/api/browser/device/save', '/api/browser/device/upload', '/api/browser/device/update'];
 
 function normalizeEntry(raw) {
   const e = typeof raw === 'string' ? { level: raw } : { ...raw };
@@ -483,7 +491,9 @@ const ACCOUNT_ROUTES = {
   '/api/conversation/context': 'index', '/api/conversation/draft-defaults': 'index', '/api/conversation/title': 'index',
   '/api/conversation/retitle': 'index', '/api/conversation/models': 'index', '/api/conversation/reading': 'index', 'POST /api/steps/plain': 'index',
   '/api/run/abort': 'index', '/api/run/ui-input': 'index', '/api/run/ui-response': 'index', '/api/distill/start': 'index',
-  '/api/records/*': 'index', 'GET /api/papers': 'index', '/api/access': 'index', 'GET /api/usage': 'index',
+  '/api/records/*': 'index', 'GET /api/papers': 'index',
+  // Their reading list is in their home, read and written by their host.
+  '/api/reading': 'theirs', '/api/reading/*': 'theirs', '/api/access': 'index', 'GET /api/usage': 'index',
   '/api/project': 'index', '/api/project/people': 'index', '/api/project-folds': 'index', '/api/projects/stats': 'index',
   '/api/projects/memory-index': 'index', '/api/project/memory': 'index', '/api/epics': 'index', '/api/epic': 'index',
   'GET /api/hotkeys': 'index', 'PUT /api/hotkeys': 'index', 'POST /api/hotkeys/starter': 'index', 'GET /api/hotkeys/code': 'index',
@@ -737,6 +747,9 @@ const EVENTS = {
   'public-links': () => () => true,
   // The AI accounts changed (design/73): a ping, the browser refetches.
   'ai-accounts': () => () => true,
+  // A reading list changed (design/111): sent to its person only
+  // (broadcastToPerson), an item's id at most; the page refetches.
+  'reading-list': () => () => true,
   // A plan's numbers changed (design/109): a ping; /api/plan-limits filters.
   'plan-limits': () => () => true,
   // A plan's limit reached or over: sent to the people of that plan only.

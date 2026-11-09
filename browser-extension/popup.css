@@ -1,0 +1,26 @@
+:root { color-scheme: light dark; --bg: #fff; --fg: #1d211f; --dim: #6b736d; --line: #dde2de; --accent: #2f8a4a; --chip: #f1f4f2; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --bg: #121614; --fg: #e8ece9; --dim: #95a097; --line: #2a312d; --accent: #7dd492; --chip: #1c221f; --bad: #f79d94; } }
+* { box-sizing: border-box; }
+body { margin: 0; width: 360px; background: var(--bg); color: var(--fg); font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); font-weight: 650; }
+header #who { margin-left: auto; font-weight: 400; color: var(--dim); font-size: 12px; }
+main { padding: 12px 14px 14px; }
+h1 { font-size: 15px; line-height: 1.35; margin: 0 0 4px; overflow-wrap: anywhere; }
+p { margin: 0 0 10px; }
+.dim { color: var(--dim); }
+.bad { color: var(--bad); }
+.ok { color: var(--accent); font-weight: 600; }
+.code { font: 600 22px/1.2 ui-monospace, monospace; letter-spacing: 2px; margin: 6px 0 10px; }
+input[type=url], input[type=search] { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; }
+button { font: inherit; border: 1px solid var(--line); background: none; color: var(--fg); border-radius: 999px; padding: 4px 11px; cursor: pointer; }
+button:hover { border-color: var(--dim); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+.row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+.chip { font-size: 12px; background: var(--chip); border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; }
+.chip.maybe { border-style: dashed; color: var(--dim); }
+.chip.maybe:hover { color: var(--fg); border-color: var(--accent); }
+.picker { max-height: 190px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; margin-top: 6px; }
+.picker label { display: flex; gap: 8px; align-items: center; padding: 4px 8px; cursor: pointer; }
+.picker label:hover { background: var(--chip); }
+footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 8px 14px; font-size: 12px; color: var(--dim); }
+footer a, footer button.link { color: var(--dim); background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }

@@ -645,7 +645,7 @@
     if (spec.kind === 'files' || spec.kind === 'html') await loadConfig().catch(() => {});
     const before = state;
     const same = before && before.kind === spec.kind && (before.key || '') === (spec.key || '') && (before.path || '') === (spec.path || '')
-      && (before.call || '') === (spec.call || '') && (before.project || '') === (spec.project || '') && (before.view || '') === (spec.view || '')
+      && (before.call || '') === (spec.call || '') && (before.project || '') === (spec.project || '') && (before.view || '') === (spec.view || '') && (before.id || '') === (spec.id || '')
       && !!before.readOnly === !!opts.readOnly && spec.kind !== 'html' && spec.kind !== 'media';
     // What the panel showed is let go (an editor closed or parked, a folder,
     // the lists put back) unless it is the one shown next.
@@ -668,8 +668,10 @@
     if (was.kind === 'folder' && typeof fbDisposeBeside === 'function') fbDisposeBeside();
     if (was.kind === 'lists' && typeof parkLists === 'function') parkLists();
     if (was.kind === 'context' && window.ContextFinder) ContextFinder.dispose();
+    if (was.kind === 'reading' && readingReader) { readingReader(); readingReader = null; }
   }
   let fileReader = null;
+  let readingReader = null; // an item of the reading list beside (design/111)
   function stepVersion(dir) {
     const r = state && state.resolved;
     if (!r) return;
@@ -725,6 +727,16 @@
       if (fileReader) { fileReader(); fileReader = null; }
       body.dataset.reader = state.path;
       if (typeof mountFileReader === 'function') fileReader = mountFileReader(body, { path: state.path });
+      return;
+    }
+    if (state.kind === 'reading') {
+      vs.hidden = true; newtab.hidden = true;
+      pane.querySelector('.art-sub').textContent = 'reading list';
+      if (paneBridge) { paneBridge.dispose(); paneBridge = null; }
+      if (!reload && readingReader && body.dataset.reading === state.id) return;
+      if (readingReader) { readingReader(); readingReader = null; }
+      body.dataset.reading = state.id;
+      if (window.ReadingUI) readingReader = ReadingUI.mountBeside(body, state);
       return;
     }
     if (state.kind === 'folder') {

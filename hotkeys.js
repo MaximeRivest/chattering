@@ -26,6 +26,10 @@ const PAIR_TTL_MS = 10 * 60 * 1000;
 const PAIR_PENDING_MAX = 20;
 const MAX_BINDINGS = 40;
 // Unambiguous letters: no 0/O, 1/I/L.
+// What can link itself to a person (startPairing): a computer's hotkey
+// helper, or a browser's extension. Linked before kinds: a hotkey helper.
+const KINDS = ['hotkeys', 'browser'];
+const kindOf = c => (c && KINDS.includes(c.kind) ? c.kind : 'hotkeys');
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 const INPUTS = {
@@ -318,38 +322,43 @@ function createHotkeys({ file, now = () => Date.now() }) {
   }
 
   // ---- linking a computer ----
-  function startPairing({ name, os, desktop }) {
+  // kind: what links itself: 'hotkeys' (the desktop helper, design/93) or
+  // 'browser' (the browser extension, design/111). The same code and the
+  // same approval; each kind's credential opens only its own routes.
+  function startPairing({ name, os, desktop, kind }) {
     const t = now();
     for (const [k, p] of pending) if (t - p.created > PAIR_TTL_MS) pending.delete(k);
     if (pending.size >= PAIR_PENDING_MAX) throw fail('Too many computers are waiting to be linked; try again in a few minutes.', 429);
     const pairing = 'pair_' + crypto.randomBytes(24).toString('base64url');
     let code;
     do code = newCode(); while ([...pending.values()].some(p => p.code === code));
-    pending.set(sha256(pairing), { code, name: clean(name, 60) || 'a computer', os: clean(os, 20), desktop: clean(desktop, 40), created: t, user: null, credential: null, denied: false });
+    pending.set(sha256(pairing), { code, kind: KINDS.includes(kind) ? kind : 'hotkeys', name: clean(name, 60) || (kind === 'browser' ? 'a browser' : 'a computer'), os: clean(os, 20), desktop: clean(desktop, 40), created: t, user: null, credential: null, denied: false });
     return { pairing, code, expiresIn: Math.round(PAIR_TTL_MS / 1000) };
   }
-  function pendingByCode(code) {
+  // A code waiting here, of one kind (a hotkey helper's code is not
+  // approved where a browser's is, and the other way round).
+  function pendingByCode(code, kind = 'hotkeys') {
     const c = normalCode(code);
-    for (const [h, p] of pending) if (p.code === c && now() - p.created <= PAIR_TTL_MS) return [h, p];
+    for (const [h, p] of pending) if (p.code === c && p.kind === kind && now() - p.created <= PAIR_TTL_MS) return [h, p];
     return null;
   }
   /** What a code is for, to show the person before they approve it. */
-  function describeCode(code) {
-    const hit = pendingByCode(code);
+  function describeCode(code, kind = 'hotkeys') {
+    const hit = pendingByCode(code, kind);
     if (!hit) return null;
     const p = hit[1];
-    return { code: p.code, name: p.name, os: p.os, desktop: p.desktop, approved: !!p.user, denied: p.denied };
+    return { code: p.code, kind: p.kind, name: p.name, os: p.os, desktop: p.desktop, approved: !!p.user, denied: p.denied };
   }
   /** The signed-in person approves (or refuses) a code: the computer becomes theirs. */
-  function approve(code, userId, { deny = false } = {}) {
-    const hit = pendingByCode(code);
+  function approve(code, userId, { deny = false, kind = 'hotkeys' } = {}) {
+    const hit = pendingByCode(code, kind);
     if (!hit) throw fail('This code is not waiting here (it lasts ten minutes). Ask the computer for a new one.', 404);
     const [, p] = hit;
     if (p.user || p.denied) throw fail('This code was already answered.', 409);
     if (deny) { p.denied = true; return null; }
     const secret = KEY_PREFIX + crypto.randomBytes(24).toString('base64url');
     const computer = {
-      id: crypto.randomBytes(6).toString('hex'), user: userId, name: p.name, os: p.os, desktop: p.desktop,
+      id: crypto.randomBytes(6).toString('hex'), user: userId, kind: p.kind, name: p.name, os: p.os, desktop: p.desktop,
       created: new Date(now()).toISOString(), lastSeen: null, hash: sha256(secret), status: null,
     };
     state.computers.push(computer);
@@ -384,9 +393,9 @@ function createHotkeys({ file, now = () => Date.now() }) {
     if (status !== undefined) save();
   }
   function publicComputer(c) {
-    return { id: c.id, name: c.name, os: c.os, desktop: c.desktop, created: c.created, lastSeen: c.lastSeen, status: c.status };
+    return { id: c.id, kind: kindOf(c), name: c.name, os: c.os, desktop: c.desktop, created: c.created, lastSeen: c.lastSeen, status: c.status };
   }
-  function computers(userId) { return state.computers.filter(c => c.user === userId).map(publicComputer); }
+  function computers(userId, kind = 'hotkeys') { return state.computers.filter(c => c.user === userId && kindOf(c) === kind).map(publicComputer); }
   function forget(userId, id, { any = false } = {}) {
     const c = state.computers.find(x => x.id === id && (any || x.user === userId));
     if (!c) throw fail('No such computer.', 404);
@@ -412,4 +421,4 @@ function createHotkeys({ file, now = () => Date.now() }) {
   };
 }
 
-module.exports = { createHotkeys, normalizeBinding, normalizeFrog, spellsOf, FROG_DEFAULTS, FROG_MODES, FROG_SIZES, fieldFor, answerText, normalCode, INPUTS, OUTPUTS, STARTERS, KEY_PREFIX, PAIR_TTL_MS };
+module.exports = { createHotkeys, kindOf, KINDS, normalizeBinding, normalizeFrog, spellsOf, FROG_DEFAULTS, FROG_MODES, FROG_SIZES, fieldFor, answerText, normalCode, INPUTS, OUTPUTS, STARTERS, KEY_PREFIX, PAIR_TTL_MS };

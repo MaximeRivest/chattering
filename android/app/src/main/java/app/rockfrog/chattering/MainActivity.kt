@@ -261,6 +261,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var speech: SpeechBridge
     private lateinit var listen: ListenBridge
     private lateinit var mic: MicBridge
+    // A link or a PDF shared from another app, for the page's reading list (design/111).
+    private val share by lazy { ShareIngest(this) }
     private lateinit var ink: InkOverlay
     private lateinit var setup: View
     private lateinit var error: TextView
@@ -341,6 +343,8 @@ class MainActivity : AppCompatActivity() {
         }
         NotifyService.startIfEnabled(this)
         if (intent?.action == FrogCallService.ACTION_OPEN) openedForCall(intent.getStringExtra(FrogCallService.EXTRA_HOW) ?: "start")
+        // Started by Share: the page takes it when it has loaded (takeShared).
+        share.take(intent)
     }
 
     // A tapped notification lands here (singleTask): jump the loaded page to
@@ -350,6 +354,9 @@ class MainActivity : AppCompatActivity() {
         val link = intent?.data
         if (anywhere.isRelay(link) || anywhere.isPairingLink(link)) { openAnywhere(link.toString()); return }
         if (intent?.action == FrogCallService.ACTION_OPEN) { openedForCall(intent.getStringExtra(FrogCallService.EXTRA_HOW) ?: "start"); return }
+        // Shared from another app while open: the loaded page is told (an
+        // older page, without the hook, finds it when it next loads).
+        if (share.take(intent)) { if (::web.isInitialized) PageCall.run(web, "w.chatteringShared&&w.chatteringShared()"); return }
         val key = intent?.getStringExtra(NotifyService.EXTRA_KEY) ?: return
         if (web.visibility != View.VISIBLE) return
         // Through the encrypted link the shell opens it, at the computer the
@@ -777,6 +784,17 @@ class MainActivity : AppCompatActivity() {
     // way back on a device without a navigation bar). Never fall back to
     // loading an untrusted site in the WebView that exposes native bridges.
     inner class AppBridge {
+        /** What another app shared (design/111), once, as JSON: { text, subject,
+         *  file: { name, type, size } }; "" when nothing waits. From 0.3.17. */
+        @JavascriptInterface
+        fun takeShared(): String = share.takeShared()
+        /** A piece of the shared file, base64 ("" at its end). */
+        @JavascriptInterface
+        fun sharedFileChunk(offset: Double, length: Int): String = share.chunk(offset.toLong(), length)
+        /** The page has the shared file. */
+        @JavascriptInterface
+        fun releaseShared() { share.release() }
+
         /** This app's version (from 0.3.6; older apps have no version()).
          *  The page compares it with the one its computer knows and offers
          *  the update: the app is not on a store that would update it. */

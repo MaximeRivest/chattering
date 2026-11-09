@@ -13,7 +13,7 @@ test('work-first panel, visible timeline tools, quiet jobs and Back to the work 
   await until(`sessions.length >= 2 && nav.current() && $('projSort').children.length`);
   // One top row: machine, Gantt, then the project control; Agents is the
   // only left panel (design/51, 59). No icon rail.
-  assert.deepEqual(await ev(`[...document.querySelectorAll('.side-project-row button')].map(b=>b.id)`), ['railMachine', 'sideHome', 'sideProject', 'sideProjectMore']);
+  assert.deepEqual(await ev(`[...document.querySelectorAll('.side-project-row button')].map(b=>b.id)`), ['railMachine', 'sideHome', 'sideReading', 'sideProject', 'sideProjectMore']);
   assert.equal(await ev(`!document.querySelector('#sideRail,.rail-primary,[data-rail]')`), true, 'no icon rail');
   assert.equal(await ev(`sidePanel()`), 'inbox');
   // Sorting and the compact camera controls share one quiet toolbar.

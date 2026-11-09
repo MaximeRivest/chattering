@@ -166,6 +166,22 @@ export default function frog(pi: ExtensionAPI) {
     async execute(_id, _p, signal) { return out(await get("limits", {}, signal)); },
   });
   register({
+    name: "reading_list", label: "Reading list",
+    description: "The papers and articles the person saved to read (their reading list): title, authors, projects, whether read and where they are in it, how many highlights. Each is a folder (paper.pdf, article.md, notes.md with their highlights and notes) an agent can read. state: todo (default: not done), unread, reading, done, all.",
+    parameters: Type.Object({
+      project: Type.Optional(Type.String({ description: "Only this project's" })),
+      state: Type.Optional(StringEnum(["todo", "unread", "reading", "done", "all"] as const)),
+      q: Type.Optional(Type.String({ description: "Words in the title, authors or site" })),
+    }),
+    async execute(_id, p, signal) { const d = await get("reading", p, signal); return out(d, d.text); },
+  });
+  register({
+    name: "save_to_reading", label: "Save to reading list",
+    description: "Save a web address (a paper, an article, a PDF) to the person's reading list, to read and mark later on any device. Chattering fetches the page and the paper's details. Give the project when the person says which; otherwise it is guessed, or waits in the inbox.",
+    parameters: Type.Object({ url: Type.String(), project: Type.Optional(Type.String()), title: Type.Optional(Type.String()) }),
+    async execute(_id, p, signal) { return out(await call("reading/save", p, signal)); },
+  });
+  register({
     name: "fresh_start", label: "Fresh start",
     description: "Start a fresh conversation from a full one: its messages only (what the person and the agent said, not tool calls or their results), then your message, in the same folder, model, mode and side-list group. For a conversation past half or near its end, when the person agrees. The message must say what to do next, since the agent starts with only the conversation's words. On your own conversation: it continues fresh when this turn ends, your memory in front and the last turns as they were (your context is compacted by itself anyway; this is for when the person asks).",
     parameters: Type.Object({ id, message: Type.String({ description: "The first message of the fresh conversation" }), title: Type.Optional(Type.String()) }),

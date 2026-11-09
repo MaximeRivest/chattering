@@ -911,4 +911,36 @@ test('a person on their own account: the editor\u2019s AI, reviews, links, deleg
   assert.ok(programs.programs.some(p => p.name === 'doc_grammar'), fail(JSON.stringify(programs).slice(0, 400)));
   const runs = await okJson('runs', get(remote + '/api/programs/runs?name=doc_grammar&module=chattering&purpose=all', tess));
   assert.ok(runs.total >= 1 && runs.runs.every(r => r.person === 'Tess'), JSON.stringify(runs).slice(0, 400));
+
+  // 8. Her reading list (design/111): in her home, written by her process;
+  // the owner's library is not hers, and hers is not the owner's.
+  const library = `/home/${ACCOUNT}/notes/chattering/reading`;
+  t.after(() => asTest(`rm -rf ${library}`));
+  const mine = await okJson('reading', get(remote + '/api/reading', tess));
+  assert.equal(mine.root, library);
+  const body = 'Reading on her own account. '.repeat(40);
+  const saved = await okJson('reading save', post(remote + '/api/reading/save', { url: 'https://example.org/' + tag, title: tag,
+    article: { title: 'Hers ' + tag, content: `<p>${body}</p>`, textContent: body }, projects: [] }, tess));
+  const dir = path.join(library, saved.item.id);
+  assert.equal(asTest(`stat -c %U ${dir}/item.json ${dir}/article.md ${dir}/notes.md | sort -u`).stdout.trim(), ACCOUNT, 'kept by her process: her files');
+  assert.equal(fs.existsSync(path.join(home, 'notes', 'chattering', 'reading', saved.item.id)), false, 'not in the owner’s library');
+  const pdf = await fetch(remote + '/api/reading/upload?title=hers.pdf', { method: 'PUT', headers: { Cookie: tess, 'Content-Type': 'application/pdf' }, body: '%PDF-1.4\n%%EOF\n' });
+  const pdfItem = (await pdf.json()).item;
+  assert.equal(pdf.status, 200);
+  const served = await fetch(remote + '/api/reading/file?' + new URLSearchParams({ id: pdfItem.id, name: 'paper.pdf' }), { headers: { Cookie: tess } });
+  assert.equal(served.status, 200);
+  assert.match(await served.text(), /^%PDF-1\.4/);
+  const marked = await okJson('reading mark', post(remote + '/api/reading/mark', { id: saved.item.id, op: { add: { quote: 'Reading on her own account.', note: 'mine' } } }, tess));
+  assert.equal(marked.marks.article.length, 1);
+  assert.match(asTest(`cat ${dir}/notes.md`).stdout, /Note: mine/);
+  // The owner's list does not show hers.
+  assert.equal((await okJson('owner reading', get(local + '/api/reading'))).items.length, 0);
+  // A browser she links saves to her list, as her.
+  const pairing = await (await fetch(remote + '/api/browser/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Her browser' }) })).json();
+  await okJson('link', post(remote + '/api/reading/link', { code: pairing.code }, tess));
+  const cred = (await (await fetch(remote + '/api/browser/pair/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pairing: pairing.pairing }) })).json()).credential;
+  const viaBrowser = await (await fetch(remote + '/api/browser/device/save', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cred },
+    body: JSON.stringify({ url: 'https://example.org/browser-' + tag, title: 'From her browser' }) })).json();
+  assert.ok(viaBrowser.item && viaBrowser.item.dir.startsWith(library + '/'), JSON.stringify(viaBrowser));
+  assert.equal(asTest(`stat -c %U ${viaBrowser.item.dir}/item.json`).stdout.trim(), ACCOUNT);
 });

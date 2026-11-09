@@ -69,6 +69,18 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="chattering" android:host="pair" />
             </intent-filter>
+            <!-- Share → Chattering from any app: a link, some text or a PDF
+                 goes to the reading list (design/111, ShareIngest.kt). -->
+            <intent-filter android:label="@string/share_to_reading">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter android:label="@string/share_to_reading">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
             <!-- Long-press the app's icon: "Call the frog" (res/xml/shortcuts.xml). -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>

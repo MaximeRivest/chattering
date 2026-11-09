@@ -45,7 +45,9 @@ const BASELINE = path.join(ROOT, 'test', 'disk-ratchet-baseline.json');
 const ENTRY = 'server.js';
 // Code that runs as the person (or is the table of operations an actor
 // runs): the sanctioned path, not counted.
-const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js']);
+// reading-store.js is the files of a person's reading list: reached only
+// through person-ops.js 'reading' (design/111), never required by the hub.
+const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js']);
 const FS_MODULES = new Set(['fs', 'node:fs']);
 const FSP_MODULES = new Set(['fs/promises', 'node:fs/promises']);
 const CP_MODULES = new Set(['child_process', 'node:child_process']);

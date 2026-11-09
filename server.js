@@ -6748,6 +6748,12 @@ async function frogApi(op, method, p, identity) {
     }
     case 'context': return frogContextList(p, identity);
     case 'limits': return frogPlanLimits(identity);
+    // The person's reading list (design/111): what is saved, and saving an address.
+    case 'reading': return frogReading(p, identity);
+    case 'reading/save': if (post) {
+      const out = await readingSave(identity, { url: String(p.url || ''), title: String(p.title || ''), projects: p.project ? [String(p.project)] : [] }, { savedFrom: 'the frog' });
+      return { id: out.item.id, title: out.item.title, again: out.again, filed: out.filed, inbox: !out.filed.length, maybe: out.suggestions.slice(0, 3).map(x => x.project), folder: out.item.dir };
+    } break;
     case 'fresh': if (post) return frogFresh(p, identity); break;
     case 'aside': if (post) return frogAside(p); break;
     case 'asides':
@@ -10066,6 +10072,389 @@ function hotkeyStatusOf(p) {
     .map(r => ({ id: hotkeyClean(r && r.id, 32), state: HOTKEY_STATES.has(r && r.state) ? r.state : 'bad', ...(r && r.by ? { by: hotkeyClean(r.by, 120) } : {}) }));
   const frog = p && p.frog && typeof p.frog === 'object' ? { available: p.frog.available === true, reason: hotkeyClean(p.frog.reason, 300) || null } : null;
   return { at: new Date().toISOString(), desktop: hotkeyClean(p && p.desktop, 40), supported: !(p && p.supported === false), reason: hotkeyClean(p && p.reason, 200) || null, report, frog };
+}
+
+// The frog's view of the reading list: one line per item, newest first.
+async function frogReading(p, identity) {
+  const lib = readingLibraryOf(identity);
+  const items = await readingOp(lib, 'list');
+  const want = String(p.state || 'todo');
+  const q = String(p.q || '').toLowerCase();
+  const shown = items.filter(it => (!p.project || it.projects.includes(String(p.project)))
+    && (want === 'all' || (want === 'todo' ? it.state !== 'done' : it.state === want))
+    && (!q || `${it.title} ${(it.authors || []).join(' ')} ${it.site || ''}`.toLowerCase().includes(q))).slice(0, Number(p.limit) || 40);
+  const line = it => `${it.id} · ${it.state}${it.place && it.place.page ? ` (page ${it.place.page}/${it.place.pages || '?'})` : ''} · ${it.title}${(it.authors || []).length ? ' — ' + it.authors.slice(0, 2).join(', ') : ''} · ${it.projects.length ? it.projects.join(', ') : 'inbox'}${it.marks ? ` · ${it.marks} marks` : ''}`;
+  return { text: shown.length ? `${shown.length} of ${items.length} on the reading list (folder per item under ${lib.root}; notes.md holds the highlights):\n` + shown.map(line).join('\n') : 'Nothing on the reading list matches.', count: shown.length };
+}
+// ---- the reading list (design/111) ----
+// Papers and articles a person saves to read and mark, from the browser
+// extension (a linked browser: hotkeys.js kind 'browser'), a phone's
+// Share, the Reading page or the command line. Each person's library is in
+// their own home, kept as them (reading-store.js through person-ops.js); this
+// server picks whose library a request reaches (always the requester's own),
+// guesses the project, and fills in what a saved paper is.
+const readingLib = require('./reading.js');
+const READING_JSON_MAX = 40 * 1024 * 1024; // an article with the pictures the browser already had
+const readingWork = new Map(); // `${root}|${id}` → a background job on that item
+// Guests and walled people have no library: what they save would be kept
+// outside their walls.
+const readingRefusal = user => (!user || user.disabled ? 'This person has no reading list.' : (user.scope === 'guest' || user.walled) ? 'The reading list is not available to guests yet.' : null);
+// The requester's library: where it is, and who keeps it. A person on their
+// own account: in their home, by their host. The owner: the notes folder. Others
+// of the household on this account: a folder of their own beside the owner's.
+function readingLibraryOf(identity) {
+  const person = identity && identity.user ? (usersLib.findUser(roster, identity.user.id) || identity.user) : usersLib.ownerOf(roster);
+  const refusal = readingRefusal(person);
+  if (refusal) throw Object.assign(new Error(refusal), { status: 403 });
+  const mine = ownFilesOf({ ...(identity || {}), user: person });
+  if (mine) return { person, actor: actorOfMine(mine), root: path.join(mine.home, 'notes', 'chattering', 'reading') };
+  const owner = usersLib.ownerOf(roster);
+  const root = !owner || owner.id === person.id ? path.join(NOTES_DIR, 'reading') : path.join(NOTES_DIR, 'reading', '.people', person.id);
+  return { person, actor: localActor, root };
+}
+const readingOp = (lib, method, ...args) => lib.actor.op('reading', method, lib.root, ...args);
+// (Not 'reading': that event is a conversation's reading place, design/41.)
+const readingChanged = (lib, id = null) => broadcastToPerson(lib.person.id, { type: 'reading-list', id });
+
+// The projects a person may file things in, best known first: [{ name,
+// title, latestMs }]. Their memory documents (overview, intent) are read for
+// the guess, kept while unchanged.
+const readingProjectText = new Map(); // project → { stamp, text }
+function readingProjects(identity) {
+  const byProject = projectEntriesByName();
+  const names = new Set([...byProject.keys(), ...Object.keys(createdProjects).map(canonicalProjectName)]);
+  const out = [];
+  for (const name of names) {
+    if (!name || name === '?' || name === LOOSE_PROJECT) continue;
+    try { if (!projectVisible(identity, name)) continue; } catch { continue; }
+    const meta = projectMetaFor(name, byProject);
+    out.push({ name, title: (projectTitles[name] && projectTitles[name].title) || null, latestMs: (meta && meta.latestMs) || 0, cwd: (meta && meta.cwd) || null });
+  }
+  return out.sort((a, b) => b.latestMs - a.latestMs);
+}
+// hub-own: the project memory documents are this server's own records
+function readingProjectAbout(name) {
+  const paths = projectMemoryPaths(name);
+  let stamp = '';
+  for (const k of ['overview', 'intent']) { try { stamp += fs.statSync(paths[k]).mtimeMs + ':'; } catch { stamp += '-:'; } }
+  const hit = readingProjectText.get(name);
+  if (hit && hit.stamp === stamp) return hit.text;
+  let text = '';
+  for (const k of ['overview', 'intent']) { try { text += fs.readFileSync(paths[k], 'utf8').slice(0, 14000) + '\n'; } catch {} }
+  readingProjectText.set(name, { stamp, text });
+  return text;
+}
+/** Where a saved item probably belongs: { suggestions, sure }. */
+function readingGuess(identity, meta, extra = '') {
+  const now = Date.now();
+  const projects = readingProjects(identity).map(p => ({ name: p.name, title: p.title,
+    text: readingProjectAbout(p.name), recent: p.latestMs ? Math.max(0, 1 - (now - p.latestMs) / (30 * 86400000)) : 0 }));
+  const doc = [meta.title, meta.title, meta.venue, meta.site, (meta.authors || []).join(' '), meta.abstract, meta.excerpt, String(extra || '').slice(0, 6000)].filter(Boolean).join('\n');
+  return readingLib.guessProjects(doc, projects);
+}
+
+/**
+ * Save something to the requester's reading list. capture: what the browser,
+ * a page or the CLI sends ({ url, title, meta, article, doi, projects, pdf? });
+ * pdf: the paper's bytes when the sender had them. Answers at once; what can
+ * be found after (the paper's details, its open PDF, the article of a bare
+ * link, the article's pictures) is filled in behind, and the person's
+ * screens told.
+ */
+async function readingSave(identity, capture = {}, { savedFrom = 'Chattering', pdf = null } = {}) {
+  const lib = readingLibraryOf(identity);
+  const meta = readingLib.fromCapture(capture);
+  if (!meta.url && !meta.doi && !pdf && !(capture.article && capture.article.content)) throw Object.assign(new Error('There is nothing to save: no address, no DOI, no PDF.'), { status: 400 });
+  const parts = {};
+  const article = capture.article && typeof capture.article.content === 'string' && capture.article.content.trim() ? capture.article : null;
+  if (pdf && pdf.length) {
+    if (!readingLib.isPdf(pdf)) throw Object.assign(new Error('The file sent is not a PDF.'), { status: 400 });
+    parts['paper.pdf'] = pdf;
+  }
+  if (article) {
+    // Pictures the browser already had (data: addresses) are kept now; the
+    // others are fetched behind, so the save answers at once.
+    const kept = await readingLib.keepImages(article.content, null);
+    parts['article.html'] = kept.html;
+    Object.assign(parts, kept.parts);
+    parts['article.md'] = readingLib.htmlToMarkdown(kept.html);
+  }
+  const explicit = meta.projects.length ? meta.projects.filter(p => readingProjects(identity).some(x => x.name === p)) : [];
+  const guess = explicit.length ? { suggestions: [], sure: false } : readingGuess(identity, meta, article ? article.textContent : '');
+  const projects = explicit.length ? explicit : guess.sure ? [guess.suggestions[0].project] : [];
+  const item = await readingOp(lib, 'create', { ...meta, projects, suggested: guess.sure ? [] : guess.suggestions,
+    savedFrom: String(savedFrom || '').slice(0, 120), by: lib.person.id, pending: true }, parts);
+  // Words selected on the page when it was saved: its first highlight.
+  const selection = typeof capture.selection === 'string' ? capture.selection.trim().slice(0, 4000) : '';
+  if (selection && article && !item.again) await readingOp(lib, 'mark', item.id, { add: { quote: selection, by: lib.person.id } }).catch(() => {});
+  readingChanged(lib, item.id);
+  readingEnrich(lib, item.id, { fromArticle: !!article }).catch(e => console.error('[reading] ' + item.id + ': ' + e.message));
+  return { item, suggestions: guess.suggestions, filed: projects, sure: !explicit.length && guess.sure, again: !!item.again };
+}
+
+// What a saved item still lacks, found behind the save: the paper's details
+// (the papers database, by DOI), an open PDF when only a page was saved, a
+// bare link's page, the pictures of an article. One job per item at a time.
+async function readingEnrich(lib, id, { fromArticle = false } = {}) {
+  const k = lib.root + '|' + id;
+  if (readingWork.has(k)) return readingWork.get(k);
+  const job = (async () => {
+    const problems = [];
+    let { item } = await readingOp(lib, 'get', id);
+    const set = async patch => { item = await readingOp(lib, 'update', id, patch, { who: 'server' }); readingChanged(lib, id); };
+    // The paper's details, when it has a DOI: title, authors, venue, year,
+    // abstract, and an open copy of the PDF if there is one.
+    const lookUp = async () => {
+      if (!item.doi) return;
+      try {
+        const rec = (await papersApi().lookup([item.doi])).papers[item.doi];
+        if (rec && rec.status === 'found') {
+          const patch = { venue: rec.venue, year: rec.year, abstract: item.abstract || rec.abstract, openalex: rec.openalex, retracted: rec.retracted || undefined, pdfUrl: item.pdfUrl || rec.pdfUrl };
+          // The database's title and authors over a web page's (a page title often carries the site's name).
+          if (rec.title) patch.title = rec.title;
+          if (rec.authors && rec.authors.length) patch.authors = rec.authors;
+          await set(patch);
+        }
+      } catch (e) { problems.push('its details could not be looked up (' + e.message + ')'); }
+    };
+    await lookUp();
+    // A bare link (a phone's Share, the CLI): its page, fetched here. A PDF is
+    // kept as it is; a web page's article is taken out of it.
+    if (item.kind === 'link' && item.url) {
+      try {
+        const got = await readingLib.safeFetch(item.url, { accept: 'text/html,application/pdf;q=0.9,*/*;q=0.5' });
+        if (got.status >= 400) throw new Error('the site answered ' + got.status);
+        if (readingLib.isPdf(got.bytes)) { await readingOp(lib, 'put', id, 'paper.pdf', got.bytes); item = (await readingOp(lib, 'get', id)).item; }
+        else if (/html|xml/.test(got.type) || !got.type) {
+          const html = readingLib.pageText(got.bytes, got.type);
+          const pm = readingLib.pageMeta(html);
+          const patch = {};
+          for (const f of ['authors', 'venue', 'published', 'site', 'abstract', 'excerpt', 'lang']) if (pm[f] && (!Array.isArray(pm[f]) || pm[f].length) && !item[f]) patch[f] = pm[f];
+          if (pm.title && (!item.title || item.title === new URL(item.url).hostname)) patch.title = pm.title;
+          if (pm.doi && !item.doi) patch.doi = pm.doi;
+          if (pm.pdfUrl && !item.pdfUrl) patch.pdfUrl = new URL(pm.pdfUrl, got.url).toString();
+          if (Object.keys(patch).length) await set(patch);
+          // A paper's page: its PDF is what is read (below). Anything else:
+          // the article. A browser does this better (the Reading page asks for
+          // the page and extracts it itself); this is for when none is there.
+          // When it cannot (a page this parser cannot read), the article is
+          // taken out by the first browser that opens the item: no problem.
+          if (!item.pdfUrl) {
+            const art = readingLib.extractArticle(html, got.url);
+            if (art && art.content) {
+              const kept = await readingLib.keepImages(art.content, null);
+              await readingOp(lib, 'put', id, 'article.html', kept.html);
+              await readingOp(lib, 'put', id, 'article.md', readingLib.htmlToMarkdown(kept.html));
+              for (const [name, bytes] of Object.entries(kept.parts)) await readingOp(lib, 'put', id, name, bytes);
+              const words = String(art.textContent || '').split(/\s+/).filter(Boolean).length;
+              await set({ words, excerpt: item.excerpt || art.excerpt, ...(art.title && !patch.title && (!item.title || item.title === new URL(item.url).hostname) ? { title: art.title } : {}) });
+              fromArticle = true;
+            }
+          }
+          // A DOI found only now (on the page itself): the paper's details too.
+          if (patch.doi) await lookUp();
+        }
+      } catch (e) { problems.push('its page could not be fetched (' + e.message + ')'); }
+    }
+    // A paper saved without its PDF (a publisher's page the browser could not
+    // take the PDF from): the open copy, when there is one.
+    if (!item.files.pdf && item.pdfUrl) {
+      try {
+        const got = await readingLib.safeFetch(item.pdfUrl, { accept: 'application/pdf,*/*;q=0.5', maxBytes: readingLib.MAX_PART });
+        if (readingLib.isPdf(got.bytes)) { await readingOp(lib, 'put', id, 'paper.pdf', got.bytes); readingChanged(lib, id); }
+        else if (!item.files.article) problems.push('its PDF address did not give a PDF (it may need a sign-in: save it from the browser while signed in)');
+      } catch (e) { if (!item.files.article) problems.push('its PDF could not be fetched (' + e.message + ')'); }
+    }
+    // An article's pictures that are still addresses: kept with it.
+    if (item.files.article) {
+      try {
+        const { html } = await readingOp(lib, 'get', id, { article: true });
+        if (html && /<img\b[^>]*\bsrc\s*=\s*["']https?:/i.test(html)) {
+          const have = new Set((html.match(/images\/\d{3}\.[a-z]+/g) || []));
+          const fetchImage = async src => {
+            const got = await readingLib.safeFetch(src, { accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9', maxBytes: 8 * 1024 * 1024, timeoutMs: 20000 });
+            return got.status < 400 ? { type: got.type, bytes: got.bytes } : null;
+          };
+          const kept = await readingLib.keepImages(html, fetchImage);
+          // Numbered after the ones kept at saving (data: pictures).
+          let n = have.size;
+          const renamed = {};
+          let out = kept.html;
+          for (const [name, bytes] of Object.entries(kept.parts)) {
+            const next = `images/${String(++n).padStart(3, '0')}.${name.split('.').pop()}`;
+            renamed[next] = bytes;
+            out = out.split(`"${name}"`).join(`"${next}"`);
+          }
+          for (const [name, bytes] of Object.entries(renamed)) await readingOp(lib, 'put', id, name, bytes);
+          if (Object.keys(renamed).length) { await readingOp(lib, 'put', id, 'article.html', out); readingChanged(lib, id); }
+        }
+      } catch (e) { problems.push('some pictures could not be kept (' + e.message + ')'); }
+    }
+    item = (await readingOp(lib, 'get', id)).item;
+    const nothing = item.kind === 'link' && problems.length;
+    await set({ pending: false, problem: nothing ? 'Only the address was saved: ' + problems.join('; ') + '.' : '' });
+  })().finally(() => readingWork.delete(k));
+  readingWork.set(k, job);
+  return job;
+}
+
+// A page's article, taken out by a browser (the Reading page, for a link
+// saved bare): kept with the item, its pictures fetched behind.
+async function readingPutArticle(lib, id, article) {
+  if (!article || typeof article.content !== 'string' || !article.content.trim()) throw Object.assign(new Error('There is no article in this page.'), { status: 422 });
+  const kept = await readingLib.keepImages(article.content, null);
+  await readingOp(lib, 'put', id, 'article.html', kept.html);
+  for (const [name, bytes] of Object.entries(kept.parts)) await readingOp(lib, 'put', id, name, bytes);
+  await readingOp(lib, 'put', id, 'article.md', readingLib.htmlToMarkdown(kept.html));
+  const { item } = await readingOp(lib, 'get', id);
+  const words = String(article.textContent || '').split(/\s+/).filter(Boolean).length;
+  const patch = { words, excerpt: item.excerpt || article.excerpt, problem: '' };
+  if (article.title && (!item.title || (item.url && item.title === new URL(item.url).hostname))) patch.title = article.title;
+  if (article.byline && !(item.authors || []).length) patch.authors = [article.byline];
+  if (article.siteName && !item.site) patch.site = article.siteName;
+  const out = await readingOp(lib, 'update', id, patch, { who: 'server' });
+  readingChanged(lib, id);
+  readingEnrich(lib, id, { fromArticle: true }).catch(e => console.error('[reading] ' + id + ': ' + e.message));
+  return out;
+}
+// A raw body, at most `max` bytes (a PDF, a picture).
+async function readingBody(req, max = readingLib.MAX_PART) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) { size += c.length; if (size > max) throw Object.assign(new Error('too large to keep'), { status: 413 }); chunks.push(c); }
+  return Buffer.concat(chunks);
+}
+const READING_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.md': 'text/markdown; charset=utf-8', '.html': 'text/plain; charset=utf-8' };
+// The browser extension as a .zip to unpack and load (browser-extension/),
+// the files as they are in this install.
+function readingExtensionZip() {
+  const root = path.join(__dirname, 'browser-extension');
+  const files = [];
+  // hub-own: the extension's files ship with Chattering, in its own folder
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (e.name.startsWith('.')) continue;
+      const p = path.join(dir, e.name), r = rel ? rel + '/' + e.name : e.name;
+      if (e.isDirectory()) walk(p, r); else if (e.isFile()) files.push({ name: 'chattering-browser-extension/' + r, data: fs.readFileSync(p), date: fs.statSync(p).mtime });
+    }
+  };
+  walk(root, '');
+  return require('./zip-write.js').zip(files);
+}
+// The browsers a person linked (the extension), for the Reading page.
+const readingBrowsers = person => hotkeyStore.computers(person.id, 'browser');
+// Everything the extension needs to show a save: the person and their projects.
+function readingDeviceView(person) {
+  const identity = identityOfUserId(person.id);
+  return { person: { id: person.id, name: person.name }, projects: readingProjects(identity).slice(0, 80).map(p => ({ name: p.name, title: p.title })) };
+}
+
+/** The Reading page's routes: the requester's own library only. */
+async function readingRoute(u, req, res, identity) {
+  const at = u.pathname;
+  const lib = readingLibraryOf(identity);
+  const id = u.searchParams.get('id') || '';
+  if (at === '/api/reading' && req.method === 'GET') {
+    return json(res, 200, { items: await readingOp(lib, 'list'), root: lib.root, projects: readingProjects(identity).slice(0, 200).map(p => ({ name: p.name, title: p.title, cwd: p.cwd })),
+      browsers: readingBrowsers(lib.person), working: [...readingWork.keys()].filter(k => k.startsWith(lib.root + '|')).map(k => k.slice(lib.root.length + 1)) });
+  }
+  if (at === '/api/reading/item' && req.method === 'GET') return json(res, 200, await readingOp(lib, 'get', id, { article: u.searchParams.get('article') === '1' }));
+  if (at === '/api/reading/extension.zip' && req.method === 'GET') {
+    const bytes = readingExtensionZip();
+    res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': bytes.length, 'Content-Disposition': 'attachment; filename="chattering-browser-extension.zip"', 'Cache-Control': 'no-store' });
+    return res.end(bytes);
+  }
+  if (at === '/api/reading/file' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const name = u.searchParams.get('name') || '';
+    const abs = readingLib.partPath(lib.root, id, name);
+    const st = await lib.actor.io.stat(abs).catch(() => null);
+    if (!st) return json(res, 404, { error: 'not kept (yet)' });
+    // An article is never served as a page: the Reading page shows it, cleaned.
+    return lib.actor.io.serve(req, res, abs, st, READING_TYPES[path.extname(abs).toLowerCase()] || 'application/octet-stream', { download: u.searchParams.get('download') === '1' });
+  }
+  if (at === '/api/reading/save' && req.method === 'POST') {
+    const body = await programBody(req, READING_JSON_MAX);
+    return json(res, 200, await readingSave(identity, body, { savedFrom: String(body.savedFrom || 'Chattering') }));
+  }
+  if (at === '/api/reading/upload' && req.method === 'PUT') {
+    // A PDF dropped on the Reading page: a new item (no id), or one item's
+    // paper or marked copy (id and name).
+    const bytes = await readingBody(req);
+    const name = u.searchParams.get('name') || 'paper.pdf';
+    if (!id) {
+      const title = String(u.searchParams.get('title') || '').replace(/\.pdf$/i, '').replace(/[_]+/g, ' ');
+      return json(res, 200, await readingSave(identity, { title, url: u.searchParams.get('url') || '', projects: u.searchParams.getAll('project') }, { savedFrom: String(u.searchParams.get('from') || 'Chattering'), pdf: bytes }));
+    }
+    if (name === 'paper.pdf') {
+      const { item } = await readingOp(lib, 'get', id);
+      if (item.files.pdf) return json(res, 409, { error: 'This item has its PDF already; marks go to its marked copy.' });
+    }
+    const out = await readingOp(lib, 'put', id, readingLib.checkPart(name), bytes);
+    readingChanged(lib, id);
+    return json(res, 200, out);
+  }
+  const body = req.method === 'POST' ? await programBody(req, 4 * 1024 * 1024) : {};
+  const bid = String(body.id || id);
+  if (at === '/api/reading/update' && req.method === 'POST') {
+    const patch = { ...body }; delete patch.id;
+    if (patch.projects !== undefined) {
+      const known = new Set(readingProjects(identity).map(p => p.name));
+      patch.projects = (Array.isArray(patch.projects) ? patch.projects : []).filter(p => known.has(p));
+    }
+    const item = await readingOp(lib, 'update', bid, patch);
+    // Where the reader is moves often and every device follows it: no event
+    // for that alone (each device asks when it opens the item).
+    if (Object.keys(patch).some(k => k !== 'place')) readingChanged(lib, bid);
+    return json(res, 200, { item });
+  }
+  if (at === '/api/reading/mark' && req.method === 'POST') {
+    const out = await readingOp(lib, 'mark', bid, body.op || {});
+    readingChanged(lib, bid);
+    return json(res, 200, out);
+  }
+  if (at === '/api/reading/remove' && req.method === 'POST') { const out = await readingOp(lib, 'remove', bid); readingChanged(lib, bid); return json(res, 200, out); }
+  if (at === '/api/reading/restore' && req.method === 'POST') { const item = await readingOp(lib, 'restore', bid); readingChanged(lib, bid); return json(res, 200, { item }); }
+  if (at === '/api/reading/fetch' && req.method === 'POST') {
+    // A link saved bare, opened on a page that can extract its article: the
+    // page asks for it here (a browser cannot fetch another site), and sends
+    // the article back (/api/reading/article). A PDF is kept at once.
+    const { item } = await readingOp(lib, 'get', bid);
+    if (!item.url) return json(res, 400, { error: 'This item has no address.' });
+    const got = await readingLib.safeFetch(item.url, { accept: 'text/html,application/pdf;q=0.9,*/*;q=0.5' });
+    if (got.status >= 400) return json(res, 502, { error: 'The site answered ' + got.status + '.' });
+    if (readingLib.isPdf(got.bytes)) { await readingOp(lib, 'put', bid, 'paper.pdf', got.bytes); readingChanged(lib, bid); return json(res, 200, { pdf: true }); }
+    return json(res, 200, { html: readingLib.pageText(got.bytes, got.type).slice(0, 8 * 1024 * 1024), url: got.url });
+  }
+  if (at === '/api/reading/article' && req.method === 'POST') return json(res, 200, { item: await readingPutArticle(lib, bid, body.article) });
+  if (at === '/api/reading/retry' && req.method === 'POST') {
+    await readingOp(lib, 'update', bid, { pending: true, problem: '' }, { who: 'server' });
+    readingChanged(lib, bid);
+    readingEnrich(lib, bid).catch(e => console.error('[reading] ' + bid + ': ' + e.message));
+    return json(res, 200, { ok: true });
+  }
+  if (at === '/api/reading/note' && req.method === 'POST') {
+    // A note about it, by pen or by keyboard (design/103), in the item's folder.
+    const folder = await readingOp(lib, 'notesFolder', bid);
+    const kind = body.kind === 'text' ? 'text' : 'ink';
+    const out = await lib.actor.op('notes.create', { folder, kind, when: body.when, tzOffset: body.tzOffset, title: String(body.title || '').slice(0, 200), paper: body.paper });
+    await recordDocEdit({ ts: Date.now(), path: out.path, action: 'create', actor: 'human', input: kind === 'text' ? 'keyboard' : 'pen', added: 0, removed: 0, sha: sha256Hex(out.text), user: lib.person.id });
+    readingChanged(lib, bid);
+    return json(res, 200, { path: out.path, kind });
+  }
+  // Linking a browser: the extension shows a code; the person approves it here.
+  if (at === '/api/reading/link' && req.method === 'GET') {
+    const d = hotkeyStore.describeCode(u.searchParams.get('code'), 'browser');
+    return d ? json(res, 200, d) : json(res, 404, { error: 'This code is not waiting here (a code lasts ten minutes). Ask the extension for a new one.' });
+  }
+  if (at === '/api/reading/link' && req.method === 'POST') {
+    return json(res, 200, { browser: hotkeyStore.approve(String(body.code || ''), lib.person.id, { deny: body.deny === true, kind: 'browser' }) });
+  }
+  if (at === '/api/reading/unlink' && req.method === 'POST') {
+    const c = readingBrowsers(lib.person).find(b => b.id === String(body.browser || ''));
+    if (!c) return json(res, 404, { error: 'No such browser.' });
+    return json(res, 200, { forgotten: hotkeyStore.forget(lib.person.id, c.id) });
+  }
+  return json(res, 404, { error: 'no such route' });
 }
 
 // The model's draft (program_draft) as a definition that passes the checks:
@@ -18947,6 +19336,7 @@ function recordsHowToSection(project, conversationCount) {
     `- chattering search "<words>" [--project ${p}] [--since 30d]   ranked passages across all conversations, notes, memory`,
     '- chattering show <id> [--at N]                                one conversation: outline, or the messages around #N',
     `- chattering conversations ${p} · chattering notes ${p} · chattering memory ${p} · chattering help`,
+    `- chattering reading ${p}                     papers and articles the user saved to read for this project, with their highlights and notes (each one a folder: paper.pdf, article.md, notes.md)`,
     '',
     'Records are AI transcripts and AI-written notes: what was said, not verified truth. Quote the conversation id and date when you use one. Prefer [vouched] notes over [unverified] ones, and the transcript over both when it matters.',
   ].join('\n');
@@ -22690,6 +23080,8 @@ const APP_FILES = {
     '/step-changes.css': { file: 'step-changes.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/made.css': { file: 'made.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/programs-ui.js': { file: 'programs-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/reading-ui.js': { file: 'reading-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/reading.css': { file: 'reading.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/programs.css': { file: 'programs.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/program-form.js': { file: 'program-form.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/programs-make.js': { file: 'programs-make.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -22927,9 +23319,65 @@ async function handleRequest(req, res) {
       try { return json(res, 200, hotkeyStore.poll((await programBody(req, 4096)).pairing)); }
       catch (e) { return json(res, e.status || 400, { error: e.message }); }
     }
+    // The browser extension (design/111): linked like a hotkey helper (its
+    // code approved on the Reading page), its credential opens these routes
+    // for that person, and only to save to their reading list.
+    if (u.pathname === '/api/browser/pair' && req.method === 'POST') {
+      try { const p = await programBody(req, 4096); return json(res, 200, hotkeyStore.startPairing({ ...p, kind: 'browser' })); }
+      catch (e) { return json(res, e.status || 400, { error: e.message }); }
+    }
+    if (u.pathname === '/api/browser/pair/poll' && req.method === 'POST') {
+      try { return json(res, 200, hotkeyStore.poll((await programBody(req, 4096)).pairing)); }
+      catch (e) { return json(res, e.status || 400, { error: e.message }); }
+    }
+    if (u.pathname === '/api/browser/device' || u.pathname.startsWith('/api/browser/device/')) {
+      const browser = hotkeyStore.computerFor(presentedKey);
+      if (!browser || hotkeysLib.kindOf(browser) !== 'browser') {
+        if (!(await gate())) return;
+        if (presentedKey) noteSignIn('fail', { via: 'browser' }, presentedKey);
+        return json(res, 401, { error: 'This browser is not linked (or was unlinked).', code: 'unlinked' });
+      }
+      const person = usersLib.findUser(roster, browser.user);
+      const refusal = readingRefusal(person);
+      if (refusal) return json(res, 401, { error: refusal, code: 'person' });
+      const identity = identityOfUserId(person.id);
+      const from = 'the browser (' + browser.name + ')';
+      try {
+        hotkeyStore.seen(browser);
+        if (u.pathname === '/api/browser/device' && req.method === 'GET') return json(res, 200, readingDeviceView(person));
+        if (u.pathname === '/api/browser/device' && req.method === 'DELETE') { hotkeyStore.forget(person.id, browser.id); return json(res, 200, { ok: true }); }
+        if (u.pathname === '/api/browser/device/save' && req.method === 'POST') {
+          const body = await programBody(req, READING_JSON_MAX);
+          return json(res, 200, await readingSave(identity, body, { savedFrom: from }));
+        }
+        if (u.pathname === '/api/browser/device/upload' && req.method === 'PUT') {
+          // The PDF the browser had: a new item (no id: the PDF alone, its
+          // address and title in the query), or the PDF of the item just saved.
+          const bytes = await readingBody(req);
+          const id = u.searchParams.get('id');
+          if (!id) return json(res, 200, await readingSave(identity, { url: u.searchParams.get('url') || '', title: u.searchParams.get('title') || '', doi: u.searchParams.get('doi') || '', projects: u.searchParams.getAll('project') }, { savedFrom: from, pdf: bytes }));
+          const lib = readingLibraryOf(identity);
+          const out = await readingOp(lib, 'put', id, 'paper.pdf', bytes);
+          readingChanged(lib, id);
+          return json(res, 200, out);
+        }
+        if (u.pathname === '/api/browser/device/update' && req.method === 'POST') {
+          // The extension's “filed under”: the projects, or done/unread.
+          const p = await programBody(req, 64 * 1024);
+          const lib = readingLibraryOf(identity);
+          const patch = {};
+          if (p.projects !== undefined) { const known = new Set(readingProjects(identity).map(x => x.name)); patch.projects = (Array.isArray(p.projects) ? p.projects : []).filter(x => known.has(x)); }
+          if (p.state !== undefined) patch.state = p.state;
+          const item = await readingOp(lib, 'update', String(p.id || ''), patch);
+          readingChanged(lib, item.id);
+          return json(res, 200, { item });
+        }
+        return json(res, 404, { error: 'no such route' });
+      } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    }
     if (u.pathname === '/api/hotkeys/device' || u.pathname.startsWith('/api/hotkeys/device/')) {
       const computer = hotkeyStore.computerFor(presentedKey);
-      if (!computer) {
+      if (!computer || hotkeysLib.kindOf(computer) !== 'hotkeys') {
         if (!(await gate())) return;
         if (presentedKey) noteSignIn('fail', { via: 'hotkeys' }, presentedKey);
         return json(res, 401, { error: 'This computer is not linked (or was unlinked).', code: 'unlinked' });
@@ -23175,7 +23623,7 @@ async function handleRequest(req, res) {
     if (staticFile) {
       return sendStatic(req, res, path.join(__dirname, staticFile.file), staticFile.type, staticFile.cache, { compress: staticFile.compress !== false });
     }
-    const viewerVendor = /^\/vendor\/(pdfjs\/6\.3\.289|dompurify\/3\.4\.15)\/(.+)$/.exec(u.pathname);
+    const viewerVendor = /^\/vendor\/(pdfjs\/6\.3\.289|dompurify\/3\.4\.15|readability\/0\.6\.0)\/(.+)$/.exec(u.pathname);
     if (viewerVendor && (req.method === 'GET' || req.method === 'HEAD')) {
       const root = path.join(__dirname, 'vendor', viewerVendor[1]);
       const file = path.resolve(root, decodeURIComponent(viewerVendor[2]));
@@ -26940,6 +27388,10 @@ async function handleRequest(req, res) {
       if (ids.length > require('./papers.js').MAX_REFS) return json(res, 400, { error: 'at most 100 ids at once' });
       try { json(res, 200, await papersApi().lookup(ids)); }
       catch (e) { json(res, 500, { error: e.message }); }
+    } else if (u.pathname === '/api/reading' || u.pathname.startsWith('/api/reading/')) {
+      // The reading list (design/111): the requester's own library only.
+      try { await readingRoute(u, req, res, identity); }
+      catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); else res.destroy(); }
     } else if (u.pathname.startsWith('/api/records/') && req.method === 'GET') {
       // The agent-facing read API: same text the CLI and the Pi tools print.
       // Failures are plain text too, so a shell or a tool call reads them as is.

@@ -51,7 +51,14 @@ function isNotePath(abs, notesDir) {
   if (!(isInkPath(p) || isTextPath(p))) return false;
   const dir = path.dirname(p);
   if (notesDir && looseFolders(notesDir).includes(dir)) return true;
-  return dir.endsWith(path.sep + NOTE_FOLDER) || dir.endsWith(path.sep + LEGACY_FOLDER);
+  return dir.endsWith(path.sep + NOTE_FOLDER) || dir.endsWith(path.sep + LEGACY_FOLDER) || isReadingNotesDir(dir);
+}
+// Notes about something on a reading list (design/111): <library>/<item>/notes,
+// the library being …/reading or …/reading/.people/<person>.
+function isReadingNotesDir(dir) {
+  if (path.basename(dir) !== 'notes') return false;
+  const library = path.dirname(path.dirname(dir));
+  return path.basename(library) === 'reading' || path.basename(path.dirname(library)) === '.people';
 }
 
 // The person's local time: `when` (ms) seen with their offset from UTC in

@@ -70,6 +70,12 @@ const HELP = `chattering — query the conversation records of Chattering (all p
   chattering program publish NAME         what its address answers with, from now on
   chattering program call NAME '{"input": …}'     call its address as it is live
 
+  The reading list: papers and articles the person saved to read (design/111):
+  chattering reading [PROJECT] [--state unread|reading|done|all]   what is saved, newest first
+  chattering reading show ID              one: what it is, its files (paper.pdf, article.md),
+                                          and the person's highlights and notes (notes.md)
+  chattering reading add URL [--project NAME]      save a page or a PDF by its address
+
   PROJECT defaults to the project of the current folder. --json prints raw JSON.
   Records are AI transcripts and AI-written notes: a map of what was said, not verified truth.
   Notes carry a trust label: [unverified] means no person reviewed them.`;

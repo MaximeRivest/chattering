@@ -341,6 +341,9 @@ body.side-layout .agent-compose { border-bottom: 0; }
 .side-top .side-row > .nav-pair { flex: 0 0 auto; }
 .side-project-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
 #sideHome { flex: none; gap: 5px; padding: 0 6px; font-size: var(--fs-micro); }
+/* The reading list (design/111): a place, like the Gantt; on its page, lit. */
+#sideReading { flex: none; width: 30px; padding: 0; justify-content: center; color: var(--text-dim); }
+body.reading-page #sideReading { color: var(--accent); background: var(--surface-2); }
 .side-project { display: flex; flex: 1 1 auto; min-width: 0; gap: 0; border: 1px solid var(--border); border-radius: var(--panel-row-r); background: var(--surface-2); }
 #sideProject { flex: 1 1 auto; min-width: 0; font-weight: 700; }
 #sideProjectMore { flex: 0 0 28px; width: 28px; padding: 0; justify-content: center; border-left: 1px solid var(--border); border-top-left-radius: 0; border-bottom-left-radius: 0; color: var(--text-dim); }
@@ -2429,6 +2432,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
     <div class="side-project-row">
       <button id="railMachine" type="button" title="Machine" aria-label="Choose machine" aria-haspopup="menu" aria-expanded="false"><span class="rail-initials">·</span></button>
       <button id="sideHome" type="button" title="Gantt — conversations on a timeline"><svg class="rail-icon" width="16" height="16" viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h8M7 10h11M3 16h10" fill="none" stroke="currentColor" stroke-width="3"/></svg><span>Gantt</span></button>
+      <button id="sideReading" type="button" title="Reading list — papers and articles you saved (Shift+R)" aria-label="Reading list"><svg class="rail-icon" width="16" height="16" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5c2.6-.9 4.8-.6 7 1v11c-2.2-1.6-4.4-1.9-7-1zM17 4.5c-2.6-.9-4.8-.6-7 1v11c2.2-1.6 4.4-1.9 7-1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg></button>
       <div class="side-project" role="group" aria-label="Project memory">
         <button id="sideProject" type="button" title="Browse projects"><span>All projects</span></button>
         <button id="sideProjectMore" type="button" title="Open another project's memory" aria-label="Choose another project" aria-haspopup="dialog" aria-expanded="false">▾</button>
@@ -2459,6 +2463,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
   <button type="button" data-phone-tab="gantt" aria-pressed="false" title="Gantt — conversations on a timeline"><svg class="pb-icon pb-svg" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h8M7 10h11M3 16h10" fill="none" stroke="currentColor" stroke-width="3"/></svg><span class="pb-label">Gantt</span></button>
   <button type="button" data-phone-tab="new" aria-pressed="false" title="New conversation"><span class="pb-icon">+</span><span class="pb-label">New</span></button>
   <button type="button" data-phone-tab="files" aria-pressed="false" aria-controls="rightFilePanel" title="Recent files"><span class="pb-icon">▤</span><span class="pb-label">Files</span></button>
+  <button type="button" data-phone-tab="reading" aria-pressed="false" title="Reading list — papers and articles you saved"><svg class="pb-icon pb-svg" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5c2.6-.9 4.8-.6 7 1v11c-2.2-1.6-4.4-1.9-7-1zM17 4.5c-2.6-.9-4.8-.6-7 1v11c2.2-1.6 4.4-1.9 7-1z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg><span class="pb-label">Reading</span></button>
   <span id="phoneMeSlot" class="pb-slot"></span>
 </nav>
 <button id="filesToggle" type="button" aria-label="Open files" title="Open files" aria-expanded="false" aria-controls="rightFilePanel">▤</button>
@@ -2560,6 +2565,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <link rel="stylesheet" href="/programs.css">
 <script src="/programs-ui.js"></script>
 <script src="/programs-make.js"></script>
+<link rel="stylesheet" href="/reading.css">
+<script src="/reading-ui.js"></script>
 <script src="/navigation.js"></script>
 <script src="/timeline-chart.js"></script>
 <script src="/timeline-controls.js"></script>
@@ -2767,6 +2774,7 @@ function setRouteKind(kind) {
   window.scrollTo(0, 0);
   if (kind !== 'conversation' && $('matchHud')) $('matchHud').remove();
   document.body.classList.toggle('home', kind === 'home');
+  document.body.classList.toggle('reading-page', kind === 'reading');
   if (kind === 'home' && homeTimelineStale) render();
   // A draft (a conversation before its first message) uses the conversation
   // header layout; body.draft hides what needs a started session.
@@ -2866,6 +2874,7 @@ function describeRoute(h) {
   if (h === 'settings' || h.startsWith('settings=') || h.startsWith('hotkeys-connect=')) return { kind: 'settings', title: 'settings' };
   if (h === 'usage') return { kind: 'usage', title: 'usage' };
   if (h === 'programs' || h === 'program-new' || h.startsWith('program=')) return window.Programs ? Programs.describe(h) : { kind: 'programs', title: 'AI programs' };
+  if (h === 'reading' || h.startsWith('reading=') || h.startsWith('browser-connect=')) return window.ReadingUI ? ReadingUI.describe(h) : { kind: 'reading', title: 'reading list' };
   if (h.startsWith('q=')) return { kind: 'home', title: 'search “' + dec(h.slice(2)) + '”' };
   if (h.startsWith('note=')) return { kind: 'note', title: 'note · ' + base(dec(h.slice(5))) };
   if (h === 'new' || h.startsWith('new=')) return { kind: 'draft', title: 'new conversation' };
@@ -2921,6 +2930,8 @@ function dispatchHash(h, { restore = false } = {}) {
   if (h === 'usage') return showUsageDashboard();
   // AI programs (design/74): the list, one program's page, making one (design/75).
   if ((h === 'programs' || h === 'program-new' || h.startsWith('program=')) && window.Programs) return Programs.dispatch(h);
+  // The reading list (design/111): the list, one item, a browser's code to approve.
+  if ((h === 'reading' || h.startsWith('reading=') || h.startsWith('browser-connect=')) && window.ReadingUI) return ReadingUI.dispatch(h);
   // Saved search links use the current dialog, not the removed list view.
   if (h.startsWith('q=')) {
     markSettingsClosed();
@@ -18540,6 +18551,7 @@ $('railMachine').onclick = e => {
   $('railMachine').setAttribute('aria-expanded', String(!$('machinePop').hidden));
 };
 $('sideHome').onclick = () => $('brand').click();
+$('sideReading').onclick = () => { location.hash = '#reading'; };
 // A row in the side list, or an agent alert, opens its conversation; Back
 // is the way home (the "return to work" button is gone, design/59).
 // Opened from the side list or from an alert about a run: the conversation's
@@ -18749,6 +18761,7 @@ function paintPhoneBar() {
   set('files', filesOpen);
   set('gantt', !agentsOpen && !filesOpen && document.body.classList.contains('home'));
   set('new', !agentsOpen && !filesOpen && viewKind === 'draft');
+  set('reading', !agentsOpen && !filesOpen && viewKind === 'reading');
   const agents = bar.querySelector('[data-phone-tab="agents"]');
   const unread = finishedUnreadSessions().length, interrupted = agentsRecovery.interrupted.length;
   const badge = agents.querySelector('.pb-badge');
@@ -18786,6 +18799,9 @@ $('phoneBar').onclick = e => {
   } else if (tab === 'new') {
     closePhoneSheets();
     startScopedConversation();
+  } else if (tab === 'reading') {
+    closePhoneSheets();
+    if (viewKind !== 'reading' || location.hash !== '#reading') location.hash = '#reading';
   }
   paintPhoneBar();
 };
@@ -19552,6 +19568,7 @@ const HELP_GLOBAL = [
   ['/', 'open search — keeps this page'],
   ['F', 'conversations ⇄ files mode'],
   ['N', 'new note — by pen or by keyboard, in the project in view'],
+  ['R', 'reading list — papers and articles you saved, to read and mark'],
   ['ctrl+f', 'search overlay — keeps this page'],
   ['x / X', 'fold / unfold everything on the screen'],
   ['`', 'fold / unfold the top bar or side panel'],
@@ -19815,6 +19832,8 @@ document.addEventListener('keydown', e => {
       if (typeof Notes !== 'undefined') { e.preventDefault(); Notes.create(sideNewProject()); }
       break;
     case 'a': toggleAgents(); break;
+    // The reading list (design/111).
+    case 'R': e.preventDefault(); location.hash = '#reading'; break;
     case '`': e.preventDefault(); sideLayoutOn() ? setSideFold(!sideFolded()) : setBarFold(!barFolded()); break;
     case ',': e.preventDefault(); settingsOpen ? closeSettings() : showSettings(); break;
     case 'j': toggleJobs(); break;
@@ -19986,6 +20005,8 @@ live.onmessage = ev => {
   // Plan limits (design/109): numbers changed; a limit reached or over.
   if (d.type === 'plan-limits') { if (window.PlanLimits) PlanLimits.changed(); return; }
   if (d.type === 'plan-notice') { if (window.PlanLimits) PlanLimits.notice(d); return; }
+  // The reading list changed (a save from the browser, a mark on another device).
+  if (d.type === 'reading-list') { if (window.ReadingUI) ReadingUI.changed(d); return; }
   if (d.type === 'delegation-update') { delegationUI.invalidate(); return; }
   if (d.type === 'timeline-titles') {
     for (const update of d.titles || []) {

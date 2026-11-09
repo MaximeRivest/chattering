@@ -23,7 +23,7 @@ const TOKEN = process.env.CHATTERING_TOKEN || (() => {
 
 // Long options that take a value. Anything else that starts with -- is a flag.
 const VALUED = new Set(['project', 'since', 'role', 'type', 'limit', 'offset', 'exclude', 'at', 'context',
-  'from', 'to', 'last', 'roles', 'max', 'area', 'epic', 'kind', 'dir', 'name', 'folder']);
+  'from', 'to', 'last', 'roles', 'max', 'area', 'epic', 'kind', 'dir', 'name', 'folder', 'state']);
 
 function parse(argv) {
   const positional = [];
@@ -279,8 +279,51 @@ async function programCommand(rest, opts) {
   fail(`unknown: chattering program ${sub}. Run: chattering help`);
 }
 
+// ---- chattering reading … (design/111) ----
+// The person's reading list, through the Reading page's routes. Each item is
+// a folder (its path is printed): an agent reads paper.pdf, article.md and
+// notes.md there like any file.
+async function readingCommand(rest, opts) {
+  const [sub, arg] = rest;
+  const ok = r => { if (r.status !== 200) fail('error: ' + ((r.data && r.data.error) || r.text.slice(0, 300) || r.status), 1); return r.data; };
+  const line = it => `${it.id}  [${it.state}${it.kind === 'link' ? ', address only' : ''}]  ${it.title}${it.projects.length ? '  · ' + it.projects.join(', ') : '  · inbox'}`;
+  if (sub === 'add') {
+    if (!arg) fail('usage: chattering reading add URL [--project NAME]');
+    const d = ok(await request('POST', '/api/reading/save', { url: arg, projects: opts.project ? [opts.project] : [], savedFrom: 'the command line' }));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    return console.log(`${d.again ? 'Already saved' : 'Saved'}: ${d.item.title}\n  ${d.item.dir}\n  ${d.filed.length ? 'filed under ' + d.filed.join(', ') : d.suggestions.length ? 'in the inbox; it may be for ' + d.suggestions.slice(0, 3).map(s => s.project).join(', ') : 'in the inbox'}${d.item.kind === 'link' ? '\n  Its page is being fetched; `chattering reading show ' + d.item.id + '` in a moment.' : ''}`);
+  }
+  if (sub === 'show') {
+    if (!arg) fail('usage: chattering reading show ID');
+    const d = ok(await request('GET', '/api/reading/item?id=' + encodeURIComponent(arg)));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    const it = d.item;
+    console.log(line(it));
+    console.log(`  folder: ${it.dir}`);
+    const files = [it.files.pdf && 'paper.pdf', it.files.marked && 'paper.marked.pdf (with the marks)', it.files.markdown && 'article.md', 'notes.md', ...it.files.notes.map(n => 'notes/' + n.split('/').pop())].filter(Boolean);
+    console.log(`  files: ${files.join(', ')}`);
+    if (it.problem) console.log(`  problem: ${it.problem}`);
+    try { console.log('\n' + require('fs').readFileSync(require('path').join(it.dir, 'notes.md'), 'utf8')); }
+    catch { console.log('\n(notes.md is in a folder this account cannot read: ' + it.dir + ')'); }
+    return;
+  }
+  const d = ok(await request('GET', '/api/reading'));
+  const project = sub || opts.project || null;
+  const state = opts.state || 'all';
+  const items = d.items.filter(it => (!project || it.projects.includes(project)) && (state === 'all' || it.state === state));
+  if (opts.json) return console.log(JSON.stringify(items, null, 2));
+  if (!items.length) return console.log(project ? `Nothing saved for ${project}.` : 'The reading list is empty. Save with the browser extension, Share on a phone, or: chattering reading add URL');
+  console.log(`${items.length} saved${project ? ' for ' + project : ''} (${d.root}):`);
+  for (const it of items) console.log(line(it));
+}
+
 async function main() {
   const { positional, opts } = parse(process.argv.slice(2));
+  if (positional[0] === 'reading') {
+    try { await readingCommand(positional.slice(1), opts); }
+    catch (e) { fail(`chattering server is not answering on port ${PORT} (${e.code || e.message}).`, 3); }
+    return;
+  }
   if (positional[0] === 'program' || positional[0] === 'programs') {
     try { await programCommand(positional.slice(1), opts); }
     catch (e) { fail(`chattering server is not answering on port ${PORT} (${e.code || e.message}).`, 3); }

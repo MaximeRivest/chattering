@@ -36,7 +36,7 @@
   const MAX_BACK = 20;
   // What survives a reload. A widget's or a picture's HTML is not kept: it
   // can be large, and its conversation shows it again.
-  const LASTING = new Set(['files', 'document', 'file', 'folder', 'lists', 'change']);
+  const LASTING = new Set(['files', 'document', 'file', 'folder', 'lists', 'change', 'reading']);
   // What the app reads without an editor (file-media.js serves these).
   const MEDIA = /\.(pdf|png|jpe?g|gif|webp|avif|bmp|ico|mp4|m4v|webm|ogv|mov)$/i;
   const NAVIGATORS = new Set(['folder', 'lists']);
@@ -78,6 +78,7 @@
       case 'folder': return 'd|' + spec.project;
       case 'lists': return 'lists';
       case 'change': return 'c|' + spec.key + '|' + (spec.call || spec.ts || '') + '|' + spec.path;
+      case 'reading': return 'r|' + spec.id;
       case 'html': return 'h|' + spec.key + '|' + (spec.site || spec.title || '');
       case 'media': return 'm|' + spec.src;
       case 'context': return 'ctx|' + spec.key;
@@ -111,6 +112,7 @@
       case 'html': return ['◫', spec.title || 'Widget'];
       case 'media': return ['▣', spec.title || 'Picture'];
       case 'context': return ['@', 'Context'];
+      case 'reading': return ['❐', spec.title || 'Reading'];
       default: return ['◧', spec.title || 'Beside'];
     }
   }
@@ -130,6 +132,7 @@
     if (key.startsWith('project:')) return 'the project ' + key.slice(8);
     if (key.startsWith('file:')) return baseName(key.slice(5));
     if (key.startsWith('draft:')) return 'this new conversation';
+    if (key.startsWith('reading:')) return key.length > 8 ? 'this item of your reading list' : 'your reading list';
     if (key === 'home') return 'home';
     const s = typeof sessions !== 'undefined' && Array.isArray(sessions) ? sessions.find(x => x && x.key === key) : null;
     return s ? '“' + String(s.title || s.timelineTitle || 'its conversation').replace(/\s+/g, ' ').slice(0, 60) + '”' : 'its conversation';
@@ -144,6 +147,8 @@
     if ((vk === 'conversation' || vk === 'draft') && rel) return rel;
     if (vk === 'project' || vk === 'files-browser') return 'project:' + (typeof projectOverviewName !== 'undefined' && projectOverviewName || '');
     if (vk === 'file' && typeof fileWs !== 'undefined' && fileWs && fileWs.placement !== 'beside') return 'file:' + fileWs.path;
+    // An item of the reading list (design/111): a note about it follows it.
+    if (vk === 'reading') return 'reading:' + (window.ReadingUI ? ReadingUI.currentId() : '');
     // Settings opens over the page: the place stays the one under it.
     if (vk === 'settings') return place || 'home';
     return vk || 'home';
