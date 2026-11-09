@@ -94,6 +94,30 @@ happens later, and a good guess makes "later" rare.**
   viewer (design/104, per device), a reading place follows you between
   devices; that is the job.
 
+## Added the same evening: an extension set up for its Chattering
+
+*Maxime: "can I have it work without the Tailscale? … the DGX Spark is a
+fixed machine in the local network."* A computer that stays at home reaches
+Chattering by its address on the home network (`http://192.168.2.24:7433`),
+with no Tailscale and nothing opened to the internet.
+
+- **The copy handed out knows its Chattering.** `/api/reading/extension.zip`
+  writes this Chattering's addresses (the one it was downloaded from, the
+  public one, this computer's on the local network) into the manifest's
+  `host_permissions` and into `server.json`: the browser asks nothing when
+  it is linked, and the address is filled in, the others one tap away.
+- **Where saves go and where the person reads are two addresses.** The
+  extension may reach the computer by its local address while the person
+  opens Chattering by its public one (signed in there): the server names
+  that address (`app`) when a browser asks for a code and in its device
+  view; the code is approved and items are opened there.
+- *Cost of the local address:* plain HTTP inside the home network (the
+  browser's link travels unencrypted there, as the app's own local sign-in
+  does), and the computer's local address must not change.
+- From anywhere without Tailscale (a laptop outside): not built. The way
+  is the public address (`<name>.rockfrog.site`, design/92) answering the
+  extension's routes only, with the link started from inside Chattering.
+
 ## Not built yet
 
 - The Chrome Web Store listing (one-click install) and Firefox (the

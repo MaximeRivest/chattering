@@ -29,7 +29,7 @@ async function start() {
 
 function show(html, foot = '') { main.innerHTML = html; document.querySelector('footer')?.remove(); if (foot) main.insertAdjacentHTML('afterend', foot); wireFooter(); }
 function footer(s, id) {
-  return `<footer><a href="${h(s.server + '/#' + (id ? 'reading=' + encodeURIComponent(id) : 'reading'))}" target="_blank" id="openList">${id ? 'Open it in Chattering' : 'Your reading list'}</a><button type="button" class="link" id="unlink" title="Forget the link to ${h(s.server)}">unlink</button></footer>`;
+  return `<footer><a href="${h((s.app || s.server) + '/#' + (id ? 'reading=' + encodeURIComponent(id) : 'reading'))}" target="_blank" id="openList">${id ? 'Open it in Chattering' : 'Your reading list'}</a><button type="button" class="link" id="unlink" title="Forget the link to ${h(s.server)}">unlink</button></footer>`;
 }
 function wireFooter() {
   const u = document.getElementById('unlink');
@@ -37,12 +37,17 @@ function wireFooter() {
 }
 
 // ---- linking ----
-function showLink(s, note = '') {
+async function showLink(s, note = '') {
   who.textContent = '';
+  // Downloaded from a Chattering: its addresses are known; the first is filled in.
+  const known = await C.shipped();
+  const others = known.addresses.filter(a => a !== (s.server || known.server));
   show(`<h1>Link this browser to your Chattering</h1>
     ${note ? `<p class="bad">${h(note)}</p>` : ''}
-    <p class="dim">Its address, as you open it in this browser (for example https://yourcomputer.your-tailnet.ts.net).</p>
-    <form id="link"><input type="url" id="server" placeholder="https://…" value="${h(s.server)}" required>
+    <p class="dim">Its address, as this computer reaches it${known.server ? '' : ' (for example https://yourcomputer.your-tailnet.ts.net)'}.</p>
+    <form id="link"><input type="url" id="server" placeholder="https://…" value="${h(s.server || known.server)}" required list="known">
+    <datalist id="known">${known.addresses.map(a => `<option value="${h(a)}">`).join('')}</datalist>
+    ${others.length ? `<p class="dim">Also: ${others.map(a => `<button type="button" class="chip maybe" data-addr="${h(a)}">${h(a.replace(/^https?:\/\//, ''))}</button>`).join(' ')}</p>` : ''}
     <div class="row"><button class="primary" type="submit">Link</button></div></form>
     <p class="dim">Chattering shows a code to approve. Linked, this browser can only save pages to your reading list.</p>`);
   const form = document.getElementById('link');
@@ -51,16 +56,17 @@ function showLink(s, note = '') {
     try { await C.startLinking(document.getElementById('server').value); showLinking(await C.state()); }
     catch (err) { showLink(s, err.message); }
   };
+  for (const b of main.querySelectorAll('[data-addr]')) b.onclick = () => { document.getElementById('server').value = b.dataset.addr; };
   document.getElementById('server').focus();
 }
 function showLinking(s) {
   const p = s.pairing;
   show(`<h1>Approve this code in Chattering</h1>
     <div class="code">${h(p.code)}</div>
-    <p class="dim">A tab with your reading list opened at ${h(p.server)}: check the code there and press <i>link it</i>. This waits for it.</p>
+    <p class="dim">A tab with your reading list opened at ${h(p.app || p.server)}: check the code there and press <i>link it</i>. This waits for it.</p>
     <div class="row"><button type="button" id="reopen">Open that page again</button><button type="button" id="cancel">Cancel</button></div>
     <p id="pstate" class="dim"></p>`);
-  document.getElementById('reopen').onclick = () => chrome.tabs.create({ url: p.server + '/#browser-connect=' + encodeURIComponent(p.code) });
+  document.getElementById('reopen').onclick = () => chrome.tabs.create({ url: (p.app || p.server) + '/#browser-connect=' + encodeURIComponent(p.code) });
   document.getElementById('cancel').onclick = async () => { clearTimeout(pollTimer); await C.cancelLinking(); showLink(await C.state()); };
   const tick = async () => {
     let st;

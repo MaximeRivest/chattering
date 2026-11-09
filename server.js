@@ -10326,8 +10326,20 @@ async function readingBody(req, max = readingLib.MAX_PART) {
 }
 const READING_TYPES = { '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.md': 'text/markdown; charset=utf-8', '.html': 'text/plain; charset=utf-8' };
 // The browser extension as a .zip to unpack and load (browser-extension/),
-// the files as they are in this install.
-function readingExtensionZip() {
+// the files as they are in this install, set up for this Chattering: its
+// addresses are in the manifest (so the browser asks nothing when it is
+// linked) and in server.json (so the address is filled in). The addresses:
+// the one the person downloaded it from, the public one, and this
+// computer's on the local network.
+function readingExtensionAddresses(req) {
+  const out = [];
+  const add = u => { try { const o = new URL(u).origin; if (/^https?:/.test(o) && !out.includes(o)) out.push(o); } catch {} };
+  if (req && req.headers.host) add((req.socket.encrypted || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ? 'https' : 'http') + '://' + req.headers.host);
+  if (PUBLIC_URL) add(PUBLIC_URL);
+  for (const ip of lanAddresses()) add(`http://${ip}:${PORT}`);
+  return out;
+}
+function readingExtensionZip(req) {
   const root = path.join(__dirname, 'browser-extension');
   const files = [];
   // hub-own: the extension's files ship with Chattering, in its own folder
@@ -10339,6 +10351,14 @@ function readingExtensionZip() {
     }
   };
   walk(root, '');
+  const addresses = readingExtensionAddresses(req);
+  const manifest = files.find(f => f.name.endsWith('/manifest.json'));
+  if (manifest && addresses.length) {
+    const m = JSON.parse(manifest.data.toString('utf8'));
+    m.host_permissions = addresses.map(a => a + '/*');
+    manifest.data = Buffer.from(JSON.stringify(m, null, 2) + '\n');
+    files.push({ name: 'chattering-browser-extension/server.json', data: JSON.stringify({ server: addresses[0], addresses }, null, 2) + '\n', date: new Date() });
+  }
   return require('./zip-write.js').zip(files);
 }
 // The browsers a person linked (the extension), for the Reading page.
@@ -10346,7 +10366,7 @@ const readingBrowsers = person => hotkeyStore.computers(person.id, 'browser');
 // Everything the extension needs to show a save: the person and their projects.
 function readingDeviceView(person) {
   const identity = identityOfUserId(person.id);
-  return { person: { id: person.id, name: person.name }, projects: readingProjects(identity).slice(0, 80).map(p => ({ name: p.name, title: p.title })) };
+  return { person: { id: person.id, name: person.name }, app: PUBLIC_URL || null, projects: readingProjects(identity).slice(0, 80).map(p => ({ name: p.name, title: p.title })) };
 }
 
 /** The Reading page's routes: the requester's own library only. */
@@ -10360,7 +10380,7 @@ async function readingRoute(u, req, res, identity) {
   }
   if (at === '/api/reading/item' && req.method === 'GET') return json(res, 200, await readingOp(lib, 'get', id, { article: u.searchParams.get('article') === '1' }));
   if (at === '/api/reading/extension.zip' && req.method === 'GET') {
-    const bytes = readingExtensionZip();
+    const bytes = readingExtensionZip(req);
     res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': bytes.length, 'Content-Disposition': 'attachment; filename="chattering-browser-extension.zip"', 'Cache-Control': 'no-store' });
     return res.end(bytes);
   }
@@ -23323,7 +23343,10 @@ async function handleRequest(req, res) {
     // code approved on the Reading page), its credential opens these routes
     // for that person, and only to save to their reading list.
     if (u.pathname === '/api/browser/pair' && req.method === 'POST') {
-      try { const p = await programBody(req, 4096); return json(res, 200, hotkeyStore.startPairing({ ...p, kind: 'browser' })); }
+      // `app`: where the person opens Chattering signed in (the public
+      // address when there is one), to approve the code and to read: the
+      // extension may be reaching this computer by another address.
+      try { const p = await programBody(req, 4096); return json(res, 200, { ...hotkeyStore.startPairing({ ...p, kind: 'browser' }), app: PUBLIC_URL || null }); }
       catch (e) { return json(res, e.status || 400, { error: e.message }); }
     }
     if (u.pathname === '/api/browser/pair/poll' && req.method === 'POST') {

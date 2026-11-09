@@ -18,10 +18,16 @@ const MAX_INLINE_IMAGES = 15 * 1024 * 1024;
 
 // ---- the link -----------------------------------------------------------------
 export async function state() {
-  const s = await chrome.storage.local.get(['server', 'credential', 'person', 'pairing']);
-  return { server: s.server || '', credential: s.credential || '', person: s.person || null, pairing: s.pairing || null };
+  const s = await chrome.storage.local.get(['server', 'app', 'credential', 'person', 'pairing']);
+  // server: where saves go; app: where the person opens Chattering to read.
+  return { server: s.server || '', app: s.app || s.server || '', credential: s.credential || '', person: s.person || null, pairing: s.pairing || null };
 }
 export const linked = s => !!(s.server && s.credential);
+/** The addresses of the Chattering this copy was downloaded from (server.json), if any. */
+export async function shipped() {
+  try { const d = await (await fetch(chrome.runtime.getURL('server.json'))).json(); return { server: String(d.server || ''), addresses: Array.isArray(d.addresses) ? d.addresses.map(String) : [] }; }
+  catch { return { server: '', addresses: [] }; }
+}
 
 export function normalizeServer(input) {
   let s = String(input || '').trim();
@@ -62,13 +68,18 @@ async function call(server, path, { method = 'GET', body = null, credential = nu
 /** Start linking: a code to approve in Chattering. Opens the page that approves it. */
 export async function startLinking(serverInput) {
   const server = normalizeServer(serverInput);
-  const granted = await chrome.permissions.request({ origins: [server + '/*'] });
+  // An extension downloaded from this Chattering may reach it already (its
+  // addresses are in the manifest): nothing to ask then.
+  const origins = [server + '/*'];
+  const granted = await chrome.permissions.contains({ origins }) || await chrome.permissions.request({ origins });
   if (!granted) throw new Error('The extension needs to reach ' + server + ' to save there.');
   const who = await browserName();
   const out = await call(server, '/api/browser/pair', { method: 'POST', body: { name: who.name, os: who.os } });
-  const pairing = { server, pairing: out.pairing, code: out.code, until: Date.now() + (out.expiresIn || 600) * 1000 };
-  await chrome.storage.local.set({ server, pairing });
-  await chrome.tabs.create({ url: server + '/#browser-connect=' + encodeURIComponent(out.code) });
+  // Where the person opens Chattering signed in: the address it names, else this one.
+  const app = /^https?:\/\//i.test(out.app || '') ? new URL(out.app).origin : server;
+  const pairing = { server, app, pairing: out.pairing, code: out.code, until: Date.now() + (out.expiresIn || 600) * 1000 };
+  await chrome.storage.local.set({ server, app, pairing });
+  await chrome.tabs.create({ url: app + '/#browser-connect=' + encodeURIComponent(out.code) });
   return pairing;
 }
 /** Is the code approved yet? Once it is, the link is kept. → 'linked' | 'waiting' | 'expired' | 'denied' */
@@ -91,7 +102,7 @@ export async function cancelLinking() { await chrome.storage.local.remove('pairi
 export async function refreshPerson() {
   const s = await state();
   const out = await call(s.server, '/api/browser/device', { credential: s.credential });
-  await chrome.storage.local.set({ person: { ...out.person, projects: out.projects, at: Date.now() } });
+  await chrome.storage.local.set({ person: { ...out.person, projects: out.projects, at: Date.now() }, ...(/^https?:\/\//i.test(out.app || '') ? { app: new URL(out.app).origin } : {}) });
   return out;
 }
 export async function unlink() {
@@ -247,4 +258,4 @@ export async function saveLink(url, title = '') {
   if (pdf) return call(s.server, '/api/browser/device/upload?' + new URLSearchParams({ url, title }), { method: 'PUT', credential: s.credential, body: pdf, type: 'application/pdf' });
   return call(s.server, '/api/browser/device/save', { method: 'POST', credential: s.credential, body: { url, title } });
 }
-export const openUrl = async (s, id) => s.server + '/#' + (id ? 'reading=' + encodeURIComponent(id) : 'reading');
+

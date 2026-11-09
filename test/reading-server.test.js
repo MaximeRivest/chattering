@@ -127,6 +127,9 @@ test('the reading list: save, read, mark, link a browser', { timeout: 90000 }, a
   const bytes = Buffer.from(await zip.arrayBuffer());
   assert.equal(bytes.readUInt32LE(0), 0x04034b50);
   assert.ok(bytes.includes(Buffer.from('chattering-browser-extension/manifest.json')));
+  // Set up for this Chattering: its addresses are in the copy handed out.
+  assert.ok(bytes.includes(Buffer.from('chattering-browser-extension/server.json')));
+  assert.equal(pair.app, null, 'no public address here: the extension approves where it saves');
 
   // Unlinked from the page: its credential stops working.
   assert.equal((await post('/api/reading/unlink', { browser: list.data.browsers[0].id })).status, 200);
