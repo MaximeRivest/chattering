@@ -73,6 +73,15 @@ test('the reading list: save, read, mark, link a browser', { timeout: 90000 }, a
   assert.equal(up.status, 200, JSON.stringify(upd));
   assert.equal(upd.item.kind, 'pdf');
   assert.equal(upd.item.title, 'some paper');
+  // A paper that came as a bare file (opened from a folder, dropped): the DOI
+  // and the title its metadata carries are its own; the same file again is the same item.
+  const local = Buffer.from('%PDF-1.7\n1 0 obj<</Type/Metadata>>stream\n<x:xmpmeta xmlns:x="adobe:ns:meta/"><prism:doi>10.1016/j.test.2024.1</prism:doi><dc:title><rdf:Alt><rdf:li xml:lang="x-default">A paper from a folder</rdf:li></rdf:Alt></dc:title></x:xmpmeta>\nendstream\n%%EOF\n');
+  const fromFile = await (await fetch(base + '/api/reading/upload?' + new URLSearchParams({ title: 'A-paper-from-a-folder.pdf' }), { method: 'PUT', body: local })).json();
+  assert.equal(fromFile.item.doi, '10.1016/j.test.2024.1');
+  assert.equal(fromFile.item.title, 'A paper from a folder');
+  const fromFileAgain = await (await fetch(base + '/api/reading/upload?' + new URLSearchParams({ title: 'copy.pdf' }), { method: 'PUT', body: local })).json();
+  assert.equal(fromFileAgain.again, true);
+  assert.equal(fromFileAgain.item.id, fromFile.item.id);
   const notPdf = await fetch(base + '/api/reading/upload?title=x', { method: 'PUT', body: 'hello' });
   assert.equal(notPdf.status, 400);
   const marked = await fetch(base + '/api/reading/upload?' + new URLSearchParams({ id: upd.item.id, name: 'paper.marked.pdf' }), { method: 'PUT', body: PDF });
@@ -119,7 +128,7 @@ test('the reading list: save, read, mark, link a browser', { timeout: 90000 }, a
   assert.equal((await get('/api/browser/device', { Authorization: 'Bearer chk_wrong' })).status, 401);
   list = await get('/api/reading');
   assert.equal(list.data.browsers.length, 1);
-  assert.equal(list.data.items.length, 4);
+  assert.equal(list.data.items.length, 5);
 
   // The extension, to load in a browser.
   const zip = await fetch(base + '/api/reading/extension.zip');
@@ -139,4 +148,75 @@ test('the reading list: save, read, mark, link a browser', { timeout: 90000 }, a
   assert.equal((await post('/api/reading/remove', { id: art.id })).status, 200);
   assert.equal((await get('/api/reading/item?id=' + encodeURIComponent(art.id))).status, 404);
   assert.equal((await post('/api/reading/restore', { id: art.id })).status, 200);
+});
+
+// Which project is a model's judgement (ai-programs.js reading_project): a
+// saved paper that names no project is filed where the model plainly says,
+// and stays in the inbox, with its guess first, when it is not certain.
+test('which project a saved paper is for is asked of a model, and filed only when it is certain', { timeout: 90000 }, async t => {
+  // Under the real home: a folder there is a project (one under /tmp is a loose conversation's).
+  const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.homedir(), '.reading-ai-')));
+  const agent = path.join(home, '.pi', 'agent');
+  const work = path.join(home, 'Projects', 'cornfield');
+  fs.mkdirSync(work, { recursive: true });
+  const sessions = path.join(agent, 'sessions', 'fixture');
+  fs.mkdirSync(sessions, { recursive: true });
+  fs.writeFileSync(path.join(sessions, 'corn.jsonl'), [
+    { type: 'session', version: 3, id: 'corn', cwd: work },
+    { type: 'message', id: 'u1', parentId: null, timestamp: '2026-09-27T10:00:00Z', message: { role: 'user', content: [{ type: 'text', text: 'Count the corn plants in the drone images.' }] } },
+  ].map(JSON.stringify).join('\n') + '\n');
+  // Automatic names on: the person agreed to small background model calls.
+  fs.mkdirSync(path.join(home, '.config', 'chattering'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'chattering', 'settings.json'), JSON.stringify({ backgroundAi: { decidedAt: '2026-09-26T00:00:00Z', names: true, memory: false } }));
+  require('./helpers/first-run.js').answerFirstRun(home);
+  // A Pi that answers what answer.txt says, and records what it was asked.
+  const cli = path.join(home, 'bin', 'fake-pi.js');
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('fs');
+const input = fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(path.join(home, 'pi-calls.jsonl'))}, JSON.stringify({ input }) + '\\n');
+const answer = fs.readFileSync(${JSON.stringify(path.join(home, 'answer.txt'))}, 'utf8');
+process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: answer }], stopReason: 'stop',
+  provider: 'fake', model: 'fake-1', timestamp: Date.now(), usage: { input: 40, output: 6, cacheRead: 0, cacheWrite: 0, totalTokens: 46 } } }) + '\\n');
+`);
+  const answer = (project, certain) => fs.writeFileSync(path.join(home, 'answer.txt'), `<project>\n${project}\n</project>\n<certain>\n${certain}\n</certain>\n<also_possible>\n[]\n</also_possible>`);
+  answer('none', 'no');
+  const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const port = s.address().port; await new Promise(r => s.close(r));
+  registerConsole(port, TOKEN);
+  const env = { ...process.env, ...require('./helpers/home-env.js').homeEnv(home), CHATTERING_PI_CLI: cli, PORT: String(port), CHATTERING_TLS_PORT: '0',
+    CHATTERING_HOST: '127.0.0.1', CHATTERING_LAN: '', CHATTERING_TOKEN: TOKEN, CHATTERING_PUBLIC_URL: '', CHATTERING_NO_WATCH: '1', CHATTERING_NO_SYNC: '1',
+    CHATTERING_CACHE_DIR: path.join(home, '.cache', 'chattering'), CHATTERING_CHECKPOINT_DIR: path.join(home, 'checkpoints'), CHATTERING_DELEGATION_ROOT: path.join(home, 'delegations'),
+    CHATTERING_PAPERS_API: 'http://127.0.0.1:9/none', PI_CODING_AGENT_DIR: agent, PI_AGENT_DIR: agent };
+  let log = '';
+  const child = spawn(process.execPath, ['server.js'], { cwd: path.join(__dirname, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', b => log += b); child.stderr.on('data', b => log += b);
+  t.after(() => require('./helpers/cleanup.js').stopAndRemove(child, home));
+  const base = 'http://127.0.0.1:' + port;
+  let project = null;
+  for (let i = 0; i < 400 && !project; i++) {
+    try { project = ((await (await fetch(base + '/api/reading')).json()).projects || []).map(p => p.name).find(n => /cornfield/.test(n)) || null; } catch {}
+    if (!project) await sleep(50);
+  }
+  assert.ok(project, 'the project is known: ' + JSON.stringify(await (await fetch(base + '/api/reading')).json()).slice(0, 400) + log.slice(-1500));
+  const upload = async name => (await (await fetch(base + '/api/reading/upload?' + new URLSearchParams({ title: name }), { method: 'PUT', body: Buffer.from('%PDF-1.4\n' + name + '\n%%EOF\n') })).json()).item;
+  const settled = async id => { for (let i = 0; i < 150; i++) { const it = (await (await fetch(base + '/api/reading/item?id=' + encodeURIComponent(id))).json()).item; if (!it.pending) return it; await sleep(100); } assert.fail('still finding the rest' + log); };
+
+  answer(project, 'yes');
+  const a = await upload('Maize stand counts from aerial photographs');
+  assert.deepEqual(a.projects, [], 'nothing in its words names a project: not filed at once');
+  assert.deepEqual((await settled(a.id)).projects, [project], 'the model was certain: filed' + log);
+  const asked = fs.readFileSync(path.join(home, 'pi-calls.jsonl'), 'utf8');
+  assert.match(asked, /Maize stand counts from aerial photographs/);
+  assert.match(asked, new RegExp(project));
+
+  answer(project, 'no');
+  const b = await settled((await upload('Reading soil maps with a neural network')).id);
+  assert.deepEqual(b.projects, [], 'a best guess is not filed');
+  assert.equal(b.suggested[0].project, project, 'it is the first suggestion');
+
+  answer('a-project-that-does-not-exist', 'yes');
+  const c = await settled((await upload('Something unrelated entirely')).id);
+  assert.deepEqual(c.projects, [], 'a name it invented files nothing');
 });

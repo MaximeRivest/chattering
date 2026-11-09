@@ -109,13 +109,20 @@ const store = {
     await fsp.mkdir(root, { recursive: true });
     const url = fieldValue('url', meta.url);
     const doi = fieldValue('doi', meta.doi);
-    if (url || doi) {
+    // The same PDF, byte for byte, is the same item too (a file has no address).
+    const pdf = parts && parts['paper.pdf'] != null ? Buffer.from(parts['paper.pdf']) : null;
+    const pdfSha = pdf ? crypto.createHash('sha256').update(pdf).digest('hex') : null;
+    if (url || doi || pdfSha) {
       for (const it of await store.list(root)) {
-        if ((url && it.url === url) || (doi && it.doi === doi)) {
+        if ((url && it.url === url) || (doi && it.doi === doi) || (pdfSha && it.pdfSha === pdfSha)) {
           for (const [name, data] of Object.entries(parts || {})) {
             if (data == null) continue;
             const file = partPath(root, it.id, name);
             if (!(await exists(file))) await writeAtomic(file, typeof data === 'string' ? data : Buffer.from(data));
+          }
+          if (pdfSha && !it.pdfSha && !it.files.pdf) {
+            const kept = await readJson(path.join(root, it.id, 'item.json'), null);
+            if (kept) { kept.pdfSha = pdfSha; await writeAtomic(path.join(root, it.id, 'item.json'), JSON.stringify(kept, null, 2) + '\n'); }
           }
           const got = await store.get(root, it.id);
           await writeNotes(root, it.id, got.item, got.marks);
@@ -138,6 +145,7 @@ const store = {
     if (!item.title) item.title = url ? new URL(url).hostname : 'Untitled';
     item.savedFrom = clean(meta.savedFrom, 120) || null;
     item.by = clean(meta.by, 80) || null;
+    if (pdfSha) item.pdfSha = pdfSha;
     for (const [name, data] of Object.entries(parts || {})) {
       if (data == null) continue;
       const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
@@ -158,6 +166,10 @@ const store = {
       if (!(await exists(path.join(itemDir(root, id), 'item.json')))) throw fail('no such item in your reading list', 404);
       await writeAtomic(file, bytes);
       const item = await readJson(path.join(itemDir(root, id), 'item.json'), {});
+      if (name === 'paper.pdf') {
+        item.pdfSha = crypto.createHash('sha256').update(bytes).digest('hex');
+        await writeAtomic(path.join(itemDir(root, id), 'item.json'), JSON.stringify(item, null, 2) + '\n');
+      }
       await writeNotes(root, id, item, await readJson(path.join(itemDir(root, id), 'marks.json'), null));
       return { ok: true, size: bytes.length };
     });

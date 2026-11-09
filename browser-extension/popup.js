@@ -23,6 +23,7 @@ async function start() {
     if (!s.person || Date.now() - (s.person.at || 0) > 5 * 60 * 1000) C.refreshPerson().catch(() => {});
   } catch (e) {
     if (e.unlinked) return showLink(await C.state(), e.message);
+    if (e.needsFileAccess) return showFileAccess(s, tab);
     show(`<h1>${h(tab.title || tab.url)}</h1><p class="bad">Not saved: ${h(e.message)}</p>`, footer(s));
   }
 }
@@ -34,6 +35,16 @@ function footer(s, id) {
 function wireFooter() {
   const u = document.getElementById('unlink');
   if (u) u.onclick = async () => { await C.unlink(); showLink(await C.state(), 'Unlinked.'); };
+}
+
+// A PDF opened from this computer: the browser lets an extension read files
+// only once its person says so, in the extension's own settings.
+function showFileAccess(s, tab) {
+  show(`<h1>${h(tab.title || 'This PDF')}</h1>
+    <p>This PDF is a file on this computer. To save files like it, turn on <b>Allow access to file URLs</b> for Chattering, once.</p>
+    <div class="row"><button type="button" class="primary" id="openSettings">Open the setting</button></div>
+    <p class="dim">Then click the Chattering button again. Chattering reads a file only when you save it.</p>`, footer(s));
+  document.getElementById('openSettings').onclick = () => chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
 }
 
 // ---- linking ----
@@ -79,8 +90,9 @@ function showLinking(s) {
 }
 
 // ---- saved ----
-function showSaved(s, out) {
+async function showSaved(s, out) {
   const it = out.item;
+  const fileOk = out.wantsPdf ? await chrome.extension.isAllowedFileSchemeAccess() : true;
   const projects = (s.person && s.person.projects) || [];
   const label = name => (projects.find(p => p.name === name) || {}).title || name;
   let chosen = new Set(it.projects || []);
@@ -89,13 +101,20 @@ function showSaved(s, out) {
     const where = chosen.size
       ? [...chosen].map(p => `<span class="chip">${h(label(p))}</span>`).join(' ')
       : `<span class="dim">In your inbox.</span>${sugg.length ? ` For ${sugg.map(x => `<button type="button" class="chip maybe" data-take="${h(x.project)}">${h(label(x.project))}?</button>`).join(' ')}` : ''}`;
-    const what = it.kind === 'pdf' || out.pdf ? 'The PDF is saved.' : it.kind === 'article' ? 'The article is saved.' : 'Its address is saved; Chattering fetches the page.';
+    const what = it.kind === 'pdf' || out.pdf ? 'The PDF is saved.' : it.kind === 'article' ? 'The article is saved.'
+      : out.wantsPdf ? '' : 'Its address is saved; Chattering fetches the page.';
+    // This site gives its PDF only to the browser's own page loads: the
+    // person downloads it, and the download is attached (background.js).
+    const need = out.wantsPdf ? `<p class="need"><b>One more step for this one.</b> This site does not let anything but your browser fetch the PDF. Press the <b>download</b> button of the PDF viewer (or Ctrl+S) in the next ten minutes: the file is attached here by itself.${fileOk ? '' : ' First, <button type="button" class="link" id="needFile">allow Chattering to read files</button>.'}</p>` : '';
     show(`<p class="ok">${out.again ? 'Already on your reading list' : 'Saved'}</p>
       <h1>${h(it.title)}</h1>
       <p class="dim">${h(what)}${out.pdfProblem ? ' <span class="bad">The PDF could not be kept: ' + h(out.pdfProblem) + '</span>' : ''}</p>
+      ${need}
       <div class="row">${where}</div>
       <div class="row"><button type="button" id="pick">${chosen.size ? 'Change projects' : 'Choose projects'}</button><button type="button" id="done">${it.state === 'done' ? 'Read: yes' : 'Mark read'}</button></div>
       <div id="picker"></div>`, footer(s, it.id));
+    const nf = document.getElementById('needFile');
+    if (nf) nf.onclick = () => chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id });
     for (const b of main.querySelectorAll('[data-take]')) b.onclick = async () => { chosen = new Set([b.dataset.take]); await apply(); };
     document.getElementById('pick').onclick = picker;
     document.getElementById('done').onclick = async () => { try { const r = await C.setDone(it.id, it.state !== 'done'); it.state = r.item.state; paint(); } catch (e) { alert(e.message); } };

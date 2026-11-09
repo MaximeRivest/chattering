@@ -67,6 +67,21 @@ function definitions(t) {
     inputs: { conversation_titles: t.list(t.string()), projects: t.list(t.string()), existing_group_names: t.list(t.string()) },
     outputs: { name: t.string() },
   });
+  // The reading list (design/111): which of the person's projects a saved
+  // paper or article is for.
+  add('reading_project', {
+    description: 'A person saved a paper or an article to read later. Say which ONE of their work projects it is most plainly for, from what each project is about. Choose a project only when reading this would clearly serve that project\u2019s work (its subject, its method, or its tools); a shared general theme such as "AI" or "software" is not enough. Answer "none" when no project plainly fits or when several fit about equally: the person files it themselves then. Use project names exactly as given.',
+    inputs: {
+      title: t.string(), authors: t.string(), source: s('the journal, conference or site'), summary: s('its abstract or opening, possibly empty'),
+      projects: t.list(t.object({ name: t.string(), about: t.string() })),
+    },
+    outputs: {
+      project: s('one project name exactly as given, or "none"'),
+      certain: t.enum('yes', 'no', { description: 'yes only when the choice is plain; no when it is a best guess' }),
+      also_possible: t.list(t.string(), { description: 'up to two other project names that could fit, best first; may be empty' }),
+    },
+    maxTokens: 300,
+  });
   add('note_title', {
     description: 'Title a distilled note of a work session, and say what it holds.',
     inputs: { note: t.string() },

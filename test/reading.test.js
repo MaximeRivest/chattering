@@ -72,18 +72,24 @@ test('the web\u2019s markup, made well-formed the way a browser reads it', () =>
   assert.ok(art && /Paragraph 11/.test(art.textContent), JSON.stringify(art && art.textContent.slice(0, 200)));
 });
 
-test('which project: the name counts most, then shared rare words; unsure stays in the inbox', () => {
+test('which project: sure by words only when the item names the project; else suggestions', () => {
   const projects = [
     { name: 'predatorprey', text: 'population dynamics of predators and prey, Lotka-Volterra models, ecology field data' },
-    { name: 'recorn', text: 'corn plants segmentation from drone images, leaf counting' },
+    { name: 'recorn', text: 'corn plants segmentation from drone images, leaf counting, plant phenotyping' },
     { name: 'segbench', text: 'a benchmark of segmentation models on plant images' },
+    { name: 'empty', text: 'interaction' },
   ];
   const sure = R.guessProjects('Predator prey cycles: a Lotka-Volterra model of lynx and hare populations', projects);
   assert.equal(sure.suggestions[0].project, 'predatorprey');
   assert.equal(sure.sure, true);
-  const torn = R.guessProjects('Segmentation of plant images', projects);
+  // Shared words point, they do not file.
+  const torn = R.guessProjects('Segmentation of plant images from drone flights', projects);
   assert.equal(torn.sure, false);
   assert.ok(torn.suggestions.some(s => s.project === 'recorn') && torn.suggestions.some(s => s.project === 'segbench'));
+  // A project of which one word is known never wins on that word (a paper on
+  // human-AI interaction was filed that way, 2026-11-09).
+  const thin = R.guessProjects('From explainable to interactive AI: a literature review on current trends in human-AI interaction', projects);
+  assert.equal(thin.sure, false);
   assert.deepEqual(R.guessProjects('', projects), { suggestions: [], sure: false });
 });
 
@@ -95,6 +101,22 @@ test('only the public internet is fetched for someone', async () => {
   await assert.rejects(R.safeFetch('http://localhost:1/'), /public internet/);
   await assert.rejects(R.safeFetch('file:///etc/passwd'), /http and https/);
   await assert.rejects(R.safeFetch('http://user:pw@example.com/'), /password/);
+});
+
+test('a PDF says which paper it is: the DOI of its metadata, never one from its pages', () => {
+  const zlib = require('node:zlib');
+  const xmp = doi => `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description>${doi ? `<prism:doi>${doi}</prism:doi>` : ''}<dc:title><rdf:Alt><rdf:li xml:lang="x-default">${doi ? 'The paper&apos;s real title' : 'logo.eps'}</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>`;
+  // An embedded picture's packet first, then the document's: the one with the DOI names it.
+  const a = Buffer.from(`%PDF-1.7\n1 0 obj<</Type/Metadata>>stream\n${xmp('')}\nendstream\n2 0 obj<</Type/Metadata>>stream\n${xmp('10.1016/J.IJHCS.2024.103301')}\nendstream\n3 0 obj<</URI(https://doi.org/10.9999/a.reference)>>endobj\n%%EOF\n`);
+  assert.deepEqual(R.pdfInfo(a), { doi: '10.1016/j.ijhcs.2024.103301', title: 'The paper\'s real title' });
+  // The information dictionary's doi, as written and inside a compressed object stream.
+  assert.equal(R.pdfInfo(Buffer.from('%PDF-1.4\n5 0 obj<</Title(x)/doi(10.1234/abc\\(1\\)def)>>endobj\n%%EOF\n')).doi, '10.1234/abc(1)def');
+  const packed = zlib.deflateSync(Buffer.from('7 0 <</Producer(p)/doi(10.5555/in.objstm)>>'));
+  const b = Buffer.concat([Buffer.from(`%PDF-1.5\n6 0 obj<</Type/ObjStm/N 1/First 4/Filter/FlateDecode/Length ${packed.length}>>stream\n`), packed, Buffer.from('\nendstream endobj\n%%EOF\n')]);
+  assert.equal(R.pdfInfo(b).doi, '10.5555/in.objstm');
+  // A DOI that only appears on the pages (a reference's link) is not the paper's.
+  assert.deepEqual(R.pdfInfo(Buffer.from('%PDF-1.4\n3 0 obj<</URI(https://doi.org/10.9999/a.reference)>>endobj\n%%EOF\n')), { doi: null, title: null });
+  assert.deepEqual(R.pdfInfo(Buffer.from('not a pdf')), { doi: null, title: null });
 });
 
 test('a library: saved once, changed, marked, put away and back', async () => {
@@ -144,6 +166,18 @@ test('a library: saved once, changed, marked, put away and back', async () => {
   // A note about it: a folder the notes code recognises as a notes folder.
   const dir = await store('notesFolder', root, a.id);
   assert.equal(require('../ink-notes.js').isNotePath(path.join(dir, '2026-11-09-1405.md')), true);
+});
+
+test('the same PDF saved twice, with no address, is one item', async () => {
+  const root = path.join(tmp(), 'reading');
+  const pdf = Buffer.from('%PDF-1.4\nthe same bytes\n%%EOF\n');
+  const a = await store('create', root, { title: 'A local paper' }, { 'paper.pdf': pdf });
+  const b = await store('create', root, { title: 'a-local-paper (1)' }, { 'paper.pdf': Buffer.from(pdf) });
+  assert.equal(b.again, true);
+  assert.equal(b.id, a.id);
+  const c = await store('create', root, { title: 'Another' }, { 'paper.pdf': Buffer.from('%PDF-1.4\nother bytes\n%%EOF\n') });
+  assert.notEqual(c.id, a.id);
+  assert.equal((await store('list', root)).length, 2);
 });
 
 test('two changes at once to one item: neither is lost', async () => {

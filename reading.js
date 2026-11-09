@@ -278,6 +278,81 @@ function fromCapture(input = {}) {
   };
 }
 
+// ---- what a PDF says it is ----------------------------------------------------
+
+// A PDF string's text: (literal) with its escapes, UTF-16 when it says so.
+function pdfString(raw) {
+  let b = Buffer.from(String(raw).replace(/\\([nrtbf()\\]|[0-7]{1,3}|\r?\n)/g, (_, c) => {
+    if (/^[0-7]/.test(c)) return String.fromCharCode(parseInt(c, 8) & 255);
+    return { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }[c] ?? (/[\r\n]/.test(c) ? '' : c);
+  }), 'latin1');
+  if (b[0] === 0xfe && b[1] === 0xff) { b = Buffer.from(b.subarray(2)); if (b.length % 2) b = b.subarray(0, b.length - 1); return b.swap16().toString('utf16le'); }
+  return b.toString('latin1');
+}
+/**
+ * The identity a PDF carries, read without a PDF library: its DOI (the
+ * `doi` entry of its information dictionary, or prism:doi / pdfx:doi /
+ * dc:identifier of its XMP metadata, which publishers write), and the
+ * title of that same metadata packet. Looked for as written and inside
+ * compressed object streams. A paper saved as a bare file (dropped,
+ * shared, opened from a folder) then gets its details like any other.
+ * Nothing is taken from the pages themselves: a reference's DOI must never
+ * pass for the paper's.
+ */
+function pdfInfo(bytes) {
+  const out = { doi: null, title: null };
+  if (!isPdf(bytes)) return out;
+  const zlib = require('zlib');
+  const texts = [];
+  // XMP packets (plain XML, by convention uncompressed).
+  for (let at = 0, n = 0; n < 40; n++) {
+    const a = bytes.indexOf('<x:xmpmeta', at);
+    if (a < 0) break;
+    const b = bytes.indexOf('</x:xmpmeta>', a);
+    if (b < 0 || b - a > 2 * 1024 * 1024) { at = a + 10; continue; }
+    texts.push({ xmp: true, text: bytes.subarray(a, b).toString('utf8') });
+    at = b;
+  }
+  // The file as written (dictionaries outside object streams).
+  const head = bytes.subarray(0, Math.min(bytes.length, 4 * 1024 * 1024)).toString('latin1');
+  const tail = bytes.length > 4 * 1024 * 1024 ? bytes.subarray(Math.max(4 * 1024 * 1024, bytes.length - 2 * 1024 * 1024)).toString('latin1') : '';
+  texts.push({ text: head }, { text: tail });
+  // Object streams (PDF 1.5+ keeps dictionaries in them, compressed).
+  let budget = 24 * 1024 * 1024;
+  for (let at = 0, n = 0; n < 300 && budget > 0; n++) {
+    const a = bytes.indexOf('/ObjStm', at);
+    if (a < 0) break;
+    at = a + 7;
+    const st = bytes.indexOf('stream', a);
+    if (st < 0 || st - a > 400) continue;
+    let from = st + 6;
+    if (bytes[from] === 0x0d) from++;
+    if (bytes[from] === 0x0a) from++;
+    const end = bytes.indexOf('endstream', from);
+    if (end < 0 || end - from > 8 * 1024 * 1024) continue;
+    try { const t = zlib.inflateSync(bytes.subarray(from, end), { maxOutputLength: 4 * 1024 * 1024 }); budget -= t.length; texts.push({ text: t.toString('latin1') }); } catch {}
+    at = end;
+  }
+  for (const t of texts) {
+    let doi = null;
+    if (t.xmp) {
+      const m = /<(?:prism|pdfx|crossmark):doi>\s*([^<\s]+)/i.exec(t.text) || /\b(?:prism|pdfx):doi\s*=\s*"([^"]+)"/i.exec(t.text)
+        || /<dc:identifier>\s*(?:<rdf:[A-Za-z]+>\s*<rdf:li[^>]*>\s*)?(?:doi:|https?:\/\/(?:dx\.)?doi\.org\/)\s*([^<\s]+)/i.exec(t.text);
+      doi = m ? doiFrom(m[1]) : null;
+      if (doi && !out.title) {
+        const tm = /<dc:title>[\s\S]{0,200}?<rdf:li[^>]*>([^<]{4,400})<\/rdf:li>/i.exec(t.text);
+        if (tm) out.title = clean(decodeEntities(tm[1]), 400) || null;
+      }
+    } else {
+      const m = /\/doi\s*\(((?:\\.|[^\\)]){6,200})\)/i.exec(t.text);
+      doi = m ? doiFrom(pdfString(m[1])) : null;
+    }
+    if (doi && !out.doi) out.doi = doi;
+    if (out.doi && out.title) break;
+  }
+  return out;
+}
+
 // ---- articles: their images, and their text as Markdown --------------------
 
 const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/avif': 'avif' };
@@ -472,8 +547,10 @@ function terms(text) {
  * lately the person worked there) }]. A project's own name in the item
  * counts most; then words the item shares with what the project is about,
  * weighted by how rare they are across projects (tf-idf); then recency, a
- * little, to break near ties. `sure`: the first is clearly ahead — the item
- * is filed there; otherwise it waits in the inbox with these as suggestions.
+ * little, to break near ties. `sure`: the item names the project and no
+ * other comes close — it is filed there; otherwise these are suggestions
+ * (shared words alone filed a paper on human-AI interaction under a
+ * project of which one word was known, 2026-11-09).
  */
 function guessProjects(doc, projects) {
   const d = terms(doc);
@@ -482,26 +559,32 @@ function guessProjects(doc, projects) {
   const df = new Map();
   for (const { t } of docs) for (const w of t.keys()) df.set(w, (df.get(w) || 0) + 1);
   const N = docs.length;
+  const squashed = String(doc).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '');
   const scored = docs.map(({ p, t }) => {
-    let s = 0;
+    let s = 0, shared = 0;
     for (const [w, n] of d) {
       const m = t.get(w);
       if (!m) continue;
+      shared++;
       const idf = Math.log(1 + N / (df.get(w) || 1));
       s += Math.min(n, 4) * (1 + Math.log(m)) * idf * idf;
     }
-    s /= Math.sqrt(10 + [...t.values()].reduce((a, b) => a + b, 0)) ;
+    // By how much is said of the project, with a floor: a project nearly
+    // nothing is known of must not win on one shared word.
+    s /= Math.sqrt(Math.max(300, [...t.values()].reduce((a, b) => a + b, 0)));
+    // The project's own name in the item ("predator prey" for predatorprey).
+    const name = String(p.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const named = name.length >= 6 && squashed.includes(name);
     const nameWords = [...terms(String(p.name || '').replace(/[-_.]+/g, ' ')).keys()].filter(w => w.length >= 4);
-    const whole = String(p.name || '').toLowerCase();
-    const docText = String(doc).toLowerCase();
-    if (whole.length >= 4 && docText.includes(whole)) s += 4;
-    else if (nameWords.length && nameWords.every(w => d.has(w))) s += 2;
+    if (named) s += 4;
     else if (nameWords.some(w => d.has(w))) s += 1.5 * nameWords.filter(w => d.has(w)).length / nameWords.length;
     s += 0.15 * Math.max(0, Math.min(1, Number(p.recent) || 0));
-    return { project: p.name, score: s };
+    return { project: p.name, score: s, named, shared };
   }).filter(x => x.score > 0.2).sort((a, b) => b.score - a.score);
   const [a, b] = scored;
-  const sure = !!a && a.score >= 1.2 && (!b || a.score >= 1.6 * b.score);
+  // Sure by words alone only when the item names the project; anything
+  // subtler is a suggestion (the server asks a model, or the person).
+  const sure = !!a && a.named && (!b || a.score >= 1.6 * b.score);
   return { suggestions: scored.slice(0, 5).map(x => ({ project: x.project, score: Math.round(x.score * 1000) / 1000 })), sure };
 }
 
@@ -606,5 +689,5 @@ module.exports = {
   STATES, PART_RE, ID_RE, MAX_PART, MAX_MARKS, PERSON_FIELDS, META_FIELDS,
   fail, clean, cleanText, day, itemDir, fieldValue, applyFields, normalizeMark, normalizePdfMarks, markCount, normalizeProjects,
   slugify, doiFrom, arxivFrom, pageMeta, fromCapture, keepImages, extractArticle, htmlToMarkdown, notesMarkdown,
-  guessProjects, terms, isPublicAddress, safeFetch, isPdf, pageText, partPath, checkId, checkPart, plain, tidyHtml,
+  guessProjects, terms, isPublicAddress, safeFetch, isPdf, pdfInfo, pageText, partPath, checkId, checkPart, plain, tidyHtml,
 };

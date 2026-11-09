@@ -27,6 +27,18 @@ read and mark what you saved.
   without it): to fetch a paper's PDF when it sits on another site than its
   page. Without it, Chattering fetches the open copy itself when there is one.
 
+- **Files on this computer, only if you turn it on**: a PDF opened from a
+  folder (`file:///…/paper.pdf`) is saved once you turn on *Allow access to
+  file URLs* in the extension's settings (`chrome://extensions`, Details).
+  The button says so and opens the setting the first time. Chattering reads
+  a file only when you save it.
+
+- **Downloads**: some publishers (ACM, behind Cloudflare) give a PDF only
+  to the browser's own page loads; nothing else may fetch it again. After
+  you save such a PDF tab, the extension asks you to press the viewer's
+  download button, and attaches the next PDF downloaded (within ten
+  minutes) to what you saved. It reads no other download.
+
 It keeps one secret, the link to your Chattering. That link opens only the
 routes that save to your reading list, for you; it cannot read your
 conversations or files. Unlink it from the extension or from Chattering's

@@ -24,3 +24,5 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .picker label:hover { background: var(--chip); }
 footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 8px 14px; font-size: 12px; color: var(--dim); }
 footer a, footer button.link { color: var(--dim); background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
+.need { border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+button.link { color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; border-radius: 0; }

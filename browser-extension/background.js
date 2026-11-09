@@ -29,3 +29,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     await badge('!', '#b3261e', 'Not saved: ' + e.message + (e.unlinked ? ' Click the button to link this browser.' : ''));
   }
 });
+
+// The PDF downloaded right after a save that lacked it (chattering.js
+// attachDownload): attached to that item, and the button says so.
+chrome.downloads.onChanged.addListener(async delta => {
+  if (!delta.state || delta.state.current !== 'complete') return;
+  try {
+    const [download] = await chrome.downloads.search({ id: delta.id });
+    const title = await C.attachDownload(download);
+    if (title) await badge('✓', '#2f8a4a', `The PDF you downloaded is attached to “${title}”.`);
+  } catch (e) {
+    await badge('!', '#b3261e', 'The downloaded PDF was not attached: ' + e.message);
+  }
+});

@@ -118,6 +118,47 @@ with no Tailscale and nothing opened to the internet.
   is the public address (`<name>.rockfrog.site`, design/92) answering the
   extension's routes only, with the link started from inside Chattering.
 
+## Added the same evening: PDFs as files, and which project by judgement
+
+*Maxime, with a screenshot of a downloaded paper open in Chromium
+(`file:///home/…/From-explainable-to-interactive-AI….pdf`) and the button
+answering "Only web pages can be saved": "make it so that .pdf like that
+work too!"*
+
+- **A PDF opened from a folder is saved.** The extension reads the file
+  (`host_permissions: file:///*`, which does nothing until the person turns
+  on *Allow access to file URLs* for it; the button says so and opens the
+  setting the first time) and sends it. It has no address: the same file
+  again is the same item by its bytes (`pdfSha`).
+- **A PDF says which paper it is.** `reading.js pdfInfo` reads the DOI a
+  publisher writes into the file (the information dictionary's `doi`, XMP
+  `prism:doi` / `pdfx:doi` / `dc:identifier`, also inside compressed object
+  streams) and the title of that same packet, without a PDF library. A
+  file dropped, shared or opened from a folder then gets its details like a
+  page would, and joins an item saved earlier with the same DOI. Never a
+  DOI from the pages: a reference's must not pass for the paper's.
+- **Some sites give a PDF only to the browser's own page loads** (ACM's
+  Digital Library behind Cloudflare: a script's request, the page's own
+  included, and even the browser's download manager get 403, measured on
+  the Spark). Nothing is spoofed to get around that. The item is saved with
+  its details (the DOI is in the address), and the extension says: press
+  the PDF viewer's download button; for ten minutes the next PDF downloaded
+  is attached to that item by itself (`downloads` permission,
+  `background.js`). Or open the downloaded file and press the button: the
+  DOI in the file joins the two.
+- **Which project is a judgement, asked of a model.** Shared words filed
+  that very paper (a review of human-AI interaction) under `predatorprey`,
+  of which one word was known. Words now file only when the item names its
+  project; otherwise, once the paper's details are known, the program
+  `reading_project` (ai-programs.js: the item's title, source and abstract;
+  the person's projects with what each is about) chooses one project or
+  none, and says whether it is certain. Certain: filed. A guess: the inbox,
+  its guess first. Asked on the settings model with thinking off, as the
+  person (their own Pi on their own account), only when automatic names
+  are on; every call is in the Programs pages, to be judged. Asked on that
+  paper with the real projects, it answered "none; possibly chattering,
+  bigspin".
+
 ## Not built yet
 
 - The Chrome Web Store listing (one-click install) and Firefox (the

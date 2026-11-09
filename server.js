@@ -10153,6 +10153,33 @@ function readingGuess(identity, meta, extra = '') {
   return readingLib.guessProjects(doc, projects);
 }
 
+// Which project, asked of a model (ai-programs.js reading_project): the
+// person's projects with what each is about, the item's title, source and
+// abstract. Words alone file a paper only when it names its project
+// (reading.js guessProjects); a paper's subject against a project's work is
+// a judgement. Answers { project, sure, others } or null when no model may
+// be asked (automatic names off) or none answers; every call is in the
+// Programs pages, to be judged.
+async function readingProjectChoice(identity, person, item, extra, lexical) {
+  if (!backgroundAllowed('names')) return null;
+  const all = readingProjects(identity);
+  if (!all.length) return null;
+  // The projects worked on lately, and the ones the words point at.
+  const pick = new Set([...all.slice(0, 60).map(p => p.name), ...lexical.map(x => x.project)]);
+  const about = name => readingProjectAbout(name).replace(/^#.*$/gm, '').replace(/\*\*Abstract\.\*\*/g, '').replace(/[*_`>#]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 420);
+  const projects = all.filter(p => pick.has(p.name)).map(p => ({ name: p.name, about: [p.title, about(p.name)].filter(Boolean).join(': ') || 'nothing written about it yet' }));
+  const summary = String(item.abstract || item.excerpt || extra || '').replace(/\s+/g, ' ').slice(0, 2400);
+  try {
+    const { outputs } = await aiProgram('reading_project', {
+      title: String(item.title || ''), authors: (item.authors || []).slice(0, 8).join(', '), source: String(item.venue || item.site || ''), summary, projects,
+    }, { automatic: true, background: 'names', thinking: 'off', timeoutMs: 60000, person: person.id, caller: { user: programPerson(person) } });
+    const known = new Set(projects.map(p => p.name));
+    const project = known.has(outputs.project) ? outputs.project : null;
+    const others = (Array.isArray(outputs.also_possible) ? outputs.also_possible : []).filter(n => known.has(n) && n !== project).slice(0, 2);
+    return { project, sure: !!project && outputs.certain === 'yes', others };
+  } catch (e) { console.error('[reading] which project: ' + e.message); return null; }
+}
+
 /**
  * Save something to the requester's reading list. capture: what the browser,
  * a page or the CLI sends ({ url, title, meta, article, doi, projects, pdf? });
@@ -10170,6 +10197,14 @@ async function readingSave(identity, capture = {}, { savedFrom = 'Chattering', p
   if (pdf && pdf.length) {
     if (!readingLib.isPdf(pdf)) throw Object.assign(new Error('The file sent is not a PDF.'), { status: 400 });
     parts['paper.pdf'] = pdf;
+    // A paper that came as a bare file (dropped, shared, opened from a
+    // folder): the DOI it carries, so its details are found like any other's;
+    // its own title when it came with a file's name or none.
+    if (!meta.doi) {
+      const info = readingLib.pdfInfo(pdf);
+      if (info.doi) meta.doi = info.doi;
+      if (info.title && (!meta.title || !/\s/.test(meta.title) || /\.pdf$/i.test(meta.title))) meta.title = info.title;
+    }
   }
   if (article) {
     // Pictures the browser already had (data: addresses) are kept now; the
@@ -10184,24 +10219,42 @@ async function readingSave(identity, capture = {}, { savedFrom = 'Chattering', p
   const projects = explicit.length ? explicit : guess.sure ? [guess.suggestions[0].project] : [];
   const item = await readingOp(lib, 'create', { ...meta, projects, suggested: guess.sure ? [] : guess.suggestions,
     savedFrom: String(savedFrom || '').slice(0, 120), by: lib.person.id, pending: true }, parts);
+  // Saved before without its paper, and the paper came now: nothing is missing any more.
+  if (item.again && parts['paper.pdf'] && item.problem) await readingOp(lib, 'update', item.id, { problem: '' }, { who: 'server' }).catch(() => {});
   // Words selected on the page when it was saved: its first highlight.
   const selection = typeof capture.selection === 'string' ? capture.selection.trim().slice(0, 4000) : '';
   if (selection && article && !item.again) await readingOp(lib, 'mark', item.id, { add: { quote: selection, by: lib.person.id } }).catch(() => {});
   readingChanged(lib, item.id);
-  readingEnrich(lib, item.id, { fromArticle: !!article }).catch(e => console.error('[reading] ' + item.id + ': ' + e.message));
+  // Filed nowhere yet: asked again once its details are known (a file's name says little).
+  readingEnrich(lib, item.id, { fromArticle: !!article, guessFor: !item.again && !projects.length ? identity : null }).catch(e => console.error('[reading] ' + item.id + ': ' + e.message));
   return { item, suggestions: guess.suggestions, filed: projects, sure: !explicit.length && guess.sure, again: !!item.again };
 }
 
 // What a saved item still lacks, found behind the save: the paper's details
 // (the papers database, by DOI), an open PDF when only a page was saved, a
 // bare link's page, the pictures of an article. One job per item at a time.
-async function readingEnrich(lib, id, { fromArticle = false } = {}) {
+async function readingEnrich(lib, id, { fromArticle = false, guessFor = null } = {}) {
   const k = lib.root + '|' + id;
   if (readingWork.has(k)) return readingWork.get(k);
   const job = (async () => {
     const problems = [];
     let { item } = await readingOp(lib, 'get', id);
     const set = async patch => { item = await readingOp(lib, 'update', id, patch, { who: 'server' }); readingChanged(lib, id); };
+    // A paper kept as a file without its DOI (saved before this was read, or
+    // fetched by its address): the DOI its own metadata carries.
+    const fromPdf = async () => {
+      if (item.doi || !item.files.pdf) return;
+      try {
+        const abs = readingLib.partPath(lib.root, id, 'paper.pdf');
+        const st = await lib.actor.io.stat(abs);
+        if (st.size > 15 * 1024 * 1024) return; // read whole through a person's host: its limit
+        const info = readingLib.pdfInfo(await lib.actor.io.readFile(abs));
+        const patch = {};
+        if (info.doi) patch.doi = info.doi;
+        if (info.title && (!item.title || !/\s/.test(item.title))) patch.title = info.title;
+        if (Object.keys(patch).length) await set(patch);
+      } catch {}
+    };
     // The paper's details, when it has a DOI: title, authors, venue, year,
     // abstract, and an open copy of the PDF if there is one.
     const lookUp = async () => {
@@ -10217,6 +10270,7 @@ async function readingEnrich(lib, id, { fromArticle = false } = {}) {
         }
       } catch (e) { problems.push('its details could not be looked up (' + e.message + ')'); }
     };
+    await fromPdf();
     await lookUp();
     // A bare link (a phone's Share, the CLI): its page, fetched here. A PDF is
     // kept as it is; a web page's article is taken out of it.
@@ -10224,7 +10278,7 @@ async function readingEnrich(lib, id, { fromArticle = false } = {}) {
       try {
         const got = await readingLib.safeFetch(item.url, { accept: 'text/html,application/pdf;q=0.9,*/*;q=0.5' });
         if (got.status >= 400) throw new Error('the site answered ' + got.status);
-        if (readingLib.isPdf(got.bytes)) { await readingOp(lib, 'put', id, 'paper.pdf', got.bytes); item = (await readingOp(lib, 'get', id)).item; }
+        if (readingLib.isPdf(got.bytes)) { await readingOp(lib, 'put', id, 'paper.pdf', got.bytes); item = (await readingOp(lib, 'get', id)).item; if (!item.doi) { await fromPdf(); await lookUp(); } }
         else if (/html|xml/.test(got.type) || !got.type) {
           const html = readingLib.pageText(got.bytes, got.type);
           const pm = readingLib.pageMeta(html);
@@ -10261,8 +10315,12 @@ async function readingEnrich(lib, id, { fromArticle = false } = {}) {
     if (!item.files.pdf && item.pdfUrl) {
       try {
         const got = await readingLib.safeFetch(item.pdfUrl, { accept: 'application/pdf,*/*;q=0.5', maxBytes: readingLib.MAX_PART });
-        if (readingLib.isPdf(got.bytes)) { await readingOp(lib, 'put', id, 'paper.pdf', got.bytes); readingChanged(lib, id); }
-        else if (!item.files.article) problems.push('its PDF address did not give a PDF (it may need a sign-in: save it from the browser while signed in)');
+        if (readingLib.isPdf(got.bytes)) {
+          await readingOp(lib, 'put', id, 'paper.pdf', got.bytes); readingChanged(lib, id);
+          item = (await readingOp(lib, 'get', id)).item;
+          if (!item.doi) { await fromPdf(); await lookUp(); }
+        }
+        else if (!item.files.article) problems.push('its PDF address did not give a PDF');
       } catch (e) { if (!item.files.article) problems.push('its PDF could not be fetched (' + e.message + ')'); }
     }
     // An article's pictures that are still addresses: kept with it.
@@ -10291,8 +10349,32 @@ async function readingEnrich(lib, id, { fromArticle = false } = {}) {
       } catch (e) { problems.push('some pictures could not be kept (' + e.message + ')'); }
     }
     item = (await readingOp(lib, 'get', id)).item;
+    // Which project, with what is known now (the paper's title, abstract,
+    // venue): only for an item still in the inbox, untouched by its person.
+    if (guessFor && !item.projects.length) {
+      try {
+        let extra = '';
+        if (item.files.markdown) { try { extra = (await lib.actor.io.readFile(readingLib.partPath(lib.root, id, 'article.md'))).toString('utf8').slice(0, 6000); } catch {} }
+        const guess = readingGuess(guessFor, item, extra);
+        let file = guess.sure ? guess.suggestions[0].project : null, suggested = guess.suggestions;
+        if (!file) {
+          const choice = await readingProjectChoice(guessFor, lib.person, item, extra, guess.suggestions);
+          if (choice) {
+            if (choice.sure) file = choice.project;
+            // Its choice first, then its other guesses, then the words'.
+            const order = [choice.project, ...choice.others, ...guess.suggestions.map(x => x.project)].filter(Boolean);
+            suggested = [...new Set(order)].slice(0, 5).map((project, i) => ({ project, score: i === 0 && choice.project ? 1 : (guess.suggestions.find(x => x.project === project) || {}).score || 0.5 }));
+          }
+        }
+        const now = (await readingOp(lib, 'get', id)).item;
+        if (!now.projects.length) await set(file ? { projects: [file], suggested: [] } : { suggested });
+      } catch (e) { console.error('[reading] guess for ' + id + ': ' + e.message); }
+    }
     const nothing = item.kind === 'link' && problems.length;
-    await set({ pending: false, problem: nothing ? 'Only the address was saved: ' + problems.join('; ') + '.' : '' });
+    // Many publishers give a PDF only to a signed-in browser's own page loads:
+    // the way in is the file itself, downloaded and saved (it joins this item
+    // by its DOI, or by the extension, which attaches the next download).
+    await set({ pending: false, problem: nothing ? 'Only the address is saved: ' + problems.join('; ') + '. To add the paper itself: open it in your browser, download the PDF, and save that file (open it and press the Chattering button, or drop it on the Reading page).' : '' });
   })().finally(() => readingWork.delete(k));
   readingWork.set(k, job);
   return job;
@@ -10355,7 +10437,7 @@ function readingExtensionZip(req) {
   const manifest = files.find(f => f.name.endsWith('/manifest.json'));
   if (manifest && addresses.length) {
     const m = JSON.parse(manifest.data.toString('utf8'));
-    m.host_permissions = addresses.map(a => a + '/*');
+    m.host_permissions = [...new Set([...(m.host_permissions || []), ...addresses.map(a => a + '/*')])];
     manifest.data = Buffer.from(JSON.stringify(m, null, 2) + '\n');
     files.push({ name: 'chattering-browser-extension/server.json', data: JSON.stringify({ server: addresses[0], addresses }, null, 2) + '\n', date: new Date() });
   }
@@ -10449,7 +10531,8 @@ async function readingRoute(u, req, res, identity) {
   if (at === '/api/reading/retry' && req.method === 'POST') {
     await readingOp(lib, 'update', bid, { pending: true, problem: '' }, { who: 'server' });
     readingChanged(lib, bid);
-    readingEnrich(lib, bid).catch(e => console.error('[reading] ' + bid + ': ' + e.message));
+    // Still in the inbox: which project is asked again too.
+    readingEnrich(lib, bid, { guessFor: identity }).catch(e => console.error('[reading] ' + bid + ': ' + e.message));
     return json(res, 200, { ok: true });
   }
   if (at === '/api/reading/note' && req.method === 'POST') {
@@ -23381,6 +23464,8 @@ async function handleRequest(req, res) {
           if (!id) return json(res, 200, await readingSave(identity, { url: u.searchParams.get('url') || '', title: u.searchParams.get('title') || '', doi: u.searchParams.get('doi') || '', projects: u.searchParams.getAll('project') }, { savedFrom: from, pdf: bytes }));
           const lib = readingLibraryOf(identity);
           const out = await readingOp(lib, 'put', id, 'paper.pdf', bytes);
+          // It has its paper now: what was said of its missing PDF goes.
+          await readingOp(lib, 'update', id, { problem: '' }, { who: 'server' });
           readingChanged(lib, id);
           return json(res, 200, out);
         }

@@ -9,7 +9,12 @@
 //   - the Chattering address you give it (asked when you link it): to send
 //     what you save there;
 //   - all sites, only if you allow it (optional): to fetch a paper's PDF that
-//     sits on another site than its page, with your sign-ins.
+//     sits on another site than its page, with your sign-ins;
+//   - files on this computer, only if you turn on "Allow access to file
+//     URLs" for it (off by default): to save a PDF you opened from a folder;
+//   - downloads: when a site will not give its PDF to an extension (some
+//     publishers answer only the browser's own page loads), the PDF you
+//     download right after saving is attached to what you saved.
 // It keeps one secret: the link to your Chattering, which can only save to
 // your reading list. Unlink it there (Reading → Save from your browser).
 
@@ -179,9 +184,32 @@ async function fetchInPage(url, max) {
   } catch { return null; }
 }
 
+// A file opened from this computer (file:///…/paper.pdf).
+const isFileUrl = u => /^file:\/\//i.test(String(u || ''));
+// A PDF's name as a title: "Smith-2020_deep-learning.pdf" → "Smith 2020 deep learning".
+const titleFromName = name => String(name || '').replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+async function localPdf(tab) {
+  if (!(await chrome.extension.isAllowedFileSchemeAccess())) {
+    throw Object.assign(new Error('To save a PDF opened from this computer, turn on “Allow access to file URLs” for Chattering, once.'), { needsFileAccess: true });
+  }
+  let bytes;
+  try { bytes = new Uint8Array(await (await fetch(tab.url)).arrayBuffer()); }
+  catch { throw new Error('This file could not be read.'); }
+  if (bytes.length > MAX_PDF) throw new Error('This PDF is larger than 200 MB.');
+  if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') throw new Error('Of the files on this computer, only PDFs can be saved.');
+  let name = '';
+  try { name = decodeURIComponent(new URL(tab.url).pathname.split('/').pop() || ''); } catch {}
+  // The viewer's title is the PDF's own when it has one, else the file's name.
+  const shown = String(tab.title || '').trim();
+  const title = shown && shown !== name ? shown : titleFromName(name);
+  return { page: { url: '', title, meta: {}, article: null, selection: '', isPdf: true, local: true, fileName: name }, pdf: bytes };
+}
+
 /** What the page in `tab` is: its words, and its PDF's bytes when there is one. */
 export async function capture(tab) {
+  if (isFileUrl(tab.url)) return localPdf(tab);
   let page;
+  let scripted = true;
   try {
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['vendor/Readability.js'] }).catch(() => {});
     [{ result: page }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readPage, args: [{ MAX_PDF }] });
@@ -189,13 +217,17 @@ export async function capture(tab) {
     // A page the browser keeps scripts out of (its own pages, the store,
     // a PDF in some viewers): only its address and title.
     page = { url: tab.url, title: tab.title, meta: {}, article: null, selection: '', isPdf: /\.pdf(?:$|[?#])/i.test(tab.url || '') };
+    scripted = false;
   }
   page = page || { url: tab.url, title: tab.title, meta: {}, article: null, selection: '', isPdf: false };
-  if (!/^https?:/i.test(page.url || '')) throw new Error('Only web pages (http and https) can be saved.');
+  if (!/^https?:/i.test(page.url || '')) throw new Error('Only web pages and PDFs can be saved (not this browser’s own pages).');
   let pdf = null;
-  const pdfUrl = page.isPdf ? (tab.url || page.url) : page.meta && page.meta.pdfUrl;
+  // A page the extension could not look into may be a PDF in the browser's
+  // viewer whose address does not say so (arxiv.org/pdf/1706.03762): asked.
+  if (!scripted && !page.isPdf) { pdf = await fetchPdf(tab.url, tab.url); if (pdf) page.isPdf = true; }
+  const pdfUrl = pdf ? null : page.isPdf ? (tab.url || page.url) : page.meta && page.meta.pdfUrl;
   if (pdfUrl) {
-    pdf = await fetchPdf(pdfUrl);
+    pdf = await fetchPdf(pdfUrl, tab.url);
     if (!pdf && !page.isPdf) {
       // From the page itself (same site, its cookies), when the extension may not reach it.
       try { const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: fetchInPage, args: [pdfUrl, MAX_PDF] }); if (result) pdf = Uint8Array.from(atob(result), c => c.charCodeAt(0)); } catch {}
@@ -213,8 +245,14 @@ export async function capture(tab) {
 }
 // A PDF fetched by the extension with the browser's sign-ins: allowed for
 // the tab's own site (activeTab), and any site if "all sites" is allowed.
-async function fetchPdf(url) {
+async function fetchPdf(url, tabUrl = '') {
   try {
+    // Only where the browser lets this extension read: the tab's own site
+    // (granted by the click), or a site it was allowed (a refused request
+    // would only leave an error in the browser's log).
+    const origin = new URL(url).origin;
+    const sameAsTab = !!tabUrl && new URL(tabUrl).origin === origin;
+    if (!sameAsTab && !(await chrome.permissions.contains({ origins: [origin + '/*'] }))) return null;
     const res = await fetch(url, { credentials: 'include' });
     if (!res.ok) return null;
     const buf = new Uint8Array(await res.arrayBuffer());
@@ -228,6 +266,12 @@ export async function save(tab) {
   const s = await state();
   if (!linked(s)) throw Object.assign(new Error('Link this browser to your Chattering first.'), { unlinked: true });
   const { page, pdf } = await capture(tab);
+  if (page.local) {
+    // A PDF from this computer: it has no address; the file itself is sent.
+    const out = await call(s.server, '/api/browser/device/upload?' + new URLSearchParams({ title: page.title }), { method: 'PUT', credential: s.credential, body: pdf, type: 'application/pdf' });
+    out.pdf = true;
+    return out;
+  }
   const body = { url: page.url, title: page.title, meta: page.meta, article: page.isPdf ? null : page.article, selection: page.isPdf ? '' : page.selection };
   let out;
   if (pdf && (page.isPdf || !body.article)) {
@@ -240,8 +284,39 @@ export async function save(tab) {
   } else {
     out = await call(s.server, '/api/browser/device/save', { method: 'POST', credential: s.credential, body });
   }
+  // A PDF in the browser's viewer whose file could not be had (the site
+  // refuses everything but its own page loads): the one downloaded next is it.
+  if (page.isPdf && !out.pdf && !out.item.files.pdf) { out.wantsPdf = true; await awaitDownload(out.item); }
   return out;
 }
+// ---- the PDF downloaded right after a save -------------------------------------
+// Some sites give a PDF only to the browser's own page loads: the viewer shows
+// it, and nothing else may fetch it again. The person then presses the
+// viewer's download button; for ten minutes after a save that lacked its PDF,
+// the next PDF downloaded is attached to that item (background.js listens).
+const AWAIT_MS = 10 * 60 * 1000;
+export async function awaitDownload(item) { await chrome.storage.local.set({ awaiting: { id: item.id, title: item.title, until: Date.now() + AWAIT_MS } }); }
+export async function awaiting() {
+  const { awaiting: a } = await chrome.storage.local.get('awaiting');
+  if (a && Date.now() < a.until) return a;
+  if (a) await chrome.storage.local.remove('awaiting');
+  return null;
+}
+/** A download finished: if a saved item waits for its PDF and this is one, it is attached. → the item's title, or null. */
+export async function attachDownload(download) {
+  const a = await awaiting();
+  if (!a || !download || !download.filename) return null;
+  if (!/pdf/i.test(download.mime || '') && !/\.pdf$/i.test(download.filename)) return null;
+  if (!(await chrome.extension.isAllowedFileSchemeAccess())) throw Object.assign(new Error('Turn on “Allow access to file URLs” for Chattering, then download the PDF again.'), { needsFileAccess: true });
+  const url = 'file://' + download.filename.split('/').map(encodeURIComponent).join('/');
+  const bytes = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  if (bytes.length > MAX_PDF || String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') return null;
+  const s = await state();
+  await call(s.server, '/api/browser/device/upload?' + new URLSearchParams({ id: a.id }), { method: 'PUT', credential: s.credential, body: bytes, type: 'application/pdf' });
+  await chrome.storage.local.remove('awaiting');
+  return a.title;
+}
+
 export async function setProjects(id, projects) {
   const s = await state();
   return call(s.server, '/api/browser/device/update', { method: 'POST', credential: s.credential, body: { id, projects } });
@@ -254,6 +329,7 @@ export async function setDone(id, done) {
 export async function saveLink(url, title = '') {
   const s = await state();
   if (!linked(s)) throw Object.assign(new Error('Link this browser to your Chattering first.'), { unlinked: true });
+  if (isFileUrl(url)) return save({ url, title });
   const pdf = /^https?:/i.test(url) ? await fetchPdf(url) : null;
   if (pdf) return call(s.server, '/api/browser/device/upload?' + new URLSearchParams({ url, title }), { method: 'PUT', credential: s.credential, body: pdf, type: 'application/pdf' });
   return call(s.server, '/api/browser/device/save', { method: 'POST', credential: s.credential, body: { url, title } });
