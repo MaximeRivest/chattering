@@ -1300,6 +1300,11 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .msg .msg-show-all { display: block; margin: 12px 0 0; padding: 6px 10px; border: 1px dashed var(--border); border-radius: var(--r); background: transparent; color: var(--text-dim); font-size: var(--fs-meta); cursor: pointer; white-space: normal; text-align: left; }
 .msg .msg-show-all:hover { color: var(--text); border-style: solid; }
 .msg .msg-plain { font-family: var(--font-mono); font-size: 0.92em; }
+.msg .focus-note { margin-top: 6px; font-size: var(--fs-meta); color: var(--text-faint); }
+.msg .focus-note > summary { cursor: pointer; list-style: none; }
+.msg .focus-note > summary::before { content: '◉ '; }
+.msg .focus-note[open] > summary { color: var(--text-dim); }
+.msg .focus-note pre { white-space: pre-wrap; font-family: var(--font-mono); font-size: var(--fs-micro); color: var(--text-dim); margin: 6px 0 0; }
 /* model-change bar: a quiet rule line where the serving model switches */
 .modelbar { display: flex; align-items: center; gap: 10px; margin: 4px 0; padding: 0 14px; color: var(--text-faint); font-size: var(--fs-micro); }
 .modelbar::before, .modelbar::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
@@ -2554,6 +2559,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <link rel="stylesheet" href="/folder-picker.css">
 <link rel="stylesheet" href="/ai-connect.css">
 <script src="/conversation-flow.js"></script>
+<script src="/reading-focus.js"></script>
 <script src="/conversation-tree.js"></script>
 <script src="/conversation-reader.js"></script>
 <script src="/plain-steps-ui.js"></script>
@@ -10562,6 +10568,20 @@ function messageMemo(m) {
   if (!hit || hit.text !== m.text) { hit = { text: m.text }; messageBodies.set(src, hit); }
   return hit;
 }
+// What the person had read of the reply before, sent with this message
+// (reading-focus.js): folded, so it reads as context, not as their words.
+// The server splits it off (m.focus); a message drawn before that is split
+// here once.
+function focusNoteHtml(m) {
+  if (m.role !== 'user') return '';
+  if (m.focus === undefined && window.ReadingFocus && String(m.text || '').includes('<' + ReadingFocus.TAG + '>')) {
+    const s = ReadingFocus.splitNote(m.text);
+    if (s.focus) { m.text = s.text; m.focus = s.focus; }
+  }
+  if (!m.focus) return '';
+  const head = String(m.focus).split('\n').find(l => /^Your reply:/.test(l)) || '';
+  return `<details class="focus-note"><summary>what you had read of the reply above${head ? ' · ' + esc(head.replace(/^Your reply:\s*/, '')) : ''}</summary><pre>${esc(m.focus)}</pre></details>`;
+}
 function messageBodyMemo(m, q, copyIndex) {
   if (q) return messageBodyHtml(m.text, q, copyIndex);
   const hit = messageMemo(m);
@@ -10714,8 +10734,9 @@ function msgBlock(m, hl, keepOpen = false, q = '', copyIndex = -1, messageKey = 
   }
   if (m.role === 'user' || m.role === 'assistant') {
     const anchor = m.ts ? ` data-ts="${esc(m.ts)}"` : '';
+    const focus = focusNoteHtml(m); // first: it takes the note off m.text
     const full = (m.origin === 'delegation' ? '<div class="role" title="The parent conversation wrote this brief. No person typed it."><span>↰ brief from the parent conversation</span></div>' : '') +
-      `<div class="md">${messageBodyMemo(m, q, copyIndex)}</div>${messageMediaHtml(m.images, messageKey)}`;
+      `<div class="md">${messageBodyMemo(m, q, copyIndex)}</div>${messageMediaHtml(m.images, messageKey)}` + focus;
     const actions = `<div class="msg-actions" aria-label="Message actions">` +
       (m.role === 'assistant' ? speedLabelHtml(m) : '') +
       `<button type="button" class="msg-copy" data-msg-index="${copyIndex}" title="Copy the message Markdown">copy</button>` +
@@ -12678,7 +12699,10 @@ async function headlessSendFromComposer(btn, promptOverride) {
   if ($('liveStrip')) $('liveStrip').hidden = false;
   const images = [];
   if (fromBox) for (const img of (window._agentImages || [])) images.push(await shrinkAgentImage(img));
-  const payload = { id: key, prompt, node, models, images, context: attachedContext() };
+  // What the person read of the reply above, when they switched it on
+  // here (reading-focus.js, design/112). Commands go as typed.
+  const sent = prompt.startsWith('/') || !window.ReadingFocus ? prompt : await ReadingFocus.attach(prompt);
+  const payload = { id: key, prompt: sent, node, models, images, context: attachedContext() };
   let out = await postJson('/api/node/send', payload);
   if (out && out.needsForce) {
     if (confirm('A terminal owns this conversation. Stop the terminal and send from the web?'))
@@ -17531,6 +17555,7 @@ function paneModel() {
       <button type="button" id="setSimplifyPromptSave">Save prompt</button>
       <button type="button" id="setSimplifyPromptReset">Restore default</button>
     </details>
+    ${window.ReadingFocus ? ReadingFocus.settingsHtml(esc) : ''}
     ${plainStepsSectionHtml()}
     ${contextSummarySectionHtml()}
     <h3>interrupted conversations</h3>
@@ -17681,6 +17706,7 @@ function bindPaneModel(root) {
     saveSettings({ quietMinutes: m }, m ? 'quiet work reported after ' + $('setQuietMinutes').selectedOptions[0].textContent : 'quiet work not reported');
   };
   $('setSimplifyAnswers').onchange = () => saveSettings({ simplifyAnswers: $('setSimplifyAnswers').checked }, 'simpler answers updated');
+  window.ReadingFocus?.bindSettings();
   if ($('setVoiceGateModel')) $('setVoiceGateModel').onchange = () => saveSettings({ voiceGateModel: $('setVoiceGateModel').checked }, $('setVoiceGateModel').checked ? 'new listeners use the voice-activity model' : 'new listeners use the energy gate');
   if ($('setFrogTurnEndLocal')) $('setFrogTurnEndLocal').onchange = () => saveSettings({ frogTurnEndLocal: $('setFrogTurnEndLocal').checked }, $('setFrogTurnEndLocal').checked ? '“over” decided on this computer' : '“over” decided by Jev');
   bindPlainSteps(root);

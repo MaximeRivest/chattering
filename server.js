@@ -47,6 +47,7 @@ const { agentPath } = require('./agentpath.js');
 const themesLib = require('./themes.js');
 const fanoutLib = require('./fanout.js');
 const conversationFlow = require('./conversation-flow.js');
+const readingFocus = require('./reading-focus.js');
 const { createClaudeChain } = require('./claude-chain.js');
 const codexTranscript = require('./harness/codex-transcript.js');
 const codexDiffs = require('./harness/codex-diffs.js');
@@ -1149,7 +1150,19 @@ function isNoise(text) {
 // A part of a conversation that moved between agents (harness/chains.js)
 // reads with its earlier parts above it.
 async function parseConversationFile(absPath) {
-  return withEarlierParts(absPath, await parseOwnFile(absPath));
+  return withFocusNotesApart(withEarlierParts(absPath, await parseOwnFile(absPath)));
+}
+// What the person had read of the reply before, sent at the end of their
+// message (reading-focus.js, design/112): kept beside their words, so
+// titles, memory and search read only what they typed, and the transcript
+// shows it folded. The agent's own file keeps the message whole.
+function withFocusNotesApart(parsed) {
+  for (const m of (parsed && parsed.messages) || []) {
+    if (m.role !== 'user' || typeof m.text !== 'string') continue;
+    const s = readingFocus.splitNote(m.text);
+    if (s.focus) { m.text = s.text; m.focus = s.focus; }
+  }
+  return parsed;
 }
 const AGENT_NAMES = { pi: 'Pi', 'pi-remote': 'Pi', claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', muse: 'Muse Code' };
 // A file's key from where it is, listed yet or not.
@@ -23171,6 +23184,7 @@ const APP_FILES = {
     '/change-review.css': { file: 'change-review.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/files-browser.css': { file: 'files-browser.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/conversation-flow.js': { file: 'conversation-flow.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/reading-focus.js': { file: 'reading-focus.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/conversation-tree.js': { file: 'conversation-tree.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/artifacts.js': { file: 'artifacts.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/shares-ui.js': { file: 'shares-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
