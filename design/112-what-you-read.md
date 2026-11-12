@@ -41,6 +41,19 @@ of the reply above").
   result. When the tracker is unreachable, paused or saw no face, the note
   is the screen's only.
 
+The tracker's `paused` is set by any gap of 3 s or more in the window
+(another program borrowing the camera for a moment), so it does not drop the
+eyes: they count when the tracker saw them well for 5 s or more and had its
+logs loaded (`eyesUsable`). Chromium asks once, per site, before a page may
+reach a program on this computer (Local Network Access); until allowed, the
+note is the screen's only.
+
+Checked 12 November on the Spark: Chromium 155, a page at Chattering's
+address showing the reply Maxime had just read, the live tracker: 96 s of
+eyes on it, 6 of 15 parts read, the rest skimmed or passed over (the
+permission prompt itself switched off in that test browser: a headless
+browser cannot answer it).
+
 Levels, with a part's reading time at 0.24 s a word: read ≥ 45% of it,
 skimmed ≥ 12%, eyes passed over > 0.15 s; otherwise "on screen, not looked
 at" (≥ 1.5 s visible) or "never on screen".

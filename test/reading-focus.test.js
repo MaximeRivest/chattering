@@ -69,3 +69,11 @@ test('only a note that ends the message is taken off; nothing measured, no note'
   assert.deepEqual(RF.splitNote('plain'), { text: 'plain', focus: null });
   assert.equal(RF.noteText({ blocks: [{ text: 'Title', heading: true }], view: [5], eyes: null }), '');
 });
+
+test('the eyes count when the tracker saw them, even if it gave the camera away for a moment', () => {
+  const lines = [{ text: 'x', seconds: 1 }];
+  assert.equal(RF.eyesUsable({ tracking: { seconds_seen_well: 540, paused: true }, lines }), true);
+  assert.equal(RF.eyesUsable({ tracking: { seconds_seen_well: 2 }, lines }), false);
+  assert.equal(RF.eyesUsable({ loading: true, tracking: { seconds_seen_well: 540 }, lines: [] }), false);
+  assert.equal(RF.eyesUsable(null), false);
+});

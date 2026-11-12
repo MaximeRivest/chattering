@@ -197,7 +197,17 @@
     '- Read their message in this light: a question may come from a part they only skimmed.',
   ].join('\n');
 
-  const api = { TAG, splitNote, normalize, attribute, assess, noteText, wordsOf, SECONDS_PER_WORD };
+  // Whether the tracker's answer can stand for the eyes. Its `paused` is
+  // set by any gap of 3 s or more in the window (another program borrowed
+  // the camera for a moment), so it is not a reason to drop the rest: what
+  // counts is that it saw the eyes well for a while, and had its logs loaded.
+  function eyesUsable(g) {
+    if (!g || g.loading || !Array.isArray(g.lines)) return false;
+    const tr = g.tracking || {};
+    return (tr.seconds_seen_well || 0) >= 5;
+  }
+
+  const api = { TAG, splitNote, eyesUsable, normalize, attribute, assess, noteText, wordsOf, SECONDS_PER_WORD };
 
   // ---- In the page ----------------------------------------------------
   if (typeof window === 'undefined' || typeof document === 'undefined') return api;
@@ -296,7 +306,7 @@
   async function fetchGaze(t0, t1, ms) {
     const url = prefs().url || DEFAULT_URL;
     const u = url + (url.includes('?') ? '&' : '?') + 't0=' + t0.toFixed(1) + '&t1=' + t1.toFixed(1);
-    const r = await fetch(u, { signal: AbortSignal.timeout(ms), cache: 'no-store', credentials: 'omit', targetAddressSpace: 'loopback' });
+    const r = await fetch(u, { signal: AbortSignal.timeout(ms), cache: 'no-store', credentials: 'omit' });
     if (!r.ok) throw new Error('gaze ' + r.status);
     return r.json();
   }
@@ -316,9 +326,7 @@
     const t0 = Math.max(Number.isFinite(r.askedAt) ? r.askedAt / 1000 : t1 - 1800, t1 - 7200);
     try {
       const g = await fetchGaze(t0, t1, 2500);
-      const tr = g && g.tracking || {};
-      // Eyes count only when the tracker watched: running, a face in view.
-      if (!tr.paused && (tr.seconds_seen_well || tr.seconds_on_screen || 0) >= 5) {
+      if (eyesUsable(g)) {
         eyes = attribute(r.blocks, g.lines || []);
         eyeSeconds = eyes.reduce((a, b) => a + b, 0);
       }
@@ -354,8 +362,8 @@
         const now = Date.now() / 1000;
         const g = await fetchGaze(now - 120, now, 5000);
         const tr = g.tracking || {};
-        state.textContent = tr.paused ? 'Gaze tracker found, paused: notes use the screen only until it resumes.'
-          : 'Gaze tracker found: eyes on screen ' + Math.round(tr.seconds_on_screen || 0) + ' s of the last 2 minutes.';
+        state.textContent = g.loading ? 'Gaze tracker found, still loading its logs.'
+          : 'Gaze tracker found: eyes seen well ' + Math.round(tr.seconds_seen_well || 0) + ' s of the last 2 minutes.';
       } catch (e) {
         state.textContent = 'No gaze tracker reachable on this device (' + (e.message || e) + '): notes say only what was on screen.';
       }
