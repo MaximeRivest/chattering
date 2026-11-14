@@ -9,7 +9,7 @@ require('./win-hide.js'); // first: on Windows nothing this starts opens a windo
 //   node plan-limits-worker.js     one JSON request on stdin, one JSON line out
 //
 //   request  { agentDir, want: [credential id] | null (every one found),
-//              known: { id: { poolKey } }, renew: [credential id] }
+//              known: { id: { poolKey, plan, planLabel, tag } }, renew: [credential id] }
 //   answer   { found: [{ id, kind, provider, reader }],
 //              results: [{ id, ok, reading?, identity?, error? }] }
 //
@@ -31,6 +31,7 @@ require('./win-hide.js'); // first: on Windows nothing this starts opens a windo
 //
 // Network requests carry an honest user agent and go to the provider's own
 // address, never through a model proxy a person set up for model calls.
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -55,6 +56,15 @@ const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')
 function jwtClaims(token) {
   try { return JSON.parse(Buffer.from(String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')); } catch { return null; }
 }
+// Which login an account was learned from: a short one-way fingerprint of
+// its token (it cannot be turned back into the token). A sign-in reused
+// with another account (Pi's anthropic signed in again as the work
+// account, a Claude Code folder logged in afresh) has a new token, so the
+// account remembered for the old one is not believed: it is asked again.
+// Tokens also change when they are renewed (every few hours); that costs
+// one profile question per renewal, never one per read.
+const loginTag = token => crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16);
+const knownFor = (k, tag) => (k && k.poolKey && k.tag === tag ? k : null);
 
 function createReader({ home = os.homedir(), agentDir = path.join(home, '.pi', 'agent'), fetchImpl = fetch, now = Date.now, loadPi = null, runClaude = null,
   claudeAccountsDir = process.env.CHATTERING_CLAUDE_ACCOUNTS_DIR || path.join(home, '.claude-accounts') } = {}) {
@@ -146,15 +156,19 @@ function createReader({ home = os.homedir(), agentDir = path.join(home, '.pi', '
       renewed = true;
       if (!login || (Number(login.expiresAt) && login.expiresAt < now() + EXPIRY_MARGIN_MS)) throw fail('expired', 'Claude Code did not renew its sign-in for ' + a.name);
     }
+    // Claude Code writes the account beside the login when it signs in, in
+    // the same folder: that names the account with no question asked.
     const st = readJson(a.state);
     const acct = st && st.oauthAccount;
+    const tag = loginTag(login.accessToken);
     let identity;
     if (acct && acct.accountUuid) identity = { poolKey: R.claudePoolKey({ accountUuid: acct.accountUuid, organizationUuid: acct.organizationUuid }), ...R.claudePlan({ organizationType: acct.organizationType, rateLimitTier: login.rateLimitTier || acct.organizationRateLimitTier, subscriptionType: login.subscriptionType }) };
-    else if (known && known.poolKey) identity = { poolKey: known.poolKey, ...R.claudePlan({ rateLimitTier: login.rateLimitTier, subscriptionType: login.subscriptionType }) };
+    else if (knownFor(known, tag)) identity = { poolKey: known.poolKey, ...R.claudePlan({ rateLimitTier: login.rateLimitTier, subscriptionType: login.subscriptionType }) };
     else {
       const p = R.claudeProfile(await get('https://api.anthropic.com/api/oauth/profile', { token: login.accessToken, headers: { 'anthropic-beta': CLAUDE_BETA } }));
       identity = { poolKey: R.claudePoolKey(p), plan: p.plan, planLabel: p.planLabel };
     }
+    identity.tag = tag;
     const usage = await get('https://api.anthropic.com/api/oauth/usage', { token: login.accessToken, headers: { 'anthropic-beta': CLAUDE_BETA } });
     const reading = R.claudeUsage(usage, { at: now(), pool: { key: identity.poolKey, plan: identity.plan, planLabel: identity.planLabel } });
     return { identity, reading, renewed };
@@ -191,10 +205,14 @@ function createReader({ home = os.homedir(), agentDir = path.join(home, '.pi', '
       if (!READERS[p]) throw fail('no-reader', p + ' tells its limits only in its replies');
       const token = await piToken(p);
       if (p === 'anthropic') {
-        let identity = known[id] && known[id].poolKey ? { poolKey: known[id].poolKey, plan: known[id].plan, planLabel: known[id].planLabel } : null;
+        // Pi's login says nothing of its account: the profile does, asked
+        // again whenever the login is not the one it was asked for.
+        const tag = loginTag(token);
+        const k = knownFor(known[id], tag);
+        let identity = k ? { poolKey: k.poolKey, plan: k.plan, planLabel: k.planLabel, tag } : null;
         if (!identity) {
           const prof = R.claudeProfile(await get('https://api.anthropic.com/api/oauth/profile', { token, headers: { 'anthropic-beta': CLAUDE_BETA } }));
-          identity = { poolKey: R.claudePoolKey(prof), plan: prof.plan, planLabel: prof.planLabel };
+          identity = { poolKey: R.claudePoolKey(prof), plan: prof.plan, planLabel: prof.planLabel, tag };
         }
         const usage = await get('https://api.anthropic.com/api/oauth/usage', { token, headers: { 'anthropic-beta': CLAUDE_BETA } });
         return { identity, reading: R.claudeUsage(usage, { at: now(), pool: { key: identity.poolKey, plan: identity.plan, planLabel: identity.planLabel } }) };
@@ -252,4 +270,4 @@ if (require.main === module) {
   main().catch(e => { process.stdout.write(JSON.stringify({ error: String(e.message || e) }) + '\n', () => process.exit(1)); });
 }
 
-module.exports = { createReader, jwtClaims, UA };
+module.exports = { createReader, jwtClaims, loginTag, UA };

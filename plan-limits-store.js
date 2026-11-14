@@ -38,6 +38,10 @@ function openStore(file) {
     CREATE TABLE IF NOT EXISTS checks (reader TEXT PRIMARY KEY, at INTEGER NOT NULL, ok INTEGER NOT NULL, code TEXT, message TEXT, last_ok_at INTEGER);
     CREATE TABLE IF NOT EXISTS notices (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
   `);
+  // routes.tag: which login the route's account was learned from (a one-way
+  // fingerprint, plan-limits-worker.js loginTag). Added in place, so the
+  // history stays; rows from before have none and are asked again once.
+  if (!db.prepare('PRAGMA table_info(routes)').all().some(c => c.name === 'tag')) db.exec('ALTER TABLE routes ADD COLUMN tag TEXT');
   const q = {
     lastRow: db.prepare('SELECT at, used, resets_at, limited FROM readings WHERE pool=? AND win=? ORDER BY at DESC LIMIT 1'),
     insert: db.prepare('INSERT OR REPLACE INTO readings (pool, win, at, used, resets_at, limited, source) VALUES (?,?,?,?,?,?,?)'),
@@ -45,8 +49,8 @@ function openStore(file) {
     historyWin: db.prepare('SELECT at, used, resets_at AS resetsAt, limited, source FROM readings WHERE pool=? AND win=? AND at>=? AND at<=? ORDER BY at'),
     savePool: db.prepare('INSERT OR REPLACE INTO pools (pool, state, updated_at) VALUES (?,?,?)'),
     pools: db.prepare('SELECT pool, state FROM pools'),
-    saveRoute: db.prepare('INSERT OR REPLACE INTO routes (account, cred, pool, plan, plan_label, seen_at) VALUES (?,?,?,?,?,?)'),
-    routes: db.prepare('SELECT account, cred, pool, plan, plan_label AS planLabel, seen_at AS seenAt FROM routes'),
+    saveRoute: db.prepare('INSERT OR REPLACE INTO routes (account, cred, pool, plan, plan_label, seen_at, tag) VALUES (?,?,?,?,?,?,?)'),
+    routes: db.prepare('SELECT account, cred, pool, plan, plan_label AS planLabel, seen_at AS seenAt, tag FROM routes'),
     dropRoute: db.prepare('DELETE FROM routes WHERE account=? AND cred=?'),
     saveCheck: db.prepare('INSERT OR REPLACE INTO checks (reader, at, ok, code, message, last_ok_at) VALUES (?,?,?,?,?,?)'),
     checks: db.prepare('SELECT reader, at, ok, code, message, last_ok_at AS lastOkAt FROM checks'),
@@ -68,7 +72,7 @@ function openStore(file) {
     history: (pool, from, to, win = null) => (win ? q.historyWin.all(pool, win, from, to) : q.history.all(pool, from, to)).map(r => ({ ...r, limited: !!r.limited })),
     savePool: (pool, state, at) => q.savePool.run(pool, JSON.stringify(state), at),
     pools() { const out = {}; for (const r of q.pools.all()) { try { out[r.pool] = JSON.parse(r.state); } catch {} } return out; },
-    saveRoute: (account, cred, r, at) => q.saveRoute.run(account || '', cred, r.poolKey || null, r.plan || null, r.planLabel || null, at),
+    saveRoute: (account, cred, r, at) => q.saveRoute.run(account || '', cred, r.poolKey || null, r.plan || null, r.planLabel || null, at, r.tag || null),
     routes: () => q.routes.all(),
     dropRoute: (account, cred) => q.dropRoute.run(account || '', cred),
     saveCheck: (reader, c) => q.saveCheck.run(reader, c.at, c.ok ? 1 : 0, c.code || null, c.message || null, c.lastOkAt || null),
@@ -95,7 +99,7 @@ function memoryStore() {
     history: (pool, from, to, win = null) => rows.filter(r => r.pool === pool && r.at >= from && r.at <= to && (!win || r.win === win)).map(({ pool: _p, ...r }) => (win ? (({ win: _w, ...x }) => x)(r) : r)),
     savePool: (pool, state) => { pools[pool] = JSON.parse(JSON.stringify(state)); },
     pools: () => JSON.parse(JSON.stringify(pools)),
-    saveRoute: (account, cred, r, at) => routes.set((account || '') + '\n' + cred, { account: account || '', cred, pool: r.poolKey || null, plan: r.plan || null, planLabel: r.planLabel || null, seenAt: at }),
+    saveRoute: (account, cred, r, at) => routes.set((account || '') + '\n' + cred, { account: account || '', cred, pool: r.poolKey || null, plan: r.plan || null, planLabel: r.planLabel || null, seenAt: at, tag: r.tag || null }),
     routes: () => [...routes.values()],
     dropRoute: (account, cred) => routes.delete((account || '') + '\n' + cred),
     saveCheck: (reader, c) => { checks[reader] = { reader, ...c }; },

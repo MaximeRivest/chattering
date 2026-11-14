@@ -172,7 +172,9 @@ function createPlanLimits({ store, now = Date.now, readAs, codexRead = null, acc
     const p = (async () => {
       const t = now();
       const known = {};
-      for (const r of routes.values()) if (r.account === account && r.pool) known[r.cred] = { poolKey: r.pool, plan: r.plan, planLabel: r.planLabel };
+      // With the login each was learned from: a route whose sign-in now holds
+      // another login is asked again, never believed (plan-limits-worker.js).
+      for (const r of routes.values()) if (r.account === account && r.pool) known[r.cred] = { poolKey: r.pool, plan: r.plan, planLabel: r.planLabel, tag: r.tag || null };
       const renewIds = renew ? [...routes.values()].filter(r => r.account === account && r.cred.startsWith('claude:')).map(r => r.cred)
         .concat((found.get(account) || { creds: [] }).creds.filter(c => c.kind === 'claude').map(c => c.id))
         .filter((id, i, a) => a.indexOf(id) === i && t - credStateOf(account, id).renewAt >= RENEW_EVERY_MS) : [];
@@ -247,9 +249,9 @@ function createPlanLimits({ store, now = Date.now, readAs, codexRead = null, acc
   function setRoute(account, cred, identity, t) {
     const k = routeKey(account, cred);
     const prev = routes.get(k);
-    const next = { account: account || '', cred, pool: identity.poolKey, plan: identity.plan || null, planLabel: identity.planLabel || null, seenAt: t };
+    const next = { account: account || '', cred, pool: identity.poolKey, plan: identity.plan || null, planLabel: identity.planLabel || null, seenAt: t, tag: identity.tag || null };
     routes.set(k, next);
-    if (!prev || prev.pool !== next.pool || prev.planLabel !== next.planLabel || t - (prev.seenAt || 0) > HOUR) store.saveRoute(account, cred, { poolKey: next.pool, plan: next.plan, planLabel: next.planLabel }, t);
+    if (!prev || prev.pool !== next.pool || prev.planLabel !== next.planLabel || prev.tag !== next.tag || t - (prev.seenAt || 0) > HOUR) store.saveRoute(account, cred, { poolKey: next.pool, plan: next.plan, planLabel: next.planLabel, tag: next.tag }, t);
   }
 
   // ---- live: what replies say ----
