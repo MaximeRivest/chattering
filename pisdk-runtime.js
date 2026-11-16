@@ -13,6 +13,7 @@ const { installCustomPromptPreparation, waitForCustomTurns } = require('./pisdk-
 const { forkPiSnapshot } = require('./session-snapshot.js');
 const { captureRewriteRequest } = require('./pisdk-rewrite.js');
 const { createSpeedMeter } = require('./responsespeed.js');
+const { createModelWait } = require('./model-wait.js');
 const { createPiComposer } = require('./harness/pi-composer.js');
 const { parse: parseComposeCommand } = require('./harness/compose-commands.js');
 
@@ -368,6 +369,14 @@ async function bindS(S, loaded) {
   sdkSessions.set(S.file, S);
   if (S.unsub) S.unsub();
   S.speed = { meter: createSpeedMeter({ thinkingLevel: () => session.thinkingLevel ?? null }), samples: [], turnLeafId: null };
+  // Every model call of this session (turns, compaction, summaries) goes
+  // through the wait watch, so one that never starts can be asked again.
+  // Pi's bare streamSimple is left alone: AgentSession compares against it
+  // by identity to choose how it signs requests (the SDK always installs
+  // its own function, so this does not happen in Chattering today).
+  if (session.agent && typeof session.agent.streamFunction === 'function' && session.agent.streamFunction.name !== 'streamSimple') {
+    session.agent.streamFunction = S.modelWait.wrap(session.agent.streamFunction);
+  }
   // Subscribe before bindExtensions: session_start hooks can start turns or dialogs.
   S.unsub = session.subscribe(ev => {
     const at = performance.now();
@@ -481,6 +490,8 @@ async function createS(target) {
     customViews: new Map(),
     lastEventAt: Date.now(),
     uiAutoCancelled: 0, stopped: false,
+    // Model calls waiting for their first word, kept across rebinds.
+    modelWait: createModelWait(),
     onEvent: null,
     editorText: '',
     unsub: null,
@@ -818,6 +829,16 @@ async function abort() {
     await S.session.abort();
   }));
 }
+// Ask again the model calls that have not said a word yet (model-wait.js).
+// Pi's own retry takes it from there, in the same run. null: none waited.
+function askAgain() {
+  let asked = 0, waitedMs = 0;
+  for (const S of sdkSessions.values()) {
+    const r = S.modelWait.askAgain();
+    if (r) { asked += r.asked; waitedMs = Math.max(waitedMs, r.waitedMs); }
+  }
+  return asked ? { asked, waitedMs } : null;
+}
 async function waitForIdle() {
   await Promise.all([...sdkSessions.values()].map(async S => { await waitForCustomTurns(S.session); await S.session.waitForIdle(); }));
 }
@@ -878,7 +899,7 @@ function setEditorTextFor(sessionPath, text) {
 return {
   piForkAt, piForkBefore, piSetThinking, piCompact, piHeadlessRun, piQueuePrompt, piBeginWarm, piDeriveAt, piComposer,
   stopWarmSession, stopAllWarmSessions, listWarmSessions,
-  setEditorTextFor, abort, respondUi, uiInput, waitForIdle, dispose,
+  setEditorTextFor, abort, askAgain, respondUi, uiInput, waitForIdle, dispose,
 };
 }
 

@@ -1569,6 +1569,8 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .live-strip.work .ls-line { animation: activepulse 2.4s ease-in-out infinite; }
 .ls-abort { height: 20px; padding: 0 8px; font-size: 10px; border: 1px solid var(--border); background: transparent; color: var(--text-faint); flex-shrink: 0; }
 .ls-abort:hover { color: var(--danger); border-color: var(--danger); background: transparent; }
+.ls-abort.ls-again { color: var(--warn); border-color: var(--warn); }
+.ls-abort.ls-again:hover { color: var(--text); border-color: var(--text); }
 .ls-full { position: relative; border: 1px solid var(--border-strong); border-radius: var(--r); background: var(--surface-1); overflow: hidden; }
 .ls-blocks { max-height: 65vh; min-height: 120px; overflow-y: auto; padding: 12px; scroll-padding-top: 44px; font-size: 12px; line-height: 1.6; overscroll-behavior: contain; }
 /* Content of a run's steps, wherever it is drawn: the dock's live pane or an
@@ -12470,6 +12472,7 @@ function agentComposerHtml(d) {
       <div class="ls-full" id="lsFull" hidden><div class="ls-blocks ls-flow" id="lsBlocks"></div><button type="button" class="ls-livechip" id="lsChip" hidden>⤓ live</button></div>
       <div class="ls-row">
         <button type="button" class="ls-line" id="lsLine" aria-expanded="false" title="Open the full live stream of this run"><span id="lsSum"></span></button>
+        <button type="button" class="ls-abort ls-again" id="lsAgain" hidden title="No word from the model yet. Ask the same question again in this run: your message is not sent twice, and nothing the model did is lost, because it has not done anything yet.">ask again</button>
         <button type="button" class="ls-abort" id="lsAbort" hidden title="Stop this run. The session file keeps what already landed.">abort</button>
       </div>
     </div>
@@ -15332,6 +15335,18 @@ function lsActiveBlock(tail) {
   return null;
 }
 
+// A model call sent and no word back yet (server: job.modelWait), in ms; null
+// otherwise, or while a dialog waits for the person instead.
+function lsModelWaitMs(r) {
+  if (!r || !r.modelWait || !(r.modelWait.since > 0) || (r.uiRequests && r.uiRequests.length)) return null;
+  return Math.max(0, Date.now() - r.modelWait.since);
+}
+// The server says when "ask again" may show (modelWait.askAgainAt; why two
+// minutes: server.js ASK_AGAIN_AFTER_MS).
+function lsAskAgainDue(r) {
+  return lsModelWaitMs(r) != null && Date.now() >= Number(r.modelWait.askAgainAt || Infinity);
+}
+
 // The folded line: steps · the active unit · the last streamed words.
 function lsSummary(r, L) {
   const all = L ? [...L.blocks.values()] : (r.tail || []);
@@ -15343,7 +15358,7 @@ function lsSummary(r, L) {
     water = b.out || b.args || '';
   } else if (b && b.text) { now = '█ writing · ' + String(b.text).length + ' chars'; water = b.text; }
   else if (b && b.think) { now = '◌ thinking · ' + b.think.length + ' chars'; water = b.think; }
-  else now = '◌ ' + (r.statusText || 'waiting for the model…');
+  else now = '◌ ' + (lsModelWaitMs(r) != null ? 'waiting for the model · ' + fmtElapsed(lsModelWaitMs(r)) + (lsAskAgainDue(r) ? ' · no word yet' : '') : (r.statusText || 'waiting for the model…'));
   water = water ? String(water).replace(/\s+/g, ' ').trim().slice(-70) : '';
   return (steps ? steps + ' step' + (steps > 1 ? 's' : '') + ' · ' : '') + now + (water ? ' — ' + water : '');
 }
@@ -15466,6 +15481,40 @@ function delegatedLiveFor(key) {
   if (!key || typeof delegationUI === 'undefined') return [];
   return delegationUI.index().tasks.filter(t => t.parentKey === key && DelegationUI.isLive(t));
 }
+// "ask again": only for a call with no word yet past askAgainAt, on a run
+// whose engine can (the SDK engine; model-wait.js). It cuts that call and
+// Pi's own retry asks again in the same run.
+function updateAskAgain(r) {
+  const again = $('lsAgain');
+  if (!again) return;
+  const show = !!(r && r.canAskAgain) && lsAskAgainDue(r);
+  if (!show) {
+    again.hidden = true;
+    again.disabled = false;
+    again.textContent = 'ask again';
+    delete again.dataset.since;
+    return;
+  }
+  const since = r.jobId + ':' + r.modelWait.since;
+  if (again.dataset.since !== since) {
+    // A new wait (another call of the run): a fresh button.
+    again.dataset.since = since;
+    again.disabled = false;
+    again.textContent = 'ask again';
+  }
+  again.hidden = false;
+  again.onclick = async () => {
+    again.disabled = true;
+    again.textContent = 'asking again…';
+    const out = await postJson('/api/run/ask-again', { jobId: r.jobId }).catch(e => ({ error: e.message }));
+    if (out && out.error) {
+      again.disabled = false;
+      again.textContent = 'ask again';
+      errToast(out.started ? 'The answer started meanwhile: nothing was asked again.' : 'Could not ask again: ' + out.error);
+    }
+  };
+}
+
 // The live strip, both states. Runs on every run event and on the 1 Hz tick.
 function updateLiveStrip(runs) {
   const strip = $('liveStrip');
@@ -15500,6 +15549,7 @@ function updateLiveStrip(runs) {
     const done = delegationUI.index().tasks.filter(t => t.parentKey === activeRel && !DelegationUI.isLive(t)).length;
     setLiveText(sum, '↳ ' + delegated.length + ' delegated running' + (done ? ' · ' + done + ' done' : '') + ' — waiting for their results');
     $('lsAbort').hidden = true;
+    $('lsAgain').hidden = true;
     $('lsFull').hidden = true;
     const line = $('lsLine');
     line.setAttribute('aria-expanded', 'false');
@@ -15528,6 +15578,7 @@ function updateLiveStrip(runs) {
       await postJson('/api/run/abort', { jobId: r.jobId });
     };
   }
+  updateAskAgain(r);
   const full = $('lsFull');
   full.hidden = !liveOpen;
   const line = $('lsLine');

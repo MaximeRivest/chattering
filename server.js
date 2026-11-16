@@ -3944,6 +3944,14 @@ function addRunNotice(job, text) {
   if (job.notices.length > 20) job.notices.splice(0, job.notices.length - 20);
 }
 
+// When a run waiting for the model's first word offers "ask again"
+// (model-wait.js). Over a week (2026-11-09..16) 10,651 answers that did come
+// had their first word within 83 s (99% within 15 s); the ones that never
+// came were still silent after 3 to 8 minutes. Two minutes catches those
+// early and never interrupted a healthy answer that week.
+const ASK_AGAIN_AFTER_MS = Number(process.env.CHATTERING_ASK_AGAIN_AFTER_MS) > 0 ? Number(process.env.CHATTERING_ASK_AGAIN_AFTER_MS) : 2 * 60 * 1000;
+function modelWaitFrom(since) { return { since, askAgainAt: since + ASK_AGAIN_AFTER_MS }; }
+
 function runEventForwarder(job) {
   let lastPush = 0, blockSeq = 0;
   const blocks = [];
@@ -3971,6 +3979,7 @@ function runEventForwarder(job) {
       fanoutId: job.fanoutId, fanoutRootKey: job.fanoutRootKey, fanoutNode: job.fanoutNode,
       fanoutIndex: job.fanoutIndex, fanoutCount: job.fanoutCount, tail: blocks.map(slim),
       uiRequests: job.uiRequests || [], notices: job.notices || [], quiet: job.quiet || null,
+      modelWait: job.modelWait || null, canAskAgain: !!job.canAskAgain,
       extStatus: job.extStatus ? Object.values(job.extStatus).join(' · ') : '',
       widgets: job.widgets || null, customViews: job.customViews || null });
   };
@@ -3995,15 +4004,26 @@ function runEventForwarder(job) {
           : event.state === 'ready' ? 'simpler version ready' : 'original answer kept · simpler version unavailable';
         if (event.state === 'failed') addRunNotice(job, 'The simpler version was not completed. Your original answer is safe.');
         push(true);
+      } else if (event.type === 'turn_start') {
+        // A model call goes out now. Until its first word the run waits,
+        // and says so with the time (model-wait.js: a provider can accept
+        // a request and then send nothing but keep-alive pings).
+        job.modelWait = modelWaitFrom(Date.now());
+        job.statusText = 'waiting for the model';
+        push(true);
       } else if (event.type === 'message_start' && event.message && event.message.role === 'assistant') {
         blocks.push({ id: ++blockSeq, kind: 'text', text: '', think: '', parts: new Map(), tools: new Map(),
           provider: event.message.provider || null, model: event.message.model || null });
-        job.statusText = 'streaming';
+        // Pi starts the message when the provider accepts the request, not
+        // when a word arrives: still waiting.
+        if (!job.modelWait) job.modelWait = modelWaitFrom(Date.now());
+        job.statusText = 'waiting for the model';
         push(true);
       } else if (event.type === 'message_update' && event.assistantMessageEvent) {
         // The RPC wire strips the cumulative message snapshot: only deltas
         // arrive. Rebuild the streaming message per content index here.
         const ev = event.assistantMessageEvent;
+        job.modelWait = null; // the first word came
         let cur = liveText();
         if (!cur) { cur = { id: ++blockSeq, kind: 'text', text: '', think: '', parts: new Map(), tools: new Map() }; blocks.push(cur); }
         const part = i => {
@@ -4057,6 +4077,7 @@ function runEventForwarder(job) {
         try { if (event.args) t.args = toolInputText(t.name, event.args) || t.args; } catch {}
         t.phase = 'running';
         t.t0 = Date.now(); // true execution start — the browser ticks elapsed from this
+        job.modelWait = null;
         job.statusText = 'tool · ' + (event.toolName || '?');
         push(true);
       } else if (event.type === 'message_end' && event.message?.role === 'user') {
@@ -4084,6 +4105,7 @@ function runEventForwarder(job) {
           if (think) cur.think = think;
           cur.done = true;
         }
+        job.modelWait = null;
         if (event.message.provider && event.message.model) job.model = event.message.provider + '/' + event.message.model;
         if (event.message.stopReason === 'error' || event.message.stopReason === 'aborted') {
           job.errorMessage = String(event.message.errorMessage || (event.message.stopReason === 'aborted' ? 'aborted' : 'model error')).slice(0, 1000);
@@ -4101,9 +4123,12 @@ function runEventForwarder(job) {
         // Codex's or Claude Code's own report of the plan (design/109).
         planJobObserve(job, event.harness === 'codex' ? { codexLimits: event.limits } : { claudeEvent: event.limits });
       } else if (event.type === 'auto_retry_start') {
-        job.statusText = 'retrying · ' + (event.reason || '');
+        job.modelWait = null;
+        const why = String(event.errorMessage || event.reason || '').split('\n')[0].slice(0, 120);
+        job.statusText = 'asking again' + (event.attempt ? ' (' + event.attempt + (event.maxAttempts ? ' of ' + event.maxAttempts : '') + ')' : '') + (why ? ' · ' + why : '');
         push(true);
       } else if (event.type === 'agent_end') {
+        job.modelWait = null;
         job.statusText = 'finishing';
         push(true);
       } else if (event.type === 'message_end' && event.message?.role === 'custom' &&
@@ -4385,6 +4410,7 @@ async function startAgentRun(key, { node, provider, modelId, message, images, fo
       const handle = engine.piHeadlessRun({ sessionPath, cwd, env: { ...agentEnv(principal), ...agentCallerEnv(principal), ...programCallerEnv(key, principal), ...sessionEnv }, sessionEnv, extraArgs, walls: principal.walls || undefined }, { provider, modelId, thinking: customMessage ? undefined : thinking || undefined, message, images, customMessage, author, simplifyAnswers: appSettings.simplifyAnswers && !owner && !customMessage, simplifyPrompt: appSettings.simplifyPrompt, onEvent: runEventForwarder(job) });
       appliedContextBySession.set(path.resolve(sessionPath), { sig: nextCtxSig, hash: bundleHash });
       record.handle = handle;
+      job.canAskAgain = typeof handle.askAgain === 'function';
       await handle.done;
       if (record.yielded) await finish('done', 'stopped — ' + record.yielded);
       else if (job.errorMessage) await finish('error', job.errorMessage, job.errorMessage);
@@ -4410,6 +4436,7 @@ if (typeof pisdk.setAutonomousRunHandler === 'function') pisdk.setAutonomousRunH
     title: 'Extension callback', status: 'running', statusText: 'responding to an extension event',
     startedAt: Date.now(), model: info.model || null };
   const record = { jobId: job.id, key, startedAt: job.startedAt, model: job.model, handle, yielded: null };
+  job.canAskAgain = typeof handle.askAgain === 'function';
   if (liveHeld.has(sessionPath)) throw Object.assign(new Error('This conversation is open in its agent\'s own program here: use its box below, or go back to Chattering\'s box first.'), { status: 409 });
   headlessRuns.set(sessionPath, record);
   agentRunJobs.set(job.id, job);
@@ -12422,6 +12449,8 @@ function jobView(job) {
     notices: job.notices && job.notices.length ? job.notices : undefined,
     customViews: job.customViews && Object.keys(job.customViews).length ? job.customViews : undefined,
     quiet: job.quiet || undefined,
+    modelWait: job.status === 'running' && job.modelWait || undefined,
+    canAskAgain: job.canAskAgain || undefined,
     // Whose question it answers: only they are told it is ready or stopped.
     askedBy: job.askedBy || undefined,
   };
@@ -25316,6 +25345,22 @@ async function handleRequest(req, res) {
         record.yielded = 'aborted by you';
         if (record.handle && record.handle.abort) await record.handle.abort();
         json(res, 200, { ok: true });
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/run/ask-again' && req.method === 'POST') {
+      // A model call with no word yet is cut and asked again in the same run
+      // (model-wait.js); Pi's retry leaves the failed attempt out of what
+      // the model reads. Nothing is stopped when the answer has started.
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try {
+        const p = JSON.parse(body || '{}');
+        const record = [...headlessRuns.values()].find(r => r.jobId === p.jobId);
+        if (record && record.key) assertCan(identity, 'act', targetOf(record.key), 'this conversation');
+        if (!record) return json(res, 404, { error: 'run not found or already finished' });
+        if (!record.handle || typeof record.handle.askAgain !== 'function') return json(res, 409, { error: 'this run cannot ask again; abort it and send again' });
+        const out = await record.handle.askAgain();
+        if (!out) return json(res, 409, { error: 'the answer has started meanwhile: nothing was asked again', started: true });
+        json(res, 200, { ok: true, ...out });
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/run/ui-input' && req.method === 'POST') {
       // Keyboard input for a hosted TUI view (ctx.ui.custom). data is raw

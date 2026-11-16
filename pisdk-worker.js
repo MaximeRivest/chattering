@@ -129,7 +129,7 @@ function createWorkerController({ send, exit, engineFactory = createRuntimeEngin
     return Promise.resolve().then(work).then(
       value => send({ type: 'response', id: message.id, result: value, state: state() }),
       error => {
-        const retire = !engine.listWarmSessions().length && !['abort', 'queue'].includes(message.method);
+        const retire = !engine.listWarmSessions().length && !['abort', 'queue', 'askAgain'].includes(message.method);
         send({ type: 'response', id: message.id, error: serializedError(error), state: state(), retire });
         // Failed startup has no idle timer. Do not leave an empty warm process.
         if (retire) void shutdown();
@@ -163,6 +163,8 @@ function createWorkerController({ send, exit, engineFactory = createRuntimeEngin
       });
     }
     if (message.method === 'queue') return reply(message, () => engine.piQueuePrompt(...message.args));
+    // Never behind the run it rescues: answered at once, like abort.
+    if (message.method === 'askAgain') return reply(message, () => engine.askAgain());
     // Completion reads must not wait behind a model reply or a blocking dialog.
     // ensureS coalesces startup; each editor has its own cancellable query.
     if (message.method === 'composer') return reply(message, () => engine.piComposer(...message.args));

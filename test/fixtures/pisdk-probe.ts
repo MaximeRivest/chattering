@@ -12,6 +12,7 @@ function systemText(context: any): string {
 
 export default function (pi: any) {
   let requests = 0;
+  let silentDone = false;
   pi.registerProvider('fixture', {
     baseUrl: 'http://127.0.0.1:1/never-used', apiKey: 'fixture-only', api: 'openai-completions',
     models: [{ id: 'one', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32000, maxTokens: 1000 },
@@ -39,6 +40,18 @@ export default function (pi: any) {
           usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
           stopReason: call ? 'toolUse' : 'stop', timestamp: Date.now() };
         requests++;
+        // A provider that accepts the request, then never says a word
+        // (only keep-alive pings, which Pi drops): until the call is cut.
+        if (process.env.FIXTURE_SILENT_ONCE && !silentDone) {
+          silentDone = true;
+          stream.push({ type: 'start', partial: { ...result, content: [] } });
+          options?.signal?.addEventListener('abort', () => {
+            if (process.env.FIXTURE_REQUEST_MARKER) fs.appendFileSync(process.env.FIXTURE_REQUEST_MARKER, 'silent call closed\n');
+            stream.push({ type: 'error', reason: 'aborted', error: { ...result, content: [], stopReason: 'aborted', errorMessage: 'Request was aborted' } });
+            stream.end();
+          }, { once: true });
+          return;
+        }
         if (process.env.FIXTURE_LIMIT_MODEL && model.id === process.env.FIXTURE_LIMIT_MODEL) {
           Object.assign(result, { content: [], stopReason: 'error', errorMessage: 'Fixture request failed (429): rate_limit_error' });
           stream.push({ type: 'error', reason: 'error', error: result }); stream.end(); return;

@@ -759,9 +759,10 @@ function askPlainStatus(text) {
   }
   if (!s || /^(starting|running)$/.test(s)) return 'starting';
   if (/^streaming/.test(s)) return 'writing';
+  if (/^waiting for the model/.test(s)) return 'waiting for the model';
   if (/^queued/.test(s) || /queued$/.test(s)) return 'waiting its turn';
   if (/^waiting for you/.test(s)) return 'waiting for your answer — see details';
-  if (/^retrying/.test(s)) return 'trying again';
+  if (/^(retrying|asking again)/.test(s)) return 'trying again';
   if (/^finishing/.test(s)) return 'finishing';
   if (/error/.test(s)) return 'ran into a problem — see details';
   return 'working';

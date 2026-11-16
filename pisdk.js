@@ -75,7 +75,7 @@ function createPiSdkProxy(options = {}) {
     W.runs.delete(id);
     R.handle.uiAutoCancelled = result?.uiAutoCancelled ?? R.handle.uiAutoCancelled;
     R.handle.error = error ? error.message : null;
-    R.handle.abort = R.handle.respondUi = R.handle.uiInput = R.handle.runningTools = null;
+    R.handle.abort = R.handle.askAgain = R.handle.respondUi = R.handle.uiInput = R.handle.runningTools = null;
     R.tools.clear();
     if (error) R.done.reject(error); else R.done.resolve(result);
   }
@@ -112,6 +112,8 @@ function createPiSdkProxy(options = {}) {
     R.handle = {
       done: done.promise, pid: W.child.pid, engine: 'sdk', uiAutoCancelled: 0, error: null,
       abort: () => control('abort', [id]),
+      // A model call that has not said a word yet (model-wait.js).
+      askAgain: () => control('askAgain', []),
       respondUi: (uiId, response) => {
         if (!R.dialogs.delete(uiId) || W.dead) return false;
         try { send(W, { type: 'ui', method: 'respondUi', args: [uiId, response] }); return true; }

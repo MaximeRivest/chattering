@@ -144,6 +144,7 @@ const ROUTES = {
   '/api/branch': 'guest',
   '/api/fork': 'guest',
   '/api/run/abort': 'guest', // act on the run's conversation, checked in the handler
+  '/api/run/ask-again': 'guest', // same: act on the run's conversation
   '/api/run/ui-input': 'guest',
   '/api/run/ui-response': 'guest',
   '/api/distill/start': 'guest',
@@ -490,7 +491,7 @@ const ACCOUNT_ROUTES = {
   '/api/search/semantic': 'index', '/api/search/semantic-status': 'index', '/api/related': 'index', '/api/note': 'index',
   '/api/conversation/context': 'index', '/api/conversation/draft-defaults': 'index', '/api/conversation/title': 'index',
   '/api/conversation/retitle': 'index', '/api/conversation/models': 'index', '/api/conversation/reading': 'index', 'POST /api/steps/plain': 'index',
-  '/api/run/abort': 'index', '/api/run/ui-input': 'index', '/api/run/ui-response': 'index', '/api/distill/start': 'index',
+  '/api/run/abort': 'index', '/api/run/ask-again': 'index', '/api/run/ui-input': 'index', '/api/run/ui-response': 'index', '/api/distill/start': 'index',
   '/api/records/*': 'index', 'GET /api/papers': 'index',
   // Their reading list is in their home, read and written by their host.
   '/api/reading': 'theirs', '/api/reading/*': 'theirs', '/api/access': 'index', 'GET /api/usage': 'index',
