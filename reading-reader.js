@@ -63,12 +63,14 @@
     root.innerHTML = `<div class="rr-stage"><canvas class="rr-ink"></canvas><canvas class="rr-live"></canvas><p class="rr-wait">Opening…</p></div>
       <div class="rr-foot"><span class="rr-foot-l"></span><span class="rr-foot-r"></span></div>
       <div class="rr-top"><button type="button" class="rr-b" data-b="close" aria-label="Close the reader">‹</button><span class="rr-title"></span>
+        <button type="button" class="rr-b" data-b="over" title="Overview: pages, contents, your marks">▦</button>
         <button type="button" class="rr-b" data-b="view" title="How it is shown on this screen">${d.item.kind === 'pdf' ? '▭' : 'Aa'}</button>
         <button type="button" class="rr-b" data-b="marks" title="Your highlights and notes">marks</button>
         <button type="button" class="rr-b" data-b="note" title="Write a note about it">✎＋</button>
         <button type="button" class="rr-b" data-b="done" title="Read: move it to Done">✓</button>
         <button type="button" class="rr-b" data-b="more" aria-haspopup="menu" title="More">⋯</button></div>
-      <div class="rr-bottom"><div class="rr-tools"></div><div class="rr-scrub"><input type="range" min="1" max="1" value="1" step="1" aria-label="Go to a page"><span class="rr-scrub-l"></span></div></div>
+      <div class="rr-bottom"><div class="rr-tools"></div><div class="rr-scrub"><button type="button" class="rr-b rr-pg" data-pg="-1" aria-label="The page before">‹</button><input type="range" min="1" max="1" value="1" step="1" aria-label="Go to a page"><button type="button" class="rr-b rr-pg" data-pg="1" aria-label="The next page">›</button><span class="rr-scrub-l"></span></div></div>
+      <div class="rr-prog"><i></i></div><button type="button" class="rr-backpill" hidden></button><canvas class="rr-mini" hidden></canvas><div class="rr-over" hidden></div>
       <span class="rr-safe"></span>`;
     document.body.append(root);
     document.body.classList.add('rr-open');
@@ -117,7 +119,7 @@
   function setChrome(on) {
     if (!R || R.chrome === !!on) return;
     R.chrome = !!on; R.root.dataset.chrome = on ? '1' : '';
-    if (on) paintScrub(); else K().closePopover();
+    if (on) { paintScrub(); paintMini(); } else { K().closePopover(); R.root.querySelector('.rr-mini').hidden = true; }
     syncNative();
   }
   function paintTools() {
@@ -138,6 +140,40 @@
     done.classList.toggle('on', R.r.item.state === 'done');
     const n = (R.r.item.kind === 'pdf' ? ((R.r.marks.pdf && R.r.marks.pdf.list) || []) : (R.r.marks.article || [])).length;
     R.root.querySelector('[data-b="marks"]').textContent = 'marks' + (n ? ' ' + n : '');
+    if (R.view && R.view.ready) R.root.querySelector('.rr-prog i').style.width = (clamp(R.view.progress(), 0, 1) * 100).toFixed(2) + '%';
+  }
+  // A leap (the overview, the slider, a mark): the way back stays at hand for a few pages.
+  function jump(go) {
+    if (!R || !R.view || !R.view.ready) return;
+    const from = R.view.mark();
+    if (go() === false) return;
+    R.back = { from, turns: 0 };
+    paintBack();
+  }
+  function paintBack() {
+    const b = R.root.querySelector('.rr-backpill');
+    b.hidden = !R.back;
+    if (R.back) b.textContent = '↩ back to ' + R.back.from.label;
+  }
+  // Where this piece is on its page: the page small, its pieces outlined, this one filled. A tap on a piece goes to it.
+  async function paintMini() {
+    const c = R.root.querySelector('.rr-mini'), v = R.view;
+    if (!v || !v.ready || !v.thumb || !R.chrome || v.steps.length < 2) { c.hidden = true; return; }
+    const n = v.n, dpr = Math.min(2, devicePixelRatio || 1), w = 104;
+    const t = await v.thumb(n, w * dpr).catch(() => null);
+    if (!R || R.view !== v || v.n !== n || !R.chrome || !t) return;
+    c.width = t.c.width; c.height = t.c.height; c.style.width = w + 'px'; c.style.height = Math.round(t.c.height / dpr) + 'px';
+    const ctx = c.getContext('2d');
+    ctx.drawImage(t.c, 0, 0);
+    v.steps.forEach((s, i) => {
+      const x = s.x0 * t.s, y = s.y0 * t.s, sw = (s.x1 - s.x0) * t.s, sh = (s.y1 - s.y0) * t.s;
+      if (i === v.step) { ctx.fillStyle = 'rgba(0,0,0,.16)'; ctx.fillRect(x, y, sw, sh); }
+      ctx.strokeStyle = i === v.step ? '#000' : 'rgba(0,0,0,.35)'; ctx.lineWidth = i === v.step ? 2 * dpr : dpr; ctx.strokeRect(x, y, sw, sh);
+    });
+    c.hidden = false;
+    c.onclick = e => { const r = c.getBoundingClientRect(), px = (e.clientX - r.left) / r.width * c.width / t.s, py = (e.clientY - r.top) / r.height * c.height / t.s;
+      const i = v.steps.findIndex(s => px >= s.x0 && px <= s.x1 && py >= s.y0 && py <= s.y1); if (i >= 0) v.goStep(i); };
+    if (R.nativeOn) syncNative();
   }
   function paintScrub() {
     if (!R || !R.view || !R.view.ready) return;
@@ -150,7 +186,7 @@
     if (!R) return;
     fitCanvas(R.inkC); fitCanvas(R.liveC);
     paintInk(); paintFoot();
-    if (R.chrome) paintScrub();
+    if (R.chrome) { paintScrub(); paintMini(); }
     try { nativeInk()?.clearLive?.(); } catch {}
     // The app keeps a phone's screen on while pages keep turning.
     try { window.ChatteringApp?.setReading?.(true); } catch {}
@@ -171,6 +207,7 @@
   function turn(dir) {
     if (!R || !R.view || !R.view.ready) return;
     hideBar(); K().hideSelBar();
+    if (R.back && ++R.back.turns > 8) { R.back = null; paintBack(); }
     const moved = dir > 0 ? R.view.next() : R.view.prev();
     if (!moved && dir > 0 && R.r.item.state !== 'done' && !R.ended) { R.ended = true; K().toast('The end. ✓ moves it to Done.'); setChrome(true); }
   }
@@ -275,7 +312,8 @@
       const a = b.dataset.b, it = R.r.item;
       if (a === 'close') return close();
       if (a === 'view') return R.view.settings(b);
-      if (a === 'marks') return marksMenu(b);
+      if (a === 'marks') return openOverview('marks');
+      if (a === 'over') return openOverview();
       if (a === 'note') { const item = it; close(); return K().writeNote(item); }
       if (a === 'more') return K().moreMenu(it.id, b);
       if (a === 'done') return K().update(it.id, { state: it.state === 'done' ? 'reading' : 'done' }).then(x => { if (!R) return; R.r.item = x; paintFoot(); if (x.state === 'done') { K().toast('Done: it moved to Done.'); close(); } }).catch(err => K().errToast(err.message));
@@ -289,7 +327,9 @@
     };
     const scrub = root.querySelector('.rr-scrub input');
     scrub.oninput = () => { root.querySelector('.rr-scrub-l').textContent = `${R.r.item.kind === 'pdf' ? 'page' : 'screen'} ${scrub.value} of ${scrub.max}`; };
-    scrub.onchange = () => R.view.go(Number(scrub.value) - 1);
+    scrub.onchange = () => jump(() => R.view.go(Number(scrub.value) - 1));
+    root.querySelector('.rr-scrub').onclick = e => { const b = e.target.closest('[data-pg]'); if (b) R.view.go(R.view.position()[0] + Number(b.dataset.pg)); };
+    root.querySelector('.rr-backpill').onclick = () => { const b = R.back; R.back = null; paintBack(); if (b) R.view.restore(b.from); };
     // The app's hooks while the reader is open: its pen's lines, its two-finger tap.
     const hooks = { fileInkAcceptPacked: window.fileInkAcceptPacked, fileInkGesture: window.fileInkGesture };
     window.fileInkAcceptPacked = acceptPacked;
@@ -305,7 +345,9 @@
     const typing = e.target.closest && e.target.closest('input:not([type=range]), textarea, select, [contenteditable]');
     if (typing) { if (e.key !== 'Escape') e.stopPropagation(); return; }
     const k = e.key;
-    const act = k === 'Escape' ? () => { if (document.querySelector('.rl-pop')) K().closePopover(); else if (R.chrome) setChrome(false); else close(); }
+    const act = k === 'Escape' ? () => { if (document.querySelector('.rl-pop')) K().closePopover(); else if (R.over) closeOverview(); else if (R.chrome) setChrome(false); else close(); }
+      : R.over ? null
+      : k === 'o' ? () => openOverview()
       : ['ArrowRight', 'PageDown', ' ', 'j', 'l', 'ArrowDown'].includes(k) ? () => turn(1)
       : ['ArrowLeft', 'PageUp', 'k', 'h', 'ArrowUp'].includes(k) ? () => turn(-1)
       : k === 'Home' ? () => R.view.go(0) : k === 'End' ? () => R.view.go(1e9)
@@ -386,6 +428,8 @@
     if (hit) return pdfMarkMenu(hit);
     if (document.querySelector('.rl-pop')) return K().closePopover();
     if (R.chrome) return setChrome(false);
+    // The line at the foot (where the reader is) opens the overview.
+    if (y > R.stage.clientHeight - 30 - R.safe.bottom) return openOverview();
     const w = R.stage.clientWidth;
     if (x < w * 0.28) turn(-1); else if (x > w * 0.72) turn(1); else setChrome(true);
   }
@@ -462,7 +506,7 @@
       const [ox, oy] = frameOffset(), r = R.stage.getBoundingClientRect();
       n.setPixelRatio?.(devicePixelRatio);
       n.setRegion(Math.round(r.left + ox), Math.round(r.top + oy), Math.round(r.right + ox), Math.round(r.bottom + oy));
-      const covers = [...document.querySelectorAll('.rl-pop, .rl-selbar, .rr-selbar')];
+      const covers = [...document.querySelectorAll('.rl-pop, .rl-selbar, .rr-selbar, .rr-over:not([hidden]), .rr-backpill:not([hidden]), .rr-mini:not([hidden])')];
       if (R.chrome) covers.push(R.root.querySelector('.rr-top'), R.root.querySelector('.rr-bottom'));
       n.setHoles(covers.map(c => { const b = c.getBoundingClientRect(); return [b.left + ox - 4, b.top + oy - 4, b.right + ox + 4, b.bottom + oy + 4].map(Math.round).join(','); }).join(';'));
       n.setErase(R.tool === 'erase');
@@ -573,21 +617,85 @@
     };
     if (focus) ta.focus();
   }
-  function marksMenu(anchor) {
-    const h = K().h, pdf = R.r.item.kind === 'pdf';
-    const list = pdf ? ((R.r.marks.pdf && R.r.marks.pdf.list) || []) : R.view.marksInOrder();
-    const pop = K().openPopover(anchor, `<div class="rl-pop-title">Your marks</div>
-      ${list.length ? `<ol class="rl-marks-list rr-marks">${list.map((m, i) => `<li data-i="${i}" tabindex="0">${pdf ? `<span class="rl-dim">page ${m.page}</span>` : ''}
-        ${m.quote || m.text ? `<q class="rl-c-${h(m.color || 'yellow')}">${h(m.quote || m.text)}</q>` : ''}${m.note ? `<p>${h(m.note)}</p>` : ''}</li>`).join('')}</ol>`
-      : '<p class="rl-dim">Select words (a long press) to highlight them or write a note; draw over words with the highlighter; write anywhere with the pen.</p>'}
-      <div class="rl-pop-foot"><span></span><button type="button" class="rl-small" data-ask ${list.length ? '' : 'disabled'}>Ask an agent about these</button></div>`, 'rr-pop-marks');
-    pop.onclick = e => {
-      if (e.target.closest('[data-ask]')) { const it = R.r.item; close(); return K().askAgent(it, list.map(m => ({ quote: m.quote || m.text, note: m.note, page: m.page }))); }
-      const li = e.target.closest('li[data-i]');
-      if (!li) return;
-      K().closePopover(); setChrome(false);
-      R.view.goMark(list[Number(li.dataset.i)]);
+  // ---- the overview: the pages at a glance, the contents, the marks ------------------
+  function closeOverview() {
+    if (!R || !R.over) return;
+    try { R.over.io && R.over.io.disconnect(); } catch {}
+    R.over = null;
+    const o = R.root.querySelector('.rr-over');
+    o.hidden = true; o.replaceChildren();
+    syncNative();
+  }
+  async function openOverview(want) {
+    if (!R || !R.view || !R.view.ready) return;
+    setChrome(false); K().closePopover(); hideBar(); K().hideSelBar();
+    const me = R, v = R.view, h = K().h, pdf = R.r.item.kind === 'pdf', o = R.root.querySelector('.rr-over');
+    const toc = await v.outline().catch(() => []);
+    if (R !== me) return;
+    const marks = pdf ? ((R.r.marks.pdf && R.r.marks.pdf.list) || []) : v.marksInOrder();
+    const tabs = [...(pdf ? [['pages', 'Pages']] : []), ...(toc.length ? [['contents', 'Contents']] : []), ['marks', 'Marks' + (marks.length ? ' ' + marks.length : '')]];
+    const state = R.over = { tab: tabs.some(t => t[0] === want) ? want : tabs[0][0], io: null };
+    const [at, total] = v.position();
+    // Which pages carry marks, for the pages at a glance.
+    const marked = new Map();
+    if (pdf) { for (const m of marks) marked.set(m.page, (marked.get(m.page) || 0) + 1); for (const x of R.ink) if (x.page && !marked.has(x.page)) marked.set(x.page, 0); }
+    const body = () => {
+      if (state.tab === 'pages') return `<div class="rr-thumbs">${Array.from({ length: total }, (_, i) => `<button type="button" class="rr-thumb" data-n="${i + 1}"${i === at ? ' aria-current="page"' : ''}><canvas></canvas><span>${i + 1}${marked.has(i + 1) ? ' <em>' + (marked.get(i + 1) ? '▮' + marked.get(i + 1) : '✎') + '</em>' : ''}</span></button>`).join('')}</div>`;
+      if (state.tab === 'contents') {
+        let cur = -1;
+        toc.forEach((t, i) => { if (t.n - 1 <= at) cur = i; });
+        return `<ol class="rr-toc">${toc.map((t, i) => `<li><button type="button" data-toc="${i}" style="padding-left:${12 + t.depth * 18}px"${i === cur ? ' aria-current="true"' : ''}><span>${h(t.title)}</span><i>${t.n}</i></button></li>`).join('')}</ol>`;
+      }
+      return marks.length ? `<ol class="rl-marks-list rr-marks">${marks.map((m, i) => `<li data-i="${i}" tabindex="0">${pdf ? `<span class="rl-dim">page ${m.page}</span>` : ''}
+          ${m.quote || m.text ? `<q class="rl-c-${h(m.color || 'yellow')}">${h(m.quote || m.text)}</q>` : ''}${m.note ? `<p>${h(m.note)}</p>` : ''}</li>`).join('')}</ol>
+          <p class="rr-over-foot"><button type="button" class="rl-small" data-ask>Ask an agent about these</button></p>`
+        : '<p class="rl-dim rr-over-none">Nothing marked yet. Select words (a long press) to highlight them or write a note; draw over words with the highlighter; write anywhere with the pen.</p>';
     };
+    const paint = () => {
+      try { state.io && state.io.disconnect(); } catch {}
+      o.innerHTML = `<div class="rr-over-head"><div class="rr-over-tabs" role="tablist">${tabs.map(([k, l]) => `<button type="button" role="tab" aria-selected="${state.tab === k}" data-tab="${k}">${l}</button>`).join('')}</div>
+        <span class="rr-over-pos">${h(v.label())}</span><button type="button" class="rr-b" data-over-close aria-label="Close">✕</button></div><div class="rr-over-body">${body()}</div>`;
+      o.hidden = false;
+      const cur = o.querySelector('[aria-current]');
+      if (cur) cur.scrollIntoView({ block: 'center' });
+      if (state.tab === 'pages') thumbs(o, state, v);
+      syncNative();
+    };
+    o.onclick = e => {
+      if (e.target.closest('[data-over-close]')) return closeOverview();
+      const tab = e.target.closest('[data-tab]');
+      if (tab) { state.tab = tab.dataset.tab; return paint(); }
+      if (e.target.closest('[data-ask]')) { const it = R.r.item; close(); return K().askAgent(it, marks.map(m => ({ quote: m.quote || m.text, note: m.note, page: m.page }))); }
+      const th = e.target.closest('[data-n]'), tc = e.target.closest('[data-toc]'), li = e.target.closest('li[data-i]');
+      if (!th && !tc && !li) return;
+      closeOverview();
+      jump(() => (th ? v.go(Number(th.dataset.n) - 1) : tc ? v.goOutline(toc[Number(tc.dataset.toc)]) : v.goMark(marks[Number(li.dataset.i)])));
+    };
+    paint();
+  }
+  // The small pages, drawn as they come into view, two at a time, with the marks on them.
+  function thumbs(o, state, v) {
+    const dpr = Math.min(2, devicePixelRatio || 1), queue = [];
+    let busy = 0;
+    const pump = () => {
+      while (busy < 2 && queue.length) {
+        const cell = queue.shift(), n = Number(cell.dataset.n), c = cell.querySelector('canvas');
+        busy++;
+        v.thumb(n, Math.round(c.clientWidth * dpr)).then(t => {
+          if (!R || R.over !== state || !c.isConnected) return;
+          c.width = t.c.width; c.height = t.c.height;
+          const ctx = c.getContext('2d');
+          ctx.drawImage(t.c, 0, 0);
+          ctx.save(); ctx.globalCompositeOperation = 'multiply';
+          for (const m of (R.r.marks.pdf && R.r.marks.pdf.list) || []) if (m.page === n && m.rects) { ctx.fillStyle = HL[m.color] || HL.yellow; for (const [x0, y0, x1, y1] of m.rects) ctx.fillRect(x0 * t.s, y0 * t.s - 1, (x1 - x0) * t.s, (y1 - y0) * t.s + 2); }
+          ctx.restore();
+          for (const x of R.ink) if (x.page === n) fillStroke(ctx, { s: x, pts: x.pts.map((p, i) => (i % 3 === 2 ? p : p * t.s)), w: Math.max(1.2, x.w * t.s) });
+          cell.classList.add('rr-thumb-on');
+        }).catch(() => {}).finally(() => { busy--; pump(); });
+      }
+    };
+    state.io = new IntersectionObserver(entries => { for (const e of entries) if (e.isIntersecting) { state.io.unobserve(e.target); queue.push(e.target); } pump(); }, { root: o.querySelector('.rr-over-body'), rootMargin: '300px' });
+    for (const cell of o.querySelectorAll('.rr-thumb')) state.io.observe(cell);
   }
 
   // ---- an article: its text in pages of this screen ---------------------------------
@@ -666,11 +774,13 @@
       wanted = null;
       type = TYPE();
       const SW = stage.clientWidth, SH = stage.clientHeight, fs = type.size;
-      const top = 22 + R.safe.top, bottom = 34 + R.safe.bottom;
+      const top = Math.round(clamp(SH * 0.035, 26, 56)) + R.safe.top, bottom = Math.round(clamp(SH * 0.03, 22, 44)) + 26 + R.safe.bottom;
       const two = SW >= 860 && SW > SH * 1.15;
       v.per = two ? 2 : 1;
-      if (two) { mx = [18, 26, 38][type.margin]; G = 2 * mx; W = Math.floor((SW - 4 * mx) / 2); }
-      else { W = Math.floor(Math.min(SW - 2 * [12, 20, 34][type.margin], fs * [44, 37, 31][type.margin])); mx = (SW - W) / 2; G = SW - W; }
+      // White around the words: a share of the screen, never a sliver (three choices under Aa).
+      const edge = Math.round(clamp(SW * [0.045, 0.07, 0.1][type.margin], [16, 28, 40][type.margin], 96));
+      if (two) { mx = edge; G = 2 * mx; W = Math.floor((SW - 4 * mx) / 2); }
+      else { W = Math.floor(Math.min(SW - 2 * edge, fs * [44, 37, 31][type.margin])); mx = (SW - W) / 2; G = SW - W; }
       v.H = SH - top - bottom; v.top = top; v.step = v.per * (W + G);
       flow.style.cssText = `transition:none;font-size:${fs}px;line-height:${type.lh};font-family:var(--rr-${type.face});text-align:${type.justify ? 'justify' : 'start'};hyphens:${type.justify ? 'auto' : 'manual'};`
         + `width:${two ? 2 * W + G : W}px;height:${v.H}px;column-width:${W}px;column-gap:${G}px;margin:${top}px 0 0 ${mx}px;--rr-h:${v.H}px;`;
@@ -689,6 +799,17 @@
     v.prev = () => v.go(v.page - 1);
     v.position = () => [v.page, v.pages];
     v.label = () => `${v.page + 1} / ${v.pages}`;
+    v.progress = () => (v.page + 1) / v.pages;
+    v.mark = () => ({ offset: offsetNow(), label: 'screen ' + (v.page + 1) });
+    v.restore = pos => v.go(pos.offset ? pageOf(pos.offset) : 0);
+    const pageOfEl = e => { const r = e.getClientRects()[0], base = flow.getBoundingClientRect(); return r ? Math.floor(colOf({ x: r.left - base.left }) / v.per) : 0; };
+    // The headings, as the contents: each with the screen it is on here.
+    v.outline = async () => {
+      const hs = [...body.querySelectorAll('h1, h2, h3, h4')].filter(e => e.textContent.trim()).slice(0, 300);
+      const least = Math.min(6, ...hs.map(e => Number(e.tagName[1])));
+      return hs.map(e => ({ title: e.textContent.trim().slice(0, 200), depth: Math.min(3, Number(e.tagName[1]) - least), n: pageOfEl(e) + 1, el: e }));
+    };
+    v.goOutline = t => v.go(pageOfEl(t.el));
     v.place = () => ({ fraction: v.pages > 1 ? Math.round(v.page / (v.pages - 1) * 1000) / 1000 : 1, offset: offsetNow() });
     v.penWidth = tool => (tool === 'hl' ? 0.75 : 0.085) * type.size;
 
@@ -757,9 +878,8 @@
     };
     v.goMark = m => {
       const e = body.querySelector(`mark[data-mark="${m.id}"]`);
-      if (!e) return K().toast('These words are no longer in the article.');
-      const base = flow.getBoundingClientRect(), r = e.getClientRects()[0];
-      if (r) v.go(Math.floor(colOf({ x: r.left - base.left }) / v.per));
+      if (!e) { K().toast('These words are no longer in the article.'); return false; }
+      return v.go(pageOfEl(e));
     };
     v.settings = anchor => {
       const paint = () => `<div class="rl-pop-title">How it reads on this screen</div>
@@ -945,7 +1065,9 @@
     // else the full width, a screen's height at a time; else region by
     // region (a column at a time), each as wide as the screen.
     function stepsFor(a) {
-      const SW = stage.clientWidth, SH = stage.clientHeight, padX = 8, top = 8 + R.safe.top, bottom = 26 + R.safe.bottom;
+      const SW = stage.clientWidth, SH = stage.clientHeight;
+      // White around the print, as a sheet has: a share of the screen, never a sliver.
+      const padX = Math.round(clamp(SW * 0.04, 16, 48)), top = Math.round(clamp(SH * 0.025, 16, 44)) + R.safe.top, bottom = Math.round(clamp(SH * 0.02, 12, 36)) + 26 + R.safe.bottom;
       const aw = SW - 2 * padX, ah = SH - top - bottom, b = a.bbox, readable = z => z * 72 / 160 >= 0.8;
       const piece = (r, z, y0, y1, middle) => ({ x0: r.x0, x1: r.x1, y0, y1, z, tx: padX + (aw - (r.x1 - r.x0) * z) / 2 - r.x0 * z, ty: top - y0 * z + (middle ? (ah - (y1 - y0) * z) / 2 : 0) });
       const zPage = Math.min(aw / (b.x1 - b.x0), ah / (b.y1 - b.y0)), zWide = aw / (b.x1 - b.x0);
@@ -973,12 +1095,17 @@
       return out;
     }
     const move = job => (chain = chain.then(job, job));
-    // pick: a step's number (negative: from the end), or [top, left] of where the reader was.
+    // pick: a step's number (negative: from the end), [top, left] of where the reader was
+    // (shares of the page), or { x, y }: a point of the page the piece must hold.
     async function show(n, pick) {
       const token = ++v.token;
       const a = await pageInfo(n);
       if (token !== v.token) return;
       v.n = n; v.info = a; v.steps = stepsFor(a);
+      if (pick && typeof pick === 'object' && !Array.isArray(pick)) {
+        const i = v.steps.findIndex(s => pick.x >= s.x0 - 2 && pick.x <= s.x1 + 2 && pick.y >= s.y0 - 2 && pick.y < s.y1);
+        pick = i >= 0 ? i : [pick.y / a.h, pick.x / a.w];
+      }
       if (Array.isArray(pick)) {
         let best = 0, bd = Infinity;
         v.steps.forEach((s, i) => { const d = Math.abs(s.y0 / a.h - pick[0]) + Math.abs(s.x0 / a.w - pick[1]) * 0.5; if (d < bd - 1e-6) { bd = d; best = i; } });
@@ -1108,8 +1235,54 @@
       const mark = await v.markRange(range);
       return mark ? mark.id : null;
     };
-    v.goMark = m => move(() => show(m.page, m.rects && m.rects[0] ? [m.rects[0][1] / (v.info ? v.info.h : 800) - 0.05, 0] : 0)
-      .then(() => { const s = v.steps.findIndex(s => m.rects && m.rects[0] && m.rects[0][1] >= s.y0 - 1 && m.rects[0][1] < s.y1 && m.rects[0][0] >= s.x0 - 2 && m.rects[0][0] < s.x1); if (s >= 0 && s !== v.step) { v.step = s; return render(++v.token); } }));
+    v.goMark = m => { move(() => show(m.page, m.rects && m.rects[0] ? { x: m.rects[0][0] + 1, y: m.rects[0][1] + 1 } : 0)); return true; };
+    v.goStep = i => move(() => { v.step = clamp(i, 0, v.steps.length - 1); return render(++v.token); });
+    v.progress = () => (v.n - 1 + (v.step + 1) / Math.max(1, v.steps.length)) / v.count;
+    v.mark = () => ({ n: v.n, step: v.step, label: 'p. ' + v.n });
+    v.restore = pos => move(() => show(pos.n, pos.step));
+    // A page, small: for the overview and for "where am I on this page".
+    const small = new Map();
+    v.thumb = (n, w) => {
+      const key = n + ':' + Math.round(w);
+      if (!small.has(key)) {
+        small.set(key, (async () => {
+          const page = await v.doc.getPage(n), vp = page.getViewport({ scale: 1 }), k = w / vp.width;
+          const c = el('canvas'); c.width = Math.round(w); c.height = Math.round(vp.height * k);
+          await page.render({ canvas: c, canvasContext: c.getContext('2d'), viewport: page.getViewport({ scale: k }), background: '#ffffff' }).promise;
+          return { c, s: k };
+        })());
+        if (small.size > 80) small.delete(small.keys().next().value);
+      }
+      return small.get(key);
+    };
+    // The paper's own contents (its bookmarks), each with its page and the point it leads to.
+    v.outline = async () => {
+      if (v.toc) return v.toc;
+      const out = [];
+      const walk = async (items, depth) => {
+        for (const it of items || []) {
+          if (out.length >= 400) return;
+          try {
+            let d = it.dest;
+            if (typeof d === 'string') d = await v.doc.getDestination(d);
+            if (Array.isArray(d) && d[0] != null) {
+              const n = (typeof d[0] === 'object' ? await v.doc.getPageIndex(d[0]) : Number(d[0])) + 1, kind = d[1] && d[1].name;
+              out.push({ title: String(it.title || '').replace(/\s+/g, ' ').trim().slice(0, 200), depth, n,
+                left: kind === 'XYZ' && typeof d[2] === 'number' ? d[2] : null, up: kind === 'XYZ' && typeof d[3] === 'number' ? d[3] : /^FitB?H$/.test(kind || '') && typeof d[2] === 'number' ? d[2] : null });
+            }
+          } catch {}
+          if (depth < 2) await walk(it.items, depth + 1);
+        }
+      };
+      await walk(await v.doc.getOutline().catch(() => null), 0);
+      return (v.toc = out.filter(t => t.title && t.n >= 1 && t.n <= v.count));
+    };
+    v.goOutline = t => { move(async () => {
+      const a = await pageInfo(t.n);
+      // A bookmark's point counts from the bottom of the sheet, as a PDF does.
+      const at = t.up != null ? a.page.getViewport({ scale: 1 }).convertToViewportPoint(t.left != null ? t.left : 0, t.up) : null;
+      return show(t.n, at ? { x: Math.max(at[0], a.bbox.x0) + 4, y: Math.max(at[1], a.bbox.y0) + 6 } : 0);
+    }); return true; };
     v.settings = anchor => {
       const modes = [['auto', 'Best for this screen', 'the whole page if it can be read, else the width, else a column at a time'], ['page', 'Whole page', ''], ['width', 'Full width', 'a screen’s height at a time'], ['column', 'Column by column', 'in the order it is read']];
       const paint = () => `<div class="rl-pop-title">How the paper is shown here</div><div class="rl-menu">${modes.map(([k, l, d]) => `<button type="button" role="menuitemradio" aria-checked="${v.mode === k}" data-mode="${k}">${v.mode === k ? '● ' : '○ '}${l}${d ? ` <span class="rl-dim">· ${d}</span>` : ''}</button>`).join('')}</div>`;
@@ -1144,7 +1317,7 @@
   window.ReadingReader = {
     open, close, changed, isOpen: () => !!R,
     /** The app's Back: a menu closes, else the reader does. */
-    back() { if (!R) return false; if (document.querySelector('.rl-pop')) K().closePopover(); else close(); return true; },
+    back() { if (!R) return false; if (document.querySelector('.rl-pop')) K().closePopover(); else if (R.over) closeOverview(); else close(); return true; },
     /** The app's volume keys. */
     key(which) { if (!R) return false; turn(which === 'prev' ? -1 : 1); return true; },
     get current() { return R; }, analyse,

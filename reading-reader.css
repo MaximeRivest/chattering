@@ -42,6 +42,45 @@ body.rr-open { overflow: hidden; }
 .rr-scrub input { flex: 1; min-width: 0; height: 28px; accent-color: var(--text); }
 .rr-scrub-l { flex: none; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; min-width: 110px; text-align: right; }
 
+/* How far through, as a hairline along the bottom edge. */
+.rr-prog { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; z-index: 8; pointer-events: none; }
+.rr-prog i { display: block; height: 100%; width: 0; background: var(--text-dim); }
+.rr[data-kind="pdf"] .rr-prog i { background: #555; }
+.rr-scrub .rr-pg { min-width: 40px; min-height: 40px; font-size: 22px; line-height: 1; padding: 0 6px; border: 1px solid var(--border); }
+.rr[data-kind="article"] .rr-pg { display: none; }
+/* After a leap: the way back. */
+.rr-backpill { position: absolute; left: 12px; bottom: calc(30px + env(safe-area-inset-bottom, 0px)); z-index: 9; background: var(--surface-1, #fff); color: var(--text, #111); border: 1px solid var(--border-strong, #555);
+  border-radius: 999px; padding: 8px 14px; font: inherit; font-size: 13px; min-height: 40px; cursor: pointer; box-shadow: var(--shadow); }
+.rr[data-chrome="1"] .rr-backpill { display: none; }
+/* Where this piece is on its page (with the tools). */
+.rr-mini { position: absolute; left: 12px; bottom: calc(132px + env(safe-area-inset-bottom, 0px)); z-index: 11; background: #fff; border: 1px solid #555; box-shadow: var(--shadow); cursor: pointer; }
+
+/* ---- the overview: pages at a glance, contents, marks ---- */
+.rr-over { position: absolute; inset: 0; z-index: 12; background: var(--bg); color: var(--text); display: flex; flex-direction: column; }
+.rr-over[hidden] { display: none; }
+.rr-over-head { display: flex; align-items: center; gap: 10px; padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 0 16px; border-bottom: 1px solid var(--border-strong); }
+.rr-over-tabs { display: flex; gap: 22px; flex: 1; min-width: 0; }
+.rr-over-tabs button { background: none; border: 0; border-bottom: 3px solid transparent; border-radius: 0; padding: 12px 0 9px; color: var(--text-dim); font: inherit; font-size: 15px; cursor: pointer; white-space: nowrap; min-height: 44px; }
+.rr-over-tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--text); font-weight: 700; }
+.rr-over-pos { font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rr-over-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px calc(28px + env(safe-area-inset-bottom, 0px)); }
+.rr-thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 16px 14px; max-width: 1100px; margin: 0 auto; }
+@media (min-width: 1000px) { .rr-thumbs { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)) !important; } }
+@media (min-width: 700px) { .rr-thumbs { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 22px 20px; } .rr-over-body { padding-left: 28px; padding-right: 28px; } }
+.rr-thumb { display: flex; flex-direction: column; gap: 5px; align-items: stretch; background: none; border: 0; padding: 0; font: inherit; color: var(--text-dim); cursor: pointer; }
+.rr-thumb canvas { width: 100%; aspect-ratio: 0.77; height: auto; background: #fff; border: 1px solid var(--border-strong); display: block; }
+.rr-thumb.rr-thumb-on canvas { aspect-ratio: auto; }
+.rr-thumb[aria-current] canvas { outline: 3px solid var(--text); outline-offset: 2px; }
+.rr-thumb[aria-current] { color: var(--text); font-weight: 700; }
+.rr-thumb span { font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
+.rr-thumb em { font-style: normal; font-weight: 400; margin-left: 4px; }
+.rr-toc { list-style: none; margin: 0 auto; padding: 0; max-width: 720px; }
+.rr-toc button { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--border); color: var(--text); font: inherit; font-size: 15px; line-height: 1.4; padding: 11px 12px; min-height: 44px; cursor: pointer; }
+.rr-toc button[aria-current] { font-weight: 700; }
+.rr-toc button i { font-style: normal; color: var(--text-dim); font-variant-numeric: tabular-nums; flex: none; }
+.rr-over .rr-marks { max-height: none; max-width: 720px; margin: 0 auto; font-size: 15px; }
+.rr-over-foot, .rr-over-none { max-width: 720px; margin: 16px auto; }
+
 /* ---- an article: its text in pages of this screen ---- */
 .rr-art { position: absolute; inset: 0; overflow: hidden; z-index: 1; }
 .rr .rr-flow { max-width: none; margin: 0; column-fill: auto; orphans: 2; widows: 2; overflow-wrap: break-word; transition: transform .16s ease-out; will-change: transform; hanging-punctuation: first; }
@@ -97,4 +136,6 @@ html[data-eink="true"] .rr *, :root[data-theme-mode="binary"] .rr * { transition
 :root[data-theme-mode="binary"] .rr-tool[aria-pressed="true"] { background: #000; color: #fff; }
 :root[data-theme-mode="binary"] .rr-tool[aria-pressed="true"] span { color: #fff; }
 :root[data-theme-mode="binary"] .rr-foot { color: #000; }
+:root[data-theme-mode="binary"] .rr-prog i { background: #000; }
+:root[data-theme-mode="binary"] .rr-backpill, :root[data-theme-mode="binary"] .rr-mini { box-shadow: none; border: 2px solid #000; }
 body.rr-open #voiceOnButton { display: none; }

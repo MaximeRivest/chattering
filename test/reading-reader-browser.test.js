@@ -39,7 +39,7 @@ test('Reader: pages for the screen, the pen on words and on a paper, the marked 
   const para = i => `<p>Paragraph ${i} begins here. ${'Careful reading takes time and a quiet place, and a pencil within reach. '.repeat(7)}</p>`;
   const art = await api('/api/reading/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
     url: 'https://blog.example.com/slow-reading', savedFrom: 'test',
-    article: { title: 'On slow reading', byline: 'Ada Lovelace', content: '<h2>One</h2>' + Array.from({ length: 40 }, (_, i) => para(i + 1)).join('') + '<p>The <b>last line</b> of the post.</p>', textContent: 'x '.repeat(3000) },
+    article: { title: 'On slow reading', byline: 'Ada Lovelace', content: '<h2>One</h2>' + Array.from({ length: 40 }, (_, i) => (i === 20 ? '<h2>Two</h2>' : '') + para(i + 1)).join('') + '<p>The <b>last line</b> of the post.</p>', textContent: 'x '.repeat(3000) },
   }) });
   const pdf = await api('/api/reading/upload?title=lorenz_1963.pdf', { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: samplePDF() });
   await until(`!document.querySelector('dialog.bg-ask')`, 'the first-run question stayed');
@@ -61,7 +61,17 @@ test('Reader: pages for the screen, the pen on words and on a paper, the marked 
   await until(`${V}.page === 3`, 'and again');
   await tap(40, 400);
   await until(`${V}.page === 2`, 'a tap on the left turns back');
+  await new Promise(r => setTimeout(r, 300));
   await b.screenshot('reader-article-phone.png');
+  const sides = JSON.parse(await ev(`JSON.stringify((() => { let l = 1e9, r = 0; for (const p of document.querySelectorAll('.rr .rl-article-body p')) for (const c of p.getClientRects()) if (c.right > 0 && c.left < innerWidth) { l = Math.min(l, c.left); r = Math.max(r, c.right); } return [l, innerWidth - r]; })())`));
+  assert.ok(sides[0] >= 26 && sides[1] >= 26, 'white beside the words: ' + JSON.stringify(sides));
+  await ev(`document.querySelector('.rr-stage').dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', pointerId: 4, clientX: 237, clientY: 745, bubbles: true })), document.querySelector('.rr-stage').dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 4, clientX: 237, clientY: 745, bubbles: true }))`);
+  await until(`document.querySelectorAll('.rr-over .rr-toc button').length === 2`, 'the article\u2019s headings as its contents');
+  await ev(`document.querySelectorAll('.rr-over .rr-toc button')[1].click()`);
+  await until(`document.querySelector('.rr-over').hidden && ${V}.page > 5 && !document.querySelector('.rr-backpill').hidden`, 'a heading leads to its screen');
+  assert.match(await ev(`document.querySelector('.rr-backpill').textContent`), /back to screen 3/);
+  await ev(`document.querySelector('.rr-backpill').click()`);
+  await until(`${V}.page === 2`, 'and back to where the reader was');
   const place = await wait(async () => { const p = (await item(art.item.id)).item.place; return p && p.offset > 0 ? p : null; }, 'the place is kept by its first word');
   assert.equal((await item(art.item.id)).item.state, 'reading');
 
@@ -175,6 +185,32 @@ test('Reader: pages for the screen, the pen on words and on a paper, the marked 
   const got = await item(pdf.item.id);
   assert.equal(got.item.files.marked, true);
   assert.ok(got.item.marks >= 2);
+  // The overview: every page small with its marks, a tap goes there, and the way back stays at hand.
+  await tool('pen');
+  await tap(237, 375);
+  await until(`document.querySelector('.rr').dataset.chrome === '1'`, 'the tools');
+  await ev(`document.querySelector('.rr-top [data-b="over"]').click()`);
+  await until(`document.querySelectorAll('.rr-over .rr-thumb.rr-thumb-on').length === 3`, 'the pages at a glance');
+  assert.equal(await ev(`document.querySelector('.rr-thumb[aria-current]').dataset.n`), '1');
+  assert.match(await ev(`document.querySelector('.rr-thumb[data-n="1"] span').textContent`), /1\s*▮1/, 'the page that carries a highlight says so');
+  assert.deepEqual(JSON.parse(await ev(`JSON.stringify([...document.querySelectorAll('.rr-over-tabs button')].map(b => b.textContent))`)), ['Pages', 'Marks 1']);
+  await ev(`document.querySelector('.rr-thumb[data-n="3"]').click()`);
+  await until(`${V}.n === 3 && document.querySelector('.rr-over').hidden`, 'a tap on a small page goes there');
+  assert.equal(await ev(`document.querySelector('.rr-backpill').hidden ? '' : document.querySelector('.rr-backpill').textContent`), '↩ back to p. 1');
+  assert.equal(await ev(`document.querySelector('.rr-prog i').style.width`), '100%');
+  await ev(`document.querySelector('.rr-backpill').click()`);
+  await until(`${V}.n === 1 && document.querySelector('.rr-backpill').hidden`, 'and back');
+  // The marks, listed in the overview: a tap goes to the mark.
+  await ev(`ReadingReader.key('next')`);
+  await until(`${V}.n === 2`, 'page 2');
+  await ev(`document.querySelector('.rr-stage').dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', pointerId: 4, clientX: 237, clientY: 745, bubbles: true })), document.querySelector('.rr-stage').dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 4, clientX: 237, clientY: 745, bubbles: true }))`);
+  await until(`!document.querySelector('.rr-over').hidden`, 'a tap on the line at the foot opens the overview');
+  await ev(`document.querySelector('.rr-over [data-tab="marks"]').click()`);
+  await ev(`document.querySelector('.rr-over .rr-marks li').click()`);
+  await until(`${V}.n === 1 && document.querySelectorAll('.rr-hl i').length === 1`, 'a mark in the list leads to it');
+  // White around the print: the words do not touch the edge of the screen.
+  const edge = JSON.parse(await ev(`JSON.stringify((() => { const r = [...${V}.textEl.querySelectorAll('span')].find(s => /apricot/.test(s.textContent)).getBoundingClientRect(); return [r.left, innerWidth - r.right, r.top]; })())`));
+  assert.ok(edge[0] >= 15 && edge[1] >= 15 && edge[2] >= 16, 'margins: ' + JSON.stringify(edge));
   // The next page; the place is the page and the height on it.
   await ev(`ReadingReader.key('next')`);
   await until(`${V}.n === 2`, 'the next page');

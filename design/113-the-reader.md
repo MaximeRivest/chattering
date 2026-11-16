@@ -42,6 +42,10 @@ first.
 | What is on a page, without reading a word: a 640-pixel picture of it, its ink projected on both axes: bands with white across between them, a gutter down the middle of a band set in columns, a figure or table across the page split from the columns under it; the strip down a side (arXiv's stamp, line numbers) and the running head, page number or publisher's tab left out of the walk | `analyse` |
 | Which pieces: the whole page if print comes out at three quarters of its paper size or more (the tablet); else the full width, a screen's height at a time (the Fold, open, on its side); else region by region, each as wide as the screen (a column at a time: the cover screen). A screen ends on white between two lines; what is left never makes a sliver. The person can choose (**▭**) | `stepsFor` |
 | Turning: tap the right or left third, swipe, arrow keys, space, the wheel, the volume keys (app 0.3.17); a tap in the middle shows the tools; Back or Esc leaves | `tapped`, `key`, `MainActivity.kt` |
+| The overview (**▦**, a tap on the line at the foot, **O**): a paper's pages small, with the marks drawn on them and the page the reader is on outlined; the contents (a paper's own bookmarks, an article's headings) with where each is on this screen; the marks. A tap goes there | `openOverview`, `thumbs`, `outline` |
+| After any leap (the overview, the slider, a mark): **↩ back to p. 12** stays at hand for eight pages | `jump`, `.rr-backpill` |
+| With the tools: the page small with its pieces outlined and this one filled (a tap on a piece goes to it); ‹ › step a whole page of a paper; a hairline along the bottom edge shows how far through | `paintMini`, `.rr-prog` |
+| White around the words: a share of the screen (4% beside a paper's print, 7% beside an article's text by default), never a sliver | `stepsFor`, `articleView layout` |
 | Marking by selecting: a long press selects words; Highlight / Note / Ask, as before (on a paper: pdf.js's text layer over the picture) | `offerSelection`, `markRange` |
 | The highlighter: drawn over words, it becomes a highlight of those words (whole words, the lines it crossed), not a drawing; off any text it stays a line | `highlightFromStroke` |
 | The pen: a stylus always writes, whatever the tool (a finger turns pages; a palm is ignored); without a stylus, choosing a tool lets the finger or the mouse draw. Eraser (whole lines), undo (two-finger tap in the app) | `down`, `finishStroke`, `eraseAt` |
@@ -113,6 +117,15 @@ first.
   page). If the tablet shows the whole page too small or steps when it
   should not, the choice under **▭** overrides it, per device.
 
+## Changed the same day
+
+*Maxime, after a first read: "seems fine but I want easier overview and page
+navigation too, and the text is very close to the edge, it feels a bit
+meh."* The first cut left 8 pixels beside a paper's print and 20 beside an
+article's text, and getting around meant the slider behind a tap. Added:
+the overview, the way back after a leap, the small page with its pieces,
+the page steps, the hairline, and margins that are a share of the screen.
+
 ## Checked, and not
 
 Checked in a real Chromium at the three screens' sizes
@@ -137,7 +150,7 @@ tried by hand.
   paragraph, marks carried between the two by their words.
 - Long strokes along text becoming text marks; margin writing as notes
   beside their paragraph on screens without a margin.
-- Pinch to zoom into a figure; a whole-page glance by double tap.
+- Pinch to zoom into a figure.
 - The pen's lines shown in the scrolling article view (computer, beside).
 - Reading the handwriting (so `notes.md` can say what was written).
 - Offline: pages and marks need the computer reachable; marks made while it
