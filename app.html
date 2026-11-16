@@ -2573,6 +2573,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/programs-make.js"></script>
 <link rel="stylesheet" href="/reading.css">
 <script src="/reading-ui.js"></script>
+<link rel="stylesheet" href="/reading-reader.css">
+<script src="/reading-reader.js"></script>
 <script src="/navigation.js"></script>
 <script src="/timeline-chart.js"></script>
 <script src="/timeline-controls.js"></script>
@@ -18840,6 +18842,8 @@ PHONE_MQ.addEventListener('change', applyPhoneShell);
 // anything transient (a menu, a picker, a sheet, a dialog) closes; only
 // with nothing open does the app move through the page history.
 window.chatteringBack = () => {
+  // The full-screen reader (design/113) is over everything: it goes first.
+  if (window.ReadingReader && ReadingReader.back()) return true;
   const esc = el => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   const pop = document.querySelector('.file-action-menu, .mpick, .thinking-picker');
   if (pop) { esc(pop); if (pop.isConnected) pop.remove(); return true; }

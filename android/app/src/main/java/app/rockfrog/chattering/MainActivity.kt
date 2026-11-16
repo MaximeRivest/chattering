@@ -19,8 +19,10 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.SslErrorHandler
@@ -591,6 +593,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageReady = false
+                applyReading(false)
                 view?.evaluateJavascript(deviceScript(), null)
             }
 
@@ -794,6 +797,13 @@ class MainActivity : AppCompatActivity() {
         /** The page has the shared file. */
         @JavascriptInterface
         fun releaseShared() { share.release() }
+
+        /** The full-screen reader is open, or a page was just turned in it
+         *  (design/113): the system's bars step aside, the volume keys turn
+         *  the pages, and a phone's screen stays on while pages keep
+         *  turning. false: the reader closed. From 0.3.17. */
+        @JavascriptInterface
+        fun setReading(on: Boolean) { runOnUiThread { applyReading(on) } }
 
         /** This app's version (from 0.3.6; older apps have no version()).
          *  The page compares it with the one its computer knows and offers
@@ -1080,6 +1090,37 @@ class MainActivity : AppCompatActivity() {
         if (::listen.isInitialized) listen.destroy()
         if (::mic.isInitialized) mic.destroy()
         super.onDestroy()
+    }
+
+    // ---- the full-screen reader (design/113) ----
+    private var reading = false
+    private val readingIdle = Runnable { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    private fun applyReading(on: Boolean) {
+        main.removeCallbacks(readingIdle)
+        if (on && !isEinkDevice) {
+            // Reading a page takes longer than a screen's timeout; a reader
+            // left open and untouched lets the screen sleep after ten minutes.
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            main.postDelayed(readingIdle, 10 * 60 * 1000L)
+        } else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (reading == on) return
+        reading = on
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (on) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if (reading && (code == KeyEvent.KEYCODE_VOLUME_DOWN || code == KeyEvent.KEYCODE_VOLUME_UP)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && ::web.isInitialized) {
+                PageCall.run(web, "w.ReadingReader&&w.ReadingReader.key('" + (if (code == KeyEvent.KEYCODE_VOLUME_DOWN) "next" else "prev") + "')")
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onBackPressed() {

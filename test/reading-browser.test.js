@@ -1,9 +1,8 @@
 'use strict';
 // The reading list in a real browser (design/111): the list, an article
 // read with its highlights (selecting words offers a highlight), where the
-// reader is kept for every device, a paper in the PDF reader with its
-// marking tools, marks it saved into a copy, the same item beside a
-// conversation, and the list on a phone.
+// reader is kept for every device, a paper in the PDF viewer, the same item
+// beside a conversation, and the list on a phone.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { chromiumAvailable } = require('./helpers/chromium.js');
@@ -72,29 +71,21 @@ test('Reading: the list, an article with highlights, a paper with marks, beside'
   await ev(`location.hash = '#reading=${encodeURIComponent(art.item.id)}'`);
   await until(`(() => { const s = document.querySelector('.rl-scroll'); return s && s.scrollTop > (s.scrollHeight - s.clientHeight) * 0.3; })()`, 'it opens where it was left');
 
-  // ---- a paper: the PDF reader with its marking tools; marks saved in a copy ----
+  // ---- a paper: the PDF viewer shows it; marking is the full-screen reader's (design/113,
+  // test/reading-reader-browser.test.js) ----
   await ev(`location.hash = '#reading=${encodeURIComponent(pdfOut.item.id)}'`);
   await until(`document.querySelector('iframe.rl-pdf')`, 'the PDF reader');
   // The reader is of this site: its window is reached from the page.
   const W = `document.querySelector('iframe.rl-pdf').contentWindow`;
   await until(`${W}.PDFViewerApplication && ${W}.PDFViewerApplication.pdfDocument && ${W}.PDFViewerApplication.pdfViewer.pagesCount === 3`, 'the paper loaded');
-  assert.equal(await ev(`(() => { const d = ${W}.document; return !d.getElementById('editorModeButtons').hidden && ${W}.getComputedStyle(d.getElementById('editorFreeTextButton')).display !== 'none'; })()`), true, 'the marking tools are on');
-  // A text note on page 1, typed in the viewer's own tool.
-  await ev(`${W}.PDFViewerApplication.eventBus.dispatch('switchannotationeditormode', { source: ${W}, mode: 3 })`);
-  await until(`${W}.document.querySelector('.page[data-page-number="1"] .annotationEditorLayer:not(.disabled)')`, 'the text tool');
-  const at = JSON.parse(await ev(`JSON.stringify((() => { const f = document.querySelector('iframe.rl-pdf').getBoundingClientRect(); const r = ${W}.document.querySelector('.page[data-page-number="1"] .annotationEditorLayer').getBoundingClientRect(); return { x: f.left + r.left + r.width * 0.3, y: f.top + r.top + Math.min(r.height * 0.4, 250) }; })())`));
-  const { x, y } = at;
-  await b.command('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-  await b.command('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-  await until(`${W}.document.querySelector('.freeTextEditor .internal[contenteditable="true"]')`, 'a text box on the page');
-  await b.command('Input.insertText', { text: 'check this figure' });
-  await b.command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-  await b.command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  assert.equal(await ev(`${W}.PDFViewerApplication.pdfViewer.annotationEditorMode`), -1, 'this viewer only shows');
+  assert.ok(await ev(`!!document.querySelector('.rl-item-head [data-a="full"]')`), 'the way to the reader that marks');
+  // Where the reader is: the page, kept a moment after it changes.
+  await ev(`${W}.PDFViewerApplication.page = 2`);
   let item = null;
-  for (let i = 0; i < 100 && !(item && item.files.marked && item.marks); i++) { await new Promise(r => setTimeout(r, 150)); item = (await api('/api/reading/item?id=' + encodeURIComponent(pdfOut.item.id))).item; }
-  assert.ok(item.files.marked, 'the marked copy was saved');
-  const got = await api('/api/reading/item?id=' + encodeURIComponent(pdfOut.item.id));
-  assert.ok(got.marks.pdf.list.some(m => m.page === 1 && m.kind === 'text' && /check this figure/.test(m.note)), JSON.stringify(got.marks));
+  for (let i = 0; i < 100 && !(item && item.place && item.place.page === 2); i++) { await new Promise(r => setTimeout(r, 150)); item = (await api('/api/reading/item?id=' + encodeURIComponent(pdfOut.item.id))).item; }
+  assert.equal(item.place.page, 2);
+  assert.equal(item.place.pages, 3);
   await b.screenshot('reading-pdf.png');
 
   // ---- beside a conversation ----

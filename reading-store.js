@@ -64,10 +64,42 @@ async function summary(root, id, item) {
   };
 }
 
+const readInk = async dir => { const d = await readJson(path.join(dir, 'ink.json'), null); return d && Array.isArray(d.strokes) ? d.strokes : []; };
 async function writeNotes(root, id, item, marks) {
   const dir = itemDir(root, id);
   const s = await summary(root, id, item);
-  await writeAtomic(path.join(dir, 'notes.md'), notesMarkdown(item, marks, { pdf: s.files.pdf, marked: s.files.marked, article: s.files.markdown, notes: s.files.notes }));
+  await writeAtomic(path.join(dir, 'notes.md'), notesMarkdown(item, marks, { pdf: s.files.pdf, marked: s.files.marked, article: s.files.markdown, notes: s.files.notes, ink: await readInk(dir) }));
+}
+
+// ---- the marked copy of a paper (design/113) --------------------------------
+// Made again from the paper and its marks a moment after they change (and
+// at once when someone asks for the file): reading-export.js.
+const exportsDue = new Map(); // item folder → timer
+function exportSoon(root, id) {
+  const dir = itemDir(root, id);
+  clearTimeout(exportsDue.get(dir));
+  const timer = setTimeout(() => { exportsDue.delete(dir); exportNow(root, id).catch(e => console.error('[reading] marked copy of ' + id + ': ' + e.message)); }, 2500);
+  if (timer.unref) timer.unref();
+  exportsDue.set(dir, timer);
+}
+function exportNow(root, id) {
+  const dir = itemDir(root, id);
+  clearTimeout(exportsDue.get(dir)); exportsDue.delete(dir);
+  return serial(dir, async () => {
+    const paper = path.join(dir, 'paper.pdf'), marked = path.join(dir, 'paper.marked.pdf');
+    if (!(await exists(paper))) return { ok: false };
+    const marks = await readJson(path.join(dir, 'marks.json'), null);
+    const list = (marks && marks.pdf && marks.pdf.list) || [];
+    const strokes = await readInk(dir);
+    // Marks made in the PDF itself by an older reader (no places kept
+    // beside it): that copy is theirs, and stays.
+    if (!list.some(m => m.rects) && !strokes.some(s => s.page) && list.length) return { ok: true, kept: true };
+    const bytes = await require('./reading-export.js').markedPdf(await fsp.readFile(paper), list, strokes);
+    if (bytes) await writeAtomic(marked, bytes); else await fsp.rm(marked, { force: true });
+    const item = await readJson(path.join(dir, 'item.json'), null);
+    if (item) await writeNotes(root, id, item, marks);
+    return { ok: true, marked: !!bytes };
+  });
 }
 // ---- the store: run as the library's owner (person-ops 'reading') ----------
 
@@ -94,7 +126,7 @@ const store = {
     const item = await readJson(path.join(dir, 'item.json'), null);
     if (!item) throw fail('no such item in your reading list', 404);
     const marks = await readJson(path.join(dir, 'marks.json'), { v: 1, article: [], pdf: { list: [] } });
-    const out = { item: await summary(root, id, item), marks };
+    const out = { item: await summary(root, id, item), marks, ink: await readInk(dir) };
     if (article) { try { out.html = await fsp.readFile(path.join(dir, 'article.html'), 'utf8'); } catch {} }
     return out;
   },
@@ -230,15 +262,69 @@ const store = {
         marks.article = marks.article.filter(m => m.id !== String(op.remove));
       } else if (op.pdf) {
         marks.pdf = { at: nowIso(), list: normalizePdfMarks(op.pdf) };
+      } else if (op.pdfAdd || op.pdfChange || op.pdfRemove) {
+        // One mark on a paper's page (design/113), by its id: two devices
+        // marking at once add up.
+        const list = marks.pdf && Array.isArray(marks.pdf.list) ? marks.pdf.list : [];
+        if (op.pdfAdd) {
+          if (list.length >= MAX_MARKS) throw fail('too many marks on one item', 413);
+          result = R.normalizePdfMark({ ...op.pdfAdd, rects: op.pdfAdd.rects || [] });
+          if (!result.rects.length) throw fail('a mark on a page needs its place');
+          marks.pdf = { at: nowIso(), list: list.filter(m => m.id !== result.id).concat(result).sort((a, b) => a.page - b.page || ((a.rects && a.rects[0] && a.rects[0][1]) || 0) - ((b.rects && b.rects[0] && b.rects[0][1]) || 0)) };
+        } else if (op.pdfChange) {
+          const m = list.find(x => x.id && x.id === String(op.pdfChange.id || ''));
+          if (!m) throw fail('this mark is gone (removed on another device?)', 404);
+          if (op.pdfChange.note !== undefined) m.note = cleanText(op.pdfChange.note, 8000).trim();
+          if (R.COLORS.includes(op.pdfChange.color)) m.color = op.pdfChange.color;
+          m.changedAt = nowIso();
+          result = m;
+          marks.pdf = { at: nowIso(), list };
+        } else marks.pdf = { at: nowIso(), list: list.filter(m => m.id !== String(op.pdfRemove)) };
+        exportSoon(root, id);
       } else throw fail('what should change in the marks?');
       marks.v = 1;
       await writeAtomic(path.join(dir, 'marks.json'), JSON.stringify(marks, null, 2) + '\n');
-      item.marks = markCount(marks);
+      item.marks = markCount(marks, await readInk(dir));
       if (item.state === 'unread') { item.state = 'reading'; item.openedAt = item.openedAt || nowIso(); }
       await writeAtomic(path.join(dir, 'item.json'), JSON.stringify(item, null, 2) + '\n');
       await writeNotes(root, id, item, marks);
       return { mark: result, marks };
     });
+  },
+  /**
+   * The pen's lines on an item (design/113). op: { add: [lines], remove:
+   * [ids] }: lines are a set by their ids, so two devices writing at once
+   * add up, and a line erased on one is gone on both.
+   */
+  async ink(root, id, op = {}) {
+    const dir = itemDir(root, id);
+    return serial(dir, async () => {
+      const item = await readJson(path.join(dir, 'item.json'), null);
+      if (!item) throw fail('no such item in your reading list', 404);
+      let strokes = await readInk(dir);
+      const gone = new Set((Array.isArray(op.remove) ? op.remove : []).map(String));
+      if (gone.size) strokes = strokes.filter(s => !gone.has(s.id));
+      const add = (Array.isArray(op.add) ? op.add : []).map(R.normalizeStroke);
+      if (add.length) {
+        const have = new Set(strokes.map(s => s.id));
+        for (const s of add) if (!have.has(s.id)) { strokes.push(s); have.add(s.id); }
+        if (strokes.length > R.MAX_STROKES) throw fail('too many pen lines on one item', 413);
+      }
+      if (!add.length && !gone.size) return { strokes: strokes.length };
+      await writeAtomic(path.join(dir, 'ink.json'), JSON.stringify({ v: 1, strokes }) + '\n');
+      const marks = await readJson(path.join(dir, 'marks.json'), null);
+      item.marks = markCount(marks, strokes);
+      if (item.state === 'unread') { item.state = 'reading'; item.openedAt = item.openedAt || nowIso(); }
+      await writeAtomic(path.join(dir, 'item.json'), JSON.stringify(item, null, 2) + '\n');
+      if (strokes.some(s => s.page) || add.some(s => s.page) || gone.size) exportSoon(root, id);
+      await writeNotes(root, id, item, marks);
+      return { strokes: strokes.length };
+    });
+  },
+  /** The marked copy of a paper, made now if a change still waits for it. */
+  async flushExport(root, id) {
+    if (!exportsDue.has(itemDir(root, id))) return { ok: true, due: false };
+    return exportNow(root, id);
   },
   /** Out of the list, not lost: the folder waits in <root>/.trash. */
   async remove(root, id) {

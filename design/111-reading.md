@@ -159,6 +159,14 @@ work too!"*
   paper with the real projects, it answered "none; possibly chattering,
   bigspin".
 
+## Changed since
+
+- 2026-11-16, design/113: on a phone or tablet an item opens in a
+  full-screen reader, in pages cut for the screen, with the pen on it.
+  Marks on a paper are now kept beside it (`marks.json`, `ink.json`) and
+  `paper.marked.pdf` is written from them by the server; the PDF viewer on
+  a computer's page shows that copy and no longer marks.
+
 ## Not built yet
 
 - The Chrome Web Store listing (one-click install) and Firefox (the

@@ -1,0 +1,100 @@
+/* The full-screen reader (design/113): the whole screen for what is read.
+   Paper and ink first; the tools come when the middle is tapped. Tokens
+   only (design/tokens.css), except a paper's page, which is white as
+   printed. No motion on e-ink. */
+.rr { position: fixed; inset: 0; z-index: 60; background: var(--bg); color: var(--text); overflow: hidden; user-select: text; -webkit-user-select: text;
+  --rr-serif: "Literata", "Source Serif 4", "Iowan Old Style", "Charter", "Noto Serif", "Droid Serif", Georgia, serif;
+  --rr-sans: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif); }
+.rr[data-kind="pdf"] { background: #fff; color: #141414; }
+body.rr-open #toasts { z-index: 90; }
+body.rr-open { overflow: hidden; }
+.rr-safe { position: absolute; visibility: hidden; padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px); }
+.rr-stage { position: absolute; inset: 0; touch-action: none; overflow: hidden; -webkit-tap-highlight-color: transparent; }
+.rr-wait { position: absolute; inset: 40% 24px auto; text-align: center; color: var(--text-dim); z-index: 9; }
+.rr[data-kind="pdf"] .rr-wait { color: #666; }
+.rr-ink, .rr-live { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.rr-ink { z-index: 5; }
+.rr-live { z-index: 7; }
+
+/* The line at the foot: what it is, and where the reader is. Always there, never loud. */
+.rr-foot { position: absolute; left: 0; right: 0; bottom: env(safe-area-inset-bottom, 0px); height: 24px; padding: 0 16px; display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  font-size: 11px; color: var(--text-faint, var(--text-dim)); pointer-events: none; z-index: 8; font-variant-numeric: tabular-nums; }
+.rr[data-kind="pdf"] .rr-foot { color: #777; }
+.rr-foot-l { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rr-foot-r { flex: none; }
+
+/* The tools: above and below the page, when the middle is tapped. */
+.rr-top, .rr-bottom { position: absolute; left: 0; right: 0; z-index: 10; background: var(--surface-1, var(--bg)); color: var(--text); display: none; }
+.rr[data-chrome="1"] .rr-top, .rr[data-chrome="1"] .rr-bottom { display: flex; }
+.rr-top { top: 0; padding: calc(6px + env(safe-area-inset-top, 0px)) 8px 6px; align-items: center; gap: 4px; border-bottom: 1px solid var(--border-strong); }
+.rr-bottom { bottom: 0; padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px)); flex-direction: column; gap: 8px; border-top: 1px solid var(--border-strong); }
+.rr-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 14px; padding: 0 6px; }
+.rr-b { background: none; border: 0; color: var(--text); font: inherit; font-size: 14px; min-width: 44px; min-height: 44px; padding: 0 10px; border-radius: var(--r-sm); cursor: pointer; white-space: nowrap; }
+.rr-b[data-b="close"] { font-size: 24px; line-height: 1; }
+.rr-b:hover, .rr-b:focus-visible { background: var(--surface-2); }
+.rr-b.on { color: var(--accent); font-weight: 700; }
+.rr-tools { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
+.rr-tool { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; min-width: 64px; min-height: 48px; padding: 5px 10px; background: none; border: 1px solid var(--border); border-radius: var(--r, 8px); color: var(--text-dim); font: inherit; font-size: 11px; cursor: pointer; }
+.rr-tool span { font-size: 18px; line-height: 1; color: var(--text); }
+.rr-tool[aria-pressed="true"] { border-color: var(--text); color: var(--text); background: var(--surface-2); font-weight: 700; }
+.rr-tool[disabled] { opacity: .4; cursor: default; }
+.rr-scrub { display: flex; align-items: center; gap: 12px; }
+.rr-scrub input { flex: 1; min-width: 0; height: 28px; accent-color: var(--text); }
+.rr-scrub-l { flex: none; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; min-width: 110px; text-align: right; }
+
+/* ---- an article: its text in pages of this screen ---- */
+.rr-art { position: absolute; inset: 0; overflow: hidden; z-index: 1; }
+.rr .rr-flow { max-width: none; margin: 0; column-fill: auto; orphans: 2; widows: 2; overflow-wrap: break-word; transition: transform .16s ease-out; will-change: transform; hanging-punctuation: first; }
+.rr-flow p { margin: 0 0 .75em; }
+.rr-flow .rl-article-title { font-size: 1.5em !important; line-height: 1.2; margin: 0 0 .3em !important; letter-spacing: -.01em; }
+.rr-flow .rl-article-meta { font-size: .72em; margin: 0 0 1.4em; }
+.rr-flow :is(h1, h2, h3, h4, h5, h6) { break-after: avoid; break-inside: avoid; line-height: 1.25; margin: 1.1em 0 .45em; }
+.rr-flow h2 { font-size: 1.25em; } .rr-flow h3 { font-size: 1.1em; } .rr-flow :is(h4, h5, h6) { font-size: 1em; }
+.rr-flow :is(img, figure, table, pre, blockquote > p:only-child) { break-inside: avoid; }
+.rr-flow .rl-article-body img { max-width: 100%; max-height: calc(var(--rr-h) - 4em); width: auto; height: auto; object-fit: contain; margin: .6em auto; }
+.rr-flow figure { margin: .8em 0; }
+.rr-flow pre { font-size: .78em; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: var(--rr-h); overflow: hidden; }
+.rr-flow table { font-size: .8em; max-width: 100%; }
+.rr-flow li { margin: 0 0 .3em; }
+.rr-end { text-align: center; margin: 2em 0 0; break-inside: avoid; font-family: var(--rr-sans); }
+/* A mark must not move the words it marks (the pages were cut without it). */
+.rr mark.rl-mark { padding: 0; }
+
+/* ---- a paper: its pages as printed ---- */
+.rr-pdf { position: absolute; inset: 0; z-index: 1; background: #fff; }
+.rr-page { position: absolute; inset: 0; width: 100%; height: 100%; }
+.rr-hl { position: absolute; inset: 0; pointer-events: none; z-index: 2; mix-blend-mode: multiply; }
+.rr-hl i { position: absolute; border-radius: 2px; }
+.rr-hl i.rr-noted { border-bottom: 2px dotted #555; }
+.rr-textbox { position: absolute; inset: 0; z-index: 3; overflow: hidden; }
+.rr-mask { position: absolute; background: #fff; z-index: 6; }
+.rr-text ::selection { background: rgba(60, 120, 255, .28); color: transparent; }
+/* The page's words over its picture: pdf.js's own text layer (its viewer.css, the part that places the words). */
+.rr .textLayer { color-scheme: only light; position: absolute; text-align: initial; overflow: clip; opacity: 1; line-height: 1; letter-spacing: normal; word-spacing: normal;
+  -webkit-text-size-adjust: none; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; caret-color: CanvasText; z-index: 0;
+  --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+.rr .textLayer :is(span, br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; -webkit-user-select: text; user-select: text; }
+.rr .textLayer > :not(.markedContent), .rr .textLayer .markedContent span:not(.markedContent) { z-index: 1; --font-height: 0; font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1; --rotate: 0deg; transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+.rr .textLayer .markedContent { display: contents; }
+.rr .textLayer span[role="img"] { -webkit-user-select: none; user-select: none; cursor: default; }
+.rr .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; -webkit-user-select: none; user-select: none; }
+
+/* A tool in hand without a pen (a finger or a mouse draws): the words are not selected by the stroke. */
+.rr[data-finger="1"] .rr-stage { cursor: crosshair; }
+.rr[data-finger="1"] .rr-stage * { -webkit-user-select: none; user-select: none; }
+
+/* The reader's menus. */
+.rr-set { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 5px 0; }
+.rr-set > span:last-child { display: flex; gap: 4px; align-items: center; }
+.rr-marks { max-height: min(60vh, 520px); overflow-y: auto; font-size: 14px; }
+.rr-pop-marks, .rr-pop-type { width: min(380px, calc(100vw - 16px)) !important; }
+
+/* E-ink: black on white, nothing moves, lines not tints. */
+html[data-eink="true"] .rr *, :root[data-theme-mode="binary"] .rr * { transition: none !important; animation: none !important; }
+:root[data-theme-mode="binary"] .rr-hl { mix-blend-mode: normal; }
+:root[data-theme-mode="binary"] .rr-hl i { background: none; border-bottom: 3px solid #000; border-radius: 0; }
+:root[data-theme-mode="binary"] .rr-tool[aria-pressed="true"] { background: #000; color: #fff; }
+:root[data-theme-mode="binary"] .rr-tool[aria-pressed="true"] span { color: #fff; }
+:root[data-theme-mode="binary"] .rr-foot { color: #000; }
+body.rr-open #voiceOnButton { display: none; }

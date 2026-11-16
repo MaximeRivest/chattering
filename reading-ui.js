@@ -468,12 +468,14 @@
       try {
         const d = await api('/api/reading/item?' + q({ id, article: 1 }));
         if (r.disposed) return;
-        r.item = d.item; r.marks = d.marks; r.html = d.html || '';
+        r.item = d.item; r.marks = d.marks; r.ink = d.ink || []; r.html = d.html || '';
         onItem(d.item);
         if (lib.data) { const i = lib.data.items.findIndex(x => x.id === id); if (i >= 0) lib.data.items[i] = d.item; }
         if (page) { screen.item = d.item; }
         paintHead(r);
         await paintBody(r);
+        // A phone, a tablet: the reader takes the whole screen (design/113).
+        if (page && autoFull() && r.item.kind !== 'link') openFull(r);
         if (r.item.state === 'unread') update(id, { state: 'reading' }).then(it => { r.item = it; paintHead(r); }).catch(() => {});
       } catch (e) {
         if (!r.disposed) r.el.querySelector('.rl-reader').innerHTML = `<p class="rl-msg rl-bad">${h(e.status === 404 ? 'This is no longer on your reading list.' : e.message)}</p>`;
@@ -511,6 +513,7 @@
       </div>
       <div class="rl-item-actions">
         <span class="rl-row-projects">${projectsHtml(it)}</span>
+        ${it.kind !== 'link' && window.ReadingReader ? '<button type="button" class="rl-small" data-a="full" title="Read it full screen, in pages cut for this screen; highlight and write on it (F)">⛶ read</button>' : ''}
         <button type="button" class="rl-small" data-a="projects" title="The projects it is for">projects</button>
         <button type="button" class="rl-small" data-a="marks" aria-expanded="${r.marksOpen}" title="Your highlights and notes">marks${markN ? ' ' + markN : ''}</button>
         <button type="button" class="rl-small" data-a="note" title="Write a note about it, by pen or keyboard">✎</button>
@@ -524,6 +527,7 @@
       if (b.dataset.file) return setProjects(it.id, [b.dataset.file]).then(() => refreshItem(r));
       const a = b.dataset.a;
       if (a === 'projects') return pickProjectsFor(r, b);
+      if (a === 'full') return openFull(r);
       if (a === 'marks') { r.marksOpen = !r.marksOpen; paintMarks(r); paintHead(r); return; }
       if (a === 'note') return writeNote(it);
       if (a === 'done') return update(it.id, { state: it.state === 'done' ? 'reading' : 'done' }).then(x => { r.item = x; paintHead(r); if (x.state === 'done') toast('Done: it moved to Done.'); }).catch(err => errToast(err.message));
@@ -542,7 +546,7 @@
       // Marks made on another device: on the words too (not while words are selected here).
       const sig = m => JSON.stringify(((m && m.article) || []).map(x => [x.id, x.color, !!x.note]));
       const marksMoved = sig(d.marks) !== sig(r.marks);
-      r.item = d.item; r.marks = d.marks;
+      r.item = d.item; r.marks = d.marks; r.ink = d.ink || [];
       if (marksMoved && r.article && !selectionIn(r)) applyMarks(r);
       paintHead(r);
       paintMarks(r);
@@ -598,7 +602,17 @@
   // ---- the paper: pdf.js, its own marking tools ------------------------------------------
   function paintPdf(r, box) {
     const it = r.item;
-    const name = it.files.marked ? 'paper.marked.pdf' : 'paper.pdf';
+    // A phone, a tablet: the paper is read in the full-screen reader, cut
+    // for the screen (design/113); this page only leads there.
+    if (r.page && autoFull() && window.ReadingReader) {
+      box.innerHTML = `<div class="rl-link"><p><button type="button" class="primary" data-read>Read it</button></p></div>`;
+      box.querySelector('[data-read]').onclick = () => openFull(r);
+      return;
+    }
+    // Here the paper is shown with its marks (the marked copy, written from
+    // the marks kept beside it); marking is the full-screen reader's.
+    const placed = ((r.marks && r.marks.pdf && r.marks.pdf.list) || []).some(m => m.rects) || (r.ink || []).some(x => x.page);
+    const name = it.files.marked || placed ? 'paper.marked.pdf' : 'paper.pdf';
     const frame = document.createElement('iframe');
     frame.className = 'rl-pdf';
     frame.title = 'The paper: ' + it.title;
@@ -607,8 +621,6 @@
       file: fileUrl(it.id, name, { v: Date.now() }),
       eink: eink() ? '1' : '0',
       page: String((it.place && it.place.page) || ''),
-      mark: '/api/reading/upload?' + q({ id: it.id, name: 'paper.marked.pdf' }),
-      summary: '/api/reading/mark?' + q({ id: it.id }),
     });
     frame.src = '/vendor/pdfjs/6.3.289/web/viewer.html?' + query;
     box.replaceChildren(frame);
@@ -634,7 +646,6 @@
     r.bodyCleanups.push(() => {
       window.removeEventListener('message', onMessage);
       // Marks not sent yet go before the frame does.
-      try { frame.contentWindow.postMessage({ type: 'chattering:pdf-save' }, location.origin); } catch {}
       sendPlace();
     });
     r.cleanups.push(() => { for (const c of r.bodyCleanups || []) { try { c(); } catch {} } r.bodyCleanups = []; });
@@ -655,11 +666,12 @@
     purify = mod.default;
     return purify;
   }
-  async function paintArticle(r, box) {
-    const it = r.item;
+  // An article as it may be shown: what a site wrote is cleaned (no scripts,
+  // styles, forms, frames), its pictures are the copies kept with it, its
+  // links open outside.
+  async function cleanArticle(it, html) {
     const DOMPurify = await sanitizer();
-    if (r.disposed) return;
-    const clean = DOMPurify.sanitize(r.html || '', {
+    const clean = DOMPurify.sanitize(html || '', {
       FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'iframe', 'object', 'embed', 'video', 'audio', 'svg', 'math', 'link', 'meta'],
       FORBID_ATTR: ['style', 'class', 'id', 'srcset', 'sizes', 'width', 'height', 'align', 'bgcolor', 'color'],
       ALLOW_DATA_ATTR: false, RETURN_DOM_FRAGMENT: true,
@@ -675,6 +687,12 @@
       if (/^https?:\/\//i.test(href)) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
       else if (!href.startsWith('#')) a.removeAttribute('href');
     }
+    return clean;
+  }
+  async function paintArticle(r, box) {
+    const it = r.item;
+    const clean = await cleanArticle(it, r.html);
+    if (r.disposed) return;
     box.innerHTML = `<div class="rl-scroll"><article class="md rl-article" lang="${h(it.lang || '')}">
       <h1 class="rl-article-title">${h(it.title)}</h1>
       ${metaWords(it) ? `<p class="rl-article-meta">${h(metaWords(it))}</p>` : ''}
@@ -924,6 +942,31 @@
     };
   }
 
+  // ---- the full-screen reader (reading-reader.js, design/113) ------------------------------
+  const autoFull = () => {
+    if (!window.ReadingReader) return false;
+    const form = document.documentElement.dataset.form;
+    return form === 'eink' || form === 'phone' || matchMedia('(pointer: coarse)').matches;
+  };
+  function openFull(r) {
+    if (!window.ReadingReader || !r.item || r.item.kind === 'link') return;
+    const auto = r.page && autoFull();
+    ReadingReader.open({ id: r.id, item: r.item, marks: r.marks, ink: r.ink || [], html: r.html || '' }, {
+      onClose() {
+        if (r.disposed) return;
+        // On a phone the reader was the page: closing it goes back to the list.
+        if (auto && screen && screen.kind === 'item' && screen.id === r.id && onPage()) { call('replaceRoute', 'reading'); showList(); return; }
+        refreshItem(r).then(() => { if (!r.disposed && r.item.kind === 'pdf') paintBody(r); });
+      },
+    });
+  }
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'f' || e.ctrlKey || e.metaKey || e.altKey || !onPage() || !screen || screen.kind !== 'item' || !screen.reader || !screen.reader.item) return;
+    if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable]')) return;
+    if (window.ReadingReader && ReadingReader.isOpen()) return;
+    e.preventDefault(); openFull(screen.reader);
+  });
+
   // ---- a note about it; asking an agent; beside --------------------------------------------
   async function writeNote(it) {
     const now = new Date();
@@ -971,6 +1014,7 @@
       else if (screen.kind === 'item' && screen.reader && (!ev || !ev.id || ev.id === screen.id)) { load(true).catch(() => {}); refreshItem(screen.reader); }
     }, 400);
     for (const r of besideReaders) if (!r.disposed && (!ev || !ev.id || ev.id === r.id)) refreshItem(r);
+    if (window.ReadingReader) ReadingReader.changed(ev);
   }
 
   // Beside (design/104): the same reader in the right column.
@@ -1041,6 +1085,9 @@
     /** Leaving the page: the reader saves where it was and its marks. */
     leave() { if (screen && !onPage()) disposeScreen(); },
     keyHelp: ['R', 'your reading list: papers and articles you saved'],
+    // What the full-screen reader is built from (reading-reader.js).
+    kit: { h, api, post, q, fileUrl, update, toast, errToast, eink, deviceName, metaWords, textIndex, locate, applyMarks, addMark, markMenu, offerOnSelection, hideSelBar,
+      selectionIn, openPopover, closePopover, moreMenu, askAgent, cleanArticle, writeNote },
   };
   // The middle moved elsewhere: the reader there lets go.
   window.addEventListener('chattering:route', () => { if (screen && !onPage()) disposeScreen(); });

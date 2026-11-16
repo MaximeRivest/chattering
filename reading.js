@@ -98,6 +98,12 @@ function normalizePlace(p) {
   if (Number.isFinite(Number(p.page)) && Number(p.page) >= 1) out.page = Math.floor(Number(p.page));
   if (Number.isFinite(Number(p.pages)) && Number(p.pages) >= 1) out.pages = Math.floor(Number(p.pages));
   if (Number.isFinite(Number(p.fraction))) out.fraction = Math.max(0, Math.min(1, Number(p.fraction)));
+  // Where on its screen-sized pages (design/113): an article's first word
+  // on the screen (a count of characters of its text), a paper's height on
+  // its page (0 at the top). Every screen cuts its own pages: these say
+  // where the reader is whatever the cut.
+  if (Number.isFinite(Number(p.offset)) && Number(p.offset) >= 0) out.offset = Math.floor(Number(p.offset));
+  if (Number.isFinite(Number(p.top))) out.top = Math.round(Math.max(0, Math.min(1, Number(p.top))) * 1000) / 1000;
   if (p.device) out.device = clean(p.device, 60);
   return out.page || out.fraction != null ? out : null;
 }
@@ -146,13 +152,63 @@ function normalizeMark(m) {
     at: typeof m.at === 'string' ? m.at.slice(0, 40) : nowIso(), by: clean(m.by, 80) || null,
   };
 }
-function normalizePdfMarks(list) {
-  if (!Array.isArray(list)) return [];
-  return list.slice(0, MAX_MARKS).map(m => ({
+const COLORS = ['yellow', 'green', 'pink', 'blue'];
+const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : null; };
+const round2 = n => Math.round(n * 100) / 100;
+// A mark on a paper's page (design/113): the words it covers and where they
+// are, as rectangles in the page's own units (points from its top left
+// corner), so every screen and the marked copy of the PDF draw it the same.
+function normalizePdfMark(m) {
+  const out = {
     page: Math.max(1, Math.floor(Number(m && m.page) || 1)),
     kind: ['highlight', 'note', 'ink', 'text', 'underline', 'strike', 'stamp'].includes(m && m.kind) ? m.kind : 'note',
     text: cleanText(m && m.text, 4000).trim(), note: cleanText(m && m.note, 8000).trim(),
-  }));
+  };
+  if (m && typeof m.id === 'string' && /^[a-z0-9]{6,32}$/.test(m.id)) out.id = m.id;
+  if (m && Array.isArray(m.rects)) {
+    out.rects = m.rects.slice(0, 400).map(r => Array.isArray(r) && r.length === 4 ? r.map(v => num(v, -20000, 20000)) : null)
+      .filter(r => r && r.every(v => v != null) && r[2] > r[0] && r[3] > r[1]).map(r => r.map(round2));
+    out.id ||= crypto.randomBytes(6).toString('hex');
+    out.color = COLORS.includes(m.color) ? m.color : 'yellow';
+    out.at = typeof m.at === 'string' ? m.at.slice(0, 40) : nowIso();
+  }
+  return out;
+}
+function normalizePdfMarks(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, MAX_MARKS).map(normalizePdfMark);
+}
+// A line of the pen on what is read (design/113). On a paper: `page`, its
+// points in the page's units. On an article: `o`, the character of the text
+// it was drawn at (with `q`, the words there), its points in ems from that
+// character, so it follows its words when another screen cuts the lines
+// elsewhere. pts: x, y, pressure (0..1), repeated.
+const MAX_STROKES = 20000, MAX_STROKE_POINTS = 6000;
+function normalizeStroke(s) {
+  if (!s || typeof s !== 'object' || !Array.isArray(s.pts) || s.pts.length < 3 || s.pts.length % 3) throw fail('a pen line is its points');
+  if (s.pts.length > MAX_STROKE_POINTS * 3) throw fail('this pen line is too long', 413);
+  const pts = s.pts.map((v, i) => { const n = num(v, -100000, 100000); if (n == null) throw fail('a pen line is its points'); return i % 3 === 2 ? Math.round(Math.max(0, Math.min(1, n)) * 100) / 100 : Math.round(n * 1000) / 1000; });
+  const out = {
+    id: typeof s.id === 'string' && /^[a-z0-9]{6,32}$/.test(s.id) ? s.id : crypto.randomBytes(8).toString('hex'),
+    pts, w: num(s.w, 0.001, 200) || 1,
+    t0: Number.isFinite(Number(s.t0)) ? Math.floor(Number(s.t0)) : Date.now(),
+  };
+  if (typeof s.pen === 'string' && /^[a-z][a-z0-9-]{0,23}$/.test(s.pen)) out.pen = s.pen;
+  if (typeof s.color === 'string' && /^#[0-9a-f]{6}$/i.test(s.color)) out.color = s.color.toLowerCase();
+  if (Number.isFinite(Number(s.page)) && Number(s.page) >= 1) out.page = Math.floor(Number(s.page));
+  else if (Number.isFinite(Number(s.o)) && Number(s.o) >= 0) { out.o = Math.floor(Number(s.o)); out.q = cleanText(s.q, 48); }
+  else throw fail('a pen line is on a page, or at a word');
+  return out;
+}
+// Where the pen wrote, for the notes an agent reads: the pages of a paper,
+// the words of an article.
+function inkPlaces(strokes) {
+  const pages = new Map(), words = new Map();
+  for (const s of strokes || []) {
+    if (s.page) pages.set(s.page, (pages.get(s.page) || 0) + 1);
+    else if (s.o != null && !words.has(s.o)) words.set(s.o, s.q || '');
+  }
+  return { pages: [...pages.keys()].sort((a, b) => a - b), words: [...words.entries()].sort((a, b) => a[0] - b[0]).map(x => x[1]) };
 }
 
 /** Everything about an item in words: what it is, and the person's marks. */
@@ -175,7 +231,8 @@ function notesMarkdown(item, marks, extra = {}) {
   if (item.abstract) lines.push('', '## Abstract', '', item.abstract);
   const art = (marks && marks.article) || [];
   const pdf = (marks && marks.pdf && marks.pdf.list) || [];
-  if (art.length || pdf.length) {
+  const pen = inkPlaces(extra.ink);
+  if (art.length || pdf.length || pen.pages.length || pen.words.length) {
     lines.push('', '## The reader\u2019s highlights and notes', '');
     for (const m of art) {
       if (m.quote) lines.push(...m.quote.split('\n').map(l => '> ' + l));
@@ -189,11 +246,16 @@ function notesMarkdown(item, marks, extra = {}) {
       if (m.note) lines.push(`Note: ${m.note}`);
       lines.push('');
     }
+    // The pen's own lines are drawings: where they are is said, and the
+    // marked copy of a paper shows them.
+    if (pen.pages.length) lines.push(`Pen marks on page${pen.pages.length > 1 ? 's' : ''} ${pen.pages.join(', ')} (drawn in paper.marked.pdf).`, '');
+    for (const q of pen.words.slice(0, 200)) lines.push(`Pen marks at: “${q}…”`);
   } else lines.push('', 'No highlights or notes yet.');
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n';
 }
 
-const markCount = marks => ((marks && marks.article) || []).length + ((marks && marks.pdf && marks.pdf.list) || []).length;
+// Highlights and notes, and each place the pen wrote (a page, a word), once.
+const markCount = (marks, strokes) => { const pen = inkPlaces(strokes); return ((marks && marks.article) || []).length + ((marks && marks.pdf && marks.pdf.list) || []).length + pen.pages.length + pen.words.length; };
 
 
 // ---- what a saved page is: identifiers, and the page's own words ----------
@@ -687,7 +749,7 @@ function pageText(bytes, type) {
 
 module.exports = {
   STATES, PART_RE, ID_RE, MAX_PART, MAX_MARKS, PERSON_FIELDS, META_FIELDS,
-  fail, clean, cleanText, day, itemDir, fieldValue, applyFields, normalizeMark, normalizePdfMarks, markCount, normalizeProjects,
+  fail, clean, cleanText, day, itemDir, fieldValue, applyFields, normalizeMark, normalizePdfMarks, normalizePdfMark, normalizeStroke, inkPlaces, MAX_STROKES, COLORS, markCount, normalizeProjects,
   slugify, doiFrom, arxivFrom, pageMeta, fromCapture, keepImages, extractArticle, htmlToMarkdown, notesMarkdown,
   guessProjects, terms, isPublicAddress, safeFetch, isPdf, pdfInfo, pageText, partPath, checkId, checkPart, plain, tidyHtml,
 };

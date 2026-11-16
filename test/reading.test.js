@@ -208,3 +208,60 @@ test('a zip of the browser extension opens as one', () => {
   assert.equal((method === 8 ? zlib.inflateRawSync(data) : data).toString(), 'hello hello hello hello');
   assert.equal(buf.readUInt32LE(14), zlib.crc32('hello hello hello hello') >>> 0);
 });
+
+// ---- the full-screen reader's marks (design/113) ----
+test('where the reader is on screen-sized pages: a word of an article, a height on a paper\u2019s page', () => {
+  assert.deepEqual({ ...R.fieldValue('place', { fraction: 0.4, offset: 1234.6, device: 'phone' }), at: 0 }, { at: 0, fraction: 0.4, offset: 1234, device: 'phone' });
+  assert.deepEqual({ ...R.fieldValue('place', { page: 3, pages: 9, top: 0.51234, fraction: 0.5 }), at: 0 }, { at: 0, page: 3, pages: 9, fraction: 0.5, top: 0.512 });
+  assert.equal(R.fieldValue('place', { offset: 5 }), null, 'a place is a page or a share, at least');
+});
+
+test('a pen line is on a page or at a word; a mark on a page has its place', () => {
+  const s = R.normalizeStroke({ page: 2, pts: [10.12345, 20, 0.5, 30, 40, 7], w: 1.1, pen: 'fineliner', color: '#FF0000', junk: 1 });
+  assert.deepEqual(s.pts, [10.123, 20, 0.5, 30, 40, 1]);
+  assert.deepEqual([s.page, s.pen, s.color, s.w, s.junk], [2, 'fineliner', '#ff0000', 1.1, undefined]);
+  assert.match(s.id, /^[a-f0-9]{16}$/);
+  const w = R.normalizeStroke({ o: 120, q: 'the words there', pts: [0, 0, 0.5], w: 0.085, id: 'abc123def456' });
+  assert.deepEqual([w.o, w.q, w.page, w.id], [120, 'the words there', undefined, 'abc123def456']);
+  assert.throws(() => R.normalizeStroke({ page: 1, pts: [1, 2] }), /its points/);
+  assert.throws(() => R.normalizeStroke({ pts: [1, 2, 0.5] }), /on a page, or at a word/);
+  const m = R.normalizePdfMark({ page: 4, kind: 'highlight', text: ' some words ', color: 'green', rects: [[10, 20, 110, 32], [5, 5, 5, 9], 'x'] });
+  assert.deepEqual([m.page, m.text, m.color, m.rects], [4, 'some words', 'green', [[10, 20, 110, 32]]]);
+  assert.match(m.id, /^[a-f0-9]{12}$/);
+  assert.equal(R.normalizePdfMark({ page: 1, kind: 'ink' }).rects, undefined, 'an older reader\u2019s summary stays as it was');
+  assert.equal(R.markCount({ article: [{}], pdf: { list: [{}, {}] } }, [{ page: 1 }, { page: 1 }, { page: 3 }, { o: 7 }, { o: 7 }]), 6);
+});
+
+test('the pen\u2019s lines are a set; the marked copy of a paper is written from the marks, with real annotations', async () => {
+  const root = tmp();
+  const { samplePDF } = require('./helpers/viewer-browser.js');
+  const it = await store('create', root, { title: 'A paper', url: 'https://example.org/p.pdf' }, { 'paper.pdf': Buffer.from(samplePDF(), 'latin1') });
+  const line = { id: 'aaaaaaaaaaaaaaaa', page: 2, pts: [60, 110, 0.5, 200, 112, 0.6, 320, 108, 0.5], w: 1.1, pen: 'fineliner' };
+  // Two devices write at once: both lines are kept, the same line once.
+  await Promise.all([store('ink', root, it.id, { add: [line] }), store('ink', root, it.id, { add: [line, { ...line, id: 'bbbbbbbbbbbbbbbb', page: 3 }] })]);
+  const hl = await store('mark', root, it.id, { pdfAdd: { page: 1, kind: 'highlight', text: 'searchable apricot', rects: [[330, 78, 540, 104]] } });
+  await store('mark', root, it.id, { pdfChange: { id: hl.mark.id, note: 'a fruit', color: 'blue' } });
+  let got = await store('get', root, it.id);
+  assert.deepEqual(got.ink.map(s => s.id), ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb']);
+  assert.deepEqual([got.marks.pdf.list[0].note, got.marks.pdf.list[0].color, got.item.marks, got.item.state], ['a fruit', 'blue', 3, 'reading']);
+  assert.match(fs.readFileSync(path.join(got.item.dir, 'notes.md'), 'utf8'), /Page 1, highlight:\n> searchable apricot\nNote: a fruit[\s\S]*Pen marks on pages 2, 3 \(drawn in paper\.marked\.pdf\)/);
+  // The copy: made when asked for, the paper as saved untouched.
+  assert.deepEqual(await store('flushExport', root, it.id), { ok: true, marked: true });
+  const marked = fs.readFileSync(path.join(got.item.dir, 'paper.marked.pdf'));
+  assert.equal(fs.readFileSync(path.join(got.item.dir, 'paper.pdf'), 'latin1'), samplePDF());
+  const lib = await import(require('node:url').pathToFileURL(path.join(__dirname, '../vendor/pdfjs/6.3.289/build/pdf.mjs')).href);
+  const task = lib.getDocument({ data: new Uint8Array(marked), verbosity: 0 }), doc = await task.promise;
+  const annots = async n => (await (await doc.getPage(n)).getAnnotations()).filter(a => ['Ink', 'Highlight'].includes(a.subtype));
+  const [a1] = await annots(1), [a2] = await annots(2);
+  // The page is 800 high and PDF counts from the bottom: 78..104 from the top is 696..722.
+  assert.deepEqual([a1.subtype, ...a1.rect.map(Math.round)], ['Highlight', 330, 696, 540, 722]);
+  assert.deepEqual([a2.subtype, ...Array.from(a2.inkLists[0]).map(Math.round)], ['Ink', 60, 690, 200, 688, 320, 692]);
+  assert.equal((await annots(3)).length, 1);
+  await task.destroy();
+  // Erased and removed: the copy goes; nothing is stacked on an older one.
+  await store('ink', root, it.id, { remove: ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb'] });
+  await store('mark', root, it.id, { pdfRemove: hl.mark.id });
+  assert.deepEqual(await store('flushExport', root, it.id), { ok: true, marked: false });
+  got = await store('get', root, it.id);
+  assert.deepEqual([got.item.files.marked, got.item.marks, got.ink.length], [false, 0, 0]);
+});

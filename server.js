@@ -10482,6 +10482,9 @@ async function readingRoute(u, req, res, identity) {
   if (at === '/api/reading/file' && (req.method === 'GET' || req.method === 'HEAD')) {
     const name = u.searchParams.get('name') || '';
     const abs = readingLib.partPath(lib.root, id, name);
+    // The marked copy is written a moment after the marks change: now, if
+    // someone asks for it meanwhile (design/113).
+    if (name === 'paper.marked.pdf') await readingOp(lib, 'flushExport', id).catch(() => {});
     const st = await lib.actor.io.stat(abs).catch(() => null);
     if (!st) return json(res, 404, { error: 'not kept (yet)' });
     // An article is never served as a page: the Reading page shows it, cleaned.
@@ -10524,6 +10527,12 @@ async function readingRoute(u, req, res, identity) {
   }
   if (at === '/api/reading/mark' && req.method === 'POST') {
     const out = await readingOp(lib, 'mark', bid, body.op || {});
+    readingChanged(lib, bid);
+    return json(res, 200, out);
+  }
+  if (at === '/api/reading/ink' && req.method === 'POST') {
+    // The pen's lines on what is read (design/113): added and erased by id.
+    const out = await readingOp(lib, 'ink', bid, body.op || {});
     readingChanged(lib, bid);
     return json(res, 200, out);
   }
@@ -23176,6 +23185,8 @@ const APP_FILES = {
     '/table-view.css': { file: 'table-view.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/html-preview.js': { file: 'html-preview.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/pdf-viewer-config.js': { file: 'pdf-viewer-config.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/reading-reader.js': { file: 'reading-reader.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/reading-reader.css': { file: 'reading-reader.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/pdf-viewer.css': { file: 'pdf-viewer.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/live-file-marks.js': { file: 'live-file-marks.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/live-file-marks-worker.js': { file: 'live-file-marks-worker.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
