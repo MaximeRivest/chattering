@@ -90,5 +90,33 @@ test('citation buttons, the reference list and the paper card', { skip: !chromiu
   const r = await b.evaluate(`(() => { const x = document.querySelector('#view .md .cite').getBoundingClientRect(); return { x: x.left + x.width / 2, y: x.top + x.height / 2 }; })()`);
   await b.command('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y });
   await b.until(`!document.querySelector('.cite-pop').hidden`, 'hover opens the card');
+
+  // ---- a cited paper, kept for later or read now (the reading list, design/111, 113) ----
+  const reading = async () => (await (await fetch(b.base + '/api/reading', { headers: b.auth })).json()).items;
+  await b.evaluate(`document.querySelector('.cite-pop').hidden = true`);
+  await b.until(`document.querySelectorAll('#view .cite-ref .cite-acts').length === 3`, 'each paper that exists offers to be read or kept');
+  assert.equal(await b.evaluate(`!!document.querySelector('#view .cite-ref[data-cite-n="4"] .cite-acts')`), false, 'a paper that does not exist offers nothing');
+  assert.deepEqual(await b.evaluate(`[...document.querySelectorAll('#view .cite-ref[data-cite-n="1"] .cite-act')].map(x => x.textContent)`), ['Read it', 'Save for later']);
+  await b.evaluate(`document.querySelector('#view .cite-ref[data-cite-n="1"] .cite-act[data-act="save"]').click()`);
+  await b.until(`/On your reading list/.test(document.querySelector('#view .cite-ref[data-cite-n="1"] .cite-acts').textContent)`, 'saved: the reference says so');
+  let items = await reading();
+  assert.equal(items.length, 1);
+  assert.deepEqual([items[0].doi, items[0].title, items[0].savedFrom], ['10.5555/sema', 'Once-Weekly Semaglutide in Adults with Overweight or Obesity', 'a reference in a conversation']);
+  assert.equal(items[0].url, 'https://doi.org/10.5555/sema');
+  // Its card says so too, and offers to open it, not to save it again.
+  await b.evaluate(`document.querySelector('#view .md .cite').click()`);
+  await b.until(`/On your reading list/.test(document.querySelector('.cite-pop:not([hidden]) .cite-acts')?.textContent || '')`, 'the card of a saved paper');
+  assert.deepEqual(await b.evaluate(`[...document.querySelectorAll('.cite-pop .cite-act')].map(x => x.textContent)`), ['Open it']);
+  // Read it: saved and opened in one action, from the card of a group.
+  await b.evaluate(`document.querySelectorAll('#view .md .cite')[1].click()`);
+  await b.until(`document.querySelectorAll('.cite-pop:not([hidden]) .cite-paper .cite-act[data-act="read"]').length === 2`, 'each paper of a group can be read');
+  await b.evaluate(`document.querySelector('.cite-pop .cite-paper .cite-act[data-act="read"]').click()`);
+  await b.until(`viewKind === 'reading' && location.hash.startsWith('#reading=') && document.querySelector('.rl-item-title h1')?.textContent.includes('Tirzepatide')`, 'Read it opens the paper on the Reading page');
+  items = await reading();
+  assert.deepEqual(items.map(i => i.doi).sort(), ['10.5555/sema', '10.5555/tirz']);
+  assert.equal(await b.evaluate(`document.querySelector('.cite-pop').hidden`), true, 'the card stepped aside');
+  // Back in the conversation, the paper read is marked as on the list.
+  await b.evaluate(`history.back()`);
+  await b.until(`viewKind === 'conversation' && /On your reading list/.test(document.querySelector('#view .cite-ref[data-cite-n="2"] .cite-acts')?.textContent || '')`, 'back in the conversation, the reference says it is on the list');
   assert.deepEqual(b.exceptions, []);
 });

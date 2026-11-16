@@ -211,6 +211,7 @@
         const batch = [...wanted], done = waiters;
         wanted = new Set(); waiters = []; wantTimer = null;
         await fetchBatch(batch);
+        shelfLoad();
         done.forEach(f => f());
         refreshAll();
       }, 30);
@@ -254,6 +255,65 @@
     if (rec.openalex) links.push(`<a href="${escHtml(rec.openalex)}" target="_blank" rel="noopener">OpenAlex</a>`);
     return links.length ? `<div class="cite-links">${links.join('')}</div>` : '';
   }
+  // ---- the reading list (design/111, 113): a cited paper read now, or kept for later ----
+  // What the person has saved already, by DOI and by address: a paper on
+  // the list says so instead of offering to save it again. false: this
+  // person has no reading list (a guest): nothing is offered.
+  let shelf = null, shelfLoading = null;
+  const doiOf = (rec, id) => String((rec && rec.doi) || (/^10\./.test(id) ? id : '')).toLowerCase();
+  function shelfLoad(force = false) {
+    if (!window.ReadingUI || !ReadingUI.library || shelf === false || shelfLoading || (shelf && !force)) return;
+    shelfLoading = ReadingUI.library(force).then(d => {
+      shelf = new Map();
+      for (const it of d.items || []) { if (it.doi) shelf.set('doi:' + it.doi.toLowerCase(), it); for (const u of [it.url, it.openalex]) if (u) shelf.set('url:' + u, it); }
+    }).catch(e => { if (e && e.status === 403) shelf = false; }).finally(() => { shelfLoading = null; refreshAll(); });
+  }
+  function savedItem(rec, id) {
+    if (!shelf) return null;
+    const doi = doiOf(rec, id);
+    return (doi && shelf.get('doi:' + doi)) || shelf.get('url:' + ((rec && rec.url) || urlOf(id))) || (rec && rec.openalex && shelf.get('url:' + rec.openalex)) || null;
+  }
+  function actsHtml(rec, id) {
+    if (!shelf || !rec || !['found', 'registered'].includes(rec.status)) return '';
+    const it = savedItem(rec, id);
+    return `<div class="cite-acts" data-id="${escHtml(id)}">` + (it
+      ? `<span class="cite-saved">✓ On your reading list${it.state === 'done' ? ', read' : ''}</span><button type="button" class="cite-act" data-act="read">Open it</button>`
+      : `<button type="button" class="cite-act strong" data-act="read" title="Save it to your reading list and open it to read and mark">Read it</button><button type="button" class="cite-act" data-act="save" title="Keep it on your reading list, for any device">Save for later</button>`) + '</div>';
+  }
+  // The project of the conversation on screen: a paper saved from it is for that project.
+  function projectHere() {
+    try { return typeof viewKind !== 'undefined' && viewKind === 'conversation' && typeof current !== 'undefined' && current && typeof projectOf === 'function' ? projectOf(current) || '' : ''; } catch { return ''; }
+  }
+  async function readingAct(btn) {
+    const box = btn.closest('.cite-acts'), id = box.dataset.id, rec = store.get(id) || {};
+    const say = (m, bad) => { const f = window[bad ? 'errToast' : 'toast']; if (typeof f === 'function') f(m); };
+    let it = savedItem(rec, id);
+    for (const b of box.querySelectorAll('button')) b.disabled = true;
+    try {
+      if (!it) {
+        const doi = doiOf(rec, id), project = projectHere();
+        // Its DOI's address leads to the publisher's page; the paper's details and an open PDF are found from the DOI.
+        const res = await fetch('/api/reading/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+          url: doi ? 'https://doi.org/' + doi : rec.pdfUrl || rec.url || urlOf(id), doi: doi || undefined, title: rec.title || '',
+          meta: { title: rec.title, authors: rec.authors || [], venue: rec.venue, published: rec.year ? String(rec.year) : '', abstract: rec.abstract, pdfUrl: rec.pdfUrl || undefined },
+          projects: project ? [project] : [], savedFrom: 'a reference in a conversation' }) });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(out.error || 'HTTP ' + res.status);
+        it = out.item;
+        if (shelf) { if (it.doi) shelf.set('doi:' + it.doi.toLowerCase(), it); if (it.url) shelf.set('url:' + it.url, it); }
+        if (btn.dataset.act === 'save') say(out.again ? 'Already on your reading list: ' + it.title : `Saved to your reading list${out.filed && out.filed.length ? ' under ' + out.filed.join(', ') : ''}: ${it.title}`);
+      }
+      if (btn.dataset.act === 'read') { close(); ReadingUI.read(it.id); return; }
+    } catch (e) { say('Not saved: ' + e.message, true); }
+    refreshAll();
+  }
+  document.addEventListener('click', e => {
+    const b = e.target instanceof Element ? e.target.closest('.cite-act') : null;
+    if (b) { e.preventDefault(); readingAct(b); }
+  });
+  // Saved, read or removed elsewhere: the cards follow.
+  window.addEventListener('chattering:reading-list', () => { if (shelf) shelfLoad(true); });
+
   // Problems and partial records, in words.
   function noticeOf(rec, id) {
     if (!rec || rec.status === 'loading') return '<p class="cite-note">Looking this paper up…</p>';
@@ -284,7 +344,7 @@
       (found && authorsLine(rec) ? `<div class="cite-authors">${escHtml(authorsLine(rec))}</div>` : '') +
       (meta ? `<div class="cite-meta">${meta}</div>` : '') +
       noticeOf(rec, id) + abs +
-      (full && rec && rec.status !== 'missing' ? linksRow(rec, id) : '') +
+      (rec && rec.status !== 'missing' ? (full ? linksRow(rec, id) : '') + actsHtml(rec, id) : '') +
       (full && found && rec.source === 'crossref' ? '<p class="cite-src">Details from Crossref: this paper is not in the paper database.</p>' : '') +
       `</article>`;
   }
@@ -308,6 +368,7 @@
         (found ? badges(rec) : '') +
         (sub ? `<div class="cite-ref-sub">${escHtml(sub)}</div>` : '') +
         (found ? '' : noticeOf(rec, id).replace('<button type="button" class="cite-retry">Try again</button>', '')) +
+        actsHtml(rec, id) +
         `</div>`;
     });
     body.innerHTML = rows.join('');

@@ -116,3 +116,17 @@
 :root[data-theme-mode="binary"] .cite-note.danger, :root[data-theme-mode="binary"] .cite-note.warn { color: var(--text); font-weight: 600; }
 :root[data-theme-mode="binary"] .md .cite-ref.flash { background: transparent; outline: 2px solid var(--text); }
 @media (prefers-reduced-motion: reduce) { .md .cite-ref { transition: none; } }
+
+/* A cited paper, read now or kept for later (the reading list, design/111). */
+.cite-acts { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-top: 10px; font-size: var(--fs-meta, 12px); }
+.cite-act { background: none; border: 1px solid var(--border-strong); border-radius: var(--r-pill, 999px); padding: 4px 12px; font: inherit; font-size: var(--fs-meta, 12px); color: var(--text); cursor: pointer; white-space: nowrap; }
+.cite-act:hover, .cite-act:focus-visible { border-color: var(--text); }
+.cite-act.strong { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.cite-act[disabled] { opacity: .5; cursor: default; }
+.cite-saved { color: var(--text-dim); }
+/* In the list of references: quiet, under each paper. */
+.md .cite-ref .cite-acts { margin-top: 3px; gap: 2px 14px; }
+.md .cite-ref .cite-act, .md .cite-ref .cite-act.strong { border: 0; padding: 2px 0; color: var(--text-dim); font-weight: 400; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+.md .cite-ref .cite-act:hover, .md .cite-ref .cite-act:focus-visible { color: var(--text); }
+@media (pointer: coarse) { .cite-act { min-height: 36px; } .md .cite-ref .cite-act { min-height: 32px; } }
+:root[data-theme-mode="binary"] .cite-act.strong { border-color: currentColor; color: inherit; border-width: 2px; }

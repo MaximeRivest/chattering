@@ -550,7 +550,11 @@
       if (marksMoved && r.article && !selectionIn(r)) applyMarks(r);
       paintHead(r);
       paintMarks(r);
-      if (kindChanged) { const a = await api('/api/reading/item?' + q({ id: r.id, article: 1 })); r.html = a.html || ''; await paintBody(r); }
+      if (kindChanged) {
+        const a = await api('/api/reading/item?' + q({ id: r.id, article: 1 })); r.html = a.html || ''; await paintBody(r);
+        // What was only an address has its paper now: on a phone, the reader opens on it.
+        if (r.page && !r.disposed && r.item.kind !== 'link' && autoFull() && !ReadingReader.isOpen()) openFull(r);
+      }
     } catch {}
   }
   const status = (r, text) => { const s = r.el && r.el.querySelector('.rl-status'); if (s) s.textContent = text || ''; };
@@ -948,14 +952,22 @@
     const form = document.documentElement.dataset.form;
     return form === 'eink' || form === 'phone' || matchMedia('(pointer: coarse)').matches;
   };
+  // Opened from elsewhere to be read now (a reference in a conversation, citations.js):
+  // where to go back to when the reader closes.
+  let cameFrom = null;
+  function read(id) { cameFrom = { id }; open(id); }
   function openFull(r) {
     if (!window.ReadingReader || !r.item || r.item.kind === 'link') return;
     const auto = r.page && autoFull();
     ReadingReader.open({ id: r.id, item: r.item, marks: r.marks, ink: r.ink || [], html: r.html || '' }, {
       onClose() {
         if (r.disposed) return;
-        // On a phone the reader was the page: closing it goes back to the list.
-        if (auto && screen && screen.kind === 'item' && screen.id === r.id && onPage()) { call('replaceRoute', 'reading'); showList(); return; }
+        // On a phone the reader was the page: closing it goes back to the list,
+        // or to the conversation whose reference led here (read()).
+        if (auto && screen && screen.kind === 'item' && screen.id === r.id && onPage()) {
+          if (cameFrom && cameFrom.id === r.id) { cameFrom = null; history.back(); return; }
+          call('replaceRoute', 'reading'); showList(); return;
+        }
         refreshItem(r).then(() => { if (!r.disposed && r.item.kind === 'pdf') paintBody(r); });
       },
     });
@@ -1007,6 +1019,7 @@
   let changedTimer = null;
   function changed(ev) {
     lib.at = 0;
+    window.dispatchEvent(new CustomEvent('chattering:reading-list', { detail: ev || null }));
     clearTimeout(changedTimer);
     changedTimer = setTimeout(async () => {
       if (!onPage() || !screen) { if (lib.data) load(true).catch(() => {}); return; }
@@ -1080,7 +1093,9 @@
   window.addEventListener('load', () => setTimeout(takeShared, 600));
 
   window.ReadingUI = {
-    dispatch, describe, open, changed, mountBeside, hashFor, takeShared,
+    dispatch, describe, open, read, changed, mountBeside, hashFor, takeShared,
+    /** The person's reading list as last read (a promise; rejects for someone who has none). */
+    library: force => load(!!force),
     currentId: () => (screen && screen.kind === 'item' ? screen.id : ''),
     /** Leaving the page: the reader saves where it was and its marks. */
     leave() { if (screen && !onPage()) disposeScreen(); },

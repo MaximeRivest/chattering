@@ -126,6 +126,18 @@ article's text, and getting around meant the slider behind a tap. Added:
 the overview, the way back after a leap, the small page with its pieces,
 the page steps, the hairline, and margins that are a share of the screen.
 
+*Then: "when I have in Chattering the links to scientific papers, could I
+open them into this reading mode, or save them for later in my reading
+list?"* A cited paper's card and each line of a reference list (design/97)
+now offer **Read it** (saved and opened in one action; on a phone the
+reader opens on it as soon as its PDF is there, and closing it goes back to
+the conversation) and **Save for later**; a paper already on the list says
+so and offers to open it. It is saved by its DOI (the papers database gives
+its details and an open copy of the PDF when there is one; tried on an
+arXiv, a PLOS and an NEJM paper: all three came as PDFs), filed under the
+project of the conversation it was cited in. `citations.js` `actsHtml`,
+`readingAct`; `reading-ui.js` `read`, `library`.
+
 ## Checked, and not
 
 Checked in a real Chromium at the three screens' sizes
