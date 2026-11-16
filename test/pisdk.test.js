@@ -691,3 +691,27 @@ test('warm startup keeps extension flags, name, system prompt, and per-child env
   await proxy.piHeadlessRun({ sessionPath: begun.file, cwd: '/virtual/project' }, { message: '/command' }).done;
   assert.equal(workers.length, 1);
 });
+
+// A Claude account signed in or removed changes Pi's providers, which Pi
+// reads when it starts: idle workers are let go, one answering keeps its run
+// and is replaced at its first use once idle; other walls are not touched.
+test('retireIdle: idle workers go now, an answering one at its next use once idle', async t => {
+  const { proxy, workers } = harness(t);
+  await proxy.piHeadlessRun(target('idle'), { message: '/command' }).done;
+  const busy = proxy.piHeadlessRun(target('busy'), { message: 'long' });
+  await until(() => workers[1] && workers[1].sdk.sessions[0]?.isStreaming);
+  assert.equal(proxy.retireIdle(null), 1, 'the idle one only');
+  await until(() => !workers[0].connected);
+  assert.equal(workers[1].connected, true, 'the run goes on');
+  // Still answering: kept as it is.
+  assert.deepEqual(proxy.listWarmSessions().map(s => s.pid), [workers[1].pid]);
+  workers[1].sdk.sessions[0].finish();
+  await busy.done;
+  // Idle now: its next use starts a fresh one.
+  await proxy.piHeadlessRun(target('busy'), { message: '/command' }).done;
+  assert.equal(workers.length, 3);
+  assert.equal(workers[1].connected, false);
+  // Another set of walls: untouched.
+  assert.equal(proxy.retireIdle('account:someone'), 0);
+  assert.equal(workers[2].connected, true);
+});

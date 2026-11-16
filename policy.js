@@ -115,9 +115,12 @@ const ROUTES = {
   '/api/conversation/retitle': 'guest',
   '/api/conversation/thinking': 'guest',
   '/api/conversation/agent-mode': 'guest', // act checked in the handler (agent-modes.js)
-  '/api/conversation/claude-account': 'owner', // the owner's Claude subscriptions (claude-accounts.js)
-  '/api/claude-accounts': 'owner',
-  '/api/claude-accounts/*': 'owner',
+  // Claude subscriptions (claude-accounts.js): the owner's, and those of a
+  // person on their own computer account (their own, in their home); the
+  // handler refuses everyone else.
+  '/api/conversation/claude-account': 'member',
+  '/api/claude-accounts': 'member',
+  '/api/claude-accounts/*': 'member',
   '/api/conversation/handoff': 'guest', // act checked in the handler (harness/handoff.js)
   '/api/conversation/compact': 'guest',
   '/api/conversation/models': 'guest',
@@ -517,6 +520,9 @@ const ACCOUNT_ROUTES = {
   // One-off model calls as them (their own Pi, their models): the editor's
   // AI commands; a notebook from an answer, written by their host.
   '/api/doc/ai': 'theirs', '/api/doc/ai-accept': 'theirs', '/api/doc/notebook-from-answer': 'theirs',
+  // Their own Claude subscriptions: folders in their home, made and read by
+  // their host, signed in by their own Claude Code (claude-accounts.js).
+  '/api/claude-accounts': 'theirs', '/api/claude-accounts/*': 'theirs', '/api/conversation/claude-account': 'theirs',
   // Change reviews, kept beside their saved file history by their own
   // process; a person reviews what their account ran.
   '/api/reviews': 'theirs', '/api/reviews/*': 'theirs',
@@ -697,9 +703,11 @@ const EVENTS = {
   // the conversation.
   'live-terminal': keyed,
   'agent-mode': keyed,
-  // The owner's Claude subscriptions (claude-accounts.js): the owner's alone.
-  'claude-account': () => () => false,
-  'claude-accounts': () => () => false,
+  // Claude subscriptions (claude-accounts.js): the owner's reach the owner
+  // tier; a person's are sent to their screens only (broadcastToPerson,
+  // marked `person`).
+  'claude-account': ev => can => !!ev.person && can.key(ev.key),
+  'claude-accounts': ev => () => !!ev.person,
   'voice-nav': ev => can => can.member && can.key(ev.key),
   'project-title': ev => can => can.project(ev.project),
   'file-activity': ev => can => (ev.convKey ? can.key(ev.convKey) : true) && (ev.path ? can.path(ev.path) : can.project(ev.project)),

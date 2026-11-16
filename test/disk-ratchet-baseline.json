@@ -1,6 +1,6 @@
 {
  "about": "design/106: places in the hub that touch files or start programs directly. May only go down. Update: node scripts/disk-ratchet.js --update",
- "total": 1191,
+ "total": 1190,
  "places": {
   "access.js › loadRules": 1,
   "access.js › saveRules": 2,
@@ -61,7 +61,6 @@
   "checkpoint-store.js › storeBlob": 4,
   "checkpoint-store.js › visit": 1,
   "claude-accounts.js › add": 2,
-  "claude-accounts.js › finishLogin": 1,
   "claude-accounts.js › list": 3,
   "claude-accounts.js › prepare": 15,
   "claude-accounts.js › remove": 4,

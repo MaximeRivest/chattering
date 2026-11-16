@@ -53,6 +53,8 @@ const agentReader = harness => {
   if (!make) throw Object.assign(new Error('no reader for ' + harness), { code: 'EINVAL' });
   return make();
 };
+// This account's Claude subscriptions (its own home's folders).
+const claudeAccounts = () => require('./claude-accounts.js').createClaudeAccounts();
 const OPS = {
   // ---- agents' own conversation files (design/108) ----
   // Codex, Antigravity and Muse Code conversations, read in their own
@@ -139,6 +141,30 @@ const OPS = {
     const answer = JSON.parse(line || '{}');
     if (answer.error) throw new Error(answer.error);
     return answer;
+  },
+  // ---- their Claude subscriptions (claude-accounts.js) ----
+  // A person's own Claude accounts: folders in their own home
+  // (~/.claude-accounts/NAME), made, kept current and read as them. Their
+  // logins never leave their home: the list says whether one is there, and
+  // Claude Code itself says whose it is.
+  'claude.accounts.list': () => claudeAccounts().list().map(a => ({ id: a.id, name: a.name, main: a.main, signedIn: !!a.signedIn, dir: a.dir })),
+  'claude.accounts.add': name => { const a = claudeAccounts().add(String(name || '').trim().toLowerCase()); return { id: a.id, name: a.name, main: false, signedIn: !!a.signedIn, dir: a.dir }; },
+  // Current links and settings before Claude Code starts as the account.
+  'claude.accounts.prepare': id => {
+    const A = claudeAccounts();
+    if (!A.has(String(id))) throw Object.assign(new Error('no Claude account \u201c' + id + '\u201d here'), { status: 404 });
+    return A.prepare(String(id));
+  },
+  'claude.accounts.remove': id => { claudeAccounts().remove(String(id)); return true; },
+  // Who is signed in, from Claude Code (their own program, on their PATH).
+  'claude.accounts.status': async (id, bin = 'claude') => {
+    const A = claudeAccounts();
+    if (!A.has(String(id))) throw Object.assign(new Error('no such account'), { status: 404 });
+    if (typeof bin !== 'string' || !bin || bin.includes('\0')) throw new Error('bad program');
+    try {
+      const st = JSON.parse(await run(bin, ['auth', 'status', '--json'], { timeout: 15000, env: A.envFor(String(id)) }));
+      return { email: st.email || null, plan: st.subscriptionType || null, ok: !!st.loggedIn };
+    } catch { return { email: null, plan: null, ok: false }; }
   },
   // ---- their processes ----
   // A signal to one of their processes: Linux allows only their own.

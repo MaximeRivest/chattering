@@ -119,3 +119,26 @@ test('signing in from a page: the link, then the code; a wrong code says why', {
   assert.equal(A.list().find(a => a.id === 'work').signedIn, true);
   assert.match(fs.readFileSync(path.join(h, '.claude', '.credentials.json'), 'utf8'), /MAIN/, 'the main login is untouched');
 });
+
+// A person on their own computer account (design/105): their host runs these
+// as them, in their own home. Their logins never cross: the list says only
+// whether one is there; Claude Code says whose.
+test('as the person: their accounts in their own home (person-ops claude.accounts.*)', async t => {
+  const h = home(); t.after(() => fs.rmSync(h, { recursive: true, force: true }));
+  const ops = require('../person-ops.js');
+  const was = process.env.HOME; process.env.HOME = h; t.after(() => { process.env.HOME = was; });
+  assert.deepEqual(await ops.call('claude.accounts.list'), [{ id: 'default', name: 'personal', main: true, signedIn: true, dir: path.join(h, '.claude') }]);
+  const added = await ops.call('claude.accounts.add', ' Work ');
+  assert.deepEqual(added, { id: 'work', name: 'work', main: false, signedIn: false, dir: path.join(h, '.claude-accounts', 'work') });
+  await assert.rejects(ops.call('claude.accounts.prepare', 'nope'), /no Claude account/);
+  assert.equal(await ops.call('claude.accounts.prepare', 'work'), path.join(h, '.claude-accounts', 'work'));
+  assert.equal(fs.readlinkSync(path.join(h, '.claude-accounts', 'work', 'projects')), path.join(h, '.claude', 'projects'));
+  // Who is signed in: Claude Code's own answer, with the account's folder.
+  const bin = path.join(h, 'fake-status');
+  fs.writeFileSync(bin, '#!/bin/sh\nprintf \'{"loggedIn":true,"email":"%s","subscriptionType":"team"}\' "$CLAUDE_CONFIG_DIR"\n', { mode: 0o755 });
+  assert.deepEqual(await ops.call('claude.accounts.status', 'work', bin), { email: path.join(h, '.claude-accounts', 'work'), plan: 'team', ok: true });
+  assert.deepEqual(await ops.call('claude.accounts.status', 'work', path.join(h, 'missing')), { email: null, plan: null, ok: false });
+  assert.equal(await ops.call('claude.accounts.remove', 'work'), true);
+  assert.equal(fs.existsSync(path.join(h, '.claude-accounts', 'work')), false);
+  assert.equal(fs.existsSync(path.join(h, '.claude', '.credentials.json')), true, 'their main login stays');
+});

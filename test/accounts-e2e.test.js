@@ -754,6 +754,120 @@ test('a person on their own account: their own Claude Code and Codex, their fold
   asTest('rm -f ~/.claude/.credentials.json ~/.claude.json');
 });
 
+// Claude subscriptions of her own (claude-accounts.js): a work one beside
+// her personal one, made in her home, signed in by her own Claude Code as
+// her, chosen for a conversation; never the owner's, never seen by him.
+test('a person on their own account: Claude accounts of her own, signed in and chosen, as her', { skip: skip || (!node && 'no node in the Nix store'), timeout: 240000 }, async t => {
+  const tag = 'e2e-claude-' + process.pid + '-' + Date.now().toString(36);
+  const TMP = path.join(os.homedir(), '.cache', 'chattering-test-homes');
+  fs.mkdirSync(TMP, { recursive: true });
+  const home = fs.mkdtempSync(path.join(TMP, 'accounts-'));
+  const agent = path.join(home, '.pi', 'agent');
+  fs.mkdirSync(path.join(agent, 'extensions'), { recursive: true });
+  fs.writeFileSync(path.join(agent, 'auth.json'), '{}');
+  fs.writeFileSync(path.join(agent, 'settings.json'), '{}');
+  // The owner's own Claude Code and his own other account: never hers.
+  const ownerClaude = path.join(home, 'owner-claude');
+  fs.writeFileSync(ownerClaude, `#!/bin/sh\ntouch ${JSON.stringify(path.join(home, 'OWNER-CLAUDE-RAN'))}\nexit 3\n`, { mode: 0o755 });
+  fs.mkdirSync(path.join(home, '.claude-accounts', 'bigboss'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude-accounts', 'bigboss', '.credentials.json'), '{}', { mode: 0o600 });
+  const people = path.join(accounts.DEFAULT_PEOPLE_DIR, ACCOUNT);
+  const clean = () => asTest(`rm -rf ~/.claude ~/.claude.json ~/.claude-accounts ~/.local/bin/claude ~/.local/share/chattering-fake-agent.js ~/.local/share/chattering-fake-auth.js ~/.local/state/chattering ~/fake-claude.who ~/fake-claude.argv ~/fake-claude.configdir ${people}/claude`);
+  clean();
+  // Her Claude Code: `auth login` shows a link and takes the code (as the
+  // real one: the login saved in CLAUDE_CONFIG_DIR), `auth status` says who;
+  // otherwise the fake agent, noting which folder it was given.
+  const proj = path.join('/home', ACCOUNT, 'Projects', tag);
+  const fake = fs.readFileSync(path.join(__dirname, 'fixtures', 'fake-terminal-agent.js')).toString('base64');
+  const auth = `const fs = require('fs'), path = require('path'), dir = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME, '.claude');
+if (process.argv[3] === 'status') { const ok = fs.existsSync(path.join(dir, '.credentials.json')); process.stdout.write(JSON.stringify({ loggedIn: ok, email: ok ? path.basename(dir) + '@work.example' : null, subscriptionType: ok ? 'team' : null })); process.exit(ok ? 0 : 1); }
+process.stdin.setRawMode && process.stdin.setRawMode(true);
+let code = '';
+process.stdin.on('data', d => { code += d; if (!/[\\r\\n]/.test(code)) return; code = code.trim();
+  if (code === 'good#abc') { fs.writeFileSync(path.join(dir, '.credentials.json'), '{"claudeAiOauth":{"accessToken":"sk-ant-oat-work"}}', { mode: 0o600 }); process.stdout.write('\\r\\nLogin successful.\\r\\n'); process.exit(0); }
+  process.stdout.write('\\r\\nLogin failed: Request failed with status code 400\\r\\n'); process.exit(1); });
+process.stdout.write('If the browser didn\\'t open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=' + require('os').userInfo().username + '\\r\\nPaste code here if prompted > ');
+`;
+  const wrapper = `#!/bin/sh\nif [ "$1" = auth ]; then exec ${node} "$HOME/.local/share/chattering-fake-auth.js" "$@"; fi\nid -un > "$HOME/fake-claude.who"\nprintf '%s' "\${CLAUDE_CONFIG_DIR:-main}" > "$HOME/fake-claude.configdir"\nFAKE_AGENT_STYLE=claude FAKE_AGENT_DELAY=200 FAKE_AGENT_PRIVATE=1 exec ${node} "$HOME/.local/share/chattering-fake-agent.js" "$@"\n`;
+  const b64 = x => Buffer.from(x).toString('base64');
+  assert.equal(asTest(`mkdir -p ${proj} ~/.local/bin ~/.local/share && echo ${fake} | base64 -d > ~/.local/share/chattering-fake-agent.js && echo ${b64(auth)} | base64 -d > ~/.local/share/chattering-fake-auth.js && echo ${b64(wrapper)} | base64 -d > ~/.local/bin/claude && chmod 755 ~/.local/bin/claude`).status, 0);
+
+  const port = await freePort(), tlsPort = await freePort();
+  registerConsole(port, 'install-tok');
+  let log = '';
+  const child = spawn(node, ['server.js'], { cwd: root, env: { ...process.env, ...require('./helpers/home-env.js').homeEnv(home), PORT: String(port), CHATTERING_TLS_PORT: String(tlsPort),
+    CHATTERING_NO_WATCH: '1', CHATTERING_NO_LEDGER: '1', CHATTERING_NO_SYNC: '1', CHATTERING_CACHE_DIR: path.join(home, 'cache'), CHATTERING_CHECKPOINT_DIR: path.join(home, 'checkpoints'),
+    CHATTERING_DELEGATION_ROOT: path.join(home, 'delegations'), PI_CODING_AGENT_DIR: agent, PI_AGENT_DIR: agent, CHATTERING_CLAUDE: ownerClaude, CHATTERING_LIVE_TERMINAL_IN_PROCESS: '1',
+    CHATTERING_HOST: '', CHATTERING_LAN: '1', CHATTERING_PUBLIC_URL: '', CHATTERING_TOKEN: 'install-tok', CHATTERING_NODE: node, CHATTERING_PREVIEW_PORT: '0', CHATTERING_PREVIEW_TLS_PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', b => log += b); child.stderr.on('data', b => log += b);
+  t.after(async () => {
+    await require('./helpers/cleanup.js').stopAndRemove(child, home);
+    asTest(`rm -rf ${proj}; rmdir /home/${ACCOUNT}/Projects 2>/dev/null`);
+    clean();
+  });
+  const local = 'http://127.0.0.1:' + port, remote = 'http://' + lanIp() + ':' + port;
+  const post = (url, body, cookie) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) }, body: JSON.stringify(body) });
+  const get = (url, cookie) => fetch(url, { headers: cookie ? { Cookie: cookie } : {} });
+  await until(async () => { try { return (await get(local + '/api/sessions')).ok; } catch { return false; } }, 30000, 'the server');
+  const fail = what => what + '\n--- server log ---\n' + log.slice(-4000);
+  const added = await (await post(local + '/api/users/add', { name: 'Tess' })).json();
+  const tessIn = await fetch(remote + '/?token=' + encodeURIComponent(new URL(added.inviteLink).searchParams.get('token')), { redirect: 'manual' });
+  const tess = (tessIn.headers.get('set-cookie') || '').split(';')[0];
+  const linked = await (await post(local + '/api/users/account', { id: added.user.id, account: ACCOUNT, models: 'own' })).json();
+  assert.equal(linked.account && linked.account.status, 'ready', fail(JSON.stringify(linked)));
+  const as = async (p, body) => { const r = body === undefined ? await get(remote + p, tess) : await post(remote + p, body, tess); return { status: r.status, body: await r.json().catch(() => ({})) }; };
+  const ids = list => (list || []).map(a => [a.id, a.signedIn]);
+
+  // Hers: her personal login only, at first; none of the owner's.
+  let mine = await as('/api/claude-accounts');
+  assert.equal(mine.status, 200, fail(JSON.stringify(mine.body)));
+  assert.equal(mine.body.own, true);
+  assert.deepEqual(ids(mine.body.accounts), [['default', false]]);
+  // A work account, made in her home, as her.
+  mine = await as('/api/claude-accounts/add', { name: 'work' });
+  assert.equal(mine.status, 200, fail(JSON.stringify(mine.body)));
+  assert.deepEqual(ids(mine.body.accounts), [['default', false], ['work', false]]);
+  assert.equal(asTest('stat -c %U ~/.claude-accounts/work').stdout.trim(), ACCOUNT, 'made as her');
+  // Signed in by her own Claude Code: the link, a wrong code, then the right one.
+  let login = await as('/api/claude-accounts/login', { id: 'work' });
+  assert.equal(login.status, 200, fail(JSON.stringify(login.body)));
+  assert.equal(login.body.url, 'https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=' + ACCOUNT, 'her program, as her');
+  const wrong = await as('/api/claude-accounts/code', { id: 'work', code: 'wrong#abc' });
+  assert.deepEqual([wrong.body.ok, wrong.body.error], [false, 'Login failed: Request failed with status code 400']);
+  await as('/api/claude-accounts/login', { id: 'work' });
+  const right = await as('/api/claude-accounts/code', { id: 'work', code: 'good#abc' });
+  assert.equal(right.body.ok, true, fail(JSON.stringify(right.body)));
+  const work = right.body.accounts.find(a => a.id === 'work');
+  assert.deepEqual([work.signedIn, work.email, work.plan], [true, 'work@work.example', 'team']);
+  assert.equal(asTest('stat -c %U:%a ~/.claude-accounts/work/.credentials.json').stdout.trim(), ACCOUNT + ':600', 'her login, in her home');
+  // Hers to pick, and her models; the owner's other account is not.
+  const st = await as('/api/live-terminal/status');
+  assert.deepEqual(st.body.claudeAccounts, [{ id: 'default', name: 'personal' }, { id: 'work', name: 'work' }]);
+  const ready = (await as('/api/settings')).body.readyProviders;
+  assert.ok(ready.includes('claude-code-work') && !ready.includes('claude-code-bigboss'), JSON.stringify(ready));
+  // A Claude Code conversation answering as her work account.
+  const started = await as('/api/live-terminal/new', { harness: 'claude', folder: proj, account: 'work' });
+  assert.equal(started.status, 200, fail(JSON.stringify(started.body)));
+  await until(() => asTest('cat ~/fake-claude.configdir').stdout.trim(), 20000, 'her Claude Code started');
+  assert.equal(asTest('cat ~/fake-claude.configdir').stdout.trim(), `/home/${ACCOUNT}/.claude-accounts/work`, 'as her work account');
+  assert.equal(asTest('cat ~/fake-claude.who').stdout.trim(), ACCOUNT);
+  assert.ok(!fs.existsSync(path.join(home, 'OWNER-CLAUDE-RAN')));
+  // Nor can she pick the owner's for it.
+  assert.equal((await as('/api/conversation/claude-account', { id: started.body.key, account: 'bigboss' })).status, 403);
+  // Removing it while it answers: refused, said why; then gone.
+  const busy = await as('/api/claude-accounts/remove', { id: 'work' });
+  assert.equal(busy.status, 409, JSON.stringify(busy.body));
+  await as('/api/live-terminal/stop', { id: started.body.key });
+  await until(async () => (await as('/api/claude-accounts/remove', { id: 'work' })).status === 200, 20000, 'removed once stopped');
+  assert.equal(asTest('test -e ~/.claude-accounts/work && echo there || echo gone').stdout.trim(), 'gone');
+
+  // The owner sees his, never hers (asking his own Claude Code who is signed in).
+  await as('/api/claude-accounts/add', { name: 'work' });
+  const his = await (await get(local + '/api/claude-accounts')).json();
+  assert.deepEqual(ids(his.accounts).map(x => x[0]), ['default', 'bigboss']);
+  assert.equal(his.own, false);
+});
+
 // The rest of design/108 as the person: the editor's AI commands on their
 // own Pi and models; reviews kept by their own process beside their file
 // history; a document shared by link, read as them; their delegated work,

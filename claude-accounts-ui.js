@@ -9,17 +9,19 @@
   const UI = window.ClaudeAccountsUI = {};
 
   // ---- settings ----
-  let host = null, accounts = [], signing = null; // signing: { id, url }
+  // own: the accounts of someone on their own computer account (their own
+  // home's), not this computer owner's.
+  let host = null, accounts = [], own = false, signing = null; // signing: { id, url }
   UI.mount = async el => {
     host = el;
     host.innerHTML = '<div class="hint">reading the Claude accounts…</div>';
-    try { accounts = (await (await fetch('/api/claude-accounts')).json()).accounts || []; } catch { accounts = []; }
+    try { const j = await (await fetch('/api/claude-accounts')).json(); accounts = j.accounts || []; own = !!j.own; } catch { accounts = []; }
     paint();
   };
   function paint() {
     if (!host) return;
     const row = a => `<div class="ca-row" data-ca="${esc(a.id)}">
-      <div class="ca-main"><b>${esc(a.name)}</b>${a.main ? ' <span class="hint">(Claude Code\'s own login, ~/.claude)</span>' : ''}
+      <div class="ca-main"><b>${esc(a.name)}</b>${a.main ? ' <span class="hint">(' + (own ? 'your' : 'Claude Code\'s') + ' own login, ~/.claude)</span>' : ''}
         <div class="hint">${a.signedIn ? (a.ok === false ? 'signed in, but Claude Code does not accept the login now: sign in again' : 'signed in' + (a.email ? ' as ' + esc(a.email) : '') + (a.plan ? ' · ' + esc(a.plan) : '')) : 'not signed in yet'}${a.main ? '' : ' · Pi models: “(Claude Code · ' + esc(a.name) + ')”'}</div></div>
       <div class="ca-actions">${a.main ? '' : `<button type="button" class="ghost" data-ca-login="${esc(a.id)}">${a.signedIn ? 'sign in again' : 'sign in'}</button><button type="button" class="ghost" data-ca-remove="${esc(a.id)}">remove</button>`}</div>
       ${signing && signing.id === a.id ? `<div class="ca-sign">
@@ -28,17 +30,17 @@
         <div class="hint ca-state"></div></div>` : ''}
     </div>`;
     host.innerHTML = `<h3>Claude accounts</h3>
-      <p class="hint">More than one Claude subscription, say a work one and a personal one. Each signs in the way Claude Code does, and keeps its own login, renewed by Claude Code. Conversations, CLAUDE.md, skills and hooks are shared; settings are copied from the main account each time. In Pi, each account has its own models; a Claude Code conversation answers as the account picked for it (on the new-conversation page, or under its program).</p>
+      <p class="hint">More than one Claude subscription, say a work one and a personal one. Each signs in the way Claude Code does, and keeps its own login, renewed by Claude Code. Conversations, CLAUDE.md, skills and hooks are shared; settings are copied from the main account each time. In Pi, each account has its own models; a Claude Code conversation answers as the account picked for it (on the new-conversation page, or under its program).${own ? ' These are yours, kept in your own folder on this computer: no one else here uses them, and you do not use anyone else\'s.' : ''}</p>
       ${accounts.map(row).join('')}
       <div class="ca-add"><input type="text" id="caName" placeholder="name, e.g. work" autocomplete="off" spellcheck="false" maxlength="31"> <button type="button" class="ghost" id="caAdd">add an account</button></div>
-      <div class="set-help">Other people of your household and guests always use the main account. Pi typed in a terminal on this computer shows every account's models to whoever uses it.</div>`;
+      <div class="set-help">${own ? 'Pi and Claude Code typed in a terminal as you on this computer see these accounts too.' : 'Other people of your household and guests always use the main account; someone who runs as their own computer account adds their own. Pi typed in a terminal on this computer shows every account\'s models to whoever uses it.'}</div>`;
     const add = $('caAdd');
     if (add) add.onclick = async () => {
       const name = $('caName').value.trim().toLowerCase();
       if (!name) return $('caName').focus();
       const out = await post('/api/claude-accounts/add', { name });
       if (out.error) return errToast(out.error);
-      accounts = out.accounts; paint(); startSign(name);
+      accounts = out.accounts; if ('own' in out) own = !!out.own; paint(); startSign(name);
     };
     host.querySelectorAll('[data-ca-login]').forEach(b => b.onclick = () => startSign(b.dataset.caLogin));
     host.querySelectorAll('[data-ca-remove]').forEach(b => b.onclick = async () => {

@@ -204,7 +204,9 @@ function createPiSdkProxy(options = {}) {
     // warm one behind other walls is retired first, never reused.
     const wallsId = target.walls ? target.walls.id : null;
     const existing = key ? sessions.get(key) : null;
-    if (existing && existing.wallsId === wallsId) return existing;
+    // One marked stale (retireIdle while it answered) is replaced once idle.
+    const idle = W => !W.state.busy && !W.runs.size && !W.pending.size;
+    if (existing && existing.wallsId === wallsId && !(existing.stale && idle(existing))) return existing;
     if (existing) stop(existing);
     // stopWarmSession is synchronous for legacy callers. A replacement must
     // still wait for the old process to exit before it opens the session file.
@@ -321,6 +323,19 @@ function createPiSdkProxy(options = {}) {
       busy: W.state.busy || W.runs.size > 0 })),
     // The kill switch: every worker behind one set of walls.
     stopWalls: wallsId => { let n = 0; for (const W of children) if (W.wallsId === wallsId && stop(W)) n++; return n; },
+    // Workers behind one set of walls (null: this server's own) with nothing
+    // under way, let go: the next run starts a fresh Pi, which reads what
+    // changed on disk at its start (a Claude account signed in or removed:
+    // its models are a provider only from then on). A worker answering keeps
+    // its own until it is idle, and is replaced at its next use after that.
+    retireIdle: wallsId => {
+      let n = 0;
+      for (const W of children) {
+        if (W.wallsId !== wallsId) continue;
+        if (!W.state.busy && !W.runs.size && !W.pending.size) { if (stop(W)) n++; } else W.stale = true;
+      }
+      return n;
+    },
     setEditorTextFor: (sessionPath, text) => {
       const W = sessions.get(path.resolve(sessionPath));
       if (W && !W.dead) {

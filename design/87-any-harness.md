@@ -264,10 +264,24 @@ Claude Code, signed in the way Claude Code signs in today.
   (`claude-account-choices.json`): "as …" on the draft and the switch-agent
   draft, "◉ NAME" under its program (switching restarts it on the same
   conversation once idle, as a mode switch does), its terminal window too.
-- **The owner's alone:** other household members and guests get no picker,
-  no model of another account (hidden from `/api/models`, refused on a run,
-  also when the conversation's model is one), and the routes and events are
-  owner-only. Pi typed in a terminal cannot tell people apart: anyone using
+- **The owner's, and each person's own** (2026-11-16): household members on
+  this server's account and guests get no picker, no model of another
+  account (hidden from `/api/models`, refused on a run, also when the
+  conversation's model is one). Someone on their own computer account
+  (design/105) has accounts of their own, in *their* home
+  (`~/.claude-accounts/NAME` there): made, kept current, listed and asked
+  "who is signed in" by their host as them (person-ops `claude.accounts.*`);
+  signed in by their own Claude Code through their walls
+  (`createClaudeLogins`); their Claude Code starts with that folder; their
+  own Pi (on their own models) registers the providers itself, so
+  `/api/models` adds the same rows under `claude-code-NAME` for them only.
+  The server keeps the last list per person for the synchronous pickers,
+  refreshed before anything starts as one of them. Neither side ever reaches
+  the other's: Linux keeps a person's Pi and Claude Code to their own home.
+  A sign-in or removal lets go of idle Pi workers (`pisdk.retireIdle`), and
+  one answering is replaced at its next use once idle, since Pi reads its
+  providers when it starts. A person on shared models (the key proxy) gets
+  none in Pi. Tested for real as a second account (accounts-e2e). Pi typed in a terminal cannot tell people apart: anyone using
   this computer account sees every account's models there.
 - **Verified** on this machine with a temporary account holding a copy of
   the main login (removed after; the main login, settings and `CLAUDE.md`

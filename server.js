@@ -8730,7 +8730,11 @@ const accountManager = require('./account-manager.js').createAccountManager({
   proxyPort: () => guestProxyPort,
   log: m => console.error(m),
   onChange: (userId, st) => {
-    if (st && st.status === 'ready' && st.accountName) accountSourcesReady(st.accountName);
+    if (st && st.status === 'ready' && st.accountName) {
+      accountSourcesReady(st.accountName);
+      // Their Claude accounts, for the pickers (claude-accounts.js).
+      Promise.resolve().then(() => refreshPersonClaude(st.accountName, { fresh: true })).catch(() => {});
+    }
     if (st && st.status !== 'preparing') broadcast({ type: 'users', users: publicUsers(), groups: roster.groups });
     if (st && st.status === 'broken') console.error('[accounts]', userId, (st.problems || []).join(' '));
   },
@@ -9075,6 +9079,18 @@ function readyProviders() {
     for (const name of Object.keys(custom.providers || {})) ready.add(name);
   } catch {}
   return [...ready];
+}
+// The providers ready for one person: the owner tier, all of this
+// computer's; anyone else, not the owner's other Claude accounts, and, for
+// someone with accounts and models of their own, theirs (as their host last
+// listed: their own Pi reads them).
+function readyProvidersFor(identity) {
+  const all = readyProviders();
+  if (policy.isOwnerTier(identity)) return all;
+  const holder = claudeHolderOfIdentity(identity);
+  const ownModels = holder && (usersLib.findUser(roster, identity.user.id) || {}).models !== 'shared';
+  const theirs = ownModels ? claudeAccountsOfHolder(holder).filter(a => !a.main && a.signedIn).map(a => claudeAccountsLib.providerOf(a.id)) : [];
+  return [...all.filter(p => { const a = claudeAccountsLib.accountOfProvider(p); return !a || a === 'default'; }), ...theirs];
 }
 // The catalog survives restarts: the last GOOD list serves instantly while
 // a fresh fetch runs in the background.
@@ -9447,7 +9463,7 @@ function settingsResponse(identity = ownerIdentity()) {
       thinking: appSettings.thinking,
     },
     piDefault,
-    readyProviders: readyProviders(),
+    readyProviders: readyProvidersFor(identity),
     path: SETTINGS_FILE,
     // Which install the page is talking to; the header machine switcher shows it.
     hostname: MACHINE_NAME,
@@ -13348,21 +13364,70 @@ const LIVE_CHOICES_FILE = path.join(DATA_DIR, 'live-terminal', 'choices.json');
 // The main account is ~/.claude as always; others are folders of their own.
 // A Claude Code conversation answers as the account chosen for it (its
 // program starts with that folder); Pi picks one by its provider
-// ("claude-code-work"). The accounts are the owner's: other people of the
-// household and guests use the main one, as before.
+// ("claude-code-work"). Whose accounts: the owner's are in this server's
+// home; a person on their own computer account (design/105) has their own,
+// in their home, made, signed in and read as them by their host (person-ops
+// claude.accounts.*). Neither ever reaches the other's. The household on
+// this server's account and guests use the main one, as before.
 const claudeAccountsLib = require('./claude-accounts.js');
 const claudeAccounts = claudeAccountsLib.createClaudeAccounts();
+const claudeLogins = claudeAccountsLib.createClaudeLogins(); // people's sign-ins (the owner's: claudeAccounts.startLogin)
 const CLAUDE_ACCOUNT_CHOICES_FILE = path.join(DATA_DIR, 'claude-account-choices.json');
 const claudeAccountChoices = new Map((() => { try { return Object.entries(JSON.parse(fs.readFileSync(CLAUDE_ACCOUNT_CHOICES_FILE, 'utf8'))); } catch { return []; } })());
 function saveClaudeAccountChoices() {
   try { fs.mkdirSync(path.dirname(CLAUDE_ACCOUNT_CHOICES_FILE), { recursive: true, mode: 0o700 }); writeFileAtomic(CLAUDE_ACCOUNT_CHOICES_FILE, JSON.stringify(Object.fromEntries(claudeAccountChoices))).catch(e => console.error('[claude accounts] ' + e.message)); }
   catch (e) { console.error('[claude accounts] ' + e.message); }
 }
+// A person's accounts, as their host last listed them: what the hot,
+// synchronous paths (pickers, the program's environment) read. Refreshed
+// before anything starts as one of them, and whenever they change.
+const personClaude = new Map(); // computer account → { list, at, pending }
+const PERSON_CLAUDE_FRESH_MS = 60000;
+function personClaudeActor(account) {
+  const person = personWithAccount(account);
+  const mine = person && filesOfPerson(person);
+  if (!mine) throw Object.assign(new Error('the account ' + account + ' is not linked to anyone here'), { status: 404 });
+  return actorOfMine(mine);
+}
+function refreshPersonClaude(account, { fresh = false } = {}) {
+  const have = personClaude.get(account);
+  if (have && have.pending) return have.pending;
+  if (have && !fresh && Date.now() - have.at < PERSON_CLAUDE_FRESH_MS) return Promise.resolve(have.list);
+  const pending = (async () => personClaudeActor(account).op('claude.accounts.list'))().then(
+    list => { personClaude.set(account, { list, at: Date.now() }); return list; },
+    e => {
+      // Their host is not there (their account not ready): the main account only, said in the log.
+      console.error('[claude accounts] ' + account + ': ' + e.message);
+      const list = have ? have.list : [];
+      personClaude.set(account, { list, at: Date.now() });
+      return list;
+    });
+  personClaude.set(account, { list: have ? have.list : [], at: have ? have.at : 0, pending });
+  return pending;
+}
+// The person on their own account behind a request, whose accounts they
+// manage and choose among; null for the owner tier and everyone on this
+// server's account.
+function claudeHolderOfIdentity(identity) {
+  if (!identity || !identity.user || policy.isOwnerTier(identity)) return null;
+  return ownAccountOf(usersLib.findUser(roster, identity.user.id));
+}
+// Whose accounts a conversation answers among: the account that runs it
+// (whoever drives a conversation, it runs as the account keeping it).
+function claudeHolderOf(key, principal = null) {
+  const own = principalAccount(principal);
+  if (own) return own;
+  const e = key && index[key];
+  if (e) return accountOfSource(e.source) || null;
+  const pend = key && livePending.get(key);
+  return pend && pend.userId ? ownAccountOf(usersLib.findUser(roster, pend.userId)) : null;
+}
+const claudeAccountsOfHolder = holder => holder ? ((personClaude.get(holder) || {}).list || []) : claudeAccounts.list();
 // The account a Claude Code conversation answers as: its choice while that
-// account is still signed in here, else the main one.
-function claudeAccountOf(key) {
+// account is still signed in, else the main one.
+function claudeAccountOf(key, principal = null) {
   const id = claudeAccountChoices.get(key);
-  return id && claudeAccounts.list().some(a => a.id === id && a.signedIn) ? id : 'default';
+  return id && claudeAccountsOfHolder(claudeHolderOf(key, principal)).some(a => a.id === id && a.signedIn) ? id : 'default';
 }
 function setClaudeAccount(key, id) {
   if (!id || id === 'default') claudeAccountChoices.delete(key); else claudeAccountChoices.set(key, id);
@@ -13370,39 +13435,83 @@ function setClaudeAccount(key, id) {
 }
 const principalIsOwner = principal => !principal || policy.isOwnerTier({ tier: (principal.user && principal.user.role) || 'member' });
 // Who signed in to each account, from Claude Code itself (a minute's cache).
-const claudeAccountEmails = new Map(); // id → { at, email, plan }
-async function claudeAccountsView({ fresh = false } = {}) {
-  const list = claudeAccounts.list();
+const claudeAccountEmails = new Map(); // holder:id → { at, email, plan }
+async function claudeAccountsView({ fresh = false, holder = null } = {}) {
+  const list = holder ? await refreshPersonClaude(holder, { fresh: true }) : claudeAccounts.list();
   await Promise.all(list.filter(a => a.signedIn).map(async a => {
-    const have = claudeAccountEmails.get(a.id);
+    const k = (holder || '') + ':' + a.id;
+    const have = claudeAccountEmails.get(k);
     if (have && !fresh && Date.now() - have.at < 60000) return;
     try {
+      if (holder) { claudeAccountEmails.set(k, { at: Date.now(), ...(await personClaudeActor(holder).op('claude.accounts.status', a.id, 'claude')) }); return; }
       const out = await new Promise((resolve, reject) => execFile(claudeBin(), ['auth', 'status', '--json'], { timeout: 15000, env: { ...process.env, ...claudeAccounts.envFor(a.id) } }, (e, so) => e && !so ? reject(e) : resolve(so)));
       const st = JSON.parse(out);
-      claudeAccountEmails.set(a.id, { at: Date.now(), email: st.email || null, plan: st.subscriptionType || null, ok: !!st.loggedIn });
-    } catch { claudeAccountEmails.set(a.id, { at: Date.now(), email: null, plan: null, ok: false }); }
+      claudeAccountEmails.set(k, { at: Date.now(), email: st.email || null, plan: st.subscriptionType || null, ok: !!st.loggedIn });
+    } catch { claudeAccountEmails.set(k, { at: Date.now(), email: null, plan: null, ok: false }); }
   }));
-  return list.map(a => ({ id: a.id, name: a.name, main: a.main, signedIn: a.signedIn, dir: a.dir, provider: claudeAccountsLib.providerOf(a.id), ...(claudeAccountEmails.get(a.id) || {}), at: undefined }));
+  return list.map(a => { const { at, ...who } = claudeAccountEmails.get((holder || '') + ':' + a.id) || {}; return { id: a.id, name: a.name, main: a.main, signedIn: a.signedIn, dir: a.dir, provider: claudeAccountsLib.providerOf(a.id), ...who }; });
 }
 // For pickers: the accounts a conversation may answer as (signed in), or
-// nothing when there is only the main one, or for anyone but the owner.
+// nothing when there is only the main one, or for anyone without accounts
+// of their own (the household on this server's account, guests).
 function claudeAccountChoicesFor(identity) {
-  if (!policy.isOwnerTier(identity)) return null;
+  const holder = claudeHolderOfIdentity(identity);
+  if (!holder && !policy.isOwnerTier(identity)) return null;
   // The main account always (Claude Code's own login, wherever it keeps it).
-  const list = claudeAccounts.list().filter(a => a.main || a.signedIn);
+  const list = claudeAccountsOfHolder(holder).filter(a => a.main || a.signedIn);
   return list.length > 1 ? list.map(a => ({ id: a.id, name: a.name })) : null;
 }
+// Before the pickers of someone with accounts of their own are answered.
+const warmClaudeAccountsFor = identity => { const holder = claudeHolderOfIdentity(identity); return holder ? refreshPersonClaude(holder) : Promise.resolve(null); };
 // Claude Code in a terminal window, as the conversation's account: the
 // folder named before the program (the window's shell does not have it).
+// The owner's own windows only: a person's program never opens on this
+// computer's screen (ACCOUNT_DESKTOP).
 function claudeAsAccount(key, args) {
   const id = claudeAccountOf(key);
   return id === 'default' ? [claudeBin(), ...args] : ['env', 'CLAUDE_CONFIG_DIR=' + claudeAccounts.envFor(id).CLAUDE_CONFIG_DIR, claudeBin(), ...args];
 }
-const claudeAccountView = key => { const id = claudeAccountOf(key); const a = claudeAccounts.list().find(x => x.id === id); return { id, name: a ? a.name : id }; };
-// A Pi model of another account than the main one is the owner's alone.
+const claudeAccountView = (key, principal = null) => { const id = claudeAccountOf(key, principal); const a = claudeAccountsOfHolder(claudeHolderOf(key, principal)).find(x => x.id === id); return { id, name: a ? a.name : id }; };
+// The environment that makes a person's Claude Code answer as one of their
+// accounts: its folder in their home, made current as them before (liveLauncher).
+function personClaudeEnv(key, principal) {
+  const holder = principalAccount(principal), id = claudeAccountOf(key, principal);
+  if (id === 'default') return null;
+  const a = claudeAccountsOfHolder(holder).find(x => x.id === id);
+  return a && a.dir ? { CLAUDE_CONFIG_DIR: a.dir } : null;
+}
+// A Pi model of another account than the main one: the owner's from this
+// server's home; a person's own Pi (on their own models) reads only their
+// own home's accounts, so Linux already keeps everyone to theirs.
 function assertClaudeAccountAllowed(provider, principal) {
   const acct = claudeAccountsLib.accountOfProvider(provider);
-  if (acct && acct !== 'default' && !principalIsOwner(principal)) throw Object.assign(new Error('That Claude account (' + acct + ') is the owner\'s. Pick another model.'), { status: 403 });
+  if (!acct || acct === 'default' || principalIsOwner(principal)) return;
+  if (principalAccount(principal) && principal.walls.models !== 'shared') return;
+  throw Object.assign(new Error('That Claude account (' + acct + ') is the owner\'s. Pick another model.'), { status: 403 });
+}
+// A person's own Pi models of their own accounts: the main account's rows,
+// one copy per signed-in account under its provider (the same models;
+// Claude Code's provider extension names them the same way).
+function personClaudeModelRows(models, holder) {
+  const mine = claudeAccountsOfHolder(holder).filter(a => !a.main && a.signedIn);
+  if (!mine.length) return [];
+  const main = models.filter(m => m.provider === 'claude-code');
+  return mine.flatMap(a => { const provider = claudeAccountsLib.providerOf(a.id); return main.map(m => ({ ...m, provider, id: provider + '/' + m.model })); });
+}
+// Someone's accounts changed: their pages ask again, and their idle Pi
+// workers are let go so the next run sees the providers as they now are.
+// `signedIn: false`: an account only made, no login yet (no provider either).
+function claudeAccountsChanged(holder, id, { signedIn = true } = {}) {
+  claudeAccountEmails.delete((holder || '') + ':' + id);
+  if (signedIn) pisdk.retireIdle(holder ? 'account:' + holder : null);
+  const types = signedIn ? ['claude-accounts', 'ai-accounts'] : ['claude-accounts'];
+  if (!holder) {
+    if (signedIn) listPiModels(true).catch(() => {}).finally(() => broadcast({ type: 'ai-accounts' }));
+    broadcast({ type: 'claude-accounts' });
+    return;
+  }
+  const person = personWithAccount(holder);
+  if (person) for (const type of types) broadcastToPerson(person.id, { type, person: true });
 }
 // ---- Prompt modes for every agent (agent-modes.js, design/87) ----
 // Pi switches with its own /mode (its session records it). For the other
@@ -13769,10 +13878,14 @@ function liveTerminals() {
     envFor: principal => agentEnv(principal),
     // Antigravity reads its prompt mode from this conversation's file.
     extraEnvFor: (key, profile, principal) => {
-      // Claude Code as the account chosen for this conversation; a person
-      // on their own account, as their own login (the owner's other
-      // subscriptions live in the owner's home, design/108).
-      if (profile.id === 'claude') { const id = claudeAccountOf(key); return id === 'default' || principalAccount(principal) ? null : claudeAccounts.envFor(id); }
+      // Claude Code as the account chosen for this conversation: the
+      // owner's from this server's home; a person on their own account, one
+      // of theirs, from their home (design/108).
+      if (profile.id === 'claude') {
+        if (principalAccount(principal)) return personClaudeEnv(key, principal);
+        const id = claudeAccountOf(key, principal);
+        return id === 'default' ? null : claudeAccounts.envFor(id);
+      }
       if (profile.id !== 'agy') return null;
       // A person's mode file is in their home, written by their host before
       // their program starts (writeAgyModeFileFor).
@@ -13869,12 +13982,19 @@ function ownAccountAgentRefusal(identity, harness) {
 // and the household).
 // `harness`: the agent, whose folder for this principal is returned as
 // `root` (where its conversation file appears, design/108).
-async function liveLauncher(identity, cwd, key = null, harness = null) {
+async function liveLauncher(identity, cwd, key = null, harness = null, { claudeAccount = null } = {}) {
   const principal = await principalInProject(principalFor(identity), projectNameOf(cwd, key));
   assertPrincipalCanRun(principal, 'an agent');
   if (key) assertRunsHere(key, principal);
   const root = harness ? assertAgentReady(harness, principal) : null;
   if (harness === 'agy' && principalAccount(principal) && key) await writeAgyModeFileFor(key, principal);
+  // A person's Claude Code as one of their accounts: its folder made current
+  // as them (links to their ~/.claude, its settings) before it starts.
+  if (harness === 'claude' && principalAccount(principal)) {
+    await refreshPersonClaude(principalAccount(principal));
+    const id = key ? claudeAccountOf(key, principal) : claudeAccount || 'default';
+    if (id !== 'default') await actorOfPrincipal(principal).op('claude.accounts.prepare', id);
+  }
   return { principal, launch: argv => agentLaunch(principal, argv[0], argv.slice(1), { cwd }), userId: identity.user.id, root };
 }
 // What a conversation's page needs to know: whether its program is used
@@ -24898,47 +25018,76 @@ async function handleRequest(req, res) {
         let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 48 * 1024 * 1024) throw Object.assign(new Error('request too large'), { status: 413 }); }
         const p = JSON.parse(raw || '{}');
         if (!index[p.id]) return json(res, 404, { error: 'conversation not found' });
+        if (p.account) await warmClaudeAccountsFor(identity);
         json(res, 200, await handoffConversation(String(p.id), { harness: String(p.harness || ''), prompt: String(p.prompt || ''), identity, input: p.input === 'voice' ? 'voice' : 'keyboard',
           images: p.images, models: p.models, thinking: p.thinking, context: p.context, access: p.access, folder: p.folder, mode: 'mode' in p ? p.mode : undefined, inProgram: p.inProgram === true,
           account: typeof p.account === 'string' ? p.account : null }));
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
-    } else if (u.pathname === '/api/claude-accounts' && req.method === 'GET') {
-      // The owner's Claude subscriptions (claude-accounts.js). Owner only (policy.js).
-      json(res, 200, { accounts: await claudeAccountsView({ fresh: u.searchParams.get('fresh') === '1' }), root: claudeAccounts.root });
-    } else if (u.pathname.startsWith('/api/claude-accounts/') && req.method === 'POST') {
-      // add {name} · login {id} → {url} · code {id, code} · remove {id}
+    } else if (u.pathname === '/api/claude-accounts' || u.pathname.startsWith('/api/claude-accounts/')) {
+      // Claude subscriptions (claude-accounts.js): the owner's, in this
+      // server's home; a person's on their own computer account, in theirs,
+      // made, signed in and read as them (person-ops claude.accounts.*).
+      // GET → the list · POST add {name} · login {id} → {url} · code {id, code} · remove {id}
+      const holder = claudeHolderOfIdentity(identity);
+      if (!holder && !policy.isOwnerTier(identity)) return json(res, 403, { error: 'Only the owner of this machine can do this: Claude Code here signs in as the owner. Someone running as their own computer account has accounts of their own.' });
       try {
+        if (u.pathname === '/api/claude-accounts' && req.method === 'GET')
+          return json(res, 200, { accounts: await claudeAccountsView({ fresh: u.searchParams.get('fresh') === '1', holder }), own: !!holder });
+        if (req.method !== 'POST') return json(res, 404, { error: 'not found' });
         let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 8192) throw Object.assign(new Error('request too large'), { status: 413 }); }
         const p = JSON.parse(raw || '{}');
         const op = u.pathname.slice('/api/claude-accounts/'.length);
         const id = String(p.id || '');
-        const changed = () => { claudeAccountEmails.delete(id); listPiModels(true).catch(() => {}).finally(() => broadcast({ type: 'ai-accounts' })); broadcast({ type: 'claude-accounts' }); };
+        const loginKey = (holder || '') + ':' + id;
+        const view = async (o = {}) => ({ ...o, accounts: await claudeAccountsView({ holder, fresh: !!o.fresh }), own: !!holder });
         if (op === 'add') {
-          const a = claudeAccounts.add(String(p.name || '').trim().toLowerCase());
-          broadcast({ type: 'claude-accounts' });
-          return json(res, 200, { account: a, accounts: await claudeAccountsView() });
+          const name = String(p.name || '').trim().toLowerCase();
+          if (holder) await personClaudeActor(holder).op('claude.accounts.add', name);
+          else claudeAccounts.add(name);
+          if (holder) await refreshPersonClaude(holder, { fresh: true });
+          claudeAccountsChanged(holder, name, { signedIn: false });
+          return json(res, 200, await view({ account: { id: name, name } }));
         }
         if (op === 'login') {
           const { terminalDeps } = require('./harness/terminal/deps');
           const deps = terminalDeps();
-          if (deps.error) throw new Error('signing in from here needs ' + deps.error + '; sign in in a terminal: CLAUDE_CONFIG_DIR=' + claudeAccounts.dirOf(id) + ' claude auth login');
-          return json(res, 200, await claudeAccounts.startLogin(id, { pty: deps.pty, bin: claudeBin(), env: agentEnv(principalFor(identity)) }));
+          if (!holder) {
+            if (deps.error) throw new Error('signing in from here needs ' + deps.error + '; sign in in a terminal: CLAUDE_CONFIG_DIR=' + claudeAccounts.dirOf(id) + ' claude auth login');
+            return json(res, 200, await claudeAccounts.startLogin(id, { pty: deps.pty, bin: claudeBin(), env: agentEnv(principalFor(identity)) }));
+          }
+          if (deps.error) throw new Error('signing in from here needs ' + deps.error);
+          // Their own Claude Code, as them, with the account's folder.
+          const principal = principalFor(identity);
+          assertPrincipalCanRun(principal, 'Claude Code');
+          const dir = await personClaudeActor(holder).op('claude.accounts.prepare', id);
+          const launched = principal.walls.launch(agentProgramFor('claude', principal), claudeAccountsLib.LOGIN_ARGS);
+          return json(res, 200, await claudeLogins.start(loginKey, { pty: deps.pty, file: launched.file, args: launched.args, cwd: launched.hostCwd || '/',
+            env: { ...launched.env, ...claudeAccountsLib.loginEnv(dir) } }));
         }
         if (op === 'code') {
-          const r = await claudeAccounts.finishLogin(id, p.code);
-          if (r.ok) changed();
-          return json(res, 200, { ...r, accounts: await claudeAccountsView({ fresh: true }) });
+          const r = holder
+            ? await claudeLogins.finish(loginKey, p.code, { signedIn: async () => (await refreshPersonClaude(holder, { fresh: true })).some(a => a.id === id && a.signedIn) })
+            : await claudeAccounts.finishLogin(id, p.code);
+          if (r.ok) claudeAccountsChanged(holder, id);
+          return json(res, 200, await view({ ...r, fresh: true }));
         }
         if (op === 'remove') {
           if (id === 'default') throw new Error('the main account is Claude Code\'s own login: sign out there');
-          const using = [...(liveTerminalsLib ? liveTerminalsLib.sessions.keys() : [])].filter(k => claudeAccountOf(k) === id && liveTerminalsLib.status(k).running);
+          const ofThem = k => claudeHolderOf(k) === holder;
+          const using = [...(liveTerminalsLib ? liveTerminalsLib.sessions.keys() : [])].filter(k => ofThem(k) && claudeAccountOf(k) === id && liveTerminalsLib.status(k).running);
           if (using.length) throw Object.assign(new Error('Claude Code runs as this account in ' + using.length + ' conversation' + (using.length === 1 ? '' : 's') + ': stop ' + (using.length === 1 ? 'it' : 'them') + ' first.'), { status: 409 });
-          claudeAccounts.stopLogin(id);
-          claudeAccounts.remove(id);
-          for (const [k, v] of claudeAccountChoices) if (v === id) claudeAccountChoices.delete(k);
+          if (holder) {
+            claudeLogins.stop(loginKey);
+            await personClaudeActor(holder).op('claude.accounts.remove', id);
+            await refreshPersonClaude(holder, { fresh: true });
+          } else {
+            claudeAccounts.stopLogin(id);
+            claudeAccounts.remove(id);
+          }
+          for (const [k, v] of claudeAccountChoices) if (v === id && ofThem(k)) claudeAccountChoices.delete(k);
           saveClaudeAccountChoices();
-          changed();
-          return json(res, 200, { accounts: await claudeAccountsView() });
+          claudeAccountsChanged(holder, id);
+          return json(res, 200, await view());
         }
         json(res, 404, { error: 'not found' });
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
@@ -24954,6 +25103,10 @@ async function handleRequest(req, res) {
         if (!harness) return json(res, 404, { error: 'conversation not found' });
         if (harness !== 'claude') return json(res, 400, { error: 'Only a Claude Code conversation answers as a Claude account. In Pi, pick the model of that account.' });
         if (index[key]) assertCan(identity, 'act', targetOf(key), 'this conversation');
+        if (pend && pend.userId !== identity.user.id && !policy.isOwnerTier(identity)) return json(res, 403, { error: 'This is not yours.' });
+        await warmClaudeAccountsFor(identity);
+        // Its accounts are those of the account it runs as: the requester's own.
+        if (claudeHolderOf(key) !== claudeHolderOfIdentity(identity)) return json(res, 409, { error: 'This conversation runs as another computer account: it answers as that account\u2019s Claude login.' });
         const choices = claudeAccountChoicesFor(identity) || [{ id: 'default' }];
         if (!choices.some(a => a.id === account)) return json(res, 403, { error: 'That Claude account is not available here.' });
         if (claudeAccountOf(key) === account) return json(res, 200, { account: claudeAccountView(key), when: 'already' });
@@ -24963,7 +25116,9 @@ async function handleRequest(req, res) {
           modeRestarts.add(key);
           when = applyPendingModes(key) ? 'now (its program restarts on this conversation)' : 'once it finishes (its program then restarts on this conversation)';
         }
-        broadcast({ type: 'claude-account', key, account: claudeAccountView(key), when });
+        const ev = { type: 'claude-account', key, account: claudeAccountView(key), when };
+        const holder = claudeHolderOf(key), person = holder && personWithAccount(holder);
+        if (person) broadcastToPerson(person.id, { ...ev, person: true }); else broadcast(ev);
         json(res, 200, { account: claudeAccountView(key), when });
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/conversation/agent-mode' && req.method === 'POST') {
@@ -26325,9 +26480,14 @@ async function handleRequest(req, res) {
       // in the background so the next opening of the picker has them.
       if (usageIdx && usersLib.canManageUsers(identity)) usageIdx.startSync(usageIndexEntries(), absPathForKey, pricingCatalog()).then(() => { speedStatsCache.at = 0; }).catch(error => console.error('usage index', error.message));
       const ownerHere = policy.isOwnerTier(identity);
+      // Below the owner tier, not the owner's other Claude accounts; someone
+      // on their own account and models, theirs instead (their own Pi reads them).
+      let models = ownerHere ? listed.models : (listed.models || []).filter(m => { const a = claudeAccountsLib.accountOfProvider(m.provider); return !a || a === 'default'; });
+      const holder = claudeHolderOfIdentity(identity), holderUser = holder ? usersLib.findUser(roster, identity.user.id) : null;
+      if (holder && holderUser.models !== 'shared') { await refreshPersonClaude(holder); models = [...models, ...personClaudeModelRows(models, holder)]; }
       json(res, 200, {
-        models: ownerHere ? listed.models : (listed.models || []).filter(m => { const a = claudeAccountsLib.accountOfProvider(m.provider); return !a || a === 'default'; }),
-        readyProviders: readyProviders(),
+        models,
+        readyProviders: readyProvidersFor(identity),
         fetchedAt: listed.at,
         error: listed.error,
         piDefault: readPiDefault(),
@@ -26494,6 +26654,8 @@ async function handleRequest(req, res) {
       // walled people and check the conversation itself.
       const lt = liveTerminals();
       try {
+        // Someone with Claude accounts of their own: as their host lists them.
+        await warmClaudeAccountsFor(identity);
         if (u.pathname === '/api/live-terminal/status' && req.method === 'GET') {
           const key = u.searchParams.get('id');
           if (!key) return json(res, 200, { available: lt.available, why: lt.why, ...liveTerminalConf(), args: policy.isOwnerTier(identity) ? liveTerminalConf().args : undefined,
@@ -26560,7 +26722,8 @@ async function handleRequest(req, res) {
           // given it their own way (switchAgentMode's rules).
           const modeDef = p.mode ? promptModeDef(p.mode) : null;
           if (modeDef && harness !== 'pi') agentModes.set(temp, modeDef);
-          // Claude Code: the subscription chosen on the draft (the owner's).
+          // Claude Code: the subscription chosen on the draft (the owner's,
+          // or, for someone on their own account, one of theirs).
           if (harness === 'claude' && p.account && p.account !== 'default') {
             if (!claudeAccountChoicesFor(identity) || !claudeAccountChoicesFor(identity).some(a => a.id === p.account)) return json(res, 403, { error: 'That Claude account is not available here.' });
             claudeAccountChoices.set(temp, String(p.account));
@@ -26578,7 +26741,7 @@ async function handleRequest(req, res) {
             pend.handoffCopy = !!otherAccountFor(from, identity);
             liveHandoffs.set(temp, { from, block: handoffLib.promptBlock(turns, { from, fromName: AGENT_NAMES[harnessOfSource(index[from].source)], toName: AGENT_NAMES[harness] }) });
           }
-          const launcher = await liveLauncher(identity, where.path, null, harness);
+          const launcher = await liveLauncher(identity, where.path, null, harness, { claudeAccount: harness === 'claude' ? claudeAccountChoices.get(temp) || null : null });
           pend.root = launcher.root;
           if (harness === 'agy' && principalAccount(launcher.principal)) { pend.agyFile = agyModeFileFor(temp, launcher.principal); await writeAgyModeFileFor(temp, launcher.principal); }
           livePending.set(temp, pend);

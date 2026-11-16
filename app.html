@@ -17554,7 +17554,13 @@ function modelLabelOf(provider, model) {
 
 // Connecting this machine to an AI (ai-connect.js, design/73).
 function paneAi() {
-  if (settingsState && settingsState.canEditSettings === false) return `<h2>AI accounts</h2><p class="hint">The owner of this computer connects the AI everyone here uses.</p>`;
+  if (settingsState && settingsState.canEditSettings === false) {
+    // Someone on their own computer account (design/105) has Claude
+    // subscriptions of their own, signed in here, as them.
+    const me = settingsState.me || {};
+    return `<h2>AI accounts</h2><p class="hint">The owner of this computer connects the AI everyone here uses.${me.account ? ' Your Claude subscriptions are your own: add a work one beside your personal one, and pick which one answers.' : ''}</p>
+      ${me.account ? '<div id="claudeAccountsHost" class="set-group"></div>' : ''}`;
+  }
   return `<h2>AI accounts</h2>
     <p class="hint">Which AI Chattering talks to on this computer: a plan you already pay for, a key, or a model you run yourself. New conversations use the model chosen here; each conversation can pick another.</p>
     <div id="aiAccountsHost"></div>
