@@ -33,8 +33,8 @@ test('Reader: pages for the screen, the pen on words and on a paper, the marked 
   const charRect = o => ev(`JSON.stringify((() => { const idx = ReadingUI.kit.textIndex(document.querySelector('.rr .rl-article-body')); let n = idx.nodes[0];
     for (const x of idx.nodes) { if (x.start <= ${o}) n = x; else break; } const r = document.createRange(); r.setStart(n.node, ${o} - n.start); r.setEnd(n.node, ${o} - n.start + 1);
     const c = r.getClientRects()[0]; return { x: c.left, y: c.top, w: innerWidth }; })())`).then(JSON.parse);
-  const tool = async name => { if (!(await ev(`document.querySelector('.rr').dataset.chrome === '1'`))) await ev(`document.querySelector('.rr-stage').dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch', pointerId: 3, clientX: innerWidth / 2, clientY: innerHeight / 2, bubbles: true })), document.querySelector('.rr-stage').dispatchEvent(new PointerEvent('pointerup', { pointerType: 'touch', pointerId: 3, clientX: innerWidth / 2, clientY: innerHeight / 2, bubbles: true }))`);
-    await until(`document.querySelector('.rr').dataset.chrome === '1'`, 'the tools show'); await ev(`document.querySelector('.rr-tool[data-t="${name}"]').click()`); };
+  // The pen's corner: its tools open from it.
+  const tool = async name => { if (await ev(`document.querySelector('.rr-pen-more').hidden`)) await ev(`document.querySelector('.rr-pen-b').click()`); await ev(`document.querySelector('.rr-pen-more [data-t="${name}"]').click()`); };
 
   const para = i => `<p>Paragraph ${i} begins here. ${'Careful reading takes time and a quiet place, and a pencil within reach. '.repeat(7)}</p>`;
   const art = await api('/api/reading/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
@@ -75,6 +75,18 @@ test('Reader: pages for the screen, the pen on words and on a paper, the marked 
   const place = await wait(async () => { const p = (await item(art.item.id)).item.place; return p && p.offset > 0 ? p : null; }, 'the place is kept by its first word');
   assert.equal((await item(art.item.id)).item.state, 'reading');
 
+  // ---- without a stylus: one tap in the corner takes the pen, one more puts it down ----
+  assert.equal(await ev(`ReadingReader.current.tool + '|' + document.querySelector('.rr-pen-more').hidden`), 'read|true');
+  await ev(`document.querySelector('.rr-pen-b').click()`);
+  assert.equal(await ev(`ReadingReader.current.tool + '|' + document.querySelector('.rr-pen-more').hidden + '|' + document.querySelector('.rr').dataset.finger`), 'pen|false|1', 'the finger draws, the other tools are beside it');
+  // With the pen in hand, a fingertip that rolls a little on a side is still a tap: the page turns, nothing is drawn.
+  await draw([[430, 400], [433, 404], [436, 407]], 'touch');
+  await until(`${V}.page === 3`, 'a tap turns the page with the pen in hand');
+  await draw([[40, 400], [42, 403]], 'touch');
+  await until(`${V}.page === 2`, 'and back');
+  assert.equal((await item(art.item.id)).ink.length, 0, 'a tap draws nothing');
+  await ev(`document.querySelector('.rr-pen-b').click()`);
+  assert.equal(await ev(`ReadingReader.current.tool + '|' + document.querySelector('.rr-pen-more').hidden`), 'read|true', 'put down: back to turning pages');
   // ---- the pen writes on the page; the line is kept by its word ----
   // The k-th full line of text on the screen.
   const lineBox = k => ev(`JSON.stringify((() => { const out = []; for (const p of document.querySelectorAll('.rr .rl-article-body p')) { const g = document.createRange(); g.selectNodeContents(p); for (const r of g.getClientRects()) if (r.left >= 0 && r.right <= innerWidth && r.top > 40 && r.width > 300) out.push({ x: r.left, y: r.top, h: r.height, fs: parseFloat(getComputedStyle(p).fontSize) }); }

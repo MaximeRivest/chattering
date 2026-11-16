@@ -41,7 +41,7 @@ first.
 | A paper in pieces of the screen: each page drawn by pdf.js at the exact size needed (only what the screen shows), its white margins cut, walked in reading order | `pdfView`, `analyse` |
 | What is on a page, without reading a word: a 640-pixel picture of it, its ink projected on both axes: bands with white across between them, a gutter down the middle of a band set in columns, a figure or table across the page split from the columns under it; the strip down a side (arXiv's stamp, line numbers) and the running head, page number or publisher's tab left out of the walk | `analyse` |
 | Which pieces: the whole page if print comes out at three quarters of its paper size or more (the tablet); else the full width, a screen's height at a time (the Fold, open, on its side); else region by region, each as wide as the screen (a column at a time: the cover screen). A screen ends on white between two lines; what is left never makes a sliver. The person can choose (**▭**) | `stepsFor` |
-| Turning: tap the right or left third, swipe, arrow keys, space, the wheel, the volume keys (app 0.3.17); a tap in the middle shows the tools; Back or Esc leaves | `tapped`, `key`, `MainActivity.kt` |
+| Turning: tap the right or left third, swipe, arrow keys, space, the wheel, the volume keys (app 0.3.17); a tap in the middle shows the bars (pages, overview, type, done); Back or Esc leaves | `tapped`, `key`, `MainActivity.kt` |
 | The overview (**▦**, a tap on the line at the foot, **O**): a paper's pages small, with the marks drawn on them and the page the reader is on outlined; the contents (a paper's own bookmarks, an article's headings) with where each is on this screen; the marks. A tap goes there | `openOverview`, `thumbs`, `outline` |
 | After any leap (the overview, the slider, a mark): **↩ back to p. 12** stays at hand for eight pages | `jump`, `.rr-backpill` |
 | With the tools: the page small with its pieces outlined and this one filled (a tap on a piece goes to it); ‹ › step a whole page of a paper; a hairline along the bottom edge shows how far through | `paintMini`, `.rr-prog` |
@@ -137,6 +137,18 @@ its details and an open copy of the PDF when there is one; tried on an
 arXiv, a PLOS and an NEJM paper: all three came as PDFs), filed under the
 project of the conversation it was cited in. `citations.js` `actsHtml`,
 `readingAct`; `reading-ui.js` `read`, `library`.
+
+*Then: "accessing the menu is a little wonky, what is the supposed UX? I am
+reading and I want the pen, what do I have to do?"* It was: tap the middle,
+tap Pen, draw; tap the middle again, tap Turn pages. Four taps there and
+back, behind a hidden bar, and with the pen in hand a fingertip that rolled
+more than 5 pixels drew a dot instead of opening the bar. Now **the pen has
+its own corner** (bottom left, in the page's margin, always there): without
+a stylus one tap takes the pen (the finger draws; highlighter, eraser and
+undo sit beside it; a tap on a side still turns the page) and one more puts
+it down; with a stylus the pen writes without asking and the corner only
+chooses the tool. A fingertip may roll 12 pixels and still be a tap. The
+middle of the page keeps what is not the pen: pages, overview, type, done.
 
 ## Checked, and not
 

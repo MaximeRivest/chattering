@@ -69,8 +69,8 @@
         <button type="button" class="rr-b" data-b="note" title="Write a note about it">✎＋</button>
         <button type="button" class="rr-b" data-b="done" title="Read: move it to Done">✓</button>
         <button type="button" class="rr-b" data-b="more" aria-haspopup="menu" title="More">⋯</button></div>
-      <div class="rr-bottom"><div class="rr-tools"></div><div class="rr-scrub"><button type="button" class="rr-b rr-pg" data-pg="-1" aria-label="The page before">‹</button><input type="range" min="1" max="1" value="1" step="1" aria-label="Go to a page"><button type="button" class="rr-b rr-pg" data-pg="1" aria-label="The next page">›</button><span class="rr-scrub-l"></span></div></div>
-      <div class="rr-prog"><i></i></div><button type="button" class="rr-backpill" hidden></button><canvas class="rr-mini" hidden></canvas><div class="rr-over" hidden></div>
+      <div class="rr-bottom"><div class="rr-scrub"><button type="button" class="rr-b rr-pg" data-pg="-1" aria-label="The page before">‹</button><input type="range" min="1" max="1" value="1" step="1" aria-label="Go to a page"><button type="button" class="rr-b rr-pg" data-pg="1" aria-label="The next page">›</button><span class="rr-scrub-l"></span></div></div>
+      <div class="rr-prog"><i></i></div><div class="rr-pen"><button type="button" class="rr-pen-b" data-pen="toggle"></button><div class="rr-pen-more" hidden></div></div><button type="button" class="rr-backpill" hidden></button><canvas class="rr-mini" hidden></canvas><div class="rr-over" hidden></div>
       <span class="rr-safe"></span>`;
     document.body.append(root);
     document.body.classList.add('rr-open');
@@ -79,7 +79,7 @@
     R = { id: d.id, root, stage, inkC: root.querySelector('.rr-ink'), liveC: root.querySelector('.rr-live'), onClose: opts.onClose || null,
       // The Reading page's own shape of an open item: its marks on words work on it.
       r: { id: d.id, item: d.item, marks: d.marks || { article: [], pdf: { list: [] } }, html: d.html || '', el: root, article: null, disposed: false, lost: [] },
-      ink: (d.ink || []).slice(), q: { add: [], remove: [] }, undo: [], penDevice: pen, tool: pen ? 'pen' : 'read', chrome: false, lastPen: 0, cleanups: [] };
+      ink: (d.ink || []).slice(), q: { add: [], remove: [] }, undo: [], penDevice: pen, tool: pen ? 'pen' : 'read', lastTool: 'pen', penOpen: false, chrome: false, lastPen: 0, cleanups: [] };
     root.querySelector('.rr-title').textContent = d.item.title || '';
     const cs = getComputedStyle(root.querySelector('.rr-safe'));
     R.safe = { top: parseFloat(cs.paddingTop) || 0, bottom: parseFloat(cs.paddingBottom) || 0 };
@@ -122,15 +122,26 @@
     if (on) { paintScrub(); paintMini(); } else { K().closePopover(); R.root.querySelector('.rr-mini').hidden = true; }
     syncNative();
   }
+  // The pen, always in the same corner (bottom left, in the page's own margin):
+  //   without a stylus, one tap takes the pen (the finger draws; a tap on a
+  //   side still turns the page) and one more puts it down; while it is in
+  //   hand the other tools sit beside it;
+  //   with a stylus, the pen writes without asking: the corner only says
+  //   which tool it is, and a tap opens the choice.
   function paintTools() {
-    const order = R.penDevice ? ['pen', 'hl', 'erase'] : ['read', 'pen', 'hl', 'erase'];
     R.root.dataset.tool = R.tool;
     // A finger that draws must not select the words under it.
     R.root.dataset.finger = !R.penDevice && R.tool !== 'read' ? '1' : '';
-    R.root.querySelector('.rr-tools').innerHTML = order.map(t => `<button type="button" class="rr-tool" data-t="${t}" aria-pressed="${R.tool === t}" title="${TOOLS[t][1]}"><span>${TOOLS[t][0]}</span>${TOOLS[t][1]}</button>`).join('')
-      + `<button type="button" class="rr-tool" data-t="undo" title="Undo the last mark"${R.undo.length ? '' : ' disabled'}><span>↶</span>Undo</button>`;
+    const on = R.tool !== 'read', b = R.root.querySelector('.rr-pen-b'), more = R.root.querySelector('.rr-pen-more');
+    b.textContent = TOOLS[on ? R.tool : R.lastTool || 'pen'][0];
+    b.setAttribute('aria-pressed', String(on && !R.penDevice));
+    b.title = b.ariaLabel = R.penDevice ? 'The pen\u2019s tools: ' + TOOLS[R.tool][1] : on ? 'Put the ' + TOOLS[R.tool][1].toLowerCase() + ' down: back to turning pages' : 'Take the pen: draw with a finger';
+    more.hidden = !R.penOpen;
+    R.root.dataset.pen = R.penOpen ? '1' : '';
+    more.innerHTML = ['pen', 'hl', 'erase'].map(t => `<button type="button" class="rr-tool" data-t="${t}" aria-pressed="${R.tool === t}" title="${TOOLS[t][1]}" aria-label="${TOOLS[t][1]}">${TOOLS[t][0]}</button>`).join('')
+      + `<button type="button" class="rr-tool" data-t="undo" title="Undo the last mark" aria-label="Undo"${R.undo.length ? '' : ' disabled'}>↶</button>`;
   }
-  function setTool(t) { R.tool = t; paintTools(); paintFoot(); syncNative(); }
+  function setTool(t) { R.tool = t; if (t !== 'read') R.lastTool = t; paintTools(); paintFoot(); syncNative(); }
   function paintFoot() {
     if (!R) return;
     const pos = R.view && R.view.ready ? R.view.label() : '';
@@ -318,12 +329,18 @@
       if (a === 'more') return K().moreMenu(it.id, b);
       if (a === 'done') return K().update(it.id, { state: it.state === 'done' ? 'reading' : 'done' }).then(x => { if (!R) return; R.r.item = x; paintFoot(); if (x.state === 'done') { K().toast('Done: it moved to Done.'); close(); } }).catch(err => K().errToast(err.message));
     };
-    root.querySelector('.rr-tools').onclick = e => {
+    root.querySelector('.rr-pen').onclick = e => {
+      if (e.target.closest('.rr-pen-b')) {
+        if (R.penDevice) R.penOpen = !R.penOpen;
+        else { const take = R.tool === 'read'; R.penOpen = take; R.tool = take ? R.lastTool || 'pen' : 'read'; }
+        return setTool(R.tool);
+      }
       const b = e.target.closest('[data-t]');
       if (!b || b.disabled) return;
       if (b.dataset.t === 'undo') return undo();
+      // With a stylus the choice is made and steps aside; a finger keeps its tools at hand.
+      if (R.penDevice) R.penOpen = false;
       setTool(b.dataset.t);
-      setChrome(false);
     };
     const scrub = root.querySelector('.rr-scrub input');
     scrub.oninput = () => { root.querySelector('.rr-scrub-l').textContent = `${R.r.item.kind === 'pdf' ? 'page' : 'screen'} ${scrub.value} of ${scrub.max}`; };
@@ -360,7 +377,7 @@
   function down(e) {
     if (!R || !R.view || !R.view.ready || e.target.closest('.rr-top, .rr-bottom, button, input')) return;
     const type = e.pointerType;
-    if (type === 'pen') { R.lastPen = performance.now(); if (!R.penDevice) { R.penDevice = true; try { localStorage.setItem('chattering.ink.pen', '1'); } catch {} if (R.tool === 'read') R.tool = 'pen'; paintTools(); } }
+    if (type === 'pen') { R.lastPen = performance.now(); if (!R.penDevice) { R.penDevice = true; R.penOpen = false; try { localStorage.setItem('chattering.ink.pen', '1'); } catch {} if (R.tool === 'read') R.tool = 'pen'; paintTools(); } }
     // A hand resting on the screen while the pen is near is not a tap.
     if (type === 'touch' && R.penDevice && performance.now() - R.lastPen < 1500 && Math.max(e.width || 0, e.height || 0) > 46) return;
     const draws = type === 'pen' || (R.tool !== 'read' && (type === 'mouse' ? e.button === 0 : !R.penDevice));
@@ -403,7 +420,8 @@
       R.draw = null;
       const dur = performance.now() - d.start;
       // A touch that did not move is a tap, whatever the tool in hand.
-      if (d.far < 5 && dur < 350 && d.tool !== 'erase') { clearLive(); if (!cancelled) tapped(d.x0, d.y0, d.target, false); return; }
+      // (A fingertip rolls: up to 12 px is still a tap; a stylus or a mouse, 6.)
+      if (d.far < (d.type === 'touch' ? 12 : 6) && dur < 350) { clearLive(); if (d.erased.length) finishErase(d.erased); else if (!cancelled) tapped(d.x0, d.y0, d.target, false); return; }
       if (cancelled) { clearLive(); return; }
       if (d.tool === 'erase') return finishErase(d.erased);
       return finishStroke(d.pts, d.tool, d.t0);
@@ -506,7 +524,7 @@
       const [ox, oy] = frameOffset(), r = R.stage.getBoundingClientRect();
       n.setPixelRatio?.(devicePixelRatio);
       n.setRegion(Math.round(r.left + ox), Math.round(r.top + oy), Math.round(r.right + ox), Math.round(r.bottom + oy));
-      const covers = [...document.querySelectorAll('.rl-pop, .rl-selbar, .rr-selbar, .rr-over:not([hidden]), .rr-backpill:not([hidden]), .rr-mini:not([hidden])')];
+      const covers = [...document.querySelectorAll('.rl-pop, .rl-selbar, .rr-selbar, .rr-pen, .rr-over:not([hidden]), .rr-backpill:not([hidden]), .rr-mini:not([hidden])')];
       if (R.chrome) covers.push(R.root.querySelector('.rr-top'), R.root.querySelector('.rr-bottom'));
       n.setHoles(covers.map(c => { const b = c.getBoundingClientRect(); return [b.left + ox - 4, b.top + oy - 4, b.right + ox + 4, b.bottom + oy + 4].map(Math.round).join(','); }).join(';'));
       n.setErase(R.tool === 'erase');
@@ -1067,7 +1085,7 @@
     function stepsFor(a) {
       const SW = stage.clientWidth, SH = stage.clientHeight;
       // White around the print, as a sheet has: a share of the screen, never a sliver.
-      const padX = Math.round(clamp(SW * 0.04, 16, 48)), top = Math.round(clamp(SH * 0.025, 16, 44)) + R.safe.top, bottom = Math.round(clamp(SH * 0.02, 12, 36)) + 26 + R.safe.bottom;
+      const padX = Math.round(clamp(SW * 0.04, 16, 48)), top = Math.round(clamp(SH * 0.025, 16, 44)) + R.safe.top, bottom = Math.round(clamp(SH * 0.02, 12, 36)) + 34 + R.safe.bottom;
       const aw = SW - 2 * padX, ah = SH - top - bottom, b = a.bbox, readable = z => z * 72 / 160 >= 0.8;
       const piece = (r, z, y0, y1, middle) => ({ x0: r.x0, x1: r.x1, y0, y1, z, tx: padX + (aw - (r.x1 - r.x0) * z) / 2 - r.x0 * z, ty: top - y0 * z + (middle ? (ah - (y1 - y0) * z) / 2 : 0) });
       const zPage = Math.min(aw / (b.x1 - b.x0), ah / (b.y1 - b.y0)), zWide = aw / (b.x1 - b.x0);
