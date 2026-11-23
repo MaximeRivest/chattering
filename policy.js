@@ -84,6 +84,10 @@ const ROUTES = {
   'POST /api/recent-files': 'member',
   '/api/handoff': 'member',
 
+  // Chattering v2 unified chat engine (Master Notebook + per-account Hands worker).
+  '/api/v2/*': 'member',
+  '/api/v2/ws': 'member',
+
   // ---- conversations: object checked in the handler or declared here ----
   '/api/sessions': 'guest',
   '/api/session': 'guest',
@@ -637,6 +641,8 @@ const ACCOUNT_ROUTES = {
  '/api/vouch/all': 'index', 'GET /api/made': 'index',
   '/api/agents/active': 'index', '/api/agents/recovery': 'index', '/api/delegations': 'index',
   '/api/voice/state': 'index', '/api/voice/pause': 'index', '/api/voice/preview': 'index', '/api/voice/mute': 'index', '/api/voice/status': 'index',
+  // Chattering v2 unified chat engine: per-account Hands worker runs as them.
+  '/api/v2/*': 'theirs', '/api/v2/ws': 'theirs',
   '/api/voice/decide': 'index', '/api/voice/delegate': 'index', '/api/voice/history': 'index', '/api/voice/note': 'index', '/api/voice/history/clear': 'index', '/api/voice/outcome': 'index', '/api/voice/listen': 'index',
 };
 // Refused to people on their own account for good, with why: they act on

@@ -47,31 +47,46 @@ function runJson(walls, file, args, input, { timeout = SETUP_TIMEOUT_MS, cwd } =
 // first use, restarted when it died, let go after a quiet while.
 const HOST_IDLE_MS = 10 * 60 * 1000;
 const HOST_CALL_MS = 60 * 1000;
-function createHost(walls, { appDir, nodePath, log = () => {} }) {
+function createHost(walls, { appDir, script = 'account-host.js', nodePath, log = () => {}, onEvent = null, onExit = null, idleMs = HOST_IDLE_MS, callMs = HOST_CALL_MS, isBusy = null }) {
   let child = null, ready = null, seq = 0, idle = null;
   const waiting = new Map();
-  function stop() { if (child) { try { child.send({ type: 'shutdown' }); } catch {} const c = child; setTimeout(() => { try { c.kill('SIGTERM'); } catch {} }, 2000).unref(); } }
+  function scheduleIdle() {
+    clearTimeout(idle);
+    if (!idleMs || idleMs <= 0) return;
+    idle = setTimeout(() => {
+      if (typeof isBusy === 'function' && isBusy()) { scheduleIdle(); return; }
+      stop();
+    }, idleMs);
+    idle.unref();
+  }
+  function stop() { clearTimeout(idle); if (child) { try { child.send({ type: 'shutdown' }); } catch {} const c = child; setTimeout(() => { try { c.kill('SIGTERM'); } catch {} }, 2000).unref(); } }
   function start() {
     if (ready) return ready;
     ready = new Promise((resolve, reject) => {
-      const launched = walls.launch(nodePath(), [path.join(appDir, 'account-host.js')]);
+      const launched = walls.launch(nodePath(), [path.join(appDir, script)]);
       const c = spawn(launched.file, launched.args, { env: launched.env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'advanced' });
       child = c;
       let tail = '';
       c.stderr.on('data', d => { tail = (tail + d).slice(-2000); });
       c.on('message', m => {
         if (m && m.type === 'ready') return resolve(m);
+        if (m && m.id == null) {
+          if (typeof onEvent === 'function') { try { onEvent(m); } catch {} }
+          return;
+        }
         const w = m && waiting.get(m.id);
         if (!w) return;
         waiting.delete(m.id); clearTimeout(w.timer);
-        if (m.ok) w.resolve(m.result); else w.reject(Object.assign(new Error(m.error && m.error.message || 'failed'), { code: m.error && m.error.code }));
+        if (m.ok) w.resolve(m.result); else w.reject(Object.assign(new Error(m.error && m.error.message || 'failed'), { code: m.error && m.error.code, status: m.error && m.error.status }));
       });
       const gone = why => {
         if (child === c) { child = null; ready = null; }
-        const e = new Error(walls.account.name + '\u2019s file helper stopped' + (why ? ': ' + why : ''));
+        clearTimeout(idle);
+        const e = new Error(((walls.account && walls.account.name) || 'local') + '\u2019s helper stopped' + (why ? ': ' + why : ''));
         reject(e);
         for (const w of waiting.values()) { clearTimeout(w.timer); w.reject(e); }
         waiting.clear();
+        if (typeof onExit === 'function') { try { onExit(e); } catch {} }
       };
       c.on('error', e => gone(e.message));
       c.on('exit', code => gone(tail.trim().split('\n').filter(Boolean).pop() || 'exit ' + code));
@@ -81,16 +96,15 @@ function createHost(walls, { appDir, nodePath, log = () => {} }) {
   }
   async function call(op, ...args) {
     await start();
-    clearTimeout(idle);
-    idle = setTimeout(stop, HOST_IDLE_MS); idle.unref();
+    scheduleIdle();
     const id = ++seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { waiting.delete(id); reject(new Error(op + ' timed out')); }, HOST_CALL_MS);
+      const timer = setTimeout(() => { waiting.delete(id); reject(new Error(op + ' timed out')); }, callMs);
       waiting.set(id, { resolve, reject, timer });
       try { child.send({ id, op, args }); } catch (e) { waiting.delete(id); clearTimeout(timer); reject(e); }
     });
   }
-  return { call, stop, get running() { return !!child; } };
+  return { call, stop, start, get running() { return !!child; } };
 }
 
 function blockedWalls(name, reason, status = 503) {

@@ -1,0 +1,801 @@
+'use strict';
+// Chattering v2 AgentCoordinator — the single server authority.
+//
+// Responsibilities:
+//   - Idempotent send envelopes (never double-fires on flaky Wi-Fi retries)
+//   - Strict single-timeline ordering (queued messages ALWAYS stay below running runs)
+//   - Unified single-model AND parallel multi-model fan-out on the same tree
+//   - Automatic native session binding reuse OR clean cross-agent handoff with honest receipts
+//   - Clickable approval lifecycle (validate pending -> forward to Hands -> update timeline)
+//   - Branching, editing earlier turns, Include All, and Merge synthesis
+//   - Smooth delta coalescing (~35ms) into Master Notebook SQLite + WebSocket EventBus
+
+const crypto = require('node:crypto');
+const { ACCESS_IDS, normalizeTextForDisplay } = require('../protocol/schema.js');
+const { buildHandoffContext, renderUserPartsIntoPrompt } = require('../protocol/handoff.js');
+const { makeId } = require('./notebook.js');
+
+const FLUSH_INTERVAL_MS = 35;
+
+function digestEnvelope(env) {
+  return crypto.createHash('sha256').update(JSON.stringify(env)).digest('hex');
+}
+
+function autoTitleFromText(text) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!s) return 'New conversation';
+  return s.length > 68 ? s.slice(0, 67) + '…' : s;
+}
+
+class AgentCoordinator {
+  constructor({ notebook, hands, resolveMode = null, resolvePiSessionDir = null, onUsage = null, onConversationSynced = null }) {
+    this.notebook = notebook;
+    this.hands = hands;
+    this.resolveMode = resolveMode;
+    this.resolvePiSessionDir = resolvePiSessionDir;
+    this.onUsage = onUsage;
+    this.onConversationSynced = onConversationSynced;
+    this.activeRuns = new Map();       // runId -> runState
+    this.activeByConv = new Map();     // conversationId -> Set<runId>
+    this.catalogCache = null;
+  }
+
+  _notifySynced(conversationId) {
+    if (typeof this.onConversationSynced === 'function') {
+      try { this.onConversationSynced(conversationId); } catch {}
+    }
+  }
+
+  async discover({ cwd = null, refresh = false } = {}) {
+    const connections = await this.hands.call('discover', [{ cwd, refresh }], 30000);
+    this.catalogCache = connections;
+    return connections;
+  }
+
+  _connectionFor(agentId, accountId = 'default') {
+    if (!Array.isArray(this.catalogCache)) return null;
+    return this.catalogCache.find(c => c.agentId === agentId && (c.account || 'default') === (accountId || 'default')) || null;
+  }
+
+  isConversationBusy(conversationId) {
+    const s = this.activeByConv.get(conversationId);
+    return !!(s && s.size > 0);
+  }
+
+  _trackRun(conversationId, runState) {
+    this.activeRuns.set(runState.runId, runState);
+    let set = this.activeByConv.get(conversationId);
+    if (!set) { set = new Set(); this.activeByConv.set(conversationId, set); }
+    set.add(runState.runId);
+  }
+
+  _untrackRun(runState) {
+    this.activeRuns.delete(runState.runId);
+    const set = this.activeByConv.get(runState.conversationId);
+    if (set) {
+      set.delete(runState.runId);
+      if (set.size === 0) this.activeByConv.delete(runState.conversationId);
+    }
+  }
+
+  // Send a user message (either immediately or queued below an active run).
+  async sendMessage(conversationId, rawEnvelope = {}) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+
+    const text = normalizeTextForDisplay(rawEnvelope.text || '').trim();
+    const parts = Array.isArray(rawEnvelope.parts) ? rawEnvelope.parts : [];
+    const images = Array.isArray(rawEnvelope.images) ? rawEnvelope.images : [];
+    if (!text && !parts.length && !images.length) {
+      throw Object.assign(new Error('Message text or attachment is required.'), { status: 400 });
+    }
+
+    const accessMode = ACCESS_IDS.has(rawEnvelope.accessMode) ? rawEnvelope.accessMode : 'full';
+    const targets = Array.isArray(rawEnvelope.targets) && rawEnvelope.targets.length
+      ? rawEnvelope.targets
+      : [{
+          agentId: rawEnvelope.agentId || 'agy',
+          accountId: rawEnvelope.accountId || 'default',
+          modelId: rawEnvelope.modelId || null,
+          modelLabel: rawEnvelope.modelLabel || rawEnvelope.modelId || rawEnvelope.agentId || 'AI',
+          effort: rawEnvelope.effort || 'normal',
+        }];
+
+    // Validate capabilities honestly BEFORE creating nodes!
+    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
+    for (const t of targets) {
+      const conn = this._connectionFor(t.agentId, t.accountId);
+      if (conn && !conn.available) {
+        throw Object.assign(new Error(`${conn.accountLabel}: ${conn.unavailableReason || 'not available'}`), { status: 409, code: 'AGENT_UNAVAILABLE' });
+      }
+      if (conn && conn.capabilities && conn.capabilities[accessMode] && conn.capabilities[accessMode].state !== 'supported') {
+        throw Object.assign(new Error(`${conn.accountLabel}: ${conn.capabilities[accessMode].reason}`), { status: 409, code: 'CAPABILITY_UNSUPPORTED' });
+      }
+    }
+
+    const parentId = rawEnvelope.parentId !== undefined ? rawEnvelope.parentId : conv.headNodeId;
+    const modeKey = rawEnvelope.modeKey !== undefined ? String(rawEnvelope.modeKey || '') : (conv.modeKey || '');
+    const callerEnvelope = {
+      text,
+      parts,
+      images,
+      accessMode,
+      targets,
+      modeKey,
+      explicitParentId: rawEnvelope.parentId !== undefined ? rawEnvelope.parentId : null,
+      intent: rawEnvelope.intent || 'send',
+    };
+    const envelope = {
+      ...callerEnvelope,
+      parentId,
+    };
+
+    // Idempotency check (hashed on caller's requested fields, never mutable server headNodeId)
+    const idemKey = rawEnvelope.idempotencyKey ? String(rawEnvelope.idempotencyKey) : null;
+    const hash = digestEnvelope(callerEnvelope);
+    if (idemKey) {
+      const prior = this.notebook.checkIdempotency(idemKey);
+      if (prior) {
+        if (prior.envelopeHash !== hash) {
+          throw Object.assign(new Error('Idempotency key reused with a different message.'), { status: 409 });
+        }
+        return prior.response;
+      }
+    }
+
+    // If this conversation already has an active run and the user isn't explicitly branching:
+    // queue cleanly below the active turn!
+    if (this.isConversationBusy(conversationId) && envelope.intent !== 'branch') {
+      const item = this.notebook.enqueueMessage({
+        conversationId,
+        targetParentId: null, // resolves to latest head when dispatched
+        idempotencyKey: idemKey,
+        envelope,
+      });
+      const resp = { queued: true, queueItem: item };
+      if (idemKey) this.notebook.recordIdempotency(idemKey, conversationId, hash, resp);
+      return resp;
+    }
+
+    const resp = await this._dispatchEnvelope(conv, envelope);
+    if (idemKey) this.notebook.recordIdempotency(idemKey, conversationId, hash, resp);
+    return resp;
+  }
+
+  async _dispatchEnvelope(conv, envelope) {
+    const parentId = envelope.parentId !== undefined ? envelope.parentId : conv.headNodeId;
+    const pathBeforeUser = parentId ? this.notebook.getPathToNode(conv.id, parentId) : [];
+
+    // Update default title on first user turn, and persist prompt mode if changed.
+    const convPatch = {};
+    if (conv.title === 'New conversation' && envelope.text) {
+      convPatch.title = autoTitleFromText(envelope.text);
+    }
+    const prevModeKey = conv.modeKey || '';
+    const nextModeKey = envelope.modeKey !== undefined ? String(envelope.modeKey || '') : prevModeKey;
+    if (nextModeKey !== prevModeKey) {
+      convPatch.modeKey = nextModeKey;
+    }
+    if (Object.keys(convPatch).length) {
+      this.notebook.updateConversation(conv.id, convPatch);
+    }
+
+    // Inject prompt mode instructions when starting a fresh session or switching mode.
+    let modePrefix = '';
+    if (nextModeKey && typeof this.resolveMode === 'function') {
+      const modeObj = this.resolveMode(nextModeKey);
+      if (modeObj && modeObj.instructions && (pathBeforeUser.length === 0 || nextModeKey !== prevModeKey)) {
+        const hdr = `<!-- chattering-mode ${JSON.stringify({ key: modeObj.key, label: modeObj.label || modeObj.key })} -->`;
+        modePrefix = `${hdr}\n# Current prompt mode: ${modeObj.label || modeObj.key}\n${String(modeObj.instructions).trim()}\n<!-- /chattering-mode -->\n\n`;
+      }
+    }
+
+    // Store images metadata in parts (never duplicating huge base64 strings twice).
+    const storedParts = [...(envelope.parts || [])];
+    for (let i = 0; i < (envelope.images || []).length; i++) {
+      const img = envelope.images[i];
+      if (!img) continue;
+      storedParts.push({
+        kind: 'image',
+        label: img.label || `Image ${i + 1}`,
+        mimeType: img.mimeType || 'image/png',
+        preview: img.preview || (img.data ? `data:${img.mimeType || 'image/png'};base64,${img.data}` : null),
+      });
+    }
+
+    const userNode = this.notebook.createNode({
+      conversationId: conv.id,
+      parentId,
+      kind: 'user',
+      status: 'completed',
+      author: 'user',
+      accessMode: envelope.accessMode,
+      text: envelope.text,
+      parts: storedParts,
+      setHead: true,
+    });
+    this._notifySynced(conv.id);
+
+    const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, envelope.parts);
+    const assistantNodes = [];
+
+    for (let i = 0; i < envelope.targets.length; i++) {
+      const target = envelope.targets[i];
+      const accountId = target.accountId || 'default';
+      const conn = this._connectionFor(target.agentId, accountId);
+      const agentLabel = (conn && conn.accountLabel) || target.agentId;
+
+      // Check for a warm native session binding at the EXACT parent node!
+      const binding = parentId
+        ? this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId)
+        : null;
+
+      let handoffTurns = null;
+      let handoffReceipt = null;
+      if (!binding && pathBeforeUser.length > 0) {
+        const h = buildHandoffContext(pathBeforeUser, {
+          targetAgentName: agentLabel,
+          targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
+        });
+        handoffTurns = h.turns;
+        handoffReceipt = h.receipt;
+      }
+
+      const assistantNode = this.notebook.createNode({
+        conversationId: conv.id,
+        parentId: userNode.id,
+        kind: envelope.isMerge ? 'merge' : 'assistant',
+        status: 'running',
+        author: target.agentId,
+        agentId: target.agentId,
+        accountId,
+        modelId: target.modelId || (conn && conn.defaultModelId) || null,
+        modelLabel: target.modelLabel || target.modelId || agentLabel,
+        effort: target.effort || 'normal',
+        accessMode: envelope.accessMode,
+        text: '',
+        blocks: [],
+        handoffReceipt,
+        setHead: i === 0,
+      });
+      assistantNodes.push(assistantNode);
+
+      await this._launchRun({
+        conv,
+        node: assistantNode,
+        target,
+        accountId,
+        promptText,
+        images: envelope.images || [],
+        accessMode: envelope.accessMode,
+        binding,
+        handoffTurns,
+      });
+    }
+
+    return {
+      queued: false,
+      userNode,
+      assistantNodes,
+    };
+  }
+
+  async _launchRun({ conv, node, target, accountId, promptText, images, accessMode, binding, handoffTurns }) {
+    const runId = makeId('run');
+    const blocks = [];
+    const toolIndexById = new Map();
+    let fullText = '';
+    let dirty = false;
+    let flushTimer = null;
+    let nativeSessionId = binding ? binding.nativeSessionId : null;
+    let nativeSessionPath = binding ? binding.nativeSessionPath : null;
+    let latestUsage = null;
+
+    const flush = (forceType = 'node_updated') => {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      if (!dirty && forceType === 'node_updated') return;
+      dirty = false;
+      this.notebook.updateNode(node.id, {
+        text: fullText,
+        blocks: [...blocks],
+        usage: latestUsage,
+        nativeBookmark: nativeSessionId ? { sessionId: nativeSessionId, sessionPath: nativeSessionPath } : null,
+      }, { eventType: forceType });
+    };
+
+    const scheduleFlush = () => {
+      dirty = true;
+      if (!flushTimer) {
+        flushTimer = setTimeout(() => flush('node_updated'), FLUSH_INTERVAL_MS);
+      }
+    };
+
+    const runState = {
+      runId,
+      conversationId: conv.id,
+      nodeId: node.id,
+      agentId: target.agentId,
+      accountId,
+      aborted: false,
+    };
+    this._trackRun(conv.id, runState);
+
+    const onEvent = ev => {
+      if (!ev || typeof ev !== 'object') return;
+      if (ev.kind === 'native_session') {
+        if (ev.sessionId) nativeSessionId = ev.sessionId;
+        if (ev.sessionPath) nativeSessionPath = ev.sessionPath;
+        return;
+      }
+      if (ev.kind === 'thinking_delta' && ev.delta) {
+        const last = blocks[blocks.length - 1];
+        if (last && last.kind === 'thinking') last.text += ev.delta;
+        else blocks.push({ kind: 'thinking', text: ev.delta });
+        scheduleFlush();
+        return;
+      }
+      if (ev.kind === 'text_delta' && ev.delta) {
+        fullText += ev.delta;
+        const last = blocks[blocks.length - 1];
+        if (last && last.kind === 'text') last.text += ev.delta;
+        else blocks.push({ kind: 'text', text: ev.delta });
+        scheduleFlush();
+        return;
+      }
+      if (ev.kind === 'tool_start') {
+        const block = {
+          kind: 'tool',
+          callId: ev.callId || makeId('tc'),
+          name: ev.name || 'tool',
+          args: ev.args || {},
+          summary: ev.summary || '',
+          output: '',
+          isError: false,
+          diff: null,
+          done: false,
+        };
+        toolIndexById.set(block.callId, blocks.length);
+        blocks.push(block);
+        dirty = true;
+        flush('node_updated');
+        return;
+      }
+      if (ev.kind === 'tool_update') {
+        const idx = toolIndexById.get(ev.callId);
+        if (idx != null && blocks[idx]) {
+          blocks[idx].output = String(ev.output || '').slice(-12000);
+          scheduleFlush();
+        }
+        return;
+      }
+      if (ev.kind === 'tool_end') {
+        const idx = toolIndexById.get(ev.callId);
+        if (idx != null && blocks[idx]) {
+          blocks[idx].output = String(ev.output || blocks[idx].output || '').slice(-16000);
+          blocks[idx].isError = !!ev.isError;
+          if (ev.diff) blocks[idx].diff = ev.diff;
+          blocks[idx].done = true;
+        } else {
+          blocks.push({
+            kind: 'tool',
+            callId: ev.callId || makeId('tc'),
+            name: ev.name || 'tool',
+            args: {},
+            summary: '',
+            output: String(ev.output || '').slice(-16000),
+            isError: !!ev.isError,
+            diff: ev.diff || null,
+            done: true,
+          });
+        }
+        dirty = true;
+        flush('node_updated');
+        return;
+      }
+      if (ev.kind === 'approval_request') {
+        flush('node_updated');
+        this.notebook.updateNode(node.id, { status: 'waiting_approval' }, { eventType: 'node_status' });
+        this.notebook.createApproval({
+          conversationId: conv.id,
+          nodeId: node.id,
+          runId,
+          agentId: target.agentId,
+          nativeRequestId: ev.nativeRequestId,
+          kind: ev.approvalKind || 'permission',
+          subject: ev.subject || 'Approval requested',
+          detail: ev.detail || {},
+          choices: ev.choices || [],
+        });
+        return;
+      }
+      if (ev.kind === 'usage' && ev.usage) {
+        latestUsage = ev.usage;
+      }
+    };
+
+    const onDone = outcome => {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      this._untrackRun(runState);
+      this.notebook.cancelPendingApprovalsForRun(runId);
+
+      if (outcome && outcome.nativeSessionId) nativeSessionId = outcome.nativeSessionId;
+      if (outcome && outcome.nativeSessionPath) nativeSessionPath = outcome.nativeSessionPath;
+      if (outcome && outcome.usage) latestUsage = outcome.usage;
+
+      const finalStatus = (outcome && outcome.status) || (runState.aborted ? 'cancelled' : 'completed');
+      const finalCleanText = (fullText || (outcome && outcome.text) || '').replace(/\n+$/, '');
+      if (!blocks.some(b => b.kind === 'text') && finalCleanText) {
+        blocks.push({ kind: 'text', text: finalCleanText });
+      }
+
+      this.notebook.updateNode(node.id, {
+        status: finalStatus,
+        text: finalCleanText,
+        blocks,
+        usage: latestUsage,
+        nativeBookmark: nativeSessionId ? { sessionId: nativeSessionId, sessionPath: nativeSessionPath } : null,
+      }, { eventType: 'node_status' });
+
+      if (finalStatus === 'completed' && nativeSessionId) {
+        this.notebook.setNativeBinding({
+          conversationId: conv.id,
+          agentId: target.agentId,
+          accountId,
+          syncedNodeId: node.id,
+          nativeSessionId,
+          nativeSessionPath,
+        });
+      }
+
+      if (finalStatus === 'completed' && latestUsage && typeof this.onUsage === 'function') {
+        try {
+          this.onUsage({
+            conversationId: conv.id,
+            nodeId: node.id,
+            agentId: target.agentId,
+            accountId,
+            modelId: node.modelId,
+            usage: latestUsage,
+          });
+        } catch {}
+      }
+
+      this._notifySynced(conv.id);
+
+      if (finalStatus === 'cancelled') {
+        this.notebook.holdQueue(conv.id);
+      } else {
+        this._maybeDrainQueue(conv.id);
+      }
+    };
+
+    const onError = err => {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      this._untrackRun(runState);
+      this.notebook.cancelPendingApprovalsForRun(runId);
+
+      this.notebook.updateNode(node.id, {
+        status: runState.aborted ? 'cancelled' : 'failed',
+        text: fullText.replace(/\n+$/, ''),
+        blocks,
+        errorText: runState.aborted ? 'Stopped by you.' : String((err && err.message) || err || 'Run failed'),
+      }, { eventType: 'node_status' });
+
+      this._notifySynced(conv.id);
+
+      // Hold queued follow-ups on failure so we never blindly fire after an error.
+      this.notebook.holdQueue(conv.id);
+    };
+
+    try {
+      const piSessionDir = target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
+        ? this.resolvePiSessionDir(conv.cwd)
+        : null;
+      await this.hands.startRun({
+        runId,
+        agentId: target.agentId,
+        accountId,
+        modelId: node.modelId,
+        effort: node.effort,
+        accessMode,
+        cwd: conv.cwd,
+        promptText,
+        images,
+        nativeSessionId,
+        nativeSessionPath,
+        piSessionDir,
+        handoffTurns,
+      }, { onEvent, onDone, onError });
+    } catch (e) {
+      onError(e);
+    }
+  }
+
+  _maybeDrainQueue(conversationId) {
+    if (this.isConversationBusy(conversationId)) return;
+    const next = this.notebook.popNextQueued(conversationId);
+    if (!next) return;
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) return;
+    const env = { ...next.envelope, parentId: conv.headNodeId };
+    this._dispatchEnvelope(conv, env).catch(() => {});
+  }
+
+  async respondApproval(approvalId, choiceId, extra = {}) {
+    const approval = this.notebook.getApproval(approvalId);
+    if (!approval) throw Object.assign(new Error('Approval request not found.'), { status: 404 });
+    if (approval.state !== 'pending') {
+      throw Object.assign(new Error(`This approval is already ${approval.state}.`), { status: 409 });
+    }
+    const choice = (approval.choices || []).find(c => c.id === choiceId);
+    if (!choice) throw Object.assign(new Error('Unknown approval choice.'), { status: 400 });
+
+    // Atomically mark resolved BEFORE forwarding to Hands so fast run completion
+    // cannot race and overwrite the user's answer with 'cancelled'.
+    const resolved = this.notebook.resolveApproval(approvalId, {
+      state: 'resolved',
+      resolution: { choiceId, label: choice.label, effect: choice.effect, scope: choice.scope },
+    });
+    if (!resolved) {
+      throw Object.assign(new Error('This approval is no longer pending.'), { status: 409 });
+    }
+    const node = this.notebook.getNode(approval.nodeId);
+    if (node && node.status === 'waiting_approval') {
+      this.notebook.updateNode(node.id, { status: 'running' }, { eventType: 'node_status' });
+    }
+
+    const res = await this.hands.respondApproval(approval.runId, approval.nativeRequestId, choiceId, extra);
+    if (!res || !res.ok) {
+      throw Object.assign(new Error('The agent run is no longer waiting for this approval.'), { status: 409 });
+    }
+    return resolved;
+  }
+
+  async stopConversation(conversationId, nodeId = null) {
+    const set = this.activeByConv.get(conversationId);
+    if (!set || !set.size) return { stopped: 0 };
+    let stopped = 0;
+    for (const runId of [...set]) {
+      const r = this.activeRuns.get(runId);
+      if (!r) continue;
+      if (nodeId && r.nodeId !== nodeId) continue;
+      r.aborted = true;
+      stopped++;
+      await this.hands.abortRun(runId);
+    }
+    if (stopped > 0) this.notebook.holdQueue(conversationId);
+    return { stopped };
+  }
+
+  selectHead(conversationId, nodeId) {
+    const node = this.notebook.getNode(nodeId);
+    if (!node || node.conversationId !== conversationId) {
+      throw Object.assign(new Error('Node not found in this conversation.'), { status: 404 });
+    }
+    return this.notebook.updateConversation(conversationId, { headNodeId: nodeId });
+  }
+
+  // Synthesize a single merged answer from sibling multi-model replies to `userNodeId`.
+  async mergeAnswers(conversationId, userNodeId, { target, accessMode = 'look' } = {}) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const all = this.notebook.getConversationNodes(conversationId);
+    const userNode = all.find(n => n.id === userNodeId && n.kind === 'user');
+    if (!userNode) throw Object.assign(new Error('User turn not found.'), { status: 404 });
+
+    const siblings = all.filter(n => n.parentId === userNodeId && n.kind === 'assistant' && n.text.trim());
+    if (siblings.length < 2) {
+      throw Object.assign(new Error('Need at least two completed answers to merge.'), { status: 400 });
+    }
+
+    const bundle = siblings.map((s, idx) =>
+      `### Answer ${idx + 1}: ${s.modelLabel || s.agentId}\n${s.text.trim()}`
+    ).join('\n\n---\n\n');
+
+    const promptText = `The user asked:\n${userNode.text}\n\nMultiple AI models answered side by side:\n\n${bundle}\n\nSynthesize one clear, accurate, best-of-all combined answer. Highlight any real disagreement briefly instead of glossing over it.`;
+
+    const chosen = target || {
+      agentId: siblings[0].agentId,
+      accountId: siblings[0].accountId || 'default',
+      modelId: siblings[0].modelId,
+      modelLabel: siblings[0].modelLabel,
+      effort: 'deep',
+    };
+
+    const mergeNode = this.notebook.createNode({
+      conversationId: conv.id,
+      parentId: userNodeId,
+      kind: 'merge',
+      status: 'running',
+      author: chosen.agentId,
+      agentId: chosen.agentId,
+      accountId: chosen.accountId || 'default',
+      modelId: chosen.modelId,
+      modelLabel: `Merged by ${chosen.modelLabel || chosen.agentId}`,
+      effort: chosen.effort || 'deep',
+      accessMode,
+      text: '',
+      blocks: [],
+      setHead: true,
+    });
+
+    await this._launchRun({
+      conv,
+      node: mergeNode,
+      target: chosen,
+      accountId: chosen.accountId || 'default',
+      promptText,
+      images: [],
+      accessMode,
+      binding: null,
+      handoffTurns: null,
+    });
+
+    return { mergeNode };
+  }
+
+  resumeQueue(conversationId) {
+    this.notebook.resumeQueue(conversationId);
+    this._maybeDrainQueue(conversationId);
+    return { queue: this.notebook.listQueue(conversationId) };
+  }
+
+  // Regenerate a sibling answer for an existing user node (creates a side-by-side sibling).
+  async regenerateAnswer(conversationId, userNodeId, { target = null, accessMode = null } = {}) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const userNode = this.notebook.getNode(userNodeId);
+    if (!userNode || userNode.conversationId !== conversationId || userNode.kind !== 'user') {
+      throw Object.assign(new Error('User turn not found.'), { status: 404 });
+    }
+    const existingSiblings = this.notebook.getConversationNodes(conversationId)
+      .filter(n => n.parentId === userNodeId && n.kind === 'assistant');
+    const prev = existingSiblings[existingSiblings.length - 1] || null;
+    const chosen = target || (prev ? {
+      agentId: prev.agentId || 'agy',
+      accountId: prev.accountId || 'default',
+      modelId: prev.modelId || null,
+      modelLabel: prev.modelLabel || prev.modelId || prev.agentId || 'AI',
+      effort: prev.effort || 'normal',
+    } : { agentId: 'agy', accountId: 'default', modelId: null, modelLabel: 'AI', effort: 'normal' });
+
+    const effectiveAccess = ACCESS_IDS.has(accessMode)
+      ? accessMode
+      : (prev && ACCESS_IDS.has(prev.accessMode) ? prev.accessMode : (userNode.accessMode || 'full'));
+
+    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
+    const accountId = chosen.accountId || 'default';
+    const conn = this._connectionFor(chosen.agentId, accountId);
+    const agentLabel = (conn && conn.accountLabel) || chosen.agentId;
+
+    const pathBeforeUser = userNode.parentId ? this.notebook.getPathToNode(conv.id, userNode.parentId) : [];
+    const binding = userNode.parentId
+      ? this.notebook.getNativeBinding(conv.id, chosen.agentId, accountId, userNode.parentId)
+      : null;
+
+    let handoffTurns = null;
+    let handoffReceipt = null;
+    if (!binding && pathBeforeUser.length > 0) {
+      const h = buildHandoffContext(pathBeforeUser, {
+        targetAgentName: agentLabel,
+        targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
+      });
+      handoffTurns = h.turns;
+      handoffReceipt = h.receipt;
+    }
+
+    const assistantNode = this.notebook.createNode({
+      conversationId: conv.id,
+      parentId: userNode.id,
+      kind: 'assistant',
+      status: 'running',
+      author: chosen.agentId,
+      agentId: chosen.agentId,
+      accountId,
+      modelId: chosen.modelId || (conn && conn.defaultModelId) || null,
+      modelLabel: chosen.modelLabel || chosen.modelId || agentLabel,
+      effort: chosen.effort || 'normal',
+      accessMode: effectiveAccess,
+      text: '',
+      blocks: [],
+      handoffReceipt,
+      setHead: true,
+    });
+
+    const promptText = renderUserPartsIntoPrompt(userNode.text, (userNode.parts || []).filter(p => p.kind !== 'image'));
+    await this._launchRun({
+      conv,
+      node: assistantNode,
+      target: chosen,
+      accountId,
+      promptText,
+      images: [],
+      accessMode: effectiveAccess,
+      binding,
+      handoffTurns,
+    });
+
+    return { assistantNode };
+  }
+
+  // "Ask again": aborts a stuck run (0 output) and retries cleanly on the same user turn.
+  async askAgain(conversationId, nodeId) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const stuck = this.notebook.getNode(nodeId);
+    if (!stuck || stuck.conversationId !== conversationId || !stuck.parentId) {
+      throw Object.assign(new Error('Running reply not found.'), { status: 404 });
+    }
+    await this.stopConversation(conversationId, nodeId);
+    this.notebook.updateNode(nodeId, {
+      status: 'cancelled',
+      errorText: 'Timed out waiting for first word — asked again.',
+    }, { eventType: 'node_status' });
+    return this.regenerateAnswer(conversationId, stuck.parentId, {
+      target: {
+        agentId: stuck.agentId || 'agy',
+        accountId: stuck.accountId || 'default',
+        modelId: stuck.modelId || null,
+        modelLabel: stuck.modelLabel || stuck.modelId || stuck.agentId || 'AI',
+        effort: stuck.effort || 'normal',
+      },
+      accessMode: stuck.accessMode || 'full',
+    });
+  }
+
+  // Compact the active branch into a single crisp summary checkpoint node.
+  async compactConversation(conversationId, { target = null, instructions = '' } = {}) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    if (!conv.headNodeId) throw Object.assign(new Error('Nothing to compact yet.'), { status: 400 });
+    const pathNodes = this.notebook.getPathToNode(conversationId, conv.headNodeId);
+    if (pathNodes.length < 2) throw Object.assign(new Error('Conversation is already short.'), { status: 400 });
+
+    const lastAssistant = [...pathNodes].reverse().find(n => n.kind === 'assistant' || n.kind === 'merge');
+    const chosen = target || (lastAssistant ? {
+      agentId: lastAssistant.agentId || 'agy',
+      accountId: lastAssistant.accountId || 'default',
+      modelId: lastAssistant.modelId || null,
+      modelLabel: lastAssistant.modelLabel || lastAssistant.modelId || lastAssistant.agentId || 'AI',
+      effort: 'normal',
+    } : { agentId: 'agy', accountId: 'default', modelId: null, modelLabel: 'AI', effort: 'normal' });
+
+    const h = buildHandoffContext(pathNodes, { targetAgentName: chosen.modelLabel || chosen.agentId });
+    const transcript = h.turns.map(t => `${t.role === 'user' ? 'USER' : 'ASSISTANT'}:\n${t.text}`).join('\n\n---\n\n');
+    const extra = instructions && String(instructions).trim() ? `\nExtra focus requested by user: ${String(instructions).trim()}\n` : '';
+    const promptText = `Summarize this conversation so another AI can seamlessly pick up right where it left off. Keep: key goals, decisions made, files modified or inspected (exact paths), commands/tests run and their results, and open next steps. Be concise, accurate, and structured.${extra}\n\n${transcript}`;
+
+    const compactNode = this.notebook.createNode({
+      conversationId: conv.id,
+      parentId: conv.headNodeId,
+      kind: 'compact',
+      status: 'running',
+      author: chosen.agentId,
+      agentId: chosen.agentId,
+      accountId: chosen.accountId || 'default',
+      modelId: chosen.modelId,
+      modelLabel: `Compacted by ${chosen.modelLabel || chosen.agentId}`,
+      effort: chosen.effort || 'normal',
+      accessMode: 'look',
+      text: '',
+      blocks: [],
+      setHead: true,
+    });
+
+    await this._launchRun({
+      conv,
+      node: compactNode,
+      target: chosen,
+      accountId: chosen.accountId || 'default',
+      promptText,
+      images: [],
+      accessMode: 'look',
+      binding: null,
+      handoffTurns: null,
+    });
+
+    return { compactNode };
+  }
+}
+
+module.exports = { AgentCoordinator };

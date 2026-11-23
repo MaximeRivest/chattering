@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chattering v2</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="v2-chat-root v2-standalone">
+  <div class="app-shell" id="appShell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Conversations and projects">
+      <div class="sb-top">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">Chattering</span>
+          <span class="brand-tag">v2</span>
+        </div>
+        <div class="sb-top-actions">
+          <button type="button" class="icon-btn" id="themeToggle" title="Switch theme (Light / Dark / E-Ink)" aria-label="Switch theme">◐</button>
+          <button type="button" class="icon-btn mobile-only" id="closeSidebarBtn" aria-label="Close sidebar">✕</button>
+        </div>
+      </div>
+
+      <div class="sb-primary">
+        <button type="button" class="btn-primary btn-full" id="newChatBtn">+ New chat</button>
+        <div class="sb-search-wrap">
+          <input type="search" id="searchInput" class="sb-search" placeholder="Search all chats…" autocomplete="off" aria-label="Search conversations" />
+        </div>
+      </div>
+
+      <div class="sb-scroll">
+        <section class="sb-section" id="projectsSection">
+          <div class="sb-section-hdr">
+            <span>Projects</span>
+            <button type="button" class="text-btn" id="clearProjectFilter" hidden>Show all</button>
+          </div>
+          <div class="sb-projects" id="projectsList"></div>
+        </section>
+
+        <section class="sb-section">
+          <div class="sb-section-hdr">
+            <span id="convListTitle">Conversations</span>
+            <span class="sb-count" id="convCount">0</span>
+          </div>
+          <div class="sb-list" id="conversationsList"></div>
+        </section>
+
+        <section class="sb-section">
+          <details id="importedDetails">
+            <summary class="sb-section-hdr sb-summary">
+              <span>Past v1 history</span>
+              <span class="sb-count" id="importedCount">0</span>
+            </summary>
+            <div class="sb-imported-tools">
+              <button type="button" class="text-btn" id="rescanImportedBtn">Rescan folders</button>
+            </div>
+            <div class="sb-list" id="importedList"></div>
+          </details>
+        </section>
+      </div>
+
+      <div class="sb-footer">
+        <span class="conn-pill" id="connStatus"><span class="dot"></span>Connecting…</span>
+      </div>
+    </aside>
+
+    <!-- Main Conversation Column -->
+    <main class="main-col" id="mainCol">
+      <header class="conv-header" id="convHeader">
+        <div class="hdr-left">
+          <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="Open sidebar">☰</button>
+          <input type="text" class="conv-title-input" id="convTitleInput" value="New conversation" aria-label="Conversation title" />
+          <span class="folder-badge" id="folderBadge" title="Workspace folder"></span>
+        </div>
+        <div class="hdr-right">
+          <button type="button" class="ghost-btn" id="toggleTreeBtn" title="Conversation branches and tree (Shift+T)">⑂ Tree</button>
+          <button type="button" class="ghost-btn" id="toggleFilesBtn" title="Open workspace files beside chat (Ctrl+B)">◫ Files</button>
+          <div class="menu-wrap">
+            <button type="button" class="icon-btn" id="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false">⋯</button>
+            <div class="popover-menu" id="moreMenu" hidden>
+              <button type="button" data-action="git-diff">Inspect git changes</button>
+              <button type="button" data-action="export-md">Copy conversation as Markdown</button>
+              <button type="button" data-action="refresh-agents">Refresh AI models &amp; quotas</button>
+              <hr />
+              <button type="button" data-action="raw-terminal">Fallback: raw terminal command…</button>
+              <button type="button" data-action="delete-conv" class="danger-item">Delete conversation</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- ONE Single Live Timeline (never two competing boxes!) -->
+      <section class="timeline-scroll" id="timelineScroll" aria-label="Conversation timeline">
+        <div class="timeline-inner" id="timelineInner">
+          <div class="empty-welcome" id="emptyWelcome">
+            <h1>One chat. Every AI.</h1>
+            <p class="welcome-sub">Start typing below. Pick one AI or check several to compare side by side. Switch models mid-conversation anytime without losing your thread.</p>
+            <div class="welcome-hints">
+              <div class="hint-card">
+                <strong>Project memory everywhere</strong>
+                <span>Pick a project in the sidebar and its memory clips on automatically for any AI — Antigravity, Claude, Codex, Pi, or Muse.</span>
+              </div>
+              <div class="hint-card">
+                <strong>Clickable approvals in chat</strong>
+                <span>Use <em>Ask me first</em> for Claude Code or Codex to approve commands and edits right inside the timeline.</span>
+              </div>
+              <div class="hint-card">
+                <strong>Files beside chat + Ctrl+K</strong>
+                <span>Open <em>Files</em> to inspect code side by side and ask about selected lines with the exact same chat box.</span>
+              </div>
+            </div>
+          </div>
+          <div class="timeline-list" id="timelineList"></div>
+          <div class="queue-area" id="queueArea" hidden></div>
+        </div>
+      </section>
+
+      <!-- ONE Reusable Composer Host -->
+      <div class="composer-dock" id="mainComposerHost"></div>
+    </main>
+
+    <!-- Right Workspace Panel (Files / Git Diff / Tree Drawer) -->
+    <aside class="right-panel" id="rightPanel" hidden aria-label="Workspace and tree panel">
+      <div class="rp-tabs">
+        <button type="button" class="rp-tab active" data-tab="files" id="tabFilesBtn">Files</button>
+        <button type="button" class="rp-tab" data-tab="diff" id="tabDiffBtn">Git diff</button>
+        <button type="button" class="rp-tab" data-tab="tree" id="tabTreeBtn">Tree</button>
+        <button type="button" class="icon-btn rp-close" id="closeRightPanelBtn" aria-label="Close side panel">✕</button>
+      </div>
+      <div class="rp-body" id="rpBody"></div>
+    </aside>
+  </div>
+
+  <!-- Modal Host (memory viewer, raw terminal fallback, floating Ctrl+K Ask box) -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-card" id="modalCard" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

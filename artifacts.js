@@ -122,7 +122,7 @@
         case 'ui/message': {
           // Into the reader's message box, not sent: the person decides.
           const text = m.params && m.params.content && m.params.content.text;
-          const box = document.getElementById('agentText');
+          const box = document.getElementById('agentText') || document.querySelector('.v2-chat-root [data-input]');
           if (!text || !box) return refuse(m.id, -32000, 'There is no message box here');
           box.value = box.value ? box.value.replace(/\s*$/, '') + '\n\n' + text : String(text);
           box.dispatchEvent(new Event('input', { bubbles: true }));
