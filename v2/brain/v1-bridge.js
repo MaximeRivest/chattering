@@ -121,17 +121,50 @@ function createV2Bridge({
   createHost,
   principalFor,
   isOwnerTier = () => true,
+  canAccessConversation = null,
+  resolvePiSessionDir = null,
+  listSharedProjects = null,
+  loadSharedProjectMemory = null,
   listPromptModes = () => [],
   getPlanLimits = null,
   observePlanUsage = null,
   resolveV1Session = null,
   startLiveTerminalForV2 = null,
+  onConversationSynced = null,
+  onConversationDeleted = null,
   log = () => {},
 }) {
   const notebook = new MasterNotebook(dbPath);
   notebook.recoverInterruptedRuns();
 
   const pools = new Map(); // poolKey -> { walls, hands, coordinator, lastScanAt, scanning }
+  let ownedNativeCache = null;
+
+  function invalidateOwnedNativeCache() {
+    ownedNativeCache = null;
+  }
+
+  function getOwnedNativeCache() {
+    if (!ownedNativeCache) ownedNativeCache = notebook.getOwnedNativePathMap();
+    return ownedNativeCache;
+  }
+
+  function notifySynced(convId) {
+    invalidateOwnedNativeCache();
+    if (typeof onConversationSynced === 'function' && convId) {
+      try {
+        const snap = notebook.getConversationSnapshot(convId);
+        if (snap) onConversationSynced(convId, snap);
+      } catch {}
+    }
+  }
+
+  function notifyDeleted(convId) {
+    invalidateOwnedNativeCache();
+    if (typeof onConversationDeleted === 'function' && convId) {
+      try { onConversationDeleted(convId); } catch {}
+    }
+  }
 
   function ownerIdOf(identity) {
     if (identity && identity.user && identity.user.id) return String(identity.user.id);
@@ -147,6 +180,20 @@ function createV2Bridge({
     const uid = ownerIdOf(identity);
     if (conv.ownerId === uid) return true;
     if (conv.ownerId === '' && isOwner(identity)) return true;
+    if (typeof canAccessConversation === 'function') {
+      try { return !!canAccessConversation(identity, conv, 'see'); } catch { return false; }
+    }
+    return false;
+  }
+
+  function canActOnConversation(identity, conv) {
+    if (!conv || !identity) return false;
+    const uid = ownerIdOf(identity);
+    if (conv.ownerId === uid) return true;
+    if (conv.ownerId === '' && isOwner(identity)) return true;
+    if (typeof canAccessConversation === 'function') {
+      try { return !!canAccessConversation(identity, conv, 'act'); } catch { return false; }
+    }
     return false;
   }
 
@@ -194,11 +241,15 @@ function createV2Bridge({
       notebook,
       hands,
       resolveMode,
+      resolvePiSessionDir: typeof resolvePiSessionDir === 'function'
+        ? cwd => resolvePiSessionDir(principal, cwd)
+        : null,
       onUsage: info => {
         if (typeof observePlanUsage === 'function') {
           try { observePlanUsage(identity, info); } catch {}
         }
       },
+      onConversationSynced: convId => notifySynced(convId),
     });
     const entry = {
       poolKey,
@@ -251,11 +302,19 @@ function createV2Bridge({
     },
   });
 
-  function assertOwned(identity, convId) {
+  function assertCanSee(identity, convId) {
     const conv = notebook.getConversation(convId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
     if (!canSeeConversation(identity, conv)) {
       throw Object.assign(new Error('You do not have access to this conversation.'), { status: 403 });
+    }
+    return conv;
+  }
+
+  function assertCanAct(identity, convId) {
+    const conv = assertCanSee(identity, convId);
+    if (!canActOnConversation(identity, conv)) {
+      throw Object.assign(new Error('You can read this conversation, but not change it.'), { status: 403 });
     }
     return conv;
   }
@@ -306,15 +365,101 @@ function createV2Bridge({
 
       if (method === 'GET' && pathname === '/api/v2/projects') {
         const pool = getPool(identity);
-        const projects = await pool.hands.call('projectsList', []);
+        const [ownProjects, sharedProjects] = await Promise.all([
+          pool.hands.call('projectsList', []).catch(() => []),
+          typeof listSharedProjects === 'function'
+            ? Promise.resolve(listSharedProjects(identity)).catch(() => [])
+            : [],
+        ]);
+        // Merge the person's own ~/Projects folders with Chattering's real shared/registered projects.
+        const byPath = new Map();
+        const normPath = p => String(p || '').replace(/\/+$/, '');
+        for (const p of Array.isArray(ownProjects) ? ownProjects : []) {
+          const key = normPath(p && p.path);
+          if (!key) continue;
+          byPath.set(key, { ...p, path: key });
+        }
+        for (const sp of Array.isArray(sharedProjects) ? sharedProjects : []) {
+          const key = normPath(sp && (sp.path || sp.cwd));
+          if (!key) continue;
+          const prev = byPath.get(key);
+          if (prev) {
+            byPath.set(key, {
+              ...prev,
+              id: sp.id || sp.name || prev.id,
+              name: sp.name || prev.name,
+              title: sp.title || prev.title || null,
+              hasMemory: !!(prev.hasMemory || sp.hasMemory),
+              sharing: sp.sharing || prev.sharing || null,
+              conversations: Math.max(Number(prev.conversations || 0), Number(sp.conversations || 0)),
+            });
+          } else {
+            byPath.set(key, {
+              id: sp.id || sp.name || path.basename(key),
+              name: sp.name || path.basename(key),
+              title: sp.title || null,
+              path: key,
+              isGit: !!sp.isGit,
+              hasMemory: !!sp.hasMemory,
+              sharing: sp.sharing || null,
+              conversations: Number(sp.conversations || 0),
+              mtimeMs: Number(sp.mtimeMs || 0),
+            });
+          }
+        }
+        const projects = [...byPath.values()].sort((a, b) =>
+          (Number(b.conversations || 0) - Number(a.conversations || 0))
+          || (Number(b.mtimeMs || 0) - Number(a.mtimeMs || 0))
+          || String(a.name || '').localeCompare(String(b.name || ''))
+        );
         return sendJson(res, 200, { projects });
       }
 
       if (method === 'GET' && pathname === '/api/v2/projects/memory') {
         const pool = getPool(identity);
         const cwd = u.searchParams.get('cwd') || '';
-        const memory = cwd ? await pool.hands.call('projectMemory', [cwd]) : null;
-        return sendJson(res, 200, { memory });
+        const projectId = u.searchParams.get('projectId') || '';
+        const [hubMem, localMem] = await Promise.all([
+          typeof loadSharedProjectMemory === 'function' && (cwd || projectId)
+            ? Promise.resolve(loadSharedProjectMemory(identity, { cwd, projectId })).catch(() => null)
+            : null,
+          cwd
+            ? pool.hands.call('projectMemory', [cwd, { skipHubNotes: typeof loadSharedProjectMemory === 'function' }]).catch(() => null)
+            : null,
+        ]);
+        const sections = [];
+        const sources = [];
+        const seenSources = new Set();
+        const addSource = fp => {
+          if (fp && !seenSources.has(fp)) {
+            seenSources.add(fp);
+            sources.push(fp);
+          }
+        };
+        if (hubMem && Array.isArray(hubMem.sections) && hubMem.sections.length) {
+          for (const s of hubMem.sections) sections.push(s);
+          for (const fp of hubMem.sources || []) addSource(fp);
+        }
+        if (localMem && localMem.text) {
+          sections.push(localMem.text);
+          for (const fp of localMem.sources || []) addSource(fp);
+        }
+        if (!sections.length) {
+          return sendJson(res, 200, { memory: null });
+        }
+        const name = (hubMem && hubMem.projectName) || (localMem && localMem.projectName) || projectId || (cwd ? path.basename(cwd) : 'project');
+        const fullText = sections.join('\n\n').slice(0, 24000);
+        return sendJson(res, 200, {
+          memory: {
+            id: `mem_${name}`,
+            kind: 'project-memory',
+            label: `Project Memory · ${name}`,
+            projectName: name,
+            sources,
+            charCount: fullText.length,
+            text: fullText,
+          },
+        });
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/list') {
@@ -362,11 +507,8 @@ function createV2Bridge({
 
       if (method === 'GET' && pathname === '/api/v2/conversations') {
         const projectId = u.searchParams.get('projectId') || null;
-        const conversations = notebook.listConversations({
-          projectId,
-          ownerId: uid,
-          includeLegacyUnowned: ownerTier,
-        });
+        const all = notebook.listConversations({ projectId, ownerId: null, limit: 400 });
+        const conversations = all.filter(c => canSeeConversation(identity, c)).slice(0, 200);
         return sendJson(res, 200, { conversations, latestSeq: notebook.latestSeq() });
       }
 
@@ -381,12 +523,16 @@ function createV2Bridge({
           ownerAccount: pool.accountName,
           modeKey: body.modeKey || '',
         });
+        notifySynced(conv.id);
         return sendJson(res, 201, { conversation: conv });
       }
 
       if (method === 'GET' && pathname === '/api/v2/search') {
         const q = u.searchParams.get('q') || '';
-        return sendJson(res, 200, notebook.search(q, 30, { ownerId: uid, includeLegacyUnowned: ownerTier }));
+        const raw = notebook.search(q, 60, { ownerId: null });
+        const conversations = (raw.conversations || []).filter(c => canSeeConversation(identity, c)).slice(0, 30);
+        const imported = notebook.listImportedIndex({ query: q, ownerId: uid, includeLegacyUnowned: ownerTier, limit: 30 });
+        return sendJson(res, 200, { conversations, imported });
       }
 
       if (method === 'GET' && pathname === '/api/v2/imported') {
@@ -411,7 +557,8 @@ function createV2Bridge({
         const pool = getPool(identity);
         const body = await readJsonBody(req);
         const sourceKey = String(body.sourceKey || '');
-        const existing = notebook.getConversationBySourceKey(sourceKey, ownerTier ? uid : uid);
+        const existing = notebook.getConversationBySourceKey(sourceKey, uid)
+          || notebook.getConversationBySourceKey(sourceKey, null);
         if (existing && canSeeConversation(identity, existing)) {
           return sendJson(res, 200, { conversation: existing });
         }
@@ -421,6 +568,7 @@ function createV2Bridge({
         }
         const parsed = await pool.hands.call('parseExternalSession', [entry.harness, entry.sourcePath, { mtimeMs: entry.mtimeMs }]);
         const conv = notebook.importParsedConversation(entry, parsed, { ownerId: uid, ownerAccount: pool.accountName });
+        notifySynced(conv.id);
         return sendJson(res, 200, { conversation: conv });
       }
 
@@ -433,13 +581,15 @@ function createV2Bridge({
         }
         const info = await resolveV1Session(identity, v1Key);
         if (!info) return sendJson(res, 404, { error: 'Conversation not found or access denied.' });
-        const existing = notebook.getConversationBySourceKey(info.sourceKey, uid);
+        const existing = notebook.getConversationBySourceKey(info.sourceKey, uid)
+          || notebook.getConversationBySourceKey(info.sourceKey, null);
         if (existing && canSeeConversation(identity, existing)) {
           return sendJson(res, 200, { conversation: existing });
         }
         const pool = getPool(identity);
         const parsed = await pool.hands.call('parseExternalSession', [info.harness, info.sourcePath, { mtimeMs: info.mtimeMs }]);
         const conv = notebook.importParsedConversation({ ...info, v1Key }, parsed, { ownerId: uid, ownerAccount: pool.accountName });
+        notifySynced(conv.id);
         return sendJson(res, 200, { conversation: conv });
       }
 
@@ -449,7 +599,7 @@ function createV2Bridge({
         const approvalId = decodeURIComponent(m[1]);
         const apr = notebook.getApproval(approvalId);
         if (!apr) return sendJson(res, 404, { error: 'Approval request not found.' });
-        assertOwned(identity, apr.conversationId);
+        assertCanAct(identity, apr.conversationId);
         const pool = getPool(identity);
         const body = await readJsonBody(req);
         const approval = await pool.coordinator.respondApproval(approvalId, body.choiceId, body.extra || {});
@@ -461,20 +611,39 @@ function createV2Bridge({
       if (m) {
         const convId = decodeURIComponent(m[1]);
         const sub = m[2] || '';
-        const conv = assertOwned(identity, convId);
+        const conv = assertCanSee(identity, convId);
         const pool = getPool(identity);
 
         if (!sub && method === 'GET') {
-          return sendJson(res, 200, notebook.getConversationSnapshot(convId));
+          const snap = notebook.getConversationSnapshot(convId);
+          return sendJson(res, 200, { ...snap, canAct: canActOnConversation(identity, conv) });
         }
+        if (sub === 'raw-terminal' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const binding = conv.headNodeId
+            ? notebook.getNativeBinding(convId, body.agentId || 'agy', body.accountId || 'default', conv.headNodeId)
+            : null;
+          const cmd = await pool.hands.call('rawTerminalCommand', [{
+            agentId: body.agentId || 'agy',
+            cwd: conv.cwd,
+            nativeSessionId: binding ? binding.nativeSessionId : null,
+          }]);
+          return sendJson(res, 200, cmd);
+        }
+
+        // All remaining routes mutate or run agents on this conversation: require 'act' permission.
+        assertCanAct(identity, convId);
+
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody(req);
           const updated = notebook.updateConversation(convId, body);
+          notifySynced(convId);
           return sendJson(res, 200, { conversation: updated });
         }
         if (!sub && method === 'DELETE') {
           await pool.coordinator.stopConversation(convId);
           notebook.deleteConversation(convId);
+          notifyDeleted(convId);
           return sendJson(res, 200, { ok: true });
         }
         if (sub === 'send' && method === 'POST') {
@@ -490,6 +659,7 @@ function createV2Bridge({
         if (sub === 'head' && method === 'POST') {
           const body = await readJsonBody(req);
           const updated = pool.coordinator.selectHead(convId, body.nodeId);
+          notifySynced(convId);
           return sendJson(res, 200, { conversation: updated });
         }
         if (sub === 'merge' && method === 'POST') {
@@ -515,23 +685,12 @@ function createV2Bridge({
         if (sub === 'mode' && method === 'POST') {
           const body = await readJsonBody(req);
           const updated = notebook.updateConversation(convId, { modeKey: String(body.modeKey || '') });
+          notifySynced(convId);
           return sendJson(res, 200, { conversation: updated });
         }
         if (sub === 'queue/resume' && method === 'POST') {
           const result = pool.coordinator.resumeQueue(convId);
           return sendJson(res, 200, result);
-        }
-        if (sub === 'raw-terminal' && method === 'POST') {
-          const body = await readJsonBody(req);
-          const binding = conv.headNodeId
-            ? notebook.getNativeBinding(convId, body.agentId || 'agy', body.accountId || 'default', conv.headNodeId)
-            : null;
-          const cmd = await pool.hands.call('rawTerminalCommand', [{
-            agentId: body.agentId || 'agy',
-            cwd: conv.cwd,
-            nativeSessionId: binding ? binding.nativeSessionId : null,
-          }]);
-          return sendJson(res, 200, cmd);
         }
         if (sub === 'live-terminal' && method === 'POST') {
           if (typeof startLiveTerminalForV2 !== 'function') {
@@ -571,19 +730,46 @@ function createV2Bridge({
 
   function searchForUser(identity, q, limit = 15) {
     if (!q || !String(q).trim()) return [];
-    const uid = ownerIdOf(identity);
-    const ownerTier = isOwner(identity);
-    const res = notebook.search(q, limit, { ownerId: uid, includeLegacyUnowned: ownerTier });
-    return (res.conversations || []).map(c => ({
-      v2: true,
-      v2Id: c.id,
-      key: 'v2:' + c.id,
-      title: c.title,
-      project: c.projectId || '',
-      cwd: c.cwd || '',
-      snippet: c.snippet || '',
-      mtime: c.updatedAt,
-    }));
+    const res = notebook.search(q, Math.max(limit * 3, 45), { ownerId: null });
+    return (res.conversations || [])
+      .filter(c => canSeeConversation(identity, c))
+      .slice(0, limit)
+      .map(c => ({
+        v2: true,
+        v2Id: c.id,
+        key: 'v2:' + c.id,
+        title: c.title,
+        project: c.projectId || '',
+        cwd: c.cwd || '',
+        snippet: c.snippet || '',
+        mtime: c.updatedAt,
+      }));
+  }
+
+  function syncAllToV1() {
+    if (typeof onConversationSynced !== 'function') return 0;
+    const all = notebook.listConversations({ ownerId: null, limit: 1000 });
+    let count = 0;
+    for (const c of all) {
+      const snap = notebook.getConversationSnapshot(c.id);
+      if (snap) {
+        onConversationSynced(c.id, snap);
+        count++;
+      }
+    }
+    return count;
+  }
+
+  function isNativePathOwnedByV2(absPath) {
+    if (!absPath) return null;
+    const cache = getOwnedNativeCache();
+    return cache.byPath.get(absPath) || null;
+  }
+
+  function v2IdForV1Key(v1Key) {
+    if (!v1Key) return null;
+    const cache = getOwnedNativeCache();
+    return cache.byV1Key.get(v1Key) || null;
   }
 
   function notifyExternalChange(identity) {
@@ -601,6 +787,11 @@ function createV2Bridge({
   return {
     notebook,
     eventBus,
+    canSeeConversation,
+    canActOnConversation,
+    syncAllToV1,
+    isNativePathOwnedByV2,
+    v2IdForV1Key,
     handleRequest,
     handleUpgrade,
     searchForUser,

@@ -586,6 +586,48 @@ class MasterNotebook {
     };
   }
 
+  listNativePathsForConversation(conversationId) {
+    const rows = this.db.prepare(`
+      SELECT DISTINCT native_session_path FROM native_bindings
+      WHERE conversation_id = ? AND native_session_path IS NOT NULL AND native_session_path != ''
+    `).all(conversationId);
+    const out = new Set(rows.map(r => r.native_session_path).filter(Boolean));
+    const conv = this.getConversation(conversationId);
+    if (conv && conv.sourceKey) {
+      const idx = conv.sourceKey.indexOf(':');
+      if (idx > 0) {
+        const p = conv.sourceKey.slice(idx + 1);
+        if (p) out.add(p);
+      }
+    }
+    return [...out];
+  }
+
+  getOwnedNativePathMap() {
+    const byPath = new Map(); // absPath -> conversationId
+    const byV1Key = new Map(); // v1Key -> conversationId
+    const convRows = this.db.prepare('SELECT id, source_key, meta_json FROM conversations WHERE archived = 0').all();
+    for (const c of convRows) {
+      if (c.source_key) {
+        const idx = c.source_key.indexOf(':');
+        if (idx > 0) {
+          const p = c.source_key.slice(idx + 1);
+          if (p) byPath.set(p, c.id);
+        }
+      }
+      const meta = safeParse(c.meta_json, {});
+      if (meta && meta.v1Key) byV1Key.set(meta.v1Key, c.id);
+    }
+    const bindRows = this.db.prepare(`
+      SELECT conversation_id, native_session_path FROM native_bindings
+      WHERE native_session_path IS NOT NULL AND native_session_path != ''
+    `).all();
+    for (const b of bindRows) {
+      if (b.native_session_path) byPath.set(b.native_session_path, b.conversation_id);
+    }
+    return { byPath, byV1Key };
+  }
+
   // ---- Approvals ----
   _hydrateApproval(row) {
     if (!row) return null;
@@ -925,7 +967,7 @@ class MasterNotebook {
         const params = ownerId != null ? [safeFts, String(ownerId), limit * 4] : [safeFts, limit * 4];
         const rows = this.db.prepare(`
           SELECT search_fts.conversation_id AS id,
-                 c.title, c.cwd, c.project_id, c.updated_at, c.owner_id,
+                 c.title, c.cwd, c.project_id, c.updated_at, c.owner_id, c.meta_json, c.source_key,
                  snippet(search_fts, 3, '«', '»', '…', 18) AS snip
           FROM search_fts
           JOIN conversations c ON c.id = search_fts.conversation_id
@@ -939,7 +981,9 @@ class MasterNotebook {
           seen.add(r.id);
           convHits.push({
             id: r.id, title: r.title, cwd: r.cwd, projectId: r.project_id,
-            updatedAt: r.updated_at, ownerId: r.owner_id || '', snippet: r.snip || '',
+            updatedAt: r.updated_at, ownerId: r.owner_id || '',
+            sourceKey: r.source_key || null, meta: safeParse(r.meta_json, {}),
+            snippet: r.snip || '',
           });
           if (convHits.length >= limit) break;
         }

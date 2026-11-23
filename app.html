@@ -2431,7 +2431,6 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
   <button id="ticker" hidden title="Open the latest active conversation"></button>
   <span class="count" id="count"></span>
   <button id="activeBtn" hidden title="Agents and replies (a)"><span id="activeGlyph">⚇</span><span id="agentUnreadCount" aria-label="Unread replies"></span></button>
-  <button id="v2ToggleBtn" type="button" title="Toggle Unified Chat (v2) — one chat box for every AI">v2</button>
   <button id="machineBtn" hidden title="Switch to another Chattering machine"></button>
   <button id="settingsBtn" title="Your profile and Settings (,)" aria-label="Open settings and profile"><span class="user-bubble me">?</span></button>
   <button id="phoneMore" title="More for this conversation" aria-label="More for this conversation" aria-haspopup="menu">⋯</button>
@@ -2465,7 +2464,6 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
   <div id="sideAgents"></div>
   <div class="side-foot">
     <span id="sideFootSlot"></span>
-    <button id="sideV2Btn" type="button" title="Toggle Unified Chat (v2) — one chat box for every AI">v2</button>
     <button id="sideFold" title="Hide the side panel (`)" aria-label="Hide side panel">◂</button>
   </div>
   </div>
@@ -2969,8 +2967,14 @@ function dispatchHash(h, { restore = false } = {}) {
     return;
   }
   if (h.startsWith('note=')) return openNoteFile(h.slice(5));
-  // A new conversation before its first message (conversation-draft.js).
-  if (h === 'new' || h.startsWith('new=')) return showDraft(h.startsWith('new=') ? h.slice(4) : null);
+  // A new conversation before its first message (opens straight into unified chat when enabled).
+  if (h === 'new' || h.startsWith('new=')) {
+    const arg = h.startsWith('new=') ? decodeURIComponent(h.slice(4)) : '';
+    if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+      return showV2Chat({ draftProjectId: arg || '', draftCwd: arg ? projectCwdFor(arg) : '' });
+    }
+    return showDraft(arg || null);
+  }
   // Files: the browser, and the file (the live editor). `doc=` stays as an
   // alias for old links.
   if (h.startsWith('review=')) {
@@ -9100,6 +9104,11 @@ function mgShowPop(el, key, items) {
 // unreviewed path lives on the transcript's + button (startSiblingConversation).
 async function startReviewedConversation(project, opts = {}) {
   if (!project || project === '?') return errToast('no project to start in');
+  if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+    const baseCwd = projectCwdFor(project);
+    const cwd = (baseCwd && opts.area) ? (baseCwd.replace(/\/+$/, '') + '/' + String(opts.area).replace(/^\/+/, '')) : baseCwd;
+    return showV2Chat({ draftProjectId: project, draftCwd: cwd });
+  }
   // A project with no conversations has no memory to review: its first
   // conversation starts on the ordinary new-conversation page in its folder,
   // where the agent, model and purpose chip are all choices until sending.
@@ -12206,6 +12215,9 @@ async function startSiblingConversation() {
   if (!current || window._chNewBusy) return;
   const project = projectOf(current);
   if (!project || project === '?' || project === LOOSE_PROJECT) return errToast('assign this conversation to a project first');
+  if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+    return showV2Chat({ draftProjectId: project, draftCwd: current.cwd || projectCwdFor(project) });
+  }
   window._chNewBusy = true;
   const prevKey = activeRel;
   // Everything the new conversation inherits is known NOW, from caches:
@@ -15674,11 +15686,33 @@ let conversationLoadSeq = 0;
 
 async function open(rel, scroll, routeHash = null, { fromList = false, classic = false } = {}) {
   if (typeof rel === 'string' && rel.startsWith('v2:')) {
+    activeRel = rel;
+    markAgentRead(rel);
+    const navSession = sessions.find(s => s.key === rel);
+    if (navSession) {
+      const navProject = projectOf(navSession);
+      if (navProject && navProject !== '?') {
+        lastNavProject = navProject;
+        lastNavConversation.set(navProject, rel);
+      }
+    }
+    if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
     return showV2Chat({ convId: rel.slice(3) });
   }
   if (!classic && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
     const frogKey = window._frogKey || null;
     if (!frogKey || rel !== frogKey) {
+      activeRel = rel;
+      markAgentRead(rel);
+      const navSession = sessions.find(s => s.key === rel);
+      if (navSession) {
+        const navProject = projectOf(navSession);
+        if (navProject && navProject !== '?') {
+          lastNavProject = navProject;
+          lastNavConversation.set(navProject, rel);
+        }
+      }
+      if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
       return showV2Chat({ v1Key: rel });
     }
   }
@@ -17058,7 +17092,12 @@ $('ganttGroup').onclick = () => {
 // No session is created here: the folder, mode, models, reasoning, and
 // context stay editable on the draft page, and the first send creates the
 // session with all of them applied.
-function startLooseConversation() { startNewConversation(); }
+function startLooseConversation() {
+  if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+    return showV2Chat({ draftProjectId: '', draftCwd: '' });
+  }
+  startNewConversation();
+}
 $('newLoose').onclick = startLooseConversation;
 $('tabsNew').onclick = startLooseConversation;
 
@@ -18732,26 +18771,21 @@ function sideNewProject() {
   const p = workspaceScope();
   return p && p !== LOOSE_PROJECT ? p : '';
 }
-// ---- Chattering v2 unified chat view (embedded inside v1 shell) ----
+// ---- Chattering v2 unified chat view (one chat screen inside the single Chattering shell) ----
 let _v2ModulePromise = null;
 window._v2ChatHandle = null;
 
 function chatV2Enabled() {
-  try { return localStorage.getItem('chattering.chatV2') === '1'; } catch { return false; }
+  try { return localStorage.getItem('chattering.chatV2') !== '0'; } catch { return true; }
 }
-function paintV2ToggleButtons() {
-  const on = chatV2Enabled() || viewKind === 'v2';
-  for (const id of ['v2ToggleBtn', 'sideV2Btn']) {
-    const b = $(id);
-    if (!b) continue;
-    b.classList.toggle('on', on);
-    b.textContent = on ? 'v2 ✓' : 'v2';
-    b.setAttribute('aria-pressed', String(on));
-  }
-}
-function setChatV2Pref(on) {
-  try { localStorage.setItem('chattering.chatV2', on ? '1' : '0'); } catch {}
-  paintV2ToggleButtons();
+function projectCwdFor(project) {
+  if (!project || project === '?' || project === LOOSE_PROJECT) return '';
+  const fromCatalog = (sidebarProjectCatalog || []).find(p => p && p.name === project && p.cwd);
+  if (fromCatalog) return fromCatalog.cwd;
+  const fromCreated = (projectFolds && projectFolds.created || []).find(c => c && c.name === project && c.cwd);
+  if (fromCreated) return fromCreated.cwd;
+  const fromSession = (sessions || []).find(s => projectOf(s) === project && s.cwd);
+  return (fromSession && fromSession.cwd) || '';
 }
 function unmountV2Chat() {
   if (window._v2ChatHandle) {
@@ -18762,6 +18796,7 @@ function unmountV2Chat() {
 async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftProjectId = '' } = {}) {
   markSettingsClosed();
   if (progressStream) { progressStream.close(); progressStream = null; }
+  const resolvedCwd = draftCwd || (draftProjectId ? projectCwdFor(draftProjectId) : '');
   const hash = v1Key
     ? 'v2=' + encodeURIComponent('v1:' + v1Key)
     : convId
@@ -18773,14 +18808,13 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
     history.replaceState(null, '', '#' + hash);
     if (v1Key) return window._v2ChatHandle.openV1Key(v1Key);
     if (convId) return window._v2ChatHandle.openConversation(convId);
-    return window._v2ChatHandle.startDraft({ cwd: draftCwd, projectId: draftProjectId });
+    return window._v2ChatHandle.startDraft({ cwd: resolvedCwd, projectId: draftProjectId });
   }
   unmountV2Chat();
   setRoute('v2', hash);
-  paintV2ToggleButtons();
   const viewEl = $('view');
   if (!viewEl) return;
-  viewEl.innerHTML = '<div style="padding:24px;color:var(--text-dim)">Loading unified chat (v2)…</div>';
+  viewEl.innerHTML = '<div style="padding:24px;color:var(--text-dim)">Loading chat…</div>';
   try {
     _v2ModulePromise ||= import('/v2/ui/app.js');
     const mod = await _v2ModulePromise;
@@ -18790,7 +18824,7 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
       wsPath: '/api/v2/ws',
       convId,
       v1Key,
-      draftCwd,
+      draftCwd: resolvedCwd,
       draftProjectId,
       v1Bridge: {
         renderMarkdown: src => typeof mdRender === 'function' ? mdRender(src) : src,
@@ -18829,44 +18863,23 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
         liveTerminal: window.LiveTerminal || null,
         toast: msg => toast(msg),
       },
-      onBackToClassic: conv => {
-        setChatV2Pref(false);
-        if (conv && conv.meta && conv.meta.v1Key) open(conv.meta.v1Key, null, null, { classic: true });
-        else goHome();
-      },
       onConvChanged: id => {
         if (viewKind !== 'v2') return;
+        if (id) activeRel = 'v2:' + id;
         currentHash = id ? 'v2=' + encodeURIComponent(id) : 'v2';
         history.replaceState(null, '', '#' + currentHash);
+        if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
       },
     });
   } catch (e) {
-    viewEl.innerHTML = '<div style="padding:24px;color:var(--danger)">Could not load unified chat (v2): ' + esc(e && e.message || e) + '</div>';
+    viewEl.innerHTML = '<div style="padding:24px;color:var(--danger)">Could not load chat: ' + esc(e && e.message || e) + '</div>';
   }
 }
-for (const id of ['v2ToggleBtn', 'sideV2Btn']) {
-  const btn = $(id);
-  if (btn) btn.addEventListener('click', () => {
-    if (viewKind === 'v2') {
-      const conv = window._v2ChatHandle && window._v2ChatHandle.store && window._v2ChatHandle.store.conversation;
-      setChatV2Pref(false);
-      if (conv && conv.meta && conv.meta.v1Key) open(conv.meta.v1Key, null, null, { classic: true });
-      else goHome();
-    } else {
-      setChatV2Pref(true);
-      if (viewKind === 'conversation' && activeRel) showV2Chat({ v1Key: activeRel });
-      else showV2Chat({ draftProjectId: sideNewProject() || '' });
-    }
-  });
-}
-window.addEventListener('chattering:route', paintV2ToggleButtons);
-paintV2ToggleButtons();
 
 function startScopedConversation() {
   const project = sideNewProject();
   if (chatV2Enabled()) {
-    const pObj = project ? (sessions.find(s => projectOf(s) === project && s.cwd) || null) : null;
-    return showV2Chat({ draftProjectId: project || '', draftCwd: (pObj && pObj.cwd) || '' });
+    return showV2Chat({ draftProjectId: project || '', draftCwd: project ? projectCwdFor(project) : '' });
   }
   if (!project) return startLooseConversation();
   if (current && !current.draft && viewKind === 'conversation' && projectOf(current) === project) return startSiblingConversation();

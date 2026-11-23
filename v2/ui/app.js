@@ -16,65 +16,14 @@ function buildEmbeddedHtml() {
   return `
     <div class="v2-chat-root v2-embedded">
       <div class="app-shell" data-v2="appShell">
-        <aside class="sidebar" data-v2="sidebar" aria-label="Conversations and projects">
-          <div class="sb-top">
-            <div class="brand">
-              <span class="brand-dot" aria-hidden="true"></span>
-              <span class="brand-name">Unified Chat</span>
-              <span class="brand-tag">v2</span>
-            </div>
-            <div class="sb-top-actions">
-              <button type="button" class="ghost-btn" data-v2="classicBtn" title="Switch back to Chattering classic chat view">Classic</button>
-              <button type="button" class="icon-btn mobile-only" data-v2="closeSidebarBtn" aria-label="Close sidebar">✕</button>
-            </div>
-          </div>
-          <div class="sb-primary">
-            <button type="button" class="btn-primary btn-full" data-v2="newChatBtn">+ New chat</button>
-            <div class="sb-search-wrap">
-              <input type="search" data-v2="searchInput" class="sb-search" placeholder="Search all chats…" autocomplete="off" aria-label="Search conversations" />
-            </div>
-          </div>
-          <div class="sb-scroll">
-            <section class="sb-section" data-v2="projectsSection">
-              <div class="sb-section-hdr">
-                <span>Projects</span>
-                <button type="button" class="text-btn" data-v2="clearProjectFilter" hidden>Show all</button>
-              </div>
-              <div class="sb-projects" data-v2="projectsList"></div>
-            </section>
-            <section class="sb-section">
-              <div class="sb-section-hdr">
-                <span data-v2="convListTitle">Conversations</span>
-                <span class="sb-count" data-v2="convCount">0</span>
-              </div>
-              <div class="sb-list" data-v2="conversationsList"></div>
-            </section>
-            <section class="sb-section">
-              <details data-v2="importedDetails">
-                <summary class="sb-section-hdr sb-summary">
-                  <span>All past sessions</span>
-                  <span class="sb-count" data-v2="importedCount">0</span>
-                </summary>
-                <div class="sb-imported-tools">
-                  <button type="button" class="text-btn" data-v2="rescanImportedBtn">Rescan folders</button>
-                </div>
-                <div class="sb-list" data-v2="importedList"></div>
-              </details>
-            </section>
-          </div>
-          <div class="sb-footer">
-            <span class="conn-pill" data-v2="connStatus"><span class="dot"></span>Connecting…</span>
-          </div>
-        </aside>
-
         <main class="main-col" data-v2="mainCol">
           <header class="conv-header" data-v2="convHeader">
             <div class="hdr-left">
-              <button type="button" class="icon-btn mobile-only" data-v2="openSidebarBtn" aria-label="Open sidebar">☰</button>
               <input type="text" class="conv-title-input" data-v2="convTitleInput" value="New conversation" aria-label="Conversation title" />
               <span class="folder-badge" data-v2="folderBadge" title="Workspace folder"></span>
             </div>
             <div class="hdr-right">
+              <span class="conn-pill conn-pill-compact" data-v2="connStatus" title="Live sync status"><span class="dot"></span>Connecting…</span>
               <button type="button" class="ghost-btn" data-v2="toggleTreeBtn" title="Conversation branches and tree (Shift+T)">⑂ Tree</button>
               <button type="button" class="ghost-btn" data-v2="toggleFilesBtn" title="Open workspace files beside chat (Ctrl+B)">◫ Files</button>
               <div class="menu-wrap">
@@ -87,7 +36,6 @@ function buildEmbeddedHtml() {
                   <hr />
                   <button type="button" data-action="live-terminal">Open in agent’s own screen (embedded)</button>
                   <button type="button" data-action="raw-terminal">Fallback: raw terminal command…</button>
-                  <button type="button" data-action="classic-view">Switch to classic chat view</button>
                   <button type="button" data-action="delete-conv" class="danger-item">Delete conversation</button>
                 </div>
               </div>
@@ -205,7 +153,7 @@ export function mountV2Chat(rootEl, {
     setMarkdownRenderer(v1Bridge.renderMarkdown);
   }
 
-  const store = new Store({ wsPath });
+  const store = new Store({ wsPath, embedded });
   let rightTab = 'files';
   let searchQuery = '';
   let searchResults = null;
@@ -347,10 +295,13 @@ export function mountV2Chat(rootEl, {
 
   bindTimelineEvents(els.timelineList, els.queueArea);
 
-  async function clipProjectMemoryForCwd(cwd) {
-    if (!cwd) { mainComposer.setProjectMemory(null); return; }
+  async function clipProjectMemoryForCwd(cwd, projectId = '') {
+    if (!cwd && !projectId) { mainComposer.setProjectMemory(null); return; }
     try {
-      const res = await api(`/api/v2/projects/memory?cwd=${encodeURIComponent(cwd)}`);
+      const qs = new URLSearchParams();
+      if (cwd) qs.set('cwd', cwd);
+      if (projectId) qs.set('projectId', projectId);
+      const res = await api(`/api/v2/projects/memory?${qs.toString()}`);
       mainComposer.setProjectMemory(res.memory || null);
     } catch {
       mainComposer.setProjectMemory(null);
@@ -358,50 +309,59 @@ export function mountV2Chat(rootEl, {
   }
 
   function renderSidebar() {
-    els.clearProjectFilter.hidden = !store.selectedProjectId;
-    els.projectsList.innerHTML = store.projects.slice(0, 18).map(p => `
-      <button type="button" class="proj-chip ${store.selectedProjectId === p.id ? 'active' : ''}"
-              data-proj-id="${esc(p.id)}" data-proj-path="${esc(p.path)}"
-              title="${esc(p.path)}${p.hasMemory ? ' · has project memory' : ''}">
-        ${p.hasMemory ? '<span class="proj-mem-dot" aria-hidden="true"></span>' : ''}
-        <span>${esc(p.name)}</span>
-      </button>
-    `).join('');
+    if (!els.sidebar) return;
+    if (els.clearProjectFilter) els.clearProjectFilter.hidden = !store.selectedProjectId;
+    if (els.projectsList) {
+      els.projectsList.innerHTML = store.projects.slice(0, 18).map(p => `
+        <button type="button" class="proj-chip ${store.selectedProjectId === p.id ? 'active' : ''}"
+                data-proj-id="${esc(p.id)}" data-proj-path="${esc(p.path)}"
+                title="${esc(p.path)}${p.hasMemory ? ' · has project memory' : ''}">
+          ${p.hasMemory ? '<span class="proj-mem-dot" aria-hidden="true"></span>' : ''}
+          <span>${esc(p.name)}</span>
+        </button>
+      `).join('');
+    }
 
     const list = searchResults ? searchResults.conversations : store.conversations;
-    els.convListTitle.textContent = searchResults
-      ? 'Search results'
-      : store.selectedProjectId
-        ? `Chats · ${store.selectedProjectId}`
-        : 'Conversations';
-    els.convCount.textContent = String(list.length);
+    if (els.convListTitle) {
+      els.convListTitle.textContent = searchResults
+        ? 'Search results'
+        : store.selectedProjectId
+          ? `Chats · ${store.selectedProjectId}`
+          : 'Conversations';
+    }
+    if (els.convCount) els.convCount.textContent = String(list.length);
 
-    els.conversationsList.innerHTML = list.map(c => `
-      <button type="button" class="sb-item ${store.activeConvId === c.id ? 'active' : ''}" data-open-conv="${esc(c.id)}">
-        <div class="sb-item-row">
-          <span class="sb-item-title">${esc(c.title)}</span>
-          ${c.pendingApprovals ? `<span class="sb-badge-apr">${c.pendingApprovals} OK</span>` : c.activeRuns ? '<span class="sb-badge-run" title="Running"></span>' : ''}
-        </div>
-        <div class="sb-item-meta">
-          ${c.projectId ? `<span>${esc(c.projectId)}</span>` : ''}
-          ${c.snippet ? `<span>${esc(c.snippet)}</span>` : ''}
-        </div>
-      </button>
-    `).join('') || `<div style="font-size:12.5px;color:var(--text-faint);padding:6px">No conversations yet.</div>`;
+    if (els.conversationsList) {
+      els.conversationsList.innerHTML = list.map(c => `
+        <button type="button" class="sb-item ${store.activeConvId === c.id ? 'active' : ''}" data-open-conv="${esc(c.id)}">
+          <div class="sb-item-row">
+            <span class="sb-item-title">${esc(c.title)}</span>
+            ${c.pendingApprovals ? `<span class="sb-badge-apr">${c.pendingApprovals} OK</span>` : c.activeRuns ? '<span class="sb-badge-run" title="Running"></span>' : ''}
+          </div>
+          <div class="sb-item-meta">
+            ${c.projectId ? `<span>${esc(c.projectId)}</span>` : ''}
+            ${c.snippet ? `<span>${esc(c.snippet)}</span>` : ''}
+          </div>
+        </button>
+      `).join('') || `<div style="font-size:12.5px;color:var(--text-faint);padding:6px">No conversations yet.</div>`;
+    }
 
     const imp = searchResults ? searchResults.imported : store.imported;
-    els.importedCount.textContent = String(imp.length);
-    els.importedList.innerHTML = imp.slice(0, 80).map(item => `
-      <button type="button" class="sb-item" data-open-imported="${esc(item.sourceKey)}">
-        <div class="sb-item-row">
-          <span class="sb-item-title">${esc(item.title)}</span>
-          <span class="agent-pill">${esc(item.harness)}</span>
-        </div>
-        <div class="sb-item-meta">
-          ${item.projectId ? `<span>${esc(item.projectId)}</span>` : ''}
-        </div>
-      </button>
-    `).join('') || `<div style="font-size:12px;color:var(--text-faint);padding:4px">No past sessions indexed yet.</div>`;
+    if (els.importedCount) els.importedCount.textContent = String(imp.length);
+    if (els.importedList) {
+      els.importedList.innerHTML = imp.slice(0, 80).map(item => `
+        <button type="button" class="sb-item" data-open-imported="${esc(item.sourceKey)}">
+          <div class="sb-item-row">
+            <span class="sb-item-title">${esc(item.title)}</span>
+            <span class="agent-pill">${esc(item.harness)}</span>
+          </div>
+          <div class="sb-item-meta">
+            ${item.projectId ? `<span>${esc(item.projectId)}</span>` : ''}
+          </div>
+        </button>
+      `).join('') || `<div style="font-size:12px;color:var(--text-faint);padding:4px">No past sessions indexed yet.</div>`;
+    }
   }
 
   function renderHeader() {
@@ -413,9 +373,12 @@ export function mountV2Chat(rootEl, {
   }
 
   function renderConnStatus() {
-    els.connStatus.className = 'conn-pill ' + store.wsState;
+    if (!els.connStatus) return;
+    els.connStatus.className = (embedded ? 'conn-pill conn-pill-compact ' : 'conn-pill ') + store.wsState;
     els.connStatus.innerHTML = `<span class="dot"></span>${
-      store.wsState === 'live' ? 'Live sync connected' : store.wsState === 'connecting' ? 'Connecting…' : 'Offline — reconnecting…'
+      store.wsState === 'live' ? (embedded ? 'Live' : 'Live sync connected')
+        : store.wsState === 'connecting' ? 'Connecting…'
+          : 'Offline…'
     }`;
   }
 
@@ -510,106 +473,124 @@ export function mountV2Chat(rootEl, {
     if (hasWaiting) renderAll('wait_tick');
   }, 1000);
 
-  // ---- Interactions ----
-  els.openSidebarBtn.addEventListener('click', () => els.sidebar.classList.add('open'));
-  els.closeSidebarBtn.addEventListener('click', () => els.sidebar.classList.remove('open'));
-
-  els.newChatBtn.addEventListener('click', async () => {
-    closeEmbeddedLiveTerminal();
-    const proj = store.selectedProjectId ? store.projects.find(p => p.id === store.selectedProjectId) : null;
-    store.startBlankDraft({ cwd: proj ? proj.path : '', projectId: proj ? proj.id : '' });
-    mainComposer.clearBranchMode();
-    await clipProjectMemoryForCwd(proj ? proj.path : '');
-    els.sidebar.classList.remove('open');
-    if (typeof onConvChanged === 'function') onConvChanged(null);
-    mainComposer.focus();
-  });
-
-  els.projectsList.addEventListener('click', async e => {
-    const chip = e.target.closest('[data-proj-id]');
-    if (!chip) return;
-    const pid = chip.dataset.projId;
-    const ppath = chip.dataset.projPath;
-    store.selectedProjectId = store.selectedProjectId === pid ? null : pid;
-    await store.loadConversations();
-    if (store.selectedProjectId) {
-      if (!store.activeConvId) {
-        store.draftCwd = ppath;
-        renderHeader();
-        await clipProjectMemoryForCwd(ppath);
-      }
-      workspacePanel.curDir = '';
-      workspacePanel.openFile = null;
-      if (!els.rightPanel.hidden && rightTab === 'files') workspacePanel.renderFiles();
-    }
-  });
-
-  els.clearProjectFilter.addEventListener('click', async () => {
-    store.selectedProjectId = null;
-    await store.loadConversations();
-  });
-
-  els.conversationsList.addEventListener('click', async e => {
-    const btn = e.target.closest('[data-open-conv]');
-    if (!btn) return;
-    try {
-      closeEmbeddedLiveTerminal();
-      await store.openConversation(btn.dataset.openConv);
-      mainComposer.clearBranchMode();
-      mainComposer.setProjectMemory(null);
-      workspacePanel.curDir = '';
-      workspacePanel.openFile = null;
-      if (!els.rightPanel.hidden) renderRightPanel();
-      els.sidebar.classList.remove('open');
-      if (typeof onConvChanged === 'function') onConvChanged(btn.dataset.openConv);
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  els.importedList.addEventListener('click', async e => {
-    const btn = e.target.closest('[data-open-imported]');
-    if (!btn) return;
-    try {
-      closeEmbeddedLiveTerminal();
-      toast('Opening session in unified chat…');
-      const res = await api('/api/v2/imported/open', { method: 'POST', body: { sourceKey: btn.dataset.openImported } });
-      await store.loadConversations();
-      await store.openConversation(res.conversation.id);
-      els.sidebar.classList.remove('open');
-      if (typeof onConvChanged === 'function') onConvChanged(res.conversation.id);
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
-  els.rescanImportedBtn.addEventListener('click', async () => {
-    try {
-      const res = await api('/api/v2/imported/scan', { method: 'POST', body: {} });
-      store.imported = res.items || [];
-      renderSidebar();
-      toast(`Indexed ${res.scanned} past conversations.`);
-    } catch (err) {
-      toast(err.message);
-    }
-  });
-
+  // ---- Interactions (standalone sidebar only; embedded mode uses Chattering's single main sidebar) ----
   let searchTimer = null;
-  els.searchInput.addEventListener('input', () => {
-    searchQuery = els.searchInput.value.trim();
-    clearTimeout(searchTimer);
-    if (!searchQuery) {
-      searchResults = null;
-      renderSidebar();
-      return;
-    }
-    searchTimer = setTimeout(async () => {
+  if (els.openSidebarBtn && els.sidebar) {
+    els.openSidebarBtn.addEventListener('click', () => els.sidebar.classList.add('open'));
+  }
+  if (els.closeSidebarBtn && els.sidebar) {
+    els.closeSidebarBtn.addEventListener('click', () => els.sidebar.classList.remove('open'));
+  }
+
+  if (els.newChatBtn) {
+    els.newChatBtn.addEventListener('click', async () => {
+      closeEmbeddedLiveTerminal();
+      const proj = store.selectedProjectId ? store.projects.find(p => p.id === store.selectedProjectId) : null;
+      store.startBlankDraft({ cwd: proj ? proj.path : '', projectId: proj ? proj.id : '' });
+      mainComposer.clearBranchMode();
+      await clipProjectMemoryForCwd(proj ? proj.path : '', proj ? proj.id : '');
+      if (els.sidebar) els.sidebar.classList.remove('open');
+      if (typeof onConvChanged === 'function') onConvChanged(null);
+      mainComposer.focus();
+    });
+  }
+
+  if (els.projectsList) {
+    els.projectsList.addEventListener('click', async e => {
+      const chip = e.target.closest('[data-proj-id]');
+      if (!chip) return;
+      const pid = chip.dataset.projId;
+      const ppath = chip.dataset.projPath;
+      store.selectedProjectId = store.selectedProjectId === pid ? null : pid;
+      await store.loadConversations();
+      if (store.selectedProjectId) {
+        if (!store.activeConvId) {
+          store.draftCwd = ppath;
+          renderHeader();
+          await clipProjectMemoryForCwd(ppath, pid);
+        }
+        workspacePanel.curDir = '';
+        workspacePanel.openFile = null;
+        if (!els.rightPanel.hidden && rightTab === 'files') workspacePanel.renderFiles();
+      }
+    });
+  }
+
+  if (els.clearProjectFilter) {
+    els.clearProjectFilter.addEventListener('click', async () => {
+      store.selectedProjectId = null;
+      await store.loadConversations();
+    });
+  }
+
+  if (els.conversationsList) {
+    els.conversationsList.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-open-conv]');
+      if (!btn) return;
       try {
-        searchResults = await api(`/api/v2/search?q=${encodeURIComponent(searchQuery)}`);
+        closeEmbeddedLiveTerminal();
+        await store.openConversation(btn.dataset.openConv);
+        mainComposer.clearBranchMode();
+        mainComposer.setProjectMemory(null);
+        workspacePanel.curDir = '';
+        workspacePanel.openFile = null;
+        if (!els.rightPanel.hidden) renderRightPanel();
+        if (els.sidebar) els.sidebar.classList.remove('open');
+        if (typeof onConvChanged === 'function') onConvChanged(btn.dataset.openConv);
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
+
+  if (els.importedList) {
+    els.importedList.addEventListener('click', async e => {
+      const btn = e.target.closest('[data-open-imported]');
+      if (!btn) return;
+      try {
+        closeEmbeddedLiveTerminal();
+        toast('Opening session in unified chat…');
+        const res = await api('/api/v2/imported/open', { method: 'POST', body: { sourceKey: btn.dataset.openImported } });
+        await store.loadConversations();
+        await store.openConversation(res.conversation.id);
+        if (els.sidebar) els.sidebar.classList.remove('open');
+        if (typeof onConvChanged === 'function') onConvChanged(res.conversation.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
+
+  if (els.rescanImportedBtn) {
+    els.rescanImportedBtn.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/v2/imported/scan', { method: 'POST', body: {} });
+        store.imported = res.items || [];
         renderSidebar();
-      } catch {}
-    }, 180);
-  });
+        toast(`Indexed ${res.scanned} past conversations.`);
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
+
+  if (els.searchInput) {
+    els.searchInput.addEventListener('input', () => {
+      searchQuery = els.searchInput.value.trim();
+      clearTimeout(searchTimer);
+      if (!searchQuery) {
+        searchResults = null;
+        renderSidebar();
+        return;
+      }
+      searchTimer = setTimeout(async () => {
+        try {
+          searchResults = await api(`/api/v2/search?q=${encodeURIComponent(searchQuery)}`);
+          renderSidebar();
+        } catch {}
+      }, 180);
+    });
+  }
 
   els.convTitleInput.addEventListener('change', async () => {
     if (!store.activeConvId) return;
@@ -758,7 +739,7 @@ export function mountV2Chat(rootEl, {
       closeEmbeddedLiveTerminal();
       store.startBlankDraft({ cwd, projectId });
       mainComposer.clearBranchMode();
-      await clipProjectMemoryForCwd(cwd);
+      await clipProjectMemoryForCwd(cwd, projectId);
       mainComposer.focus();
     },
     destroy() {

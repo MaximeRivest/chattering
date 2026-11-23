@@ -1058,3 +1058,192 @@ test('a person on their own account: the editor\u2019s AI, reviews, links, deleg
   assert.ok(viaBrowser.item && viaBrowser.item.dir.startsWith(library + '/'), JSON.stringify(viaBrowser));
   assert.equal(asTest(`stat -c %U ${viaBrowser.item.dir}/item.json`).stdout.trim(), ACCOUNT);
 });
+
+test('Chattering v2 on her own Linux account: Hands worker, shared projects, hub project memory, sharing, single-truth index, and Just look symlinks', { skip: skip || (!node && 'no node in the Nix store'), timeout: 180000 }, async t => {
+  const crypto = require('node:crypto');
+  const tag = 'v2acct-' + process.pid + '-' + Date.now().toString(36);
+  const TMP = path.join(os.homedir(), '.cache', 'chattering-test-homes');
+  fs.mkdirSync(TMP, { recursive: true });
+  const home = fs.mkdtempSync(path.join(TMP, 'accounts-v2-'));
+  const agent = path.join(home, '.pi', 'agent');
+  fs.mkdirSync(path.join(agent, 'extensions'), { recursive: true });
+  fs.writeFileSync(path.join(agent, 'auth.json'), '{}');
+  fs.writeFileSync(path.join(agent, 'settings.json'), '{}');
+  const secretDir = path.join(home, 'Projects', 'secret');
+  fs.mkdirSync(secretDir, { recursive: true });
+  fs.writeFileSync(path.join(secretDir, 'plan.md'), 'THE OWNER SECRET PLAN\n');
+  const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'acct-v2-shared-'));
+  fs.chmodSync(shared, 0o755);
+
+  // Her private project in /home/chattering-test/Projects/<tag> (unreadable by the hub)
+  const proj = path.join('/home', ACCOUNT, 'Projects', tag);
+  assert.equal(asTest(`mkdir -p ${proj} && echo "Tess local project rules for ${tag}" > ${proj}/AGENTS.md`).status, 0);
+
+  // Hub shared project memory in owner's NOTES_DIR/projects/<slug>
+  const tagSlug = `${tag.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50)}-${crypto.createHash('sha256').update(tag).digest('hex').slice(0, 8)}`;
+  const hubMemDir = path.join(home, 'notes', 'chattering', 'projects', tagSlug);
+  fs.mkdirSync(hubMemDir, { recursive: true });
+  fs.writeFileSync(path.join(hubMemDir, 'overview.md'), `Hub shared memory overview for ${tag}.\n`);
+
+  // One existing Pi session owned by chattering-test in her real /var/lib/chattering/people/chattering-test/sessions folder
+  const piDirName = require('../runtime.js').piSessionDirName(proj);
+  const herSessDir = path.join(sessionsRoot, piDirName);
+  const sessId = '01a0v2test' + crypto.randomBytes(8).toString('hex');
+  const herSessFile = path.join(herSessDir, `2026-11-23T10-00-00-000Z_${sessId}.jsonl`);
+  const seedLines = [
+    JSON.stringify({ type: 'session', version: 3, id: sessId, timestamp: '2026-11-23T10:00:00.000Z', cwd: proj, tag }),
+    JSON.stringify({ type: 'message', id: 'u1', parentId: null, timestamp: '2026-11-23T10:00:01.000Z', message: { role: 'user', content: `Hello from ${tag}` } }),
+    JSON.stringify({ type: 'message', id: 'a1', parentId: 'u1', timestamp: '2026-11-23T10:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: `Verified reply for ${tag}` }], model: 'fixture-chat' } }),
+  ].join('\n') + '\n';
+  assert.equal(asTest(`mkdir -p ${herSessDir} && cat > ${herSessFile} <<'EOF'\n${seedLines}EOF`).status, 0);
+
+  const port = await freePort(), tlsPort = await freePort();
+  registerConsole(port, 'install-tok');
+  let log = '';
+  const child = spawn(node, ['server.js'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      ...require('./helpers/home-env.js').homeEnv(home),
+      PORT: String(port),
+      CHATTERING_TLS_PORT: String(tlsPort),
+      CHATTERING_PREVIEW_PORT: '0',
+      CHATTERING_PREVIEW_TLS_PORT: '0',
+      CHATTERING_NO_WATCH: '1',
+      CHATTERING_NO_LEDGER: '1',
+      CHATTERING_NO_SYNC: '1',
+      CHATTERING_CACHE_DIR: path.join(home, 'cache'),
+      CHATTERING_CHECKPOINT_DIR: path.join(home, 'checkpoints'),
+      CHATTERING_DELEGATION_ROOT: path.join(home, 'delegations'),
+      PI_CODING_AGENT_DIR: agent,
+      PI_AGENT_DIR: agent,
+      CHATTERING_HOST: '',
+      CHATTERING_LAN: '1',
+      CHATTERING_PUBLIC_URL: '',
+      CHATTERING_TOKEN: 'install-tok',
+      CHATTERING_NODE: node,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', b => log += b);
+  child.stderr.on('data', b => log += b);
+
+  const probeFile = `bwrap-probe-${tag}.txt`;
+  t.after(async () => {
+    await require('./helpers/cleanup.js').stopAndRemove(child, home);
+    fs.rmSync(shared, { recursive: true, force: true });
+    asTest(`rm -rf ${proj} ${herSessFile} ${path.join(sessionsRoot, probeFile)}; rmdir ${herSessDir} 2>/dev/null || true; rmdir /home/${ACCOUNT}/Projects 2>/dev/null || true`);
+  });
+
+  const local = 'http://127.0.0.1:' + port, remote = 'http://' + lanIp() + ':' + port;
+  const post = (url, body, cookie) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) }, body: JSON.stringify(body) });
+  const get = (url, cookie) => fetch(url, { headers: cookie ? { Cookie: cookie } : {} });
+  const fail = what => what + '\n--- server log ---\n' + log.slice(-3000);
+  const okJson = async (label, p) => { const r = await p; const txt = await r.text(); assert.equal(r.status, 200, fail(`${label}: HTTP ${r.status}: ${txt}`)); return JSON.parse(txt); };
+
+  await until(async () => { try { return (await get(local + '/api/v2/health')).ok; } catch { return false; } }, 30000, 'the server');
+
+  const added = await okJson('add Tess', post(local + '/api/users/add', { name: 'Tess' }));
+  const tessIn = await fetch(remote + '/?token=' + encodeURIComponent(new URL(added.inviteLink).searchParams.get('token')), { redirect: 'manual' });
+  const tess = (tessIn.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(tess, 'Tess has a session cookie');
+  const linked = await okJson('link account', post(local + '/api/users/account', { id: added.user.id, account: ACCOUNT, models: 'shared' }));
+  assert.equal(linked.account && linked.account.status, 'ready', fail(JSON.stringify(linked)));
+
+  // Wait for her seeded Pi session to be scanned
+  const key = await until(async () => {
+    const list = await (await get(remote + '/api/sessions', tess)).json();
+    const hit = Array.isArray(list) && list.find(s => s.key && s.key.includes(sessId));
+    return hit ? hit.key : null;
+  }, 20000, 'seeded account session in /api/sessions');
+
+  // 1. Health & Projects (her private ~/Projects/<tag> via Hands worker + hub shared project)
+  const v2Health = await okJson('v2 health', get(remote + '/api/v2/health', tess));
+  assert.equal(v2Health.ok, true);
+  assert.equal(v2Health.embedded, true);
+
+  // Register a shared project on the hub so we verify BOTH her private folder and hub-registered shared projects appear!
+  await okJson('create shared project', post(local + '/api/project/create', { name: 'shared-' + tag, cwd: shared }));
+  const v2Projs = await okJson('v2 projects', get(remote + '/api/v2/projects', tess));
+  assert.ok((v2Projs.projects || []).some(p => p.path === proj && p.hasMemory === true), 'v2 lists her private project with hub hasMemory via her account Hands worker: ' + JSON.stringify(v2Projs.projects).slice(0, 500));
+  assert.ok((v2Projs.projects || []).some(p => p.name === 'shared-' + tag), 'v2 ALSO lists hub-registered shared projects: ' + JSON.stringify(v2Projs.projects).slice(0, 500));
+
+  // 2. Hub shared project memory (NOTES_DIR/projects/<slug>) + her own local AGENTS.md!
+  const v2Mem = await okJson('v2 memory', get(remote + '/api/v2/projects/memory?cwd=' + encodeURIComponent(proj) + '&projectId=' + encodeURIComponent(tag), tess));
+  assert.ok(v2Mem.memory && v2Mem.memory.text.includes(`Hub shared memory overview for ${tag}`), 'hub NOTES_DIR project memory loads for account user: ' + JSON.stringify(v2Mem));
+  assert.ok(v2Mem.memory.text.includes(`Tess local project rules for ${tag}`), 'account user local AGENTS.md merges with hub memory');
+
+  // 3. Linux OS enforcement inside her Hands worker: reads her own files, denied owner's private secret!
+  const v2ReadHers = await okJson('v2 read hers', get(remote + '/api/v2/files/read?cwd=' + encodeURIComponent(proj) + '&path=AGENTS.md', tess));
+  assert.match(v2ReadHers.file.content, new RegExp(tag));
+  const v2ReadSecret = await get(remote + '/api/v2/files/read?cwd=' + encodeURIComponent(secretDir) + '&path=plan.md', tess);
+  assert.notEqual(v2ReadSecret.status, 200, 'her Hands worker cannot read the owner’s private folder');
+
+  // 4. Isolation + explicit sharing via /api/access (see -> 403 on PATCH, act -> 200 on PATCH)
+  const ownerV2Resp = await post(local + '/api/v2/conversations', { title: 'Owner private v2 ' + tag, cwd: shared });
+  assert.equal(ownerV2Resp.status, 201);
+  const ownerV2 = (await ownerV2Resp.json()).conversation;
+  assert.equal((await get(remote + '/api/v2/conversations/' + encodeURIComponent(ownerV2.id), tess)).status, 403, 'unshared owner v2 chat is 403 for Tess');
+
+  const shareSee = await fetch(local + '/api/access', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'v2:' + ownerV2.id, mode: 'listed', listed: { ['user:' + added.user.id]: 'see' } }),
+  });
+  assert.equal(shareSee.status, 200, 'owner shares v2 chat read-only with Tess');
+  const tessSee = await okJson('tess reads shared v2', get(remote + '/api/v2/conversations/' + encodeURIComponent(ownerV2.id), tess));
+  assert.equal(tessSee.canAct, false);
+  const tessPatchBlocked = await fetch(remote + '/api/v2/conversations/' + encodeURIComponent(ownerV2.id), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: tess },
+    body: JSON.stringify({ title: 'Should fail' }),
+  });
+  assert.equal(tessPatchBlocked.status, 403, 'read-only share blocks mutation');
+
+  const shareAct = await fetch(local + '/api/access', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: 'v2:' + ownerV2.id, mode: 'listed', listed: { ['user:' + added.user.id]: 'act' } }),
+  });
+  assert.equal(shareAct.status, 200);
+  const tessPatchOk = await fetch(remote + '/api/v2/conversations/' + encodeURIComponent(ownerV2.id), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Cookie: tess },
+    body: JSON.stringify({ title: 'Shared v2 edited by Tess ' + tag }),
+  });
+  assert.equal(tessPatchOk.status, 200, 'act share allows Tess to edit');
+
+  // 5. Single storage truth: open her v1 conversation in v2 -> ONE row in /api/sessions (zero duplicates), searchable & readable via /api/records!
+  const importedV2 = (await okJson('open-v1 in v2', post(remote + '/api/v2/open-v1', { key }, tess))).conversation;
+  assert.ok(importedV2 && importedV2.id, JSON.stringify(importedV2));
+  const v2Key = 'v2:' + importedV2.id;
+  const tessSessions = await okJson('tess sessions', get(remote + '/api/sessions', tess));
+  assert.ok(tessSessions.some(s => s.key === v2Key), 'unified v2 conversation appears in main /api/sessions sidebar');
+  assert.equal(tessSessions.some(s => s.key === key), false, 'raw v1 duplicate is deduplicated from /api/sessions once opened in v2');
+  const recShow = await okJson('records show v2', get(remote + '/api/records/show?id=' + encodeURIComponent(v2Key), tess));
+  assert.match(recShow.text || '', new RegExp(`Verified reply for ${tag}`), 'chattering show reads v2 conversation: ' + JSON.stringify(recShow).slice(0, 300));
+  const recSearch = await okJson('records search v2', get(remote + '/api/records/search?q=' + encodeURIComponent(tag), tess));
+  assert.match(recSearch.text || '', new RegExp(tag), 'chattering search finds v2 conversation: ' + JSON.stringify(recSearch).slice(0, 300));
+
+  // 6. Real Linux bwrap `Just look` check as ACCOUNT with her REAL ~/.pi/agent/sessions -> /var/lib/chattering/people/chattering-test/sessions symlink!
+  const pubDir = fs.readdirSync(accounts.DEFAULT_RUNTIME_DIR).filter(d => d.startsWith('app-')).sort((a, b) =>
+    fs.statSync(path.join(accounts.DEFAULT_RUNTIME_DIR, b)).mtimeMs - fs.statSync(path.join(accounts.DEFAULT_RUNTIME_DIR, a)).mtimeMs
+  )[0];
+  assert.ok(pubDir, 'published runtime dir exists for account');
+  const sandboxMod = path.join(accounts.DEFAULT_RUNTIME_DIR, pubDir, 'v2', 'hands', 'sandbox.js');
+  const probeScript = [
+    `const sb = require(${JSON.stringify(sandboxMod)});`,
+    `const { execFileSync } = require('node:child_process');`,
+    `if (!sb.findBwrap(process.env)) { console.log('NO_BWRAP'); process.exit(0); }`,
+    `const cmd = ${JSON.stringify(`echo ok > ~/.pi/agent/sessions/${probeFile} && (echo bad > ${proj}/blocked.txt 2>/dev/null && echo WROTE_PROJ || echo BLOCKED_PROJ)`)};`,
+    `const w = sb.wrapCommand('/bin/sh', ['-c', cmd], { agentId: 'pi', cwd: ${JSON.stringify(proj)}, access: 'look', env: process.env });`,
+    `process.stdout.write(execFileSync(w.file, w.args, { encoding: 'utf8' }));`,
+  ].join(' ');
+  const b64 = Buffer.from(probeScript, 'utf8').toString('base64');
+  const lookRes = asTest(`${node} -e "eval(Buffer.from('${b64}','base64').toString('utf8'))"`);
+  assert.equal(lookRes.status, 0, 'Just look bwrap as real account failed: ' + lookRes.stderr + '\n' + lookRes.stdout);
+  if (!lookRes.stdout.includes('NO_BWRAP')) {
+    assert.match(lookRes.stdout, /BLOCKED_PROJ/, 'Just look blocks project writes as real account');
+    assert.equal(asTest(`cat ${path.join(sessionsRoot, probeFile)}`).stdout.trim(), 'ok', 'Just look writes through her real ~/.pi/agent/sessions symlink');
+  }
+});

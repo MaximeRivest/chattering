@@ -145,16 +145,28 @@ function runTurn(req, emit) {
   }
 
   const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : homeDir(env);
-  const storeDir = sessionsStoreDir(env);
+  let storeDir = null;
+  if (req.piSessionDir && path.isAbsolute(req.piSessionDir)) {
+    try {
+      fs.mkdirSync(req.piSessionDir, { recursive: true });
+      storeDir = req.piSessionDir;
+    } catch {}
+  }
+  if (!storeDir) storeDir = sessionsStoreDir(env);
   let sessionPath = req.nativeSessionPath || null;
   let sessionId = req.nativeSessionId || crypto.randomUUID();
 
-  // If no existing native session, create one (optionally seeded with handoff history).
+  // If no existing native session, create one in the person's real Pi session folder
+  // (using standard Pi naming so CLI `pi --resume` and v1 tooling recognize it too).
   if (!sessionPath || !fs.existsSync(sessionPath)) {
-    sessionPath = path.join(storeDir, `${sessionId}.jsonl`);
+    const tsPrefix = new Date().toISOString().replace(/[:.]/g, '-');
+    sessionPath = req.piSessionDir
+      ? path.join(storeDir, `${tsPrefix}_${sessionId}.jsonl`)
+      : path.join(storeDir, `${sessionId}.jsonl`);
     if (Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
       const lines = buildPiImportLines({ sessionId, cwd, turns: req.handoffTurns, targetAgentName: 'Pi' });
-      fs.writeFileSync(sessionPath, lines.map(l => JSON.stringify(l)).join('\n') + '\n', { mode: 0o600 });
+      const opts = req.piSessionDir ? undefined : { mode: 0o600 };
+      fs.writeFileSync(sessionPath, lines.map(l => JSON.stringify(l)).join('\n') + '\n', opts);
     }
   }
 

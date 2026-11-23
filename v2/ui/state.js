@@ -25,8 +25,9 @@ export async function api(path, { method = 'GET', body = null } = {}) {
 }
 
 export class Store {
-  constructor({ wsPath = '/ws' } = {}) {
+  constructor({ wsPath = '/ws', embedded = false } = {}) {
     this.wsPath = wsPath;
+    this.embedded = !!embedded;
     this.disposed = false;
     this.listeners = new Set();
     this.ws = null;
@@ -104,8 +105,8 @@ export class Store {
     const [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes] = await Promise.all([
       api('/api/v2/agents').catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
       api('/api/v2/projects').catch(() => ({ projects: [] })),
-      api('/api/v2/conversations').catch(() => ({ conversations: [] })),
-      api('/api/v2/imported').catch(() => ({ items: [] })),
+      this.embedded ? Promise.resolve({ conversations: [] }) : api('/api/v2/conversations').catch(() => ({ conversations: [] })),
+      this.embedded ? Promise.resolve({ items: [] }) : api('/api/v2/imported').catch(() => ({ items: [] })),
       api('/api/v2/modes').catch(() => ({ modes: [] })),
       api('/api/v2/plan-limits').catch(() => ({ planLimits: null })),
     ]);

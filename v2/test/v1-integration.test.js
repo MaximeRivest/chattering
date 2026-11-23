@@ -260,7 +260,27 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
   const modesRes = await (await get('/api/v2/modes')).json();
   assert.ok(Array.isArray(modesRes.modes), 'returns prompt modes list');
 
-  // 2. Multi-user isolation: Owner vs Member (Lilly)
+  const put = (p, body, cookie) => fetch(base + p, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : ownerAuth) },
+    body: JSON.stringify(body),
+  });
+  const patch = (p, body, cookie) => fetch(base + p, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : ownerAuth) },
+    body: JSON.stringify(body),
+  });
+
+  // 2. Multi-user isolation + explicit sharing (PUT /api/access) + shared project memory
+  const sharedProjDir = path.join(home, 'Projects', 'shared-lab');
+  fs.mkdirSync(sharedProjDir, { recursive: true });
+  fs.writeFileSync(path.join(sharedProjDir, 'AGENTS.md'), 'Shared lab local instructions.\n');
+  const crypto = require('node:crypto');
+  const sharedSlug = `shared-lab-${crypto.createHash('sha256').update('shared-lab').digest('hex').slice(0, 8)}`;
+  const hubMemDir = path.join(home, 'notes', 'chattering', 'projects', sharedSlug);
+  fs.mkdirSync(hubMemDir, { recursive: true });
+  fs.writeFileSync(path.join(hubMemDir, 'overview.md'), 'Hub shared overview for shared-lab.\n');
+
   const ownerConv = (await (await post('/api/v2/conversations', { title: 'Owner private roadmap', cwd: home })).json()).conversation;
   assert.ok(ownerConv && ownerConv.id);
 
@@ -271,13 +291,41 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
   const lillyCookie = (signIn.headers.get('set-cookie') || '').split(';')[0];
   assert.ok(lillyCookie, 'Lilly received session cookie');
 
-  // Lilly MUST NOT see Owner's v2 conversation
+  // Lilly MUST NOT see Owner's unshared private v2 conversation
   const lillyList = await (await get('/api/v2/conversations', lillyCookie)).json();
-  assert.equal(lillyList.conversations.some(c => c.id === ownerConv.id), false, 'Lilly must not see owner v2 chats');
+  assert.equal(lillyList.conversations.some(c => c.id === ownerConv.id), false, 'Lilly must not see owner private v2 chats');
   const lillyPeek = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
-  assert.equal(lillyPeek.status, 403, 'Lilly direct fetch of owner v2 chat must return 403');
+  assert.equal(lillyPeek.status, 403, 'Lilly direct fetch of owner private v2 chat must return 403');
 
-  // Lilly creates her own v2 conversation; Owner MUST NOT see it; /api/search finds it for Lilly!
+  // Explicit sharing via /api/access: Owner grants Lilly read-only ('see'), then read-write ('act')!
+  const grantSee = await put('/api/access', {
+    id: 'v2:' + ownerConv.id,
+    mode: 'listed',
+    listed: { ['user:' + added.user.id]: 'see' },
+  });
+  assert.equal(grantSee.status, 200, 'Owner can share v2 conversation via /api/access');
+  const lillySee = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
+  assert.equal(lillySee.status, 200, 'Lilly can read explicitly shared v2 chat');
+  const lillySeeData = await lillySee.json();
+  assert.equal(lillySeeData.canAct, false, 'read-only shared chat marks canAct=false');
+  const lillyMutateDenied = await patch(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, { title: 'Nope' }, lillyCookie);
+  assert.equal(lillyMutateDenied.status, 403, 'read-only shared chat refuses mutations');
+
+  const grantAct = await put('/api/access', {
+    id: 'v2:' + ownerConv.id,
+    mode: 'listed',
+    listed: { ['user:' + added.user.id]: 'act' },
+  });
+  assert.equal(grantAct.status, 200);
+  const lillyMutateOk = await patch(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, { title: 'Shared roadmap (edited)' }, lillyCookie);
+  assert.equal(lillyMutateOk.status, 200, 'act-shared v2 chat allows edits');
+
+  // Hub shared project memory loads for Lilly via /api/v2/projects/memory!
+  const memRes = await (await get(`/api/v2/projects/memory?cwd=${encodeURIComponent(sharedProjDir)}&projectId=shared-lab`, lillyCookie)).json();
+  assert.ok(memRes.memory && memRes.memory.text.includes('Hub shared overview for shared-lab'), 'hub NOTES_DIR project memory loads for Lilly');
+  assert.ok(memRes.memory.text.includes('Shared lab local instructions'), 'local AGENTS.md also merged');
+
+  // Lilly creates her own private v2 conversation; Owner MUST NOT see it; /api/search finds it for Lilly!
   const lillyConv = (await (await post('/api/v2/conversations', { title: 'Lilly quantum spectroscopy notes', cwd: home }, lillyCookie)).json()).conversation;
   assert.ok(lillyConv && lillyConv.id);
   const ownerList = await (await get('/api/v2/conversations')).json();
@@ -355,11 +403,18 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
   await sendCdp('Page.navigate', { url: base + '/?token=test-tok' });
 
   // Wait for v1 app.html to finish initial boot & route dispatch
-  await until(() => evalJs(`window.appBooted === true && Boolean(document.getElementById('v2ToggleBtn'))`), 15000, 'v1 app shell');
+  await until(() => evalJs(`window.appBooted === true && Boolean(document.getElementById('newLoose'))`), 15000, 'v1 app shell');
 
-  // Click 1-click v2 toggle button
-  await evalJs(`document.getElementById('v2ToggleBtn').click()`);
+  // Verify NO competing v2 toggle button clutter, and clicking '+ new' goes straight into unified v2 chat!
+  const hasToggleClutter = await evalJs(`Boolean(document.getElementById('v2ToggleBtn') || document.getElementById('sideV2Btn'))`);
+  assert.equal(hasToggleClutter, false, 'No duplicate v2/Classic toggle buttons in header or sidebar');
+
+  await evalJs(`document.getElementById('newLoose').click()`);
   await until(() => evalJs(`Boolean(document.querySelector('.v2-chat-root.v2-embedded [data-input]') && window.__chatteringV2)`), 15000, 'embedded v2 chat mount');
+
+  // Verify ZERO duplicate inner sidebar inside embedded v2!
+  const hasInnerSidebar = await evalJs(`Boolean(document.querySelector('.v2-chat-root.v2-embedded .sidebar'))`);
+  assert.equal(hasInnerSidebar, false, 'Embedded v2 must NOT render a duplicate inner sidebar');
 
   // Verify v2 composer is NOT hijacked by v1's fixed-position composer-dock!
   const compPos = await evalJs(`getComputedStyle(document.querySelector('.v2-chat-root .composer-dock')).position`);
@@ -418,10 +473,50 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
   })()`);
   assert.equal(ctxBridgeOk, true, 'Context Finder bridge attaches chips to v2 composer');
 
-  // Verify 1-click return to Classic view!
-  await evalJs(`document.querySelector('[data-v2="classicBtn"]').click()`);
-  await until(() => evalJs(`!document.body.classList.contains('v2-view') && !document.querySelector('.v2-chat-root')`), 5000, 'return to classic view');
+  // Verify returning Home unmounts v2 cleanly!
+  await evalJs(`goHome()`);
+  await until(() => evalJs(`!document.body.classList.contains('v2-view') && !document.querySelector('.v2-chat-root')`), 5000, 'return home unmounts v2 cleanly');
 
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();
+});
+
+test('Sandbox Just look mode resolves symlinked agent session folders (multi-account layout)', async () => {
+  const { expandWritablePaths, wrapCommand, findBwrap } = require('../hands/sandbox.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-symlink-sandbox-'));
+  try {
+    const fakeHome = path.join(tmp, 'home', 'lilly');
+    const peopleTarget = path.join(tmp, 'people', 'lilly', 'sessions');
+    const claudeTarget = path.join(tmp, 'people', 'lilly', 'claude');
+    const projDir = path.join(fakeHome, 'Projects', 'demo');
+    fs.mkdirSync(path.join(fakeHome, '.pi', 'agent'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(peopleTarget, { recursive: true });
+    fs.mkdirSync(claudeTarget, { recursive: true });
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.symlinkSync(peopleTarget, path.join(fakeHome, '.pi', 'agent', 'sessions'));
+    fs.symlinkSync(claudeTarget, path.join(fakeHome, '.claude', 'projects'));
+
+    const fakeEnv = { ...process.env, HOME: fakeHome };
+    const piWritable = expandWritablePaths([path.join(fakeHome, '.pi')], { agentId: 'pi', env: fakeEnv });
+    assert.ok(piWritable.includes(fs.realpathSync(peopleTarget)), 'resolves symlinked Pi sessions target: ' + JSON.stringify(piWritable));
+    const claudeWritable = expandWritablePaths([path.join(fakeHome, '.claude')], { agentId: 'claude', env: fakeEnv });
+    assert.ok(claudeWritable.includes(fs.realpathSync(claudeTarget)), 'resolves symlinked Claude projects target: ' + JSON.stringify(claudeWritable));
+
+    if (findBwrap(fakeEnv)) {
+      const wrapped = wrapCommand('/bin/sh', ['-c', `echo ok > "${path.join(fakeHome, '.pi', 'agent', 'sessions', 'probe.txt')}" && (echo bad > "${path.join(projDir, 'blocked.txt')}" 2>/dev/null && echo WROTE_PROJ || echo BLOCKED_PROJ)`], {
+        agentId: 'pi',
+        cwd: projDir,
+        access: 'look',
+        env: fakeEnv,
+      });
+      const { execFileSync } = require('node:child_process');
+      const out = execFileSync(wrapped.file, wrapped.args, { env: fakeEnv, encoding: 'utf8' });
+      assert.match(out, /BLOCKED_PROJ/, 'Just look blocks project writes');
+      assert.equal(fs.readFileSync(path.join(peopleTarget, 'probe.txt'), 'utf8').trim(), 'ok', 'Just look allows writing through symlinked session folder');
+      assert.equal(fs.existsSync(path.join(projDir, 'blocked.txt')), false);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

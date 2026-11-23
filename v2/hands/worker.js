@@ -47,8 +47,8 @@ const OPS = {
     return files.listProjects(process.env);
   },
 
-  async projectMemory(cwd) {
-    return files.loadProjectMemory(cwd, process.env);
+  async projectMemory(cwd, opts = {}) {
+    return files.loadProjectMemory(cwd, process.env, opts || {});
   },
 
   async filesList(cwd, relPath) {

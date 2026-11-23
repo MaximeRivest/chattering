@@ -28,14 +28,22 @@ function autoTitleFromText(text) {
 }
 
 class AgentCoordinator {
-  constructor({ notebook, hands, resolveMode = null, onUsage = null }) {
+  constructor({ notebook, hands, resolveMode = null, resolvePiSessionDir = null, onUsage = null, onConversationSynced = null }) {
     this.notebook = notebook;
     this.hands = hands;
     this.resolveMode = resolveMode;
+    this.resolvePiSessionDir = resolvePiSessionDir;
     this.onUsage = onUsage;
+    this.onConversationSynced = onConversationSynced;
     this.activeRuns = new Map();       // runId -> runState
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
+  }
+
+  _notifySynced(conversationId) {
+    if (typeof this.onConversationSynced === 'function') {
+      try { this.onConversationSynced(conversationId); } catch {}
+    }
   }
 
   async discover({ cwd = null, refresh = false } = {}) {
@@ -206,6 +214,7 @@ class AgentCoordinator {
       parts: storedParts,
       setHead: true,
     });
+    this._notifySynced(conv.id);
 
     const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, envelope.parts);
     const assistantNodes = [];
@@ -451,6 +460,8 @@ class AgentCoordinator {
         } catch {}
       }
 
+      this._notifySynced(conv.id);
+
       if (finalStatus === 'cancelled') {
         this.notebook.holdQueue(conv.id);
       } else {
@@ -470,11 +481,16 @@ class AgentCoordinator {
         errorText: runState.aborted ? 'Stopped by you.' : String((err && err.message) || err || 'Run failed'),
       }, { eventType: 'node_status' });
 
+      this._notifySynced(conv.id);
+
       // Hold queued follow-ups on failure so we never blindly fire after an error.
       this.notebook.holdQueue(conv.id);
     };
 
     try {
+      const piSessionDir = target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
+        ? this.resolvePiSessionDir(conv.cwd)
+        : null;
       await this.hands.startRun({
         runId,
         agentId: target.agentId,
@@ -487,6 +503,7 @@ class AgentCoordinator {
         images,
         nativeSessionId,
         nativeSessionPath,
+        piSessionDir,
         handoffTurns,
       }, { onEvent, onDone, onError });
     } catch (e) {

@@ -66,31 +66,33 @@ async function listProjects(env = process.env) {
 // Load project memory for ANY folder — works identically for EVERY AI agent!
 // Combines ~/notes/chattering/projects/<slug>-*/{overview,intent,environment,status}.md
 // and local AGENTS.md / CLAUDE.md when present.
-async function loadProjectMemory(cwd, env = process.env) {
+async function loadProjectMemory(cwd, env = process.env, { skipHubNotes = false } = {}) {
   if (!cwd || !path.isAbsolute(cwd)) return null;
   const name = path.basename(cwd);
   const sections = [];
   const sources = [];
 
-  // 1. Chattering notes project memory
-  const memRoot = path.join(notesDir(env), 'projects');
-  try {
-    const dirs = await fsp.readdir(memRoot, { withFileTypes: true });
-    const match = dirs.find(d => d.isDirectory() && d.name.replace(/-[0-9a-f]{6,12}$/i, '').toLowerCase() === name.toLowerCase());
-    if (match) {
-      const mdir = path.join(memRoot, match.name);
-      for (const fname of ['overview.md', 'intent.md', 'environment.md', 'status.md']) {
-        const fp = path.join(mdir, fname);
-        try {
-          const txt = (await fsp.readFile(fp, 'utf8')).trim();
-          if (txt) {
-            sections.push(`## ${fname.replace(/\.md$/, '')}\n${txt}`);
-            sources.push(fp);
-          }
-        } catch {}
+  // 1. Chattering notes project memory (skipped when the hub already loaded shared NOTES_DIR memory)
+  if (!skipHubNotes) {
+    const memRoot = path.join(notesDir(env), 'projects');
+    try {
+      const dirs = await fsp.readdir(memRoot, { withFileTypes: true });
+      const match = dirs.find(d => d.isDirectory() && d.name.replace(/-[0-9a-f]{6,12}$/i, '').toLowerCase() === name.toLowerCase());
+      if (match) {
+        const mdir = path.join(memRoot, match.name);
+        for (const fname of ['overview.md', 'intent.md', 'environment.md', 'status.md']) {
+          const fp = path.join(mdir, fname);
+          try {
+            const txt = (await fsp.readFile(fp, 'utf8')).trim();
+            if (txt) {
+              sections.push(`## ${fname.replace(/\.md$/, '')}\n${txt}`);
+              sources.push(fp);
+            }
+          } catch {}
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   // 2. Local project instructions (AGENTS.md / CLAUDE.md)
   for (const fname of ['AGENTS.md', 'CLAUDE.md']) {

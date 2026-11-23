@@ -58,6 +58,85 @@ function stateDirsForAgent(agentId, env = process.env) {
   return [];
 }
 
+function knownSymlinkSessionDirs(agentId, env = process.env) {
+  const h = homeDir(env);
+  const xdg = (k, fallback) => (env && env[k] && path.isAbsolute(env[k]) ? env[k] : path.join(h, fallback));
+  if (agentId === 'agy') return [path.join(h, '.gemini', 'antigravity-cli', 'conversations')];
+  if (agentId === 'claude') return [path.join(h, '.claude', 'projects')];
+  if (agentId === 'codex') return [path.join(env.CODEX_HOME || path.join(h, '.codex'), 'sessions')];
+  if (agentId === 'pi') {
+    const base = env.PI_CODING_AGENT_DIR || path.join(h, '.pi', 'agent');
+    return [path.join(base, 'sessions'), path.join(h, '.pi', 'agent', 'sessions')];
+  }
+  if (agentId === 'muse') return [path.join(xdg('XDG_DATA_HOME', '.local/share'), 'muse', 'sessions')];
+  return [];
+}
+
+// Expand writable paths for bwrap `--ro-bind / /`:
+// On multi-account machines (design/105, design/108), a person's agent session
+// folders in $HOME (e.g. ~/.pi/agent/sessions, ~/.claude/projects,
+// ~/.gemini/antigravity-cli/conversations) are symlinks into
+// /var/lib/chattering/people/<account>/<folder>. Binding only ~/.pi leaves the
+// symlink target read-only under `--ro-bind / /`, crashing `Just look` mode.
+// Resolve every symlink target (explicit + top-2-level scan inside state dirs)
+// and bind the real target directories writable too!
+function expandWritablePaths(rawPaths, { agentId = null, env = process.env } = {}) {
+  const exists = p => { try { return !!p && fs.existsSync(p); } catch { return false; } };
+  const isSymlink = p => { try { return !!p && fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+  const realOf = p => { try { return fs.realpathSync(p); } catch { return null; } };
+
+  const bound = new Set();
+  const addPath = p => {
+    if (!p || !exists(p)) return;
+    const real = realOf(p);
+    if (isSymlink(p)) {
+      // Keep the symlink itself intact inside its parent, and unlock its real target.
+      if (real && exists(real)) bound.add(real);
+    } else {
+      bound.add(path.resolve(p));
+      if (real && real !== path.resolve(p) && exists(real)) bound.add(real);
+    }
+  };
+
+  // Scan top 2 levels of each state directory for symlinks pointing outside $HOME.
+  const scanSymlinks = (dir, depth = 0) => {
+    if (depth > 2 || !dir || !exists(dir)) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const full = path.join(dir, e.name);
+      if (e.isSymbolicLink()) {
+        const real = realOf(full);
+        if (real && exists(real)) bound.add(real);
+      } else if (e.isDirectory() && depth < 2) {
+        scanSymlinks(full, depth + 1);
+      }
+    }
+  };
+
+  for (const p of rawPaths || []) {
+    addPath(p);
+    if (p && exists(p)) {
+      try {
+        if (fs.statSync(p).isDirectory()) scanSymlinks(p, 0);
+      } catch {}
+    }
+  }
+  for (const p of knownSymlinkSessionDirs(agentId, env)) {
+    addPath(p);
+  }
+
+  // Sort shortest first and drop redundant children whose parent is already bound.
+  const sorted = [...bound].sort((a, b) => a.length - b.length || a.localeCompare(b));
+  const pruned = [];
+  for (const p of sorted) {
+    if (pruned.some(parent => p === parent || p.startsWith(parent + path.sep))) continue;
+    pruned.push(p);
+  }
+  return pruned;
+}
+
 function wrapCommand(bin, args, {
   agentId,
   cwd,
@@ -93,7 +172,7 @@ function wrapCommand(bin, args, {
     for (const dir of [...new Set([cwd, path.dirname(bin), ...extraReadable].filter(Boolean))]) {
       if (hidden(dir) && exists(dir)) bwrapArgs.push('--ro-bind', dir, dir);
     }
-    const writable = [...new Set([...stateDirsForAgent(agentId, env), ...extraWritable].filter(Boolean))];
+    const writable = expandWritablePaths([...stateDirsForAgent(agentId, env), ...extraWritable], { agentId, env });
     for (const dir of writable) {
       if (exists(dir)) bwrapArgs.push('--bind', dir, dir);
     }
@@ -138,6 +217,7 @@ module.exports = {
   findBin,
   findBwrap,
   stateDirsForAgent,
+  expandWritablePaths,
   wrapCommand,
   cleanChildEnv,
 };
