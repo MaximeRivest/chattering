@@ -62,6 +62,7 @@ const DEFAULT_SETTINGS = {
   //   speechUrl     — speech-to-text (dictation, the voice reply loop)
   //   myVoiceUrl    — a second speech-to-text server, a small model of one
   //                   person's voice (speech-engines.js); each person picks
+  //   barkUrl       — a third one, Underdog Bark 3.0 Pro (speech-engines.js)
   //   ttsUrl        — text-to-speech (read aloud, spoken announcements)
   //   ttsVoice      — the voice name the TTS server knows; empty: its default
   //   voiceModelUrl — an OpenAI-compatible chat endpoint for spoken digests
@@ -69,6 +70,7 @@ const DEFAULT_SETTINGS = {
   //   speakerUrl    — the voice-print service (speaker/, "only my voice")
   speechUrl: '',
   myVoiceUrl: '',
+  barkUrl: '',
   ttsUrl: '',
   speakerUrl: '',
   // The listener's local models (design/102, "two small models"), off until
@@ -185,7 +187,7 @@ const DEFAULT_SETTINGS = {
   // publishing is off for that run), 'both' (Chattering's, and claude.ai
   // when asked to share), 'agent' (its own claude.ai pages only). Pages it
   // publishes to claude.ai are shown here too in every case.
-  liveTerminal: { agents: { claude: 'always', pi: 'choose', codex: 'choose', agy: 'always', muse: 'always' }, idleMinutes: 30, record: true, args: { claude: [], pi: [], codex: [], agy: [], muse: [] }, artifacts: 'chattering' },
+  liveTerminal: { agents: { claude: 'always', pi: 'choose', codex: 'choose', agy: 'choose', muse: 'always' }, agyBoxV1: true, idleMinutes: 30, record: true, args: { claude: [], pi: [], codex: [], agy: [], muse: [] }, artifacts: 'chattering' },
 };
 
 // What an install from before version 2 ran on without having saved it:
@@ -268,7 +270,7 @@ const MODEL_NAME = /^[\w./:@-]{1,200}$/;
 // types by hand are checked; everything else is normalized as before.
 function settingsInputError(src) {
   if (!src || typeof src !== 'object') return 'settings must be an object';
-  const urls = { semanticUrl: 'the search server', speechUrl: 'the speech-to-text server', myVoiceUrl: 'the “my voice” speech-to-text server', ttsUrl: 'the read-aloud server', speakerUrl: 'the voice-print server', voiceModelUrl: 'the spoken-digest model endpoint' };
+  const urls = { semanticUrl: 'the search server', speechUrl: 'the speech-to-text server', myVoiceUrl: 'the “my voice” speech-to-text server', barkUrl: 'the Bark speech-to-text server', ttsUrl: 'the read-aloud server', speakerUrl: 'the voice-print server', voiceModelUrl: 'the spoken-digest model endpoint' };
   for (const [k, what] of Object.entries(urls)) {
     const v = String(src[k] || '').trim();
     if (v && !SERVICE_URL.test(v)) return `${what} needs a full address starting with http:// or https://`;
@@ -465,6 +467,7 @@ function normalizeSettings(input) {
   const semanticUrl = normalizeServiceUrl(src.semanticUrl, { keepPath: false });
   const speechUrl = normalizeServiceUrl(src.speechUrl, { keepPath: false });
   const myVoiceUrl = normalizeServiceUrl(src.myVoiceUrl, { keepPath: false });
+  const barkUrl = normalizeServiceUrl(src.barkUrl, { keepPath: false });
   const ttsUrl = normalizeServiceUrl(src.ttsUrl, { keepPath: false });
   const speakerUrl = normalizeServiceUrl(src.speakerUrl, { keepPath: false });
   const voiceModelUrl = normalizeServiceUrl(src.voiceModelUrl);
@@ -518,6 +521,7 @@ function normalizeSettings(input) {
     semanticNs,
     speechUrl,
     myVoiceUrl,
+    barkUrl,
     ttsUrl,
     speakerUrl,
     ttsVoice,
@@ -560,12 +564,16 @@ function normalizeSettings(input) {
 }
 
 const LIVE_TERMINAL_CHOICES = ['off', 'choose', 'always'];
-const BOXLESS_AGENTS = ['claude', 'agy', 'muse'];
+const BOXLESS_AGENTS = ['claude', 'muse'];
 function normalizeLiveTerminal(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const agents = {};
   const given = src.agents && typeof src.agents === 'object' ? src.agents : {};
   for (const [id, fallback] of Object.entries(DEFAULT_SETTINGS.liveTerminal.agents)) agents[id] = LIVE_TERMINAL_CHOICES.includes(given[id]) ? given[id] : fallback;
+  // Before Antigravity got Chattering's native streaming box, BOXLESS_AGENTS
+  // forced `agy: 'always'` whenever settings were saved. Migrate once to
+  // `'choose'` unless `agyBoxV1` was already recorded.
+  if (!src.agyBoxV1 && agents.agy === 'always') agents.agy = 'choose';
   // Agents only their own program continues (no Chattering box to choose
   // instead): on or off, never "let me choose".
   for (const id of BOXLESS_AGENTS) if (agents[id] === 'choose') agents[id] = 'always';
@@ -577,7 +585,7 @@ function normalizeLiveTerminal(raw) {
     args[id] = list.filter(a => typeof a === 'string' && a.length && a.length <= 300 && !/[\0\r\n]/.test(a)).slice(0, 24);
   }
   const artifacts = ['chattering', 'both', 'agent'].includes(src.artifacts) ? src.artifacts : 'chattering';
-  return { agents, idleMinutes: idle >= 1 && idle <= 24 * 60 ? Math.round(idle) : DEFAULT_SETTINGS.liveTerminal.idleMinutes, record: src.record !== false, args, artifacts };
+  return { agents, agyBoxV1: true, idleMinutes: idle >= 1 && idle <= 24 * 60 ? Math.round(idle) : DEFAULT_SETTINGS.liveTerminal.idleMinutes, record: src.record !== false, args, artifacts };
 }
 
 // A relay is an https address (http only on this computer itself, for

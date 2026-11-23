@@ -121,6 +121,12 @@ const ROUTES = {
   '/api/conversation/claude-account': 'member',
   '/api/claude-accounts': 'member',
   '/api/claude-accounts/*': 'member',
+  // Sign-ins with the other agents that answer beside Pi's models
+  // (Antigravity, Muse Code) and Google Cloud without a key (design/114):
+  // the owner's, and those of a person on their own computer account; the
+  // handler refuses everyone else.
+  '/api/agent-accounts': 'member',
+  '/api/agent-accounts/*': 'member',
   '/api/conversation/handoff': 'guest', // act checked in the handler (harness/handoff.js)
   '/api/conversation/compact': 'guest',
   '/api/conversation/models': 'guest',
@@ -137,6 +143,7 @@ const ROUTES = {
   // Codex (design/87) runs as this machine's account: not for guests.
   // The handlers check the conversation (see or act) as well.
   'GET /api/codex/menus': 'member',
+  'GET /api/agy/menus': 'member',
   // An agent's own program, live (design/91). Guests too: the handlers say
   // per agent who may (walled people: Pi, inside their walls), check the
   // conversation (act) or the folder, and keep settings to the owner.
@@ -144,6 +151,8 @@ const ROUTES = {
   'PUT /api/codex/prefs': 'member',
   'POST /api/codex/release': 'member',
   'POST /api/codex/open-terminal': 'owner', // opens a window on this machine
+  'PUT /api/agy/prefs': 'member',
+  'POST /api/agy/open-terminal': 'owner', // opens a window on this machine
   '/api/branch': 'guest',
   '/api/fork': 'guest',
   '/api/run/abort': 'guest', // act on the run's conversation, checked in the handler
@@ -427,6 +436,9 @@ const ROUTES = {
   '/api/app/android': 'guest', // a version number and a public download address
   '/api/app/status': 'owner',
   '/api/app/stop': 'owner',
+  // Restart to use the code on disk (design/107): the machine's owner tier.
+  '/api/app/update': 'owner',
+  '/api/app/restart': 'owner',
   '/api/sso/check': 'owner',
 
   // ---- sockets (the upgrade handler passes through the same gate) ----
@@ -516,13 +528,16 @@ const ACCOUNT_ROUTES = {
   // Codex, Antigravity and Muse Code, their sign-ins, their folders; a
   // conversation moving to another agent is written into their folder by
   // their host (another account's is continued as their own copy).
-  '/api/conversation/handoff': 'theirs', 'GET /api/codex/menus': 'theirs', 'POST /api/codex/release': 'theirs',
-  // One-off model calls as them (their own Pi, their models): the editor's
-  // AI commands; a notebook from an answer, written by their host.
-  '/api/doc/ai': 'theirs', '/api/doc/ai-accept': 'theirs', '/api/doc/notebook-from-answer': 'theirs',
+  '/api/conversation/handoff': 'theirs', 'GET /api/codex/menus': 'theirs', 'POST /api/codex/release': 'theirs', 'GET /api/agy/menus': 'theirs',
   // Their own Claude subscriptions: folders in their home, made and read by
   // their host, signed in by their own Claude Code (claude-accounts.js).
   '/api/claude-accounts': 'theirs', '/api/claude-accounts/*': 'theirs', '/api/conversation/claude-account': 'theirs',
+  // Their own sign-ins with Antigravity and Muse Code (design/114): read,
+  // signed in and out by their host, as them (person-ops 'guest.*').
+  '/api/agent-accounts': 'theirs', '/api/agent-accounts/*': 'theirs',
+  // One-off model calls as them (their own Pi, their models): the editor's
+  // AI commands; a notebook from an answer, written by their host.
+  '/api/doc/ai': 'theirs', '/api/doc/ai-accept': 'theirs', '/api/doc/notebook-from-answer': 'theirs',
   // Change reviews, kept beside their saved file history by their own
   // process; a person reviews what their account ran.
   '/api/reviews': 'theirs', '/api/reviews/*': 'theirs',
@@ -615,7 +630,7 @@ const ACCOUNT_ROUTES = {
   // The context finder: the index and the records, except file names,
   // listed by their own host (design/110); a summary is their model call.
   'POST /api/context/find': 'theirs', 'GET /api/context/source': 'index', 'POST /api/context/summary': 'index',
-  '/api/node/aggregate': 'index', 'GET /api/public-links': 'index', 'PUT /api/codex/prefs': 'index',
+  '/api/node/aggregate': 'index', 'GET /api/public-links': 'index', 'PUT /api/codex/prefs': 'index', 'PUT /api/agy/prefs': 'index',
   'PUT /api/modes': 'index', 'POST /api/modes': 'index', '/api/modes/delete': 'index',
   '/api/files/deleted': 'theirs', '/api/files/stats': 'index', '/api/files/ridge': 'index',
   '/api/file-history/points': 'index', '/api/file-history/snapshot': 'index', '/api/file-history/changes': 'index',
@@ -702,12 +717,16 @@ const EVENTS = {
   // An agent's own program, live (design/91): its state, for those who see
   // the conversation.
   'live-terminal': keyed,
+  'live-terminal-restart': keyed, // its program restarts once idle (the strip's restart)
+  'agent-live': keyed, // an agent's own program at work, step by step (design/115)
   'agent-mode': keyed,
   // Claude subscriptions (claude-accounts.js): the owner's reach the owner
   // tier; a person's are sent to their screens only (broadcastToPerson,
   // marked `person`).
   'claude-account': ev => can => !!ev.person && can.key(ev.key),
   'claude-accounts': ev => () => !!ev.person,
+  // This install's code against its disk (design/107): restarting is the owner tier's.
+  'app-update': () => () => false,
   'voice-nav': ev => can => can.member && can.key(ev.key),
   'project-title': ev => can => can.project(ev.project),
   'file-activity': ev => can => (ev.convKey ? can.key(ev.convKey) : true) && (ev.path ? can.path(ev.path) : can.project(ev.project)),

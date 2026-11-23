@@ -8,6 +8,8 @@ require('./win-hide.js'); // first: on Windows nothing this starts opens a windo
 //   node ai-accounts-worker.js <authPath> <modelsPath> login <provider> <oauth|api_key>
 //   node ai-accounts-worker.js <authPath> <modelsPath> logout <provider>
 //   node ai-accounts-worker.js <authPath> <modelsPath> test <provider> <model>
+//   node ai-accounts-worker.js <authPath> <modelsPath> vertex <project> <location> <credentials file>
+//   node ai-accounts-worker.js <authPath> <modelsPath> vertex-models <project> <location> <credentials file>
 //
 // Lines of JSON go out on stdout:
 //   { t: 'event', event }            a step to show (auth_url, device_code, info, progress)
@@ -24,7 +26,7 @@ const { pathToFileURL } = require('url');
 const readline = require('readline');
 const { piPackageDir } = require('./runtime.js');
 
-const [authPath, modelsPath, op, a1, a2] = process.argv.slice(2);
+const [authPath, modelsPath, op, a1, a2, a3] = process.argv.slice(2);
 const out = msg => process.stdout.write(JSON.stringify(msg) + '\n');
 const quit = code => process.stdout.write('', () => process.exit(code));
 
@@ -102,15 +104,77 @@ async function main() {
     return;
   }
   if (op === 'logout') { await rt.logout(a1, { signal: AbortSignal.timeout(15000) }); out({ t: 'result', provider: a1 }); return; }
+  // Google Cloud without a key (design/114): Pi's own Vertex sign-in, its
+  // questions answered from what Chattering was given: a credentials file
+  // (a Google sign-in, never a key), the project, the place. Pi stores it
+  // in its own auth file, in its own form.
+  if (op === 'vertex') {
+    const scripted = { signal: cancel.signal, notify: () => {}, prompt: async p => {
+      const said = String(p.message || '');
+      if (p.type === 'select') return 'service-account'; // Pi's name for "a credentials file": any file Google's libraries take
+      if (/project/i.test(said)) return a1;
+      if (/location/i.test(said)) return a2;
+      if (/credential|file/i.test(said)) return a3;
+      throw new Error('Pi asked something this version of Chattering does not know how to answer: ' + said);
+    } };
+    await rt.login('google-vertex', 'api_key', scripted);
+    out({ t: 'result', provider: 'google-vertex' });
+    return;
+  }
+  // The Gemini models that project can call, asked of Google with the same
+  // sign-in (Pi's own list is fixed at its release).
+  if (op === 'vertex-models') {
+    const { GoogleAuth } = require(require.resolve('google-auth-library', { paths: [dir] }));
+    const client = await new GoogleAuth({ keyFilename: a3, scopes: ['https://www.googleapis.com/auth/cloud-platform'] }).getClient();
+    const hostName = a2 === 'global' ? 'aiplatform.googleapis.com' : a2 + '-aiplatform.googleapis.com';
+    const found = [];
+    let pageToken = '';
+    for (let page = 0; page < 10; page++) {
+      const res = await client.request({ url: 'https://' + hostName + '/v1beta1/publishers/google/models', params: { pageSize: 200, ...(pageToken ? { pageToken } : {}) }, headers: { 'x-goog-user-project': a1 }, timeout: 20000 });
+      for (const m of (res.data && res.data.publisherModels) || []) {
+        const id = String(m.name || '').split('/').pop();
+        if (/^gemini-/.test(id)) found.push({ id, stage: m.launchStage || '', version: m.versionId || '' });
+      }
+      pageToken = (res.data && res.data.nextPageToken) || '';
+      if (!pageToken) break;
+    }
+    // The models Pi ships itself: read without the models file, where
+    // Chattering's own earlier entries would pass for Pi's.
+    const fs = require('fs'), os = require('os');
+    const bare = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pi-catalog-')), 'models.json');
+    fs.writeFileSync(bare, '{}');
+    let known;
+    try {
+      const own = await SDK.ModelRuntime.create({ authPath, modelsPath: bare, allowModelNetwork: false, signal: AbortSignal.timeout(30000) });
+      known = new Set(own.getModels('google-vertex').map(m => m.id));
+    } finally { fs.rmSync(path.dirname(bare), { recursive: true, force: true }); }
+    out({ t: 'result', provider: 'google-vertex', models: found, known: [...known], shipped: true });
+    return;
+  }
   if (op === 'test') {
     const model = rt.getModel(a1, a2);
-    if (!model) throw new Error(`${a1} has no model ${a2}`);
+    // A provider that an extension of Pi adds (Claude Code's subscriptions)
+    // is known only to Pi itself, started with its extensions: ask there.
+    if (!model) {
+      const { execFile } = require('child_process');
+      const { piCommand } = require('./runtime.js');
+      const cmd = piCommand(['-p', '--no-session', '--no-tools', '--provider', a1, '--model', a2, 'Reply with one short friendly sentence that says you are ready to help.']);
+      const started = Date.now();
+      const text = await new Promise((resolve, reject) => execFile(cmd.file, cmd.args, { timeout: 90000, maxBuffer: 1024 * 1024, windowsHide: true },
+        (error, stdout, stderr) => error ? reject(new Error(String(stderr || stdout || error.message).trim().split('\n').filter(Boolean).pop() || `${a1} has no model ${a2}`)) : resolve(String(stdout).trim())));
+      if (!text) throw new Error('the model did not answer');
+      out({ t: 'result', provider: a1, model: a2, text: text.split('\n').filter(Boolean).pop(), ms: Date.now() - started });
+      return;
+    }
     const started = Date.now();
     const reply = await rt.completeSimple(model, {
       messages: [{ role: 'user', content: 'Reply with one short friendly sentence that says you are ready to help.', timestamp: Date.now() }],
-    }, { signal: AbortSignal.timeout(60000), maxTokens: 200 });
+    // Room to think first: a model that reasons before it writes spent 200
+    // tokens thinking and said nothing (Gemini 4 on Vertex, 2026-11-19).
+    }, { signal: AbortSignal.timeout(90000), maxTokens: 2000 });
     if (reply.stopReason === 'error' || reply.stopReason === 'aborted') throw new Error(reply.errorMessage || 'the model did not answer');
     const text = (reply.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
+    if (!text) throw new Error('the model answered without a word (it may have spent its turn thinking); it is reachable');
     out({ t: 'result', provider: a1, model: a2, text, ms: Date.now() - started });
     return;
   }

@@ -54,7 +54,7 @@ function readDocument(snap, profileOrRules = CLAUDE) {
     }
     for (let y = at - best; y < at; y++) superseded.add(y);
   }
-  const doc = { profile: profile.name, revision: snap.revision, mode: 'unknown', transcript: [], composer: null, menu: null, choice: null, status: null, footer: [], live: [], panel: false };
+  const doc = { profile: profile.name, revision: snap.revision, mode: 'unknown', transcript: [], composer: null, menu: null, choice: null, status: null, background: false, footer: [], live: [], panel: false };
 
   // ---- a choice dialog: one marked option, its siblings in its column ----
   const marker = new RegExp('^(\\s*)(' + profile.markers.map(m => m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')(\\s+)(\\S.*)$');
@@ -63,7 +63,11 @@ function readDocument(snap, profileOrRules = CLAUDE) {
   const STATUS = /^[✓✔●○◉•*] +/;
   const textCol = t => { const m = /^ *(?:[✓✔●○◉•*] +)?(?=\S)/.exec(t); return m ? m[0].length : -1; };
   const COUNTER = /^\(\d+\/\d+\)$/; // a long list's position: "(4/32)"
-  const HINT_NEAR = /enter|esc|confirm|cancel/i;
+  // Whole words: "esc" inside "describe" or "enter" inside "center" is the
+  // conversation's text, not how to answer.
+  const HINT_NEAR = /\b(enter|esc(ape)?|confirm|cancel)\b/i;
+  // A row that belongs to a list of its own: marked, or numbered.
+  const LISTED = /^\s*\d+\.\s+\S/;
   const HINT_FAR = /\b(enter|esc(ape)?|confirm|cancel)\b/i;
   // The first confident dialog whose marked row lies in [from, to), or null.
   // `inside`: within a region that may be an input box (only a hint line,
@@ -131,6 +135,17 @@ function readDocument(snap, profileOrRules = CLAUDE) {
       for (let r = last + 1; r < Math.min(inside ? to : bottom, last + (far ? 8 : 4)); r++) {
         const t = lines[r].text;
         if (isRule(lines[r], cols) || used.has(r)) break;
+        // Another list begins here: what is said under it is about it. An
+        // echoed two-line message ("> first line" / "  second line", which
+        // looks like a marked option and its sibling) just above a real
+        // question took that question's last option ("4. No, cancel") for
+        // its own "how to answer", and the message's lines were offered as
+        // the answers (Antigravity, 2026-11-20).
+        if (marker.test(t) || LISTED.test(t)) break;
+        // An answer or a step of the conversation (the program's own mark
+        // in front) is not how to answer either: a thought that happens to
+        // say "cancel" under an echoed message made that message a question.
+        if (profile.bullets.some(g => t.trimStart().startsWith(g + ' '))) break;
         if (profile.workingRe.some(re => re.test(t))) continue;
         if (r < last + 4 ? HINT_NEAR.test(t) : HINT_FAR.test(t)) { hint = { text: t.trim(), rows: [r] }; break; }
       }
@@ -263,7 +278,12 @@ function readDocument(snap, profileOrRules = CLAUDE) {
       // below; the menu and footer are looked for past its frame.
       let under = menuFrom != null ? menuFrom : below + 1;
       const list = menuFrom != null ? null : findChoice(under, bottom);
-      if (list && lines.slice(under, list.first).every(l => !l.text.trim())) {
+      // A completion list under "/" or "@" in the box (Antigravity's "/" menu
+      // marks its selected command with "> " and shows "tab Complete") is a
+      // menu, not a modal question waiting for an answer.
+      const isCompletion = !!(list && /^\s*[/@]/.test(doc.composer.text)
+        && (list.opts.every(o => /^[/@]/.test(o.label)) || (list.hint && /\btab\s+complete\b/i.test(list.hint.text))));
+      if (list && !isCompletion && lines.slice(under, list.first).every(l => !l.text.trim())) {
         const end = (list.hint ? list.hint.rows[0] : list.last) + 1;
         let r = end; while (r < bottom && !isRule(lines[r], cols)) r++;
         if (r < bottom) used.add(r); // the frame line that closes it
@@ -277,15 +297,19 @@ function readDocument(snap, profileOrRules = CLAUDE) {
         const m = ITEM.exec(lines[y].text);
         if (m && m[1]) { markedCol = lines[y].text.indexOf(m[2], lines[y].text.indexOf(m[1]) + 1); break; }
       }
+      let menuEnd = under;
       for (let y = under; y < bottom; y++) {
         const l = lines[y];
         const m = ITEM.exec(l.text);
         const inMarkedList = m && markedCol != null && l.text.indexOf(m[2]) === markedCol;
-        if (m && (inMarkedList || ((m[1] || !/^ {4,}/.test(l.text) || (items.length && items[0].marked !== undefined)) && !/^ {8,}/.test(l.text)))) items.push({ label: m[2], detail: m[3], fg: fgOf(l.runs), marked: !!m[1], col: l.text.indexOf(m[3], l.text.indexOf(m[2]) + m[2].length), rows: [y] });
-        else if (items.length && /^ {8,}\S/.test(l.text)) { const it = items[items.length - 1]; it.detail += ' ' + l.text.trim(); it.rows.push(y); }
-        else if (!l.text.trim() && items.length) break;
-        else if (!items.length) { if (l.text.trim()) doc.footer.push({ text: l.text.trim(), rows: [y] }); used.add(y); }
-        else break;
+        if (m && (inMarkedList || ((m[1] || !/^ {4,}/.test(l.text) || (items.length && items[0].marked !== undefined)) && !/^ {8,}/.test(l.text)))) {
+          items.push({ label: m[2], detail: m[3], fg: fgOf(l.runs), marked: !!m[1], col: l.text.indexOf(m[3], l.text.indexOf(m[2]) + m[2].length), rows: [y] });
+          menuEnd = y + 1;
+        }
+        else if (items.length && /^ {8,}\S/.test(l.text)) { const it = items[items.length - 1]; it.detail += ' ' + l.text.trim(); it.rows.push(y); menuEnd = y + 1; }
+        else if (!l.text.trim() && items.length) { menuEnd = y; break; }
+        else if (!items.length) { if (l.text.trim()) doc.footer.push({ text: l.text.trim(), rows: [y] }); used.add(y); menuEnd = y + 1; }
+        else { menuEnd = y; break; }
       }
       // A menu's descriptions start in one column; a status footer's right-
       // aligned fields do not.
@@ -296,7 +320,8 @@ function readDocument(snap, profileOrRules = CLAUDE) {
       // single row is a status line.
       // (Pi lists its commands without the "/": compared without it.)
       const bare = t => t.replace(/^[/@]/, '');
-      const lastOne = items.length === 1 && /^[/@]\S*$/.test(doc.composer.text) && bare(items[0].label).startsWith(bare(doc.composer.text));
+      const lastOne = items.length === 1 && /^[/@]\S*$/.test(doc.composer.text)
+        && (bare(items[0].label).startsWith(bare(doc.composer.text)) || (items[0].marked && /^[/@]/.test(items[0].label)));
       if (!aligned && !lastOne) { for (const it of items) { doc.footer.push({ text: it.label + '  ' + it.detail, rows: it.rows }); for (const y of it.rows) used.add(y); } items.length = 0; }
       if (items.length >= 2) {
         // The selected row is styled unlike the others (here: another colour).
@@ -309,6 +334,16 @@ function readDocument(snap, profileOrRules = CLAUDE) {
         doc.menu = { items: [{ label: items[0].label, detail: items[0].detail, selected: true, rows: items[0].rows }], selected: 0 };
         for (const y of items[0].rows) used.add(y);
       } else if (items.length === 1) { doc.footer.push({ text: items[0].label + '  ' + items[0].detail, rows: items[0].rows }); used.add(items[0].rows[0]); }
+      // Trailing counts, navigation hints and status bar lines under an
+      // unframed menu belong to the footer, not to `live`.
+      if (doc.menu && menuFrom == null) {
+        for (let y = menuEnd; y < bottom; y++) {
+          const t = lines[y].text;
+          if (used.has(y) || profile.workingRe.some(re => re.test(t))) continue;
+          if (t.trim() && !isRule(lines[y], cols)) doc.footer.push({ text: t.trim(), rows: [y] });
+          used.add(y);
+        }
+      }
     }
   }
 
@@ -319,11 +354,16 @@ function readDocument(snap, profileOrRules = CLAUDE) {
     // The question: the text just above the options, up to a rule, two
     // blank lines in a row (what came before the question), or 14 lines.
     const q = [];
+    let echoed = -1;
     for (let r = first - 1; r >= top && first - r <= 14; r--) {
       if (isRule(lines[r], cols) || used.has(r)) break;
       if (!lines[r].text.trim() && r - 1 >= top && !lines[r - 1].text.trim()) break;
+      // A message echoed above ("> its first line"): the question begins
+      // after it and after its wrapped lines.
+      if (marker.test(lines[r].text)) { echoed = r; break; }
       q.unshift(r);
     }
+    if (echoed >= 0) for (let r = echoed + 1; q.length && q[0] === r && /^\s+\S/.test(lines[r].text); r++) q.shift();
     while (q.length && !lines[q[0]].text.trim()) q.shift();
     for (const o of opts) { o.label = o.label.replace(/\s+/g, ' ').trim(); o.detail = o.detail.replace(/\s+/g, ' ').trim(); }
     doc.choice = {
@@ -345,6 +385,14 @@ function readDocument(snap, profileOrRules = CLAUDE) {
   // No working line on screen, but the window title says it works (Claude
   // Code while it writes its answer): working, with no row of its own.
   if (!doc.status && profile.titleWorkingRe && snap.title && profile.titleWorkingRe.test(snap.title)) doc.status = { working: true, text: 'Working…', rows: [], fromTitle: true };
+
+  // Background tasks (Antigravity's "N task(s) · /tasks" and running task
+  // lines in its footer): separate from `doc.status` so the input box stays
+  // open, while letting the server keep the session busy and quiet until
+  // background work finishes or the agent asks a question.
+  if (profile.backgroundRe.length && doc.footer.some(f => profile.backgroundRe.some(re => re.test(f.text)))) {
+    doc.background = true;
+  }
 
   // ---- transcript: everything above the live area, scrollback included ----
   let liveTop = Math.min(...[doc.composer && doc.composer.rows[0], doc.choice && doc.choice.rows[0], doc.status && doc.status.rows[0]].filter(v => v != null), bottom);

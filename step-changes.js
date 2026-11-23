@@ -60,18 +60,50 @@ function lineStats(a, b) {
 }
 const isText = buf => !buf.includes(0) && Buffer.from(buf.toString('utf8')).equals(buf);
 
-// The tool calls of one conversation file, both formats (Pi, Claude Code).
+// The tool calls of one conversation file: Pi, Claude Code, Codex,
+// Antigravity (.db SQLite) and Muse Code.
 const sessions = new Lru(64);
-async function sessionTools(file, readText = f => fsp.readFile(f, 'utf8')) {
-  const st = await fsp.stat(file);
-  const sig = st.mtimeMs + ':' + st.size;
+async function sessionTools(file, readText = f => fsp.readFile(f, 'utf8'), { stat = f => fsp.stat(f), readDbTools = null } = {}) {
+  const st = await stat(file);
+  const wal = /\.db$/i.test(String(file || '')) ? await Promise.resolve().then(() => stat(file + '-wal')).catch(() => null) : null;
+  const sig = (wal ? Math.max(st.mtimeMs, wal.mtimeMs) : st.mtimeMs) + ':' + (st.size + (wal ? wal.size : 0));
   const hit = sessions.get(file);
   if (hit && hit.sig === sig) return hit;
   const tools = new Map();
+  if (/\.db$/i.test(String(file || ''))) {
+    const rawTools = readDbTools ? await readDbTools(file) : require('./harness/agy-diffs.js').agyToolList(file);
+    const list = Array.isArray(rawTools) ? rawTools : (rawTools && rawTools.tools) || [];
+    for (const t of list) if (t && t.id) tools.set(t.id, t);
+    const out = { sig, tools };
+    sessions.set(file, out);
+    return out;
+  }
   const raw = await readText(file);
   for (const line of raw.split('\n')) {
     if (!line) continue;
     let row; try { row = JSON.parse(line); } catch { continue; }
+    // Codex rollout JSONL (response_item function_call / custom_tool_call / local_shell_call).
+    if (row.type === 'response_item' && row.payload && typeof row.payload === 'object') {
+      const it = row.payload, itTs = row.timestamp || '';
+      const id = it.call_id || it.id || null;
+      if ((it.type === 'function_call' || it.type === 'custom_tool_call' || it.type === 'local_shell_call') && id) {
+        let input = {};
+        if (it.type === 'function_call') { try { input = JSON.parse(it.arguments || '{}') || {}; } catch {} }
+        else if (it.type === 'custom_tool_call') input = { patch: it.input || '' };
+        else if (it.type === 'local_shell_call' && it.action) input = { command: Array.isArray(it.action.command) ? it.action.command.join(' ') : String(it.action.command || '') };
+        tools.set(id, { id, name: String(it.name || (it.type === 'local_shell_call' ? 'shell' : 'tool')), input, ts: itTs, done: false, success: null });
+        continue;
+      }
+      if ((it.type === 'function_call_output' || it.type === 'custom_tool_call_output' || it.type === 'local_shell_call_output') && it.call_id) {
+        const t = tools.get(it.call_id);
+        if (t) {
+          const outText = typeof it.output === 'string' ? it.output : JSON.stringify(it.output || '');
+          const failed = /verification failed|^Error|Process exited with code [1-9]/im.test(outText);
+          Object.assign(t, { done: true, success: !failed, endTs: itTs });
+        }
+        continue;
+      }
+    }
     const m = row.message || {}, ts = row.timestamp || (m.timestamp ? new Date(m.timestamp).toISOString() : '');
     if (m.role === 'toolResult' && m.toolCallId) {
       const t = tools.get(m.toolCallId); if (t) Object.assign(t, { done: true, success: !m.isError, endTs: ts });
@@ -151,7 +183,7 @@ function createStepChanges(deps) {
   // ---- one conversation's steps ----
   async function computeSteps(ctx, calls) {
     const cp = store(), out = new Map();
-    const { tools } = await sessionTools(ctx.file, deps.readSession);
+    const { tools } = await sessionTools(ctx.file, deps.readSession, { stat: p => io.stat(p), readDbTools: deps.readTools || null });
     const rowsAll = await cp.boundariesByCalls(calls);
     const rowsBy = new Map();
     for (const r of rowsAll) {

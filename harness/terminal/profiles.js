@@ -29,8 +29,12 @@
 //     markers    marks of the selected option in a question or a list
 //     glyphless  an input box may have no prompt mark (a framed region)
 //     working    patterns of a line that says the program is working
+//     background patterns of a footer line that says background tasks are running
 //     frameWorking  pattern of a label inside a frame line saying the same
 //     titleWorking  pattern of the terminal's window title while it works
+//   keys.pastePicture  the key with which the program reads a picture from
+//                the system clipboard (through wl-paste or xclip); absent:
+//                Chattering cannot hand it a picture
 //   keys.stop    the key that stops a reply (a key as the page describes
 //                it; host.js encodes it). Line breaks inside a message are
 //                pasted, which every line editor reads as text.
@@ -57,6 +61,7 @@ const GENERIC_SCREEN = {
   markers: ['❯', '›', '>'],
   glyphless: true,
   working: WORKING_LINES,
+  background: [],
   frameWorking: FRAME_WORKING,
   titleWorking: null,
 };
@@ -103,17 +108,32 @@ const PROFILES = {
   },
   // Antigravity CLI (Google), 1.3.4, recorded 2026-10-14. "> " opens its
   // box between two frame lines; "> " marks the selected row of its
-  // questions and of its / menu (read as a choice); "⣽  Generating..." and
-  // "esc to cancel" while it works; ● a step, ○ its thinking.
+  // questions and of its / menu (read as a menu, not a modal choice);
+  // "⣽  Generating..." while it works; "N task(s) · /tasks" and running
+  // task lines in its footer while background commands, timers or subagents
+  // run; ● a step, ○ its thinking.
   agy: {
-    id: 'agy', name: 'Antigravity', program: 'agy', box: false,
+    id: 'agy', name: 'Antigravity', program: 'agy', box: true,
     resume: ['--conversation', '{sessionId}'],
     // It picks a new conversation's id, and writes its file
     // (conversations/<id>.db) with the first message.
     start: [],
     newSession: 'detect', idPattern: 'uuid',
-    screen: { ...GENERIC_SCREEN, prompts: ['>'], bullets: ['●', '○'], result: '⎿', glyphless: false },
-    keys: { stop: { key: 'Escape' } },
+    screen: {
+      ...GENERIC_SCREEN,
+      prompts: ['>'],
+      bullets: ['●', '○'],
+      result: '⎿',
+      glyphless: false,
+      background: [
+        '\\b[1-9]\\d*\\s+task(?:\\(s\\)|s)?\\s+·\\s+/tasks\\b',
+        '^\\s*●\\s+\\[\\d{2}:\\d{2}:\\d{2}\\]\\s+.*\\brunning\\s*$',
+      ],
+    },
+    // Its paste key reads a picture from the system clipboard with
+    // wl-paste or xclip (clipboard/clip.sh answers for them): a picture
+    // pasted in Chattering goes in that way (design/115).
+    keys: { stop: { key: 'Escape' }, pastePicture: { key: 'v', ctrl: true } },
   },
   // Muse Code (Meta), 1.4.6, recorded 2026-10-14. "❯ " opens its box
   // between two frame lines, its / menu inside that frame (the selected row
@@ -143,6 +163,7 @@ function screenRules(profile) {
   if (!c) {
     c = { ...GENERIC_SCREEN, ...screen };
     c.workingRe = (c.working || []).map(p => new RegExp(p, 'i'));
+    c.backgroundRe = (c.background || []).map(p => new RegExp(p, 'i'));
     c.frameWorkingRe = new RegExp(c.frameWorking || FRAME_WORKING, 'i');
     c.titleWorkingRe = c.titleWorking ? new RegExp(c.titleWorking) : null;
     c.name = (profile && profile.id) || 'generic';

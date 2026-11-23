@@ -179,11 +179,12 @@
   function cardHtml(key, m) {
     const a = m.artifact || {};
     const kind = a.type && a.type !== 'auto' ? a.type : '';
-    return `<div class="art-card" role="group" aria-label="Artifact" data-art-key="${escHtml(key)}" data-art-path="${escHtml(a.path || '')}" data-art-title="${escHtml(a.title || '')}" data-art-type="${escHtml(a.type || 'auto')}" data-art-node="${escHtml(m.eid || '')}" data-art-call="${escHtml(m.id || '')}">` +
+    return `<div class="art-card" role="group" aria-label="Artifact" data-art-key="${escHtml(key)}" data-art-path="${escHtml(a.path || '')}" data-art-title="${escHtml(a.title || '')}" data-art-type="${escHtml(a.type || 'auto')}" data-art-node="${escHtml(m.eid || '')}" data-art-call="${escHtml(m.id || '')}"${a.requestFeedback ? ' data-art-feedback="1"' : ''}>` +
       `<span class="art-card-icon" aria-hidden="true">◧</span><span class="art-card-text"><b>${escHtml(a.title || (a.path || '').split(/[\\/]/).filter(Boolean).pop() || 'Artifact')}</b><small>${a.publishedBy ? escHtml(`published by ${a.publishedBy}${a.url ? ' on claude.ai' : ''} · a copy kept here`) : escHtml(a.path || '') + (kind ? ' · ' + escHtml(kind) : '')}</small></span>` +
       // claude.ai does not let other sites show its pages: its own address
       // opens in a new tab; the copy opens here.
       (a.url ? `<a class="art-ext" href="${escHtml(a.url)}" target="_blank" rel="noopener" title="Open it on claude.ai (signed in to your Claude account)">claude.ai ↗</a>` : '') +
+      (a.requestFeedback && !a.missing ? `<button type="button" class="primary art-proceed" title="Approve this plan and instruct the agent to proceed">Proceed</button>` : '') +
       (a.missing ? `<small class="art-missing">the page was not found to keep a copy</small>` : `<button type="button" class="art-open">Open</button>`) + `</div>`;
   }
   // What the transcript renderer puts after a group of steps.
@@ -264,7 +265,6 @@
   }
   function readLiveArtifact(b) {
     const name = toolName(b.name);
-    if (name !== 'show' && name !== 'artifact') return null;
     let args = null;
     try { args = JSON.parse(b.rawArgs || ''); } catch {}
     if (name === 'show') {
@@ -272,8 +272,26 @@
       if (!args && !b.argsTruncated) return null;
       return { kind: 'widget', title: String(args?.title || '').slice(0, 120) };
     }
-    if (!args || typeof args.path !== 'string' || !args.path) return null;
-    return { kind: 'files', path: args.path, title: String(args.title || '').slice(0, 120), type: typeof args.type === 'string' ? args.type : 'auto' };
+    if (name === 'artifact') {
+      if (!args || typeof args.path !== 'string' || !args.path) return null;
+      return { kind: 'files', path: args.path, title: String(args.title || '').slice(0, 120), type: typeof args.type === 'string' ? args.type : 'auto' };
+    }
+    if ((name === 'write' || name === 'edit') && args && typeof args.path === 'string' && args.path) {
+      const meta = args.ArtifactMetadata && typeof args.ArtifactMetadata === 'object' ? args.ArtifactMetadata : null;
+      const inBrain = /\/brain\/[0-9a-f-]{36}\/(?!\.system_generated\/|scratch\/)/i.test(args.path);
+      if (meta && meta.UserFacing === false) return null;
+      if (!meta && !inBrain) return null;
+      const base = args.path.split(/[\\/]/).filter(Boolean).pop() || 'Artifact';
+      const summary = meta && typeof meta.Summary === 'string' ? meta.Summary.trim() : '';
+      return {
+        kind: 'files',
+        path: args.path,
+        title: (summary ? summary.split('\n')[0].trim().slice(0, 120) : '') || base,
+        type: /\.(md|markdown)$/i.test(base) ? 'markdown' : 'auto',
+        ...(meta && meta.RequestFeedback === true ? { requestFeedback: true } : {}),
+      };
+    }
+    return null;
   }
   // The strip of artifacts under a live box of steps: `prev` (the strip drawn
   // last time, or null) brought up to `blocks`; null when there is none.
@@ -931,6 +949,16 @@
       // A copy that could not be kept (claude.ai's page gone) has no Open.
       const open = card.querySelector('.art-open');
       if (open) open.onclick = () => openPanel({ kind: 'files', key: card.dataset.artKey, path: card.dataset.artPath, title: card.dataset.artTitle, type: card.dataset.artType });
+      const proceed = card.querySelector('.art-proceed');
+      if (proceed) proceed.onclick = () => {
+        const msg = 'Proceed with the implementation plan.';
+        if (window.LiveTerminal && document.querySelector(`[data-live-terminal="1"][data-conversation-key="${CSS.escape(card.dataset.artKey)}"]`)) {
+          proceed.disabled = true;
+          LiveTerminal.sendTo(card.dataset.artKey, msg).finally(() => { proceed.disabled = false; });
+        } else if (typeof headlessSendFromComposer === 'function') {
+          headlessSendFromComposer(document.getElementById('agentRun') || proceed, msg);
+        }
+      };
       card.classList.toggle('art-card-open', !!(state && state.kind === 'files' && state.key === card.dataset.artKey && state.path === card.dataset.artPath));
     }
     wireCodePreviews(root);

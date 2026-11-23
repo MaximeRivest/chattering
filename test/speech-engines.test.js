@@ -33,8 +33,19 @@ test('the choice survives a restart, and a chosen engine that is not set up fall
   urls.myVoiceUrl = '';
   assert.deepEqual(e.resolve('maxime'), { id: 'parakeet', name: 'Parakeet', url: 'http://p:8078', fallback: 'my voice is not set up' });
   assert.equal(e.chosen('maxime'), 'myvoice', 'the choice is kept for when it is set up again');
-  assert.deepEqual(e.list().map(x => [x.id, x.configured]), [['parakeet', true], ['myvoice', false]]);
+  assert.deepEqual(e.list().map(x => [x.id, x.configured]), [['parakeet', true], ['myvoice', false], ['bark', false]]);
   assert.equal(e.resolve(null).id, 'parakeet', 'no person: the default');
+});
+
+test('Bark is a third choice, set up by its own address, and falls back to Parakeet like the others', () => {
+  const urls = { speechUrl: 'http://p:8078', myVoiceUrl: 'http://m:8767', barkUrl: 'http://b:8769' };
+  const e = createSpeechEngines({ file: tmpFile(), urlOf: k => urls[k] || '' });
+  assert.deepEqual(e.list().map(x => [x.id, x.configured]), [['parakeet', true], ['myvoice', true], ['bark', true]]);
+  assert.equal(e.choose('maxime', 'bark'), 'bark');
+  assert.deepEqual(e.resolve('maxime'), { id: 'bark', name: 'Bark 3.0 Pro', url: 'http://b:8769' });
+  assert.equal(e.resolve('lilly').id, 'parakeet');
+  urls.barkUrl = '';
+  assert.deepEqual(e.resolve('maxime'), { id: 'parakeet', name: 'Parakeet', url: 'http://p:8078', fallback: 'Bark 3.0 Pro is not set up' });
 });
 
 test('the corpus labels each utterance with the engine that wrote its words', () => {

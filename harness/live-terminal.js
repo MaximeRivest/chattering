@@ -217,7 +217,7 @@ function createLiveTerminals({
       if (d.composer && d.composer.text.trim()) keptDrafts.set(key, d.composer.text);
     }
     s.hub.close(); s.host.kill(); sessions.delete(key);
-    onState(key, { mode: 'ended', working: false, waiting: false, exited: { exitCode: 0 }, harness: s.profile.id });
+    onState(key, { mode: 'ended', working: false, waiting: false, background: false, exited: { exitCode: 0 }, harness: s.profile.id });
     return true;
   }
   function stopAll() { for (const k of [...sessions.keys()]) stop(k); }
@@ -237,7 +237,7 @@ function createLiveTerminals({
       if (s.host.exited) continue;
       const st = s.hub.state();
       const last = Math.max(st.lastInputAt, s.startedAt);
-      if (st.working) continue;
+      if (st.working || st.background) continue;
       // A question or a half-written message waits four times longer.
       const busyBox = st.waiting || st.mode === 'panel';
       if (now - last > idleMs * (busyBox ? 4 : 1)) {

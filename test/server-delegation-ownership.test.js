@@ -54,6 +54,8 @@ function runSetup(t) {
     appSettings: { simplifyAnswers: false, simplifyPrompt: '' },
     // Spending limits (design/72) are the server's; none here.
     assertWithinBudget() {}, usersLib: { findUser: () => null }, roster: { users: [] },
+    // Another agent's model is answered in its own program (design/114); none here.
+    guestsLib: require('../harness/guests.js'),
   });
   b.piEng = () => b.pisdk;
   load(b, 'async function startAgentRun(', '// Idle extension callbacks');

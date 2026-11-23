@@ -1306,6 +1306,8 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .msg .focus-note[open] > summary { color: var(--text-dim); }
 .msg .focus-note pre { white-space: pre-wrap; font-family: var(--font-mono); font-size: var(--fs-micro); color: var(--text-dim); margin: 6px 0 0; }
 /* model-change bar: a quiet rule line where the serving model switches */
+.msg.tool > summary .tsum { color: var(--text); }
+.msg.tool > summary .step-tech.with-sum { color: var(--text-faint); }
 .modelbar { display: flex; align-items: center; gap: 10px; margin: 4px 0; padding: 0 14px; color: var(--text-faint); font-size: var(--fs-micro); }
 .modelbar::before, .modelbar::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 /* Abort/interrupt marker: same quiet bar shape, dashed to read as a cut. */
@@ -1401,6 +1403,20 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .cc-foot, .mf-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
 .mf-foot .mf-err { flex: 1 1 auto; color: var(--warn); }
 .mf-body { overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+#agentAccountsHost .ca-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+#agentAccountsHost .ca-main { flex: 1 1 260px; min-width: 0; }
+#agentAccountsHost .ca-actions { display: flex; gap: 6px; }
+#agentAccountsHost .ca-add { display: flex; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+#agentAccountsHost .aa-sign { flex: 1 1 100%; display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: var(--r-menu); }
+#agentAccountsHost .aa-code { width: min(420px, 100%); }
+#agentAccountsHost .aa-said { margin: 0; padding: 6px 8px; max-height: 12em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-micro, 11px); color: var(--text-dim); background: var(--surface-1); border-radius: var(--r-menu); }
+#agentAccountsHost .aa-foot { display: flex; align-items: center; gap: 8px; }
+#agentAccountsHost .aa-foot .aa-state { flex: 1 1 auto; }
+#agentAccountsHost .aa-google { flex: 1 1 100%; display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+#agentAccountsHost .aa-google label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+#agentAccountsHost .aa-google input { flex: 1 1 280px; min-width: 0; }
+#agentAccountsHost .aa-google label.aa-lane { flex-wrap: nowrap; align-items: flex-start; }
+#agentAccountsHost .aa-google label.aa-lane input { flex: 0 0 auto; margin-top: 3px; }
 #claudeAccountsHost .ca-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
 #claudeAccountsHost .ca-main { flex: 1 1 260px; min-width: 0; }
 #claudeAccountsHost .ca-actions { display: flex; gap: 6px; }
@@ -1534,6 +1550,10 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .mpick .mp-addbtn { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); color: var(--text-dim); font-weight: 700; }
 .mpick .mp-addbtn:hover { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .mpick .mp-foot { display: flex; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--surface-1); }
+.mpick .mp-guest { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 12px; border-top: 1px solid var(--border); background: var(--surface-1); color: var(--text-dim); font-size: var(--fs-micro, 11px); }
+.mpick .mp-guest[hidden] { display: none; }
+.mpick .mp-guest label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); }
+.mpick .mp-guest .mp-guest-note { color: var(--text-faint); }
 /* the one model control: shows the selection, opens the picker */
 .model-pick { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 1px solid var(--border-strong); background: var(--surface-1); }
 .model-pick .mname { min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2327,6 +2347,7 @@ body.side-layout:not(.home) #view:has(.agent-compose) { padding-bottom: calc(var
 .compose-tools-menu > button:hover { background: var(--surface-2); }
 .compose-tools-menu #agentMode::before { content: 'Mode'; color: var(--text-dim); margin-right: auto; }
 .compose-tools-menu #codexAccess::before { content: 'Access'; color: var(--text-dim); margin-right: auto; }
+.compose-tools-menu #agyAccess::before { content: 'Mode'; color: var(--text-dim); margin-right: auto; }
 .thinking-picker { width: 260px; max-height: min(480px, calc(100dvh - 16px)); }
 .thinking-picker .mp-foot { font-size: var(--fs-micro); }
 .compose-right > .think-pick { margin-left: 0; white-space: nowrap; padding-inline: 6px; }
@@ -2593,8 +2614,10 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/plan-limits-ui.js"></script>
 <link rel="stylesheet" href="/plan-limits.css">
 <script src="/codex-ui.js"></script>
+<script src="/agy-ui.js"></script>
 <script src="/live-terminal-ui.js"></script>
 <script src="/claude-accounts-ui.js"></script>
+<script src="/agent-accounts-ui.js"></script>
 <script src="/hotkeys-keys.js"></script>
 <script src="/hotkeys-ui.js"></script>
 <link rel="stylesheet" href="/live-terminal.css">
@@ -3205,8 +3228,9 @@ let agentIdleOpen = false;
 let agentRecoveryOpen = false;
 function updateJob(job) {
   jobs.set(job.id, job);
-  // The open conversation's run, if this page has not heard from it yet.
-  if (job.type === 'agent-run' && job.status === 'running' && job.key && job.key === activeRel) adoptRunningJob(job.key);
+  // Adopt any running agent-run across all conversations so the sidebar,
+  // header glyph, and open conversation strip stay in sync across reloads/tabs.
+  if (job.type === 'agent-run' && job.status === 'running' && job.key) adoptRunningJob(job.key, job);
   renderJobs();
 }
 
@@ -3242,7 +3266,9 @@ async function loadJobs() {
     if (!j || j.status !== 'running') { activeRuns.delete(id); dropped = true; }
   }
   if (dropped && viewKind === 'conversation') renderRunCards();
-  if (activeRel) adoptRunningJob(activeRel);
+  for (const j of jobs.values()) {
+    if (j.type === 'agent-run' && j.status === 'running' && j.key) adoptRunningJob(j.key, j);
+  }
   renderJobs();
 }
 
@@ -4111,7 +4137,7 @@ async function pushAgentReads() {
 }
 function agentActivityAt(s) {
   if (!s || !s.key) return 0;
-  return Math.max(Number(s.mtimeMs) || 0, Number(agentReadState.finished[s.key]) || 0);
+  return Math.max(Number(s.activityAt || s.mtimeMs) || 0, Number(agentReadState.finished[s.key]) || 0);
 }
 function agentUnreadAt(s) {
   const activity = agentActivityAt(s);
@@ -4184,7 +4210,7 @@ function openAgentConversation(key) {
 function dismissAgentConversation(key, { undo = true } = {}) {
   if (!key) return;
   const s = sessions.find(item => item.key === key);
-  const at = Math.max(Date.now(), Number(s && s.mtimeMs) || 0, Number(agentReadState.finished[key]) || 0, Number(agentReadState.dismissed[key]) || 0);
+  const at = Math.max(Date.now(), Number(s && (s.activityAt || s.mtimeMs)) || 0, Number(agentReadState.finished[key]) || 0, Number(agentReadState.dismissed[key]) || 0);
   agentReadState.dismissed[key] = at;
   agentMarksChanged();
   const title = (s && (s.title || s.timelineTitle)) || 'conversation';
@@ -4210,6 +4236,7 @@ function agentIsRead(s) {
 function agentBusyKeys() {
   const keys = new Set(runningKeys);
   for (const r of activeRuns.values()) keys.add(r.fanoutRootKey || r.key);
+  for (const j of jobs.values()) if (j.type === 'agent-run' && j.status === 'running' && (j.fanoutRootKey || j.key)) keys.add(j.fanoutRootKey || j.key);
   for (const p of agentsProcs) if (p.key && p.busy === true) keys.add(p.key);
   for (const task of delegationUI.index().tasks) if (task.key && DelegationUI.isLive(task)) keys.add(task.key);
   return keys;
@@ -4261,7 +4288,7 @@ function workingListedKeys(listed = listedSessions()) {
 function markAgentRead(key, at = Date.now(), { live = false } = {}) {
   if (!key) return;
   const s = sessions.find(item => item.key === key);
-  const readAt = Math.max(Number(at) || 0, Date.now(), Number(s && s.mtimeMs) || 0,
+  const readAt = Math.max(Number(at) || 0, Date.now(), Number(s && (s.activityAt || s.mtimeMs)) || 0,
     Number(agentReadState.finished[key]) || 0);
   agentReadState.read[key] = readAt;
   delete agentReadState.finished[key];
@@ -4869,12 +4896,17 @@ async function renderAgentsPop(refetch) {
   const procByKey = new Map();
   for (const p of agentsProcs) if (p.key && !procByKey.has(p.key)) procByKey.set(p.key, p);
   const shownPids = new Set();
-  const kill = (pid, name) => {
-    if (!pid) return '';
-    shownPids.add(pid);
-    return `<button class="ag-kill" data-pid="${pid}" data-name="${esc(name || 'process')}" title="Stop this process (pid ${pid}). Web runs abort cleanly and keep partial output.">✗</button>`;
+  const kill = (pid, name, jobId = null) => {
+    if (!pid && !jobId) return '';
+    if (pid) shownPids.add(pid);
+    return `<button class="ag-kill" data-pid="${pid || ''}" data-job="${esc(jobId || '')}" data-name="${esc(name || 'process')}" title="${pid ? `Stop this process (pid ${pid}).` : 'Stop this run.'} Web runs abort cleanly and keep partial output.">✗</button>`;
   };
   const pidOf = key => { const p = procByKey.get(key); return (p && p.pid) || agentsPids.get(key) || null; };
+  const jobIdOf = key => {
+    for (const r of activeRuns.values()) if ((r.fanoutRootKey || r.key) === key && r.status === 'running') return r.jobId;
+    for (const j of jobs.values()) if (j.type === 'agent-run' && j.status === 'running' && (j.fanoutRootKey || j.key) === key) return j.id;
+    return null;
+  };
   // The full title, not the 10-char Gantt label: the row has room for it.
   const rowTitle = s => (s && (s.title || s.timelineTitle)) || '(untitled)';
   // What a working row says: a web run's own status text (or a parallel
@@ -4962,7 +4994,7 @@ async function renderAgentsPop(refetch) {
     const title = rowTitle(s) === '(untitled)' && r && r.title ? r.title : rowTitle(s);
     const what = state === 'stopped' ? stoppedLine(r) : state === 'working' ? workingLine(s, key) : previewLine(s);
     const sub = [inProject ? '' : projectLink(s), esc(origin(key)), what].filter(Boolean).join(' · ');
-    const acts = (r ? resumeBtn(r) : '') + (state === 'working' && !delegatedBy.has(key) ? kill(pidOf(key), title) : '') + groupBtn(s, key) + more(s, key) + (closable ? closeBtn(key, r) : '');
+    const acts = (r ? resumeBtn(r) : '') + (state === 'working' && !delegatedBy.has(key) ? kill(pidOf(key), title, jobIdOf(key)) : '') + groupBtn(s, key) + more(s, key) + (closable ? closeBtn(key, r) : '');
     const activity = s ? agentActivityAt(s) : r ? r.createdAt : 0;
     const fill = contextFill(s);
     const fillSaid = fill ? `context ${fill.pct}% full \u00b7 ${fmtTokens(fill.used)} of ${fmtTokens(fill.size)} tokens${fill.sized ? '' : ' (window assumed)'}` : '';
@@ -5343,13 +5375,18 @@ $('rightFileList').onclick = $('agentsPop').onclick = async e => {
   const kill = e.target.closest('.ag-kill');
   if (kill) {
     e.stopPropagation();
-    if (!confirm('Kill “' + (kill.dataset.name || 'process') + '” (pid ' + kill.dataset.pid + ')?')) return;
+    const pid = Number(kill.dataset.pid) || 0;
+    const jobId = kill.dataset.job || '';
+    const label = pid ? 'pid ' + pid : 'run';
+    if (!confirm('Stop “' + (kill.dataset.name || 'process') + '” (' + label + ')?')) return;
     kill.disabled = true;
     kill.textContent = '…';
     const agRow = kill.closest('.ag-row');
-    const out = await postJson('/api/agents/kill', { pid: Number(kill.dataset.pid), key: (agRow && agRow.dataset.key) || undefined });
-    if (out && out.error) errToast('kill failed: ' + out.error);
-    else toast('killed pid ' + kill.dataset.pid);
+    const out = pid
+      ? await postJson('/api/agents/kill', { pid, key: (agRow && agRow.dataset.key) || undefined })
+      : await postJson('/api/run/abort', { jobId });
+    if (out && out.error) errToast('stop failed: ' + out.error);
+    else toast('stopped ' + label);
     setTimeout(() => renderAgentsPop(true), 800);
     return;
   }
@@ -5732,7 +5769,8 @@ function reconcileTranscript(entry, { force = false } = {}) {
   // lacks what only the saved conversation has (artifacts made late, the
   // panel), and drawing it in keeps the reader's place (patchConversation).
   // While they read further up, other updates wait for the end, or the button.
-  if (!editing && !selecting && (force || readerAtTail())) refreshTranscript(); else showTranscriptReloadButton();
+  const settled = !!(window.LiveTerminal && LiveTerminal.justSettled && LiveTerminal.justSettled(activeRel));
+  if (!editing && !selecting && (force || settled || readerAtTail())) refreshTranscript(); else showTranscriptReloadButton();
   return true;
 }
 // Back at the end with newer messages waiting: they are drawn in.
@@ -10104,12 +10142,19 @@ let current = null;
 // keepOpen: in search mode, messages containing the query stay expanded
 // so the highlight is never hidden in a collapsed part.
 // File-writing tool calls get a link into the whole-file diff view.
-const FILE_WRITE_TOOLS = /^(write|edit|multiedit|multi_edit|notebookedit|notebook_edit|str_replace_editor|apply_patch)$/i;
+const FILE_WRITE_TOOLS = /^(write|write_file|write_to_file|create_file|edit|edit_file|replace_file_content|multi_replace_file_content|multiedit|multi_edit|notebookedit|notebook_edit|str_replace_editor|apply_patch)$/i;
 const isFileWriteTool = m => m && m.role === 'tool' && m.path && FILE_WRITE_TOOLS.test(m.name || '');
 const shortFilePath = p => String(p).split('/').slice(-2).join('/');
-// A `delegate` tool call: its title from the arguments, the task ID from
-// the result. The card matches the durable record through these facts.
+// A `delegate` or `invoke_subagent` tool call: its title from the arguments,
+// the task ID from the result. The card matches the durable record through these facts.
 function delegateCallOf(m) {
+  if (m && m.subagent) {
+    return {
+      eid: m.eid || '', call: m.id || '',
+      title: m.subagent.role || m.summary || m.subagent.type || 'subagent',
+      taskId: m.subagent.id || null,
+    };
+  }
   let title = '';
   try { const args = JSON.parse(m.text || ''); title = typeof args.title === 'string' ? args.title : ''; } catch {
     const hit = /"title"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(m.text || '');
@@ -10675,6 +10720,14 @@ function msgBlock(m, hl, keepOpen = false, q = '', copyIndex = -1, messageKey = 
     const anchor = m.ts ? ` data-ts="${esc(m.ts)}"` : '';
     return `<div class="abortbar mode-switch-bar"${anchor}${idxAttr} title="From here on the agent follows this prompt mode">▣ ${esc(m.text || 'mode switch')}</div>`;
   }
+  if (m.role === 'event' && m.customType === 'context-given') {
+    // Chattering gave the agent the context attached on the draft here
+    // (Antigravity's own program, harness/agy-instructions.js): what it
+    // read, folded, its words one click away.
+    const anchor = m.ts ? ` data-ts="${esc(m.ts)}"` : '';
+    const what = (m.labels || []).length ? m.labels.join(', ') : 'attached context';
+    return `<details class="dg-event context-given-mark"${anchor}${idxAttr}><summary title="Chattering gave the agent this context here, once: it stays in what the agent reads for every later reply. Click to read what it was given.">⊕ given: ${esc(what)}${m.tokens ? ' · about ' + esc(fmtTokens(m.tokens).replace(/K$/, 'k')) + ' tokens' : ''}</summary><div class="tool-out">${hl(m.text)}</div></details>`;
+  }
   if (m.role === 'event' && m.customType === 'compaction') {
     // pi compacted here: the model reads this summary instead of what came
     // before. The history above stays, for people.
@@ -10734,7 +10787,10 @@ function msgBlock(m, hl, keepOpen = false, q = '', copyIndex = -1, messageKey = 
     // its saved snapshots, or read from the command without them (design/88).
     const writeLinks = m.id && window.StepChanges ? StepChanges.chipsHtml(messageKey, m.id)
       : (m.writes || []).map(p => ` <button class="msg-file" data-file-diff="${esc(p)}" data-file-ts="${esc(m.ts || '')}" data-file-anchor="${esc(m.ts || '')}" data-file-call="${esc(m.id || '')}" title="Open this file change\n${esc(p)}">▤ ${esc(shortFilePath(p))}</button>`).join('');
-    return `<details class="msg tool"${toolAnchor}${idxAttr}${keepOpen ? ' open' : ''}><summary>⚙ <span class="step-tech"><span class="tname">${esc(m.name || '?')}</span>${hint ? ' · ' + esc(hint) : ''}${first ? ` <span class="res-first">→ ${esc(first.slice(0, 60))}</span>` : ''}</span>${structuredPath}${fileLink}${writeLinks}</summary>${stepBodyHtml('tool-out', 'call', m, copyIndex, keepOpen, q, () => toolTextHtml(m.text, m.paths, hl))}${resFold}</details>`;
+    // The agent's own one-line summary of this step, when it gave one
+    // (Antigravity writes one for each command, design/115).
+    const sum = m.summary ? `<span class="tsum">${esc(String(m.summary).slice(0, 140))}</span> ` : '';
+    return `<details class="msg tool"${toolAnchor}${idxAttr}${keepOpen ? ' open' : ''}><summary>⚙ ${sum}<span class="step-tech${sum ? ' with-sum' : ''}"><span class="tname">${esc(m.name || '?')}</span>${hint ? ' · ' + esc(hint) : ''}${first ? ` <span class="res-first">→ ${esc(first.slice(0, 60))}</span>` : ''}</span>${structuredPath}${fileLink}${writeLinks}</summary>${stepBodyHtml('tool-out', 'call', m, copyIndex, keepOpen, q, () => toolTextHtml(m.text, m.paths, hl))}${resFold}</details>`;
   }
   if (m.role === 'user' || m.role === 'assistant') {
     const anchor = m.ts ? ` data-ts="${esc(m.ts)}"` : '';
@@ -11577,7 +11633,22 @@ async function openModelPicker(anchor, opts, onPick) {
   catch { pop.remove(); return errToast('could not load the model list'); }
   if (!pop.isConnected) return;
   let ready = new Set(cat.readyProviders || []);
-  let models = sortedPickerModels(cat);
+  // Other agents as answerers (design/114): offered where a question is
+  // asked (opts.guests), never where Pi itself must write (a merge, the
+  // frog, a default). Each is a provider with a name of its own; what it
+  // may do on this computer (look only, or full access) is chosen here and
+  // rides on its picked model.
+  const guestsOk = !!(opts && opts.guests);
+  let guestInfo = new Map((cat.guests || []).map(g => [g.provider, g]));
+  const pickerModels = c => sortedPickerModels(c).filter(m => guestsOk || !m.guest);
+  let models = pickerModels(cat);
+  let guestAccess = opts && opts.guestAccess === 'full' ? 'full' : 'look';
+  const provLabel = p => (guestInfo.get(p) || {}).name || p;
+  const provGroup = p => (guestInfo.get(p) || {}).group || p;
+  const pickOf = id => {
+    const [provider, ...rest] = id.split('/');
+    return guestInfo.has(provider) ? { provider, modelId: rest.join('/'), access: guestAccess } : { provider, modelId: rest.join('/') };
+  };
   let showAll = false;
   let provFilter = '';
   // The open conversation's context footprint previews the fit per model.
@@ -11619,7 +11690,8 @@ async function openModelPicker(anchor, opts, onPick) {
     `<div class="mp-plans-host"></div>` +
     `<div class="mp-provs"></div>` +
     `<div class="mp-list"></div>` +
-    (opts && opts.multi ? `<div class="mp-foot"><button class="primary mp-use">use <span class="mp-count">${sel.size}</span> model${sel.size === 1 ? '' : 's'}</button> <button class="mp-cancel">cancel</button></div>` : '');
+    `<div class="mp-guest" hidden></div>` +
+    (opts && opts.multi ? `<div class="mp-foot"><button class="primary mp-use">use <span class="mp-count">${sel.size}</span> <span class="mp-noun">model${sel.size === 1 ? '' : 's'}</span></button> <button class="mp-cancel">cancel</button></div>` : '');
   const list = pop.querySelector('.mp-list');
   const provs = pop.querySelector('.mp-provs');
   const filterInput = pop.querySelector('.mp-filter');
@@ -11629,7 +11701,7 @@ async function openModelPicker(anchor, opts, onPick) {
     for (const m of models) if ((showAll || ready.has(m.provider) || sel.has(m.id)) && !s.has(m.provider)) { s.add(m.provider); seen.push(m.provider); }
     if (provFilter && !s.has(provFilter)) provFilter = '';
     provs.innerHTML = `<button type="button" class="mp-prov${provFilter === '' ? ' on' : ''}" data-prov="">all</button>` +
-      seen.map(p => `<button type="button" class="mp-prov${provFilter === p ? ' on' : ''}${ready.has(p) ? '' : ' notready'}" data-prov="${esc(p)}">${esc(p)}${window.PlanLimits ? PlanLimits.chipMark(p) : ''}</button>`).join('');
+      seen.map(p => `<button type="button" class="mp-prov${provFilter === p ? ' on' : ''}${ready.has(p) ? '' : ' notready'}${guestInfo.has(p) ? ' guest' : ''}" data-prov="${esc(p)}"${guestInfo.has(p) ? ` title="${esc(provGroup(p) + ': it answers in its own program, on its own sign-in' + ((guestInfo.get(p) || {}).email ? ' (' + guestInfo.get(p).email + ')' : ''))}"` : ''}>${esc(provLabel(p))}${window.PlanLimits ? PlanLimits.chipMark(p) : ''}</button>`).join('');
     provs.querySelectorAll('.mp-prov').forEach(b => b.onclick = () => {
       provFilter = provFilter === b.dataset.prov ? '' : b.dataset.prov;
       hi = 0;
@@ -11653,10 +11725,10 @@ async function openModelPicker(anchor, opts, onPick) {
     const shown = models.filter(m =>
       (showAll || ready.has(m.provider) || sel.has(m.id))
       && (!provFilter || m.provider === provFilter)
-      && terms.every(t => m.id.toLowerCase().includes(t)));
+      && terms.every(t => (m.guest ? m.id + ' ' + (m.name || '') + ' ' + provGroup(m.provider) : m.id).toLowerCase().includes(t)));
     let provider = '';
     list.innerHTML = shown.map(m => {
-      const head = !provFilter && m.provider !== provider ? `<div class="mp-provider">${esc(m.provider)}</div>` : '';
+      const head = !provFilter && m.provider !== provider ? `<div class="mp-provider">${esc(provGroup(m.provider))}</div>` : '';
       provider = m.provider;
       const variant = variantOf(m);
       const speed = speedOf(m);
@@ -11678,23 +11750,38 @@ async function openModelPicker(anchor, opts, onPick) {
         // The + button (or shift+enter) grows the parallel set instead.
         if (replaces && !addHit && !(ev && ev.shiftKey)) {
           close();
-          const [provider, ...rest] = id.split('/');
-          return onPick([{ provider, modelId: rest.join('/') }]);
+          return onPick([pickOf(id)]);
         }
         sel.has(id) ? sel.delete(id) : sel.add(id);
         apply();
       } else {
         close();
-        const [provider, ...rest] = id.split('/');
-        onPick([{ provider, modelId: rest.join('/') }]);
+        onPick([pickOf(id)]);
       }
     });
+    paintGuest(shown);
     const count = pop.querySelector('.mp-count');
     if (count) count.textContent = sel.size;
+    const noun = pop.querySelector('.mp-noun');
+    if (noun) noun.textContent = 'model' + (sel.size === 1 ? '' : 's');
     const use = pop.querySelector('.mp-use');
     if (use) use.disabled = !sel.size;
     setHi(hi);
   };
+  // What the other agents picked (or shown) may do on this computer.
+  const guestHost = pop.querySelector('.mp-guest');
+  function paintGuest(shown) {
+    const picked = [...sel].map(id => id.split('/')[0]).filter(p => guestInfo.has(p));
+    const any = picked.length || (shown || []).some(m => m.guest);
+    guestHost.hidden = !any;
+    if (!any) return;
+    const noWall = [...guestInfo.values()].some(g => g.signedIn && !g.wall);
+    guestHost.innerHTML = `<span class="mp-guest-what" title="One-turn guest answer inside this Pi chat (given the conversation so far as text; cannot pause to ask questions). For a full ongoing Antigravity or Muse session, start one from + new.">Guest turn here may</span>` +
+      `<label title="They read files and run commands, and the system keeps them from changing any file on this computer (they can still reach the network)."><input type="radio" name="mpGuestAccess" value="look"${guestAccess === 'look' ? ' checked' : ''}${noWall ? ' disabled' : ''}> look only</label>` +
+      `<label title="They read, run and change anything you can, without asking: as Pi\u2019s models do."><input type="radio" name="mpGuestAccess" value="full"${guestAccess === 'full' ? ' checked' : ''}> change things too</label>` +
+      (noWall ? `<span class="mp-guest-note">look only needs Linux with bubblewrap</span>` : '');
+    guestHost.querySelectorAll('input').forEach(i => i.onchange = () => { if (i.checked) guestAccess = i.value; });
+  }
   const refreshBtn = pop.querySelector('.mp-refresh');
   refreshBtn.title = 'Reload the list from pi (ctrl+r) · fetched ' + ageLabel();
   const doRefresh = async () => {
@@ -11703,7 +11790,8 @@ async function openModelPicker(anchor, opts, onPick) {
     try {
       cat = await modelCatalog(true);
       ready = new Set(cat.readyProviders || []);
-      models = sortedPickerModels(cat);
+      guestInfo = new Map((cat.guests || []).map(g => [g.provider, g]));
+      models = pickerModels(cat);
       refreshBtn.title = 'Reload the list from pi (ctrl+r) · fetched ' + ageLabel();
       paintProvs();
       apply();
@@ -11754,7 +11842,7 @@ async function openModelPicker(anchor, opts, onPick) {
     pop.querySelector('.mp-use').onclick = () => {
       if (!sel.size) return;
       close();
-      onPick([...sel].map(id => { const [provider, ...rest] = id.split('/'); return { provider, modelId: rest.join('/') }; }));
+      onPick([...sel].map(pickOf));
     };
     pop.querySelector('.mp-cancel').onclick = close;
   }
@@ -11780,6 +11868,23 @@ async function openModelPicker(anchor, opts, onPick) {
 // The visible model name: the last path segment, without a variant suffix.
 function shortModelName(id) {
   return String(id || '').split(':')[0].split(/[\\/]/).pop();
+}
+// Another agent answering beside Pi's models (design/114) is a provider of
+// its own: `agy`, `agy-NAME` (another Antigravity sign-in), `muse`. Its
+// name, or '' for one of Pi's providers.
+function guestProviderName(provider) {
+  const m = /^(agy|muse)(?:-([a-z0-9][a-z0-9_-]*))?$/.exec(String(provider || ''));
+  if (!m || (m[1] === 'muse' && m[2])) return '';
+  return (m[1] === 'agy' ? 'Antigravity' : 'Muse Code') + (m[2] ? ' \u00b7 ' + m[2] : '');
+}
+// A model as an answer's heading: its short name, and whose program gave it
+// when not Pi. `id` may be provider/model or the model alone with `provider`.
+function answerModelName(id, provider) {
+  const text = String(id || '');
+  const p = provider || (text.includes('/') ? text.split('/')[0] : '');
+  const who = guestProviderName(p);
+  if (!who) return shortModelName(text);
+  return text.split(/[\\/]/).pop() + ' \u00b7 ' + who;
 }
 
 // Header zones (design/08-conversation-header.md):
@@ -11922,6 +12027,7 @@ function pickThinking() {
   const key = activeRel, anchor = $('agentThink');
   if (!key || !anchor || window._thinkBusy) return;
   if (window.CodexUI && CodexUI.isCodex()) return CodexUI.pickEffort(anchor);
+  if (window.AgyUI && AgyUI.isAgy()) return AgyUI.pickEffort(anchor);
   if (thinkingPickerClose) { thinkingPickerClose(true); return; }
   if (current?.draft) return draftPickThinking(anchor);
   showThinkingPicker(anchor, {
@@ -11935,6 +12041,7 @@ async function cycleThinking(level = 'cycle') {
   const btn = $('agentThink');
   if (!key || !btn || window._thinkBusy) return;
   if (window.CodexUI && CodexUI.isCodex()) return level === 'cycle' ? CodexUI.cycleEffort() : CodexUI.setEffort(level);
+  if (window.AgyUI && AgyUI.isAgy()) return level === 'cycle' ? AgyUI.cycleEffort() : AgyUI.setEffort(level);
   if (current && current.draft) return draftPickThinking(btn); // no session to cycle: pick the level to start with
   window._thinkBusy = true;
   // Invalidate context reads that started before this operation. Show the
@@ -12122,16 +12229,20 @@ function paintCtxMeter(el, c) {
     el.hidden = false;
     return;
   }
-  if (!c || !c.ctxTokens || (!c.usedTokens && !c.model)) { el.hidden = true; return; }
+  if (!c || (!c.ctxTokens && c.harness !== 'agy') || (!c.usedTokens && !c.model && c.harness !== 'agy')) { el.hidden = true; return; }
   const money = v => '$' + (v >= 0.1 ? v.toFixed(2) : v.toFixed(4));
   const approx = c.estimate ? '~' : '';
   const parts = [];
-  const left = c.leftTokens != null ? c.leftTokens : Math.max(0, c.ctxTokens - (c.usedTokens || 0));
+  const left = c.ctxTokens ? (c.leftTokens != null ? c.leftTokens : Math.max(0, c.ctxTokens - (c.usedTokens || 0))) : null;
   const pctUsed = c.pctLeft != null ? 100 - c.pctLeft : null;
-  if (c.usedTokens) {
-    parts.push(`${approx}${fmtTokens(c.usedTokens)}/${fmtTokens(c.ctxTokens)} used` + (pctUsed != null ? ` (${pctUsed}%)` : ''));
-  } else {
-    parts.push(`${fmtTokens(c.ctxTokens)} window`);
+  if (c.ctxTokens) {
+    if (c.usedTokens) {
+      parts.push(`${approx}${fmtTokens(c.usedTokens)}/${fmtTokens(c.ctxTokens)} used` + (pctUsed != null ? ` (${pctUsed}%)` : ''));
+    } else {
+      parts.push(`${fmtTokens(c.ctxTokens)} window`);
+    }
+  } else if (c.usedTokens) {
+    parts.push(`${approx}${fmtTokens(c.usedTokens)} tokens`);
   }
   // A plan is not charged per message: what is left of its window is the
   // cost that matters (design/109).
@@ -12139,6 +12250,8 @@ function paintCtxMeter(el, c) {
   const planState = window.PlanLimits ? PlanLimits.of(c.provider, c.model) : null;
   if (c.harness === 'codex') {
     parts.push(planText || (window.CodexUI ? CodexUI.usageText() : 'on your ChatGPT plan'));
+  } else if (c.harness === 'agy') {
+    parts.push(planText || (window.AgyUI ? AgyUI.usageText() : 'on your Antigravity plan'));
   } else if (planText) {
     parts.push(planText);
   } else if (c.traceCost > 0) {
@@ -12148,17 +12261,23 @@ function paintCtxMeter(el, c) {
     // Zero can mean local, subscription, free, or missing pricing.
     parts.push('cost unknown');
   }
+  if (!parts.length) { el.hidden = true; return; }
   const warn = (c.usedTokens > 0 && c.pctLeft != null && c.pctLeft < 15) || !!(planState && (planState.state === 'limited' || planState.state === 'near'));
-  el.className = 'ctxmeter click' + (warn ? ' warn' : '');
+  el.className = 'ctxmeter' + (c.harness === 'agy' ? '' : ' click') + (warn ? ' warn' : '');
   el.textContent = (warn ? '⚠ ' : '') + parts.join(' · ');
-  el.title = 'Open the system prompt this conversation last sent to the model';
-  el.onclick = () => { if (current && current.key) openSystemPromptView(current.key, 'wire'); };
-  el.title = `context window of ${c.model || 'the model'}: `
-    + (c.usedTokens ? `${c.usedTokens.toLocaleString()} of ${c.ctxTokens.toLocaleString()} tokens used · ${left.toLocaleString()} left`
-                    : `no reply counted yet · window ${c.ctxTokens.toLocaleString()} tokens`)
-    + (c.estimate ? ' (estimate: the counters come from ' + (c.usedModel || 'no reply') + ')' : '')
-    + ` · Pi catalog estimate on this path ${money(c.traceCost)} · all branches ${money(c.familyCost)}`
-    + (planText ? '\n\n' + PlanLimits.meterTitle(c) : '');
+  el.onclick = c.harness === 'agy' ? null : () => { if (current && current.key) openSystemPromptView(current.key, 'wire'); };
+  if (c.ctxTokens) {
+    el.title = `context window of ${c.model || 'the model'}: `
+      + (c.usedTokens ? `${c.usedTokens.toLocaleString()} of ${c.ctxTokens.toLocaleString()} tokens used · ${left.toLocaleString()} left`
+                      : `no reply counted yet · window ${c.ctxTokens.toLocaleString()} tokens`)
+      + (c.estimate ? ' (estimate: the counters come from ' + (c.usedModel || 'no reply') + ')' : '')
+      + ` · Pi catalog estimate on this path ${money(c.traceCost || 0)} · all branches ${money(c.familyCost || 0)}`
+      + (planText ? '\n\n' + PlanLimits.meterTitle(c) : '');
+  } else {
+    el.title = `${c.model || 'Antigravity'}: `
+      + (c.usedTokens ? `${c.usedTokens.toLocaleString()} tokens recorded` : 'ready')
+      + (window.AgyUI && c.harness === 'agy' ? ' · ' + AgyUI.usageText() : '');
+  }
   el.hidden = false;
 }
 // Fresher plan numbers repaint the usage line of the open conversation.
@@ -12452,21 +12571,21 @@ function agentComposerHtml(d) {
   if (d.continuedIn) return `<div class="composer-dock mirror-dock" id="composerDock" data-conversation-key="${esc(d.key)}"><div class="mirror-notice"><b>This conversation continued with ${esc(d.continuedIn.agent || 'another agent')}.</b> This is its earlier part. <button type="button" class="ghost" data-open-key="${esc(d.continuedIn.key)}">open where it continues</button></div></div>`;
   // Continued in its agent's own program (design/91, live-terminal-ui.js).
   if (window.LiveTerminal && LiveTerminal.useFor(d)) return LiveTerminal.dockHtml(d);
-  // Antigravity and Muse Code have no Chattering box: only their own
-  // program writes their conversations. When it cannot run here, say why.
-  if (agentOf(d.source) === 'agy' || agentOf(d.source) === 'muse') {
+  // Muse Code has no Chattering box: only its own program writes its
+  // conversations. Antigravity has Chattering's box whenever agy is installed.
+  if (agentOf(d.source) === 'muse' || (agentOf(d.source) === 'agy' && d.liveTerminal && d.liveTerminal.installed === false)) {
     const lt = d.liveTerminal || {};
     const name = lt.name || (agentOf(d.source) === 'agy' ? 'Antigravity' : 'Muse Code');
     const why = lt.refusal ? lt.refusal
       : lt.installed === false ? `${name} is not installed on this computer.`
       : lt.setting === 'off' ? `${name}'s own program is turned off here (settings → agents).`
       : 'Its own program is not available here.';
-    return `<div class="composer-dock mirror-dock" id="composerDock" data-conversation-key="${esc(d.key)}"><div class="mirror-notice"><b>Read here; ${esc(name)} continues it in its own program.</b> ${esc(why)}</div></div>`;
+    return `<div class="composer-dock mirror-dock" id="composerDock" data-conversation-key="${esc(d.key)}"><div class="mirror-notice"><b>Read here; ${esc(name)} continues it${agentOf(d.source) === 'muse' ? ' in its own program' : ''}.</b> ${esc(why)}</div></div>`;
   }
   // A text-only copy the Codex app imported is read here, never continued.
   const codexNotice = window.CodexUI ? CodexUI.noticeHtml(d) : '';
   if (codexNotice && (d.importCopyOf || (d.codex && d.codex.imported))) return `<div class="composer-dock mirror-dock" id="composerDock" data-conversation-key="${esc(d.key)}">${codexNotice}</div>`;
-  const codex = agentOf(d.source) === 'codex';
+  const codex = agentOf(d.source) === 'codex', agy = agentOf(d.source) === 'agy';
   return `<div class="composer-dock" id="composerDock" data-conversation-key="${esc(d.key)}">
     <div class="live-strip" id="liveStrip" hidden>
       <div class="ls-full" id="lsFull" hidden><div class="ls-blocks ls-flow" id="lsBlocks"></div><button type="button" class="ls-livechip" id="lsChip" hidden>⤓ live</button></div>
@@ -12487,15 +12606,17 @@ function agentComposerHtml(d) {
       <summary aria-label="Attachments and conversation options" title="Attachments and conversation options">+</summary>
       <div class="compose-tools-menu">
       ${agentOf(d.source) !== 'claude' ? '<button id="agentMode" class="model-pick mode-pick" type="button" hidden></button>' : ''}
-      ${agentOf(d.source) !== 'claude' ? `<button id="agentSlash" type="button" title="${codex ? 'Commands: model, reasoning, compaction. Or type /.' : 'Slash commands (extensions, skills, prompts). Or type /.'}">Commands /</button>` : ''}
+      ${agentOf(d.source) !== 'claude' ? `<button id="agentSlash" type="button" title="${codex ? 'Commands: model, reasoning, compaction. Or type /.' : agy ? 'Commands: model, reasoning, Antigravity workflows & skills. Or type /.' : 'Slash commands (extensions, skills, prompts). Or type /.'}">Commands /</button>` : ''}
       <button id="agentAt" type="button" title="Inspect and attach background knowledge to this conversation">Context</button>
       <button id="agentSnip" type="button" title="Insert a snippet at the cursor (alt+;). Or type the trigger while writing.">Snippets ;;</button>
       <button id="agentTree" type="button" title="Open the conversation tree (shift+T): branches, forks, parallel replies">Conversation tree</button>
       ${!d.draft && (d.handoffTargets || []).length ? '<button id="agentHandoff" type="button" title="Continue this conversation with another agent: it gets the conversation so far">Switch agent…</button>' : ''}
-      ${agentOf(d.source) !== 'claude' && !d.draft ? '<button id="agentCompact" type="button" title="Summarize the older messages so the model reads less (or type /compact)">Compact conversation…</button>' : ''}
+      ${!['claude', 'agy'].includes(agentOf(d.source)) && !d.draft ? '<button id="agentCompact" type="button" title="Summarize the older messages so the model reads less (or type /compact)">Compact conversation…</button>' : ''}
       ${codex ? '<button id="codexAccess" type="button" hidden></button>' : ''}
-      ${codex && !d.draft ? '<button id="codexTerminal" type="button" title="Continue in Codex\'s own terminal. Chattering lets go of the conversation first (Codex allows one writer).">Open in Codex (terminal)</button>' : ''}
-      ${window.LiveTerminal && LiveTerminal.offerFor(d) ? `<button id="ltUseHere" type="button" title="${esc(`Continue in ${d.liveTerminal.name}'s own program, shown here: its own box, commands and questions. Chattering's box comes back when you choose.`)}">Continue in ${esc(d.liveTerminal.name)}'s own program</button>` : ''}
+      ${agy ? '<button id="agyAccess" type="button" hidden></button>' : ''}
+      ${window.LiveTerminal && LiveTerminal.offerFor(d) ? `<button id="ltUseHere" type="button" title="${esc(`Switch the box here to ${d.liveTerminal.name}'s own interactive program — use this for interactive approvals, questions, or its native / commands. Switch back to Chattering's box any time.`)}">Continue in ${esc(d.liveTerminal.name)}'s own program</button>` : ''}
+      ${codex && !d.draft ? '<button id="codexTerminal" type="button" title="Launch a separate terminal window on this computer\'s desktop running Codex. Chattering lets go of the conversation until you close it (Codex allows one writer).">Open in desktop terminal (Codex)</button>' : ''}
+      ${agy && !d.draft ? '<button id="agyTerminal" type="button" title="Launch a separate terminal window on this computer\'s desktop running Antigravity. Chattering lets go of the conversation until you close it.">Open in desktop terminal (Antigravity)</button>' : ''}
       <button id="agentAttach" type="button">Attach image</button>
       <input id="agentFiles" type="file" accept="image/*" multiple hidden>
       </div></details>
@@ -12534,6 +12655,43 @@ function echoUserPrompt(prompt) {
   else t.outerHTML = `<div class="transcript" id="conversationTranscript">${html}</div>`;
   const v = $('view');
   v.scrollTop = v.scrollHeight;
+}
+// Queued follow-ups belong BELOW #liveReplies (the turn still streaming),
+// never inside #conversationTranscript (which sits above #liveReplies).
+const queuedPrompts = new Map(); // key → [{ text, ts, queuedAt }]
+function echoQueuedPrompt(key, prompt) {
+  if (!key || !prompt) return;
+  const list = queuedPrompts.get(key) || [];
+  list.push({ text: prompt, ts: new Date().toISOString(), queuedAt: Date.now() });
+  queuedPrompts.set(key, list);
+  renderQueuedPrompts();
+  const v = $('view');
+  if (v) v.scrollTop = v.scrollHeight;
+}
+function renderQueuedPrompts() {
+  const host = $('queuedPrompts');
+  if (!host || !current || current.key !== activeRel || host.dataset.conversationKey !== activeRel) return;
+  const list = queuedPrompts.get(activeRel);
+  if (!list || !list.length) { if (host.childElementCount) host.replaceChildren(); return; }
+  const norm = s => String(s || '').replace(/\r\n/g, '\n').trim();
+  const msgs = current.messages || [];
+  const keep = [];
+  for (const item of list) {
+    const want = norm(item.text);
+    const saved = want && msgs.some(m => m && m.role === 'user'
+      && Number.isFinite(Date.parse(m.ts)) && Date.parse(m.ts) >= item.queuedAt - 2000
+      && norm(m.text) === want);
+    const staleAfterIdle = !hasLiveRun(activeRel) && current._fetchedAt && current._fetchedAt > item.queuedAt;
+    if (!saved && !staleAfterIdle) keep.push(item);
+  }
+  if (keep.length) queuedPrompts.set(activeRel, keep);
+  else queuedPrompts.delete(activeRel);
+  const sig = keep.map(x => x.ts).join('|');
+  if (host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.innerHTML = keep.map(item =>
+    `<div class="flow-origin">queued · runs next</div>` + msgBlock({ role: 'user', text: item.text, ts: item.ts }, esc, true)
+  ).join('');
 }
 
 // ---- compaction ----
@@ -12614,6 +12772,10 @@ async function headlessSendFromComposer(btn, promptOverride) {
   // /compact [what to keep]: Chattering runs it (pi's own command lives in the terminal only).
   const compactCmd = /^\/compact(?:\s+([\s\S]*))?$/.exec(prompt);
   if (compactCmd) {
+    if (window.AgyUI && AgyUI.isAgy()) {
+      hideSlashPop();
+      return toast('Antigravity compacts its own context automatically as turns grow; open it in its own program for interactive /compact.');
+    }
     if (fromBox && ta) { ta.value = ''; readerDrafts.delete(activeRel); autoGrowCompose(); }
     hideSlashPop();
     runCompaction(activeRel, (compactCmd[1] || '').trim());
@@ -12631,6 +12793,11 @@ async function headlessSendFromComposer(btn, promptOverride) {
       const m = menus && menus.models.find(x => x.id === control.args || x.displayName === control.args);
       if (!m) return errToast('Codex has no model “' + control.args + '”. Type /model to see its models.');
       picked = [{ provider: 'codex', modelId: m.id }];
+    } else if (control.action === 'model' && control.args && window.AgyUI && AgyUI.isAgy()) {
+      const menus = await AgyUI.menusFor(current.draft ? 'cwd:' + ((draftState && draftState.d.folder) || '') : key).catch(() => null);
+      const m = menus && menus.models.find(x => x.id === control.args || x.displayName === control.args);
+      if (!m) return errToast('Antigravity has no model “' + control.args + '”. Type /model to see its models.');
+      picked = [{ provider: 'agy', modelId: m.id }];
     } else if (control.action === 'model' && control.args) {
       const catalog = await modelCatalog();
       if (key !== activeRel) return;
@@ -12720,8 +12887,8 @@ async function headlessSendFromComposer(btn, promptOverride) {
   if (out.error) { clearSendPending(key); return errToast('send failed: ' + out.error); }
   window.dispatchEvent(new CustomEvent('chattering:sent', { detail: { key } }));
   const here = key === activeRel && viewKind === 'conversation' && current?.key === key;
-  // A follow-up joins the turn being written; it has no run of its own.
-  if (out.queued && here) echoUserPrompt(prompt);
+  // A follow-up waits behind the turn being written (shown below #liveReplies).
+  if (out.queued && here) echoQueuedPrompt(key, prompt);
   // The composer that sent it (a reload before sending replaced the first).
   const box = ta && ta.isConnected ? ta : $('agentText')?.closest('[data-conversation-key]')?.dataset.conversationKey === key ? $('agentText') : null;
   if (fromBox) {
@@ -12737,7 +12904,13 @@ async function headlessSendFromComposer(btn, promptOverride) {
     box.blur();
     updateComposeMin();
   }
-  if (out.queued) { toast('queued into the running turn — pi picks it up as a follow-up (session model)'); return true; }
+  if (out.queued) {
+    const h = agentOf(current && current.source);
+    toast(h === 'agy' ? 'queued — Antigravity will answer this right after the current reply finishes'
+      : h === 'codex' ? 'queued — Codex will answer this right after the current reply finishes'
+      : 'queued into the running turn — Pi picks it up as a follow-up (session model)');
+    return true;
+  }
   // The head stays on the point this was sent from, the prompt and its live
   // answer right below it; the head moves onto the new question once it is
   // saved (followSend). Several models: the first one's answer, unless
@@ -12792,11 +12965,11 @@ async function setFanModels(list) {
 // says nothing for minutes. The job list knows it runs: the page takes it
 // on as live (its strip and stop button show), and a message written now
 // joins it instead of being refused as a second run.
-function adoptRunningJob(key) {
-  const j = [...jobs.values()].find(x => x.type === 'agent-run' && x.status === 'running' && x.key === key && !x.fanoutId);
-  if (!j) return null;
+function adoptRunningJob(key, given = null) {
+  const j = given || [...jobs.values()].find(x => x.type === 'agent-run' && x.status === 'running' && x.key === key && !x.fanoutId);
+  if (!j || j.fanoutId) return null;
   if (!activeRuns.has(j.id) && !runLedgers.has(j.id)) {
-    const seed = { ...j, jobId: j.id, key, status: 'running', statusText: j.statusText || 'running', startedAt: j.startedAt, tail: [] };
+    const seed = { ...j, jobId: j.id, key, status: 'running', statusText: j.statusText || 'running', startedAt: j.startedAt, tail: Array.isArray(j.tail) ? j.tail : [] };
     activeRuns.set(j.id, seed); ledgerAbsorb(seed);
     if (viewKind === 'conversation' && activeRel === key) renderRunCards();
   }
@@ -12810,6 +12983,7 @@ function renderModelStrip() {
   const host = $('modelStrip');
   if (!host) return;
   if (window.CodexUI && CodexUI.isCodex()) return CodexUI.renderModelStrip(host);
+  if (window.AgyUI && AgyUI.isAgy()) return AgyUI.renderModelStrip(host);
   const list = fanModels();
   const run = $('agentRun');
   if (run && !run.disabled) {
@@ -12823,9 +12997,10 @@ function renderModelStrip() {
     ? esc(shortModelName(list[0].modelId)) + (list.length > 1 ? ` <span class="mmore">+${list.length - 1}</span>` : '')
     : 'choose model';
   host.innerHTML = `<button type="button" id="modelPick" class="model-pick" title="${list.length
-    ? esc(list.map(m => m.provider + '/' + m.modelId).join('\n')) + '\nClick to change. One model runs once; several run in parallel.'
+    ? esc(list.map(m => m.provider + '/' + m.modelId + (m.access ? ' (' + (m.access === 'full' ? 'its own program, may change things' : 'its own program, look only') + ')' : '')).join('\n')) + '\nClick to change. One model runs once; several run in parallel.'
     : 'Pick the model for the next reply.'}\nAlt+M opens this picker.">◇ <span class="mname">${label}</span> ▾</button>`;
-  $('modelPick').onclick = e => openModelPicker(e.currentTarget, { multi: true, pickReplaces: true, selected: new Set(list.map(m => m.provider + '/' + m.modelId)) }, picked => setFanModels(picked));
+  $('modelPick').onclick = e => openModelPicker(e.currentTarget, { multi: true, pickReplaces: true, guests: !!(current && isPiLike(current.source)),
+    guestAccess: list.some(m => m.access === 'full') ? 'full' : 'look', selected: new Set(list.map(m => m.provider + '/' + m.modelId)) }, picked => setFanModels(picked));
 }
 
 // ---- slash palette: pi's own commands, autocompleting like the TUI ----
@@ -13232,6 +13407,10 @@ function contextChipParts(c) {
 // recommended and the model's window: the composer's line, the finder's
 // footer and the send guard read it.
 function contextWindowTokens() {
+  // A draft for an agent's own program: that program picks its model, so
+  // its window is not known here (not the window of Pi's models shown on
+  // other drafts).
+  if (typeof isDraftOpen === 'function' && isDraftOpen() && draftState && draftUsesOwnProgram(draftState.d)) return 0;
   const c = typeof ctxMeterCache !== 'undefined' && activeRel ? ctxMeterCache.get(activeRel) : null;
   if (c && c.ctxTokens) return c.ctxTokens;
   try {
@@ -14520,6 +14699,8 @@ function wireAgentComposer() {
   if (handoffBtn) handoffBtn.onclick = () => { if ($('composeTools')) $('composeTools').open = false; openHandoffDialog(); };
   const codexTerm = $('codexTerminal');
   if (codexTerm) codexTerm.onclick = () => { if ($('composeTools')) $('composeTools').open = false; CodexUI.openInCodex(); };
+  const agyTerm = $('agyTerminal');
+  if (agyTerm) agyTerm.onclick = () => { if ($('composeTools')) $('composeTools').open = false; AgyUI.openInAgy(); };
   const compactBtn = $('agentCompact');
   if (compactBtn) compactBtn.onclick = () => { if (activeRel) openCompactDialog(activeRel); };
   window._slashOpen = false;
@@ -14771,7 +14952,7 @@ async function renderConv(scroll) {
   $('view').innerHTML = head + '<div id="conversationDelegations"></div>' +
     (msgs.length ? `<div class="transcript" id="conversationTranscript">` + blocks.join('') + `</div>`
                  : '<div class="conv-empty" id="conversationTranscript"><div class="rf-mark" role="img" aria-label="Empty conversation"></div></div>') +
-    `<div id="liveReplies" class="transcript" data-conversation-key="${esc(d.key)}"></div><div id="runCards"></div><div class="parallel-stage" id="parallelStage" hidden></div>` +
+    `<div id="liveReplies" class="transcript" data-conversation-key="${esc(d.key)}"></div><div id="queuedPrompts" class="transcript" data-conversation-key="${esc(d.key)}"></div><div id="runCards"></div><div class="parallel-stage" id="parallelStage" hidden></div>` +
     readerDestinationHtml(d) + agentComposerHtml(d);
   restoreLiveReplyHandoff(liveHandoff);
   attachBlockPieces($('conversationTranscript'), renderedLayout && renderedLayout.data === d ? renderedLayout.pieces : null);
@@ -15025,13 +15206,24 @@ function ledgerAbsorb(r) {
   let L = runLedgers.get(r.jobId);
   if (!L) {
     L = { key: r.key, order: [], blocks: new Map() };
+    if (current && current.key === r.key && Array.isArray(current.messages)) {
+      L.afterEid = current.messages.at(-1)?.eid ?? null;
+    }
+    if (!r.final && !r.fanoutId && typeof queuedPrompts !== 'undefined') {
+      const q = queuedPrompts.get(r.key);
+      if (q && q.length) {
+        const next = q.shift();
+        if (!q.length) queuedPrompts.delete(r.key);
+        L.prompt = { text: next.text, ts: next.ts };
+      }
+    }
     runLedgers.set(r.jobId, L);
     // Bounded memory: drop the oldest ledgers of other conversations.
     if (runLedgers.size > 8) {
       for (const [id, old] of runLedgers) {
         if (runLedgers.size <= 8) break;
         const saved = old.done && current?.key === old.key ? savedLiveReplies(old, current.messages) : null;
-        const settled = saved && old.order.filter(id => old.blocks.get(id).text).every(id => saved.has(id));
+        const settled = saved && old.order.filter(id => String(old.blocks.get(id).text || '').trim()).every(id => saved.has(id));
         if (id !== r.jobId && !activeRuns.has(id) && (old.key !== activeRel || settled)) {
           runLedgers.delete(id);
           for (const key of readerLiveMessages.keys()) if (key.startsWith('live:' + id + ':')) readerLiveMessages.delete(key);
@@ -15046,7 +15238,10 @@ function ledgerAbsorb(r) {
     'fanoutNode', 'fanoutIndex', 'fanoutCount', 'status', 'error', 'finishedAt']) {
     if (r[field] !== undefined) L[field] = r[field];
   }
-  if (r.final) L.done = true;
+  if (r.final) {
+    L.done = true;
+    if (!L.doneAtLocal) L.doneAtLocal = Date.now();
+  }
   if (!Array.isArray(r.tail)) return;
   for (const b of r.tail) {
     const id = String(b.id);
@@ -15671,7 +15866,7 @@ async function open(rel, scroll, routeHash = null, { fromList = false } = {}) {
   if (reuse) next = held;
   else {
     if (navigating && viewEl) viewEl.classList.add('view-loading');
-    try { next = await fetchSnapshot(rel); }
+    try { next = await fetchSnapshot(rel); if (next && !next.error) next._fetchedAt = fetchStart; }
     finally { if (seq === conversationLoadSeq && viewEl) viewEl.classList.remove('view-loading'); }
   }
   if (seq !== conversationLoadSeq || rel !== activeRel) return;
@@ -15718,15 +15913,21 @@ async function revalidateConversation(key, seq) {
   if (next.token === held.token && conversationShell(next) === conversationShell(held)
     && JSON.stringify(next.reading || null) === JSON.stringify(held.reading || null)
     && JSON.stringify(next.participants || []) === JSON.stringify(held.participants || [])) {
+    held._fetchedAt = asked;
     rememberSnapshot(held);
+    if (typeof renderLiveReplies === 'function') renderLiveReplies();
     return;
   }
   await showNewerConversation(next, readerAtTail() ? 'bottom' : 'preserve', asked);
 }
 // What a newer copy cannot change in place: the composer (who may act, a
 // mirror, a terminal program, Codex) and the controls drawn from those.
+function liveTerminalShell(lt) {
+  if (!lt) return null;
+  return [lt.harness, lt.setting, !!lt.use, !!lt.offer, !!lt.canLeave, !!lt.installed, lt.refusal || '', (lt.accounts || []).map(a => a.id), lt.account || null];
+}
 function conversationShell(d) {
-  try { return JSON.stringify([d.canAct, !!d.mirror, !!d.otherAccount, d.source, d.draft || null, d.importCopyOf || null, d.liveTerminal || null, d.selectedModels || null, d.attachedContext || null, d.codexPrefs || null]) + agentComposerHtml(d); }
+  try { return JSON.stringify([d.canAct, !!d.mirror, !!d.otherAccount, d.source, d.draft || null, d.importCopyOf || null, liveTerminalShell(d.liveTerminal), d.selectedModels || null, d.attachedContext || null, d.codexPrefs || null, d.agyPrefs || null]) + agentComposerHtml(d); }
   catch { return Math.random().toString(); }
 }
 // A newer copy of the conversation on screen. Patched in when only its
@@ -15738,7 +15939,9 @@ async function showNewerConversation(next, scroll, asked) {
   if ((modelTouchAt.get(next.key) || 0) > asked && Array.isArray(prev.selectedModels) && prev.selectedModels.length) next.selectedModels = prev.selectedModels;
   if (!(window._ctxTouched && prev.key === next.key)) window._agentContext = Array.isArray(next.attachedContext) ? next.attachedContext.slice() : [];
   const patchable = conversationShell(next) === conversationShell(prev) && $('conversationTranscript')?.classList.contains('transcript') && (next.messages || []).length > 0;
+  next._fetchedAt = asked;
   current = next;
+  if (window.LiveTerminal && LiveTerminal.syncFromSession) LiveTerminal.syncFromSession(next);
   learnSpeedCalibration(next.speedCalibration);
   if (!patchable || !(await patchConversation(next, scroll))) await renderConv(scroll);
 }
@@ -15934,11 +16137,26 @@ function mdRender(src, q = '') {
     return id ? ` class="paper-link" data-cite-ids="${id}"` : '';
   };
   const pathButton = (p, label) => `<button type="button" class="msg-path" data-transcript-path="${p}" title="Open ${p}">${label}</button>`;
+  // A file link as a path a file button opens: a file:// URI (Antigravity
+  // writes them) decoded, and a #L12 or #L12-L30 line anchor (on a URI or a
+  // path) as ":12", the first line, as the other agents write it.
+  const fileTarget = target => {
+    const m = /^(?:file:\/\/(?:localhost)?(?=\/))?((?:~\/|\/|[A-Za-z]:[\\/])[^#?]*)(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?$/i.exec(target);
+    if (!m) return null;
+    let p = m[1];
+    if (/^file:/i.test(target)) {
+      try { p = esc(decodeURIComponent(p.replace(/&(amp|lt|gt|quot);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"' }[e])))); } catch { return null; }
+      if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1); // file:///C:/… on Windows
+    }
+    return p + (m[2] ? ':' + m[2] : '');
+  };
   const mdLink = (text, target) => {
     if (/^(?:https?:\/\/|mailto:)/i.test(target)) return `<a href="${target}" target="_blank" rel="noopener"${paperAttrs(target)}>${text}</a>`;
+    const file = fileTarget(target);
+    if (file) return pathButton(file, text);
     if (/^(?:~\/|\/|[A-Za-z]:[\\/])/.test(target)) return pathButton(target, text);
     if (target.startsWith('#') || /[<>&]/.test(target)) return text;
-    return `<a class="md-file" data-path-candidate="${target.replace(/^\.\//, '')}" title="${target}">${text}</a>`;
+    return `<a class="md-file" data-path-candidate="${target.replace(/^\.\//, '').replace(/#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i, ':$1')}" title="${target}">${text}</a>`;
   };
   const linkify = h => h.replace(
     // Full paths: /a/b, ~/a/b, and on a Windows server C:\a\b or C:/a/b.
@@ -17559,12 +17777,13 @@ function paneAi() {
     // subscriptions of their own, signed in here, as them.
     const me = settingsState.me || {};
     return `<h2>AI accounts</h2><p class="hint">The owner of this computer connects the AI everyone here uses.${me.account ? ' Your Claude subscriptions are your own: add a work one beside your personal one, and pick which one answers.' : ''}</p>
-      ${me.account ? '<div id="claudeAccountsHost" class="set-group"></div>' : ''}`;
+      ${me.account ? '<div id="claudeAccountsHost" class="set-group"></div><div id="agentAccountsHost" class="set-group"></div>' : ''}`;
   }
   return `<h2>AI accounts</h2>
     <p class="hint">Which AI Chattering talks to on this computer: a plan you already pay for, a key, or a model you run yourself. New conversations use the model chosen here; each conversation can pick another.</p>
     <div id="aiAccountsHost"></div>
     <div id="claudeAccountsHost" class="set-group"></div>
+    <div id="agentAccountsHost" class="set-group"></div>
     <p class="hint">New here, or showing Chattering to someone? <button type="button" class="ghost" id="replayWelcome">Show the welcome again</button></p>`;
 }
 function bindPaneAi(root) {
@@ -17572,6 +17791,8 @@ function bindPaneAi(root) {
   if (host && window.AiConnect) { AiConnect.mount(host); AiConnect.refresh().catch(() => {}); }
   const claude = root.querySelector('#claudeAccountsHost');
   if (claude && window.ClaudeAccountsUI) ClaudeAccountsUI.mount(claude);
+  const agentsHost = root.querySelector('#agentAccountsHost');
+  if (agentsHost && window.AgentAccountsUI) AgentAccountsUI.mount(agentsHost);
   const replay = root.querySelector('#replayWelcome');
   if (replay && window.Welcome) replay.onclick = () => Welcome.replay();
 }
@@ -17815,8 +18036,8 @@ function paneSound() {
   const can = !!(settingsState && settingsState.canEditSettings);
   const hostLabel = (settingsState && settingsState.hostname) || 'the host';
   const field = (key, label, help, cls = '') => {
-    const envName = { speechUrl: 'SPEECH_URL', myVoiceUrl: 'MYVOICE_URL', ttsUrl: 'KOKORO_URL', ttsVoice: 'KOKORO_VOICE', voiceModelUrl: 'REWRITE_URL', voiceModel: 'REWRITE_MODEL', speakerUrl: 'SPEAKER_URL' }[key];
-    const cap = key === 'speechUrl' ? caps.speech : key === 'myVoiceUrl' ? caps.myVoice : key === 'ttsUrl' || key === 'ttsVoice' ? caps.tts : key === 'speakerUrl' ? caps.speaker : caps.voiceModel;
+    const envName = { speechUrl: 'SPEECH_URL', myVoiceUrl: 'MYVOICE_URL', barkUrl: 'BARK_URL', ttsUrl: 'KOKORO_URL', ttsVoice: 'KOKORO_VOICE', voiceModelUrl: 'REWRITE_URL', voiceModel: 'REWRITE_MODEL', speakerUrl: 'SPEAKER_URL' }[key];
+    const cap = key === 'speechUrl' ? caps.speech : key === 'myVoiceUrl' ? caps.myVoice : key === 'barkUrl' ? caps.bark : key === 'ttsUrl' || key === 'ttsVoice' ? caps.tts : key === 'speakerUrl' ? caps.speaker : caps.voiceModel;
     const fromEnv = cap && cap.source === 'environment';
     return `<div class="set-field">
       <label for="set_${key}">${esc(label)}</label>
@@ -17836,6 +18057,7 @@ function paneSound() {
     <div class="set-help">Optional servers you run or trust. Recorded speech and reply text are sent to them. Leave them empty to keep sound on this computer: the chime still plays, and the microphone and read-aloud buttons stay hidden.</div>
     ${field('speechUrl', 'speech-to-text server', 'Dictation and spoken replies. Chattering sends audio to <address>/transcribe and <address>/stream.')}
     ${field('myVoiceUrl', '“my voice” speech-to-text server', 'A second speech-to-text server, same contract (<address>/transcribe and /stream): the small model trained on one person’s voice (~/Projects/myvoice, served through the same speech bridge as Parakeet). Set, it adds a “speech engine” choice in voice commands above; each person picks their own, and Parakeet stays everyone’s default.')}
+    ${field('barkUrl', 'Bark speech-to-text server', 'A third speech-to-text server, same contract: Underdog Bark 3.0 Pro (Parakeet fine-tuned by Conway Research; English, capitals and punctuation), served like “my voice”. Set, it is one more choice under “speech engine” in voice commands above.')}
     ${field('ttsUrl', 'read-aloud server', 'Reads replies and announcements aloud. Chattering posts text to <address>/tts.')}
     ${field('ttsVoice', 'read-aloud voice', 'A voice name that server knows. Empty: its default voice.', 'medium')}
     ${field('speakerUrl', 'voice-print server', 'Tells your voice from others while listening (“only my voice”, in voice commands above). Chattering posts each utterance to <address>/check with your voice print. The server is speaker/speaker_service.py in Chattering\u2019s folder.')}
@@ -18044,9 +18266,9 @@ function paneMachines() {
         <div class="row"><input id="setMachLink" type="text" placeholder="http://192.168.2.24:7433/?token=…" spellcheck="false" autocomplete="off"><button type="button" id="setMachConnect">connect</button></div>
         <div class="set-help">Found on that machine under settings → machines, once its switch above is on. One paste links both ways.</div>
       </div>
-      <div class="set-status" id="setMachStatus"></div>
       <label class="set-check"><input id="setMachMine" type="checkbox"> that machine's owner is me${typeof peopleState !== 'undefined' && peopleState.me ? ' (' + esc(peopleState.me.name) + ')' : ''}</label>
       <div class="set-help">Tick it for your own computers: going between them, you stay yourself, owner of each. Leave it off for someone else's computer, so its owner stays their own person here.</div>
+      <div class="set-status" id="setMachStatus"></div>
     </div>
     ${locals.length ? `<div class="set-group">
       <h3>on this computer</h3>
@@ -20132,6 +20354,10 @@ live.onmessage = ev => {
   if (d.type === 'ai-accounts') {
     // An AI was connected or removed here or on another device (design/73).
     if (window.AiConnect && settingsState && settingsState.canEditSettings) AiConnect.refresh().catch(() => {});
+    // Other agents signed in or out, Google Cloud connected (design/114):
+    // the model menu's list is asked again at its next opening.
+    if (window.AgentAccountsUI) AgentAccountsUI.refresh().catch(() => {});
+    _modelCatalogAt = 0;
     loadSettings().catch(() => {});
     if (modelsState) loadModels(true).catch(() => {});
     return;
@@ -20201,6 +20427,16 @@ live.onmessage = ev => {
     // A conversation's own program started, ended, works or waits, on this
     // device or another: the strip follows (live-terminal-ui.js).
     if (window.LiveTerminal) LiveTerminal.onEvent(d);
+    return;
+  }
+  if (d.type === 'live-terminal-restart') {
+    // Its program restarts once idle, or no longer waits to (the strip's button).
+    if (window.LiveTerminal && LiveTerminal.onRestart) LiveTerminal.onRestart(d);
+    return;
+  }
+  if (d.type === 'agent-live') {
+    // What an agent's own program is doing now, step by step (design/115).
+    if (window.LiveTerminal && LiveTerminal.onLive) LiveTerminal.onLive(d);
     return;
   }
   if (d.type === 'compaction') {
@@ -20356,9 +20592,13 @@ live.onmessage = ev => {
   if (d.key === activeRel) livePending.ctx = true;
   const i = sessions.findIndex(s => s.key === d.key);
   const kind = updateKind(i >= 0 ? sessions[i] : null, d, i < 0);
-  if (i >= 0) sessions[i] = { ...sessions[i], ...d };
+  if (i >= 0) {
+    const next = { ...sessions[i], ...d };
+    if (!('activityAt' in d)) delete next.activityAt;
+    sessions[i] = next;
+  }
   else sessions.unshift({ ...d });
-  if (d.key === activeRel && viewKind === 'conversation' && !document.hidden) markAgentRead(d.key, d.mtimeMs, { live: true });
+  if (d.key === activeRel && viewKind === 'conversation' && !document.hidden) markAgentRead(d.key, d.activityAt || d.mtimeMs, { live: true });
   livePending.ticker = { key: d.key, title: d.title, kind };
   liveRepaintSoon({ list: true });
   // The open conversation may have grown. The app never navigates by itself:

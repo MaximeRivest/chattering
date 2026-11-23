@@ -275,7 +275,136 @@ function createAiAccounts({ agentDir, authPath, modelsPath, settingsPath, onChan
     return { provider, model, text: r.text, ms: r.ms };
   }
 
-  return { summary, list, startLogin, loginState, answer, cancel, logout, addServer, removeServer, test, setDefault, piDefault, detectServers };
+  // ---- Google Cloud without a key (design/114) ----
+  // Pi's `google-vertex` provider, on a Google sign-in kept in a file
+  // (google-cloud-host.js makes it): Pi stores where the file is, the
+  // project and the place. Then the Gemini models that project offers and
+  // Pi's release does not list yet are added to Pi's models file.
+  async function connectVertex({ project, location, credentials, priority = false }) {
+    await runWorker(['vertex', project, location, credentials]).done;
+    changed();
+    let added = [], note = null;
+    try { added = await refreshVertexModels({ project, location, credentials, priority }); }
+    catch (e) {
+      note = 'Connected. Google\u2019s list of models could not be read (' + e.message + '); the models Pi already knows are offered.';
+      try { setVertexLane({ priority }); } catch {}
+    }
+    return { ok: true, added, note };
+  }
+  async function refreshVertexModels({ project, location, credentials, priority = false }) {
+    const r = await runWorker(['vertex-models', project, location, credentials]).done;
+    // What Pi knows of itself: not the models Chattering listed here before
+    // (Pi reports those too; taken for its own they were dropped on the
+    // next refresh, 2026-11-19).
+    const before = readJson(modelsPath, {});
+    const ours = new Set((((before.providers || {})['google-vertex'] || {}).models || []).filter(m => m && m.chatteringListed).map(m => m.id));
+    // (A helper that reads Pi's own catalogue says so: `shipped`.)
+    const known = new Set((r.known || []).filter(id => r.shipped || !ours.has(id)));
+    // Text models only, newest generation first; never a model Pi lists.
+    const fresh = [...new Set((r.models || []).map(m => m.id))].filter(id => !known.has(id) && !/(image|tts|audio|live|embedding|imagen|veo|robotics|computer-use|transcribe|banana)/.test(id));
+    const file = readJson(modelsPath, {});
+    const providers = file.providers && typeof file.providers === 'object' ? file.providers : {};
+    const cur = providers['google-vertex'] && typeof providers['google-vertex'] === 'object' ? providers['google-vertex'] : {};
+    const kept = (cur.models || []).filter(m => m && m.id && !m.chatteringListed);
+    const have = new Set(kept.map(m => m.id));
+    const listed = fresh.filter(id => !have.has(id)).map(id => ({ id, name: id, ...vertexThinking(id), input: ['text', 'image'], contextWindow: 1048576, maxTokens: 65536, chatteringListed: true }));
+    providers['google-vertex'] = { ...cur, models: [...kept, ...listed] };
+    writeJsonAtomic(modelsPath, { ...file, providers });
+    setVertexLane({ priority, known: [...known] });
+    return listed.map(m => m.id);
+  }
+  // Google's two lanes for Gemini 4 (design/114). Standard: billed at list
+  // price, served first only up to the organisation's usage tier, which
+  // starts at nothing for a new billing account and grows with 30 days of
+  // spend; under it Gemini 4 is refused ("Resource exhausted") whenever
+  // Google is busy. Priority: 1.8 times the price, served at once up to 10
+  // million tokens a minute, falling back to standard when even that is
+  // full. Asked for with two headers on each request. Off unless chosen: on
+  // 2026-11-19 a new paid account (Tier 0) was refused Gemini 4 in both
+  // lanes alike, so the higher price bought nothing then. Chattering keeps the
+  // Gemini 4 entries of Pi's google-vertex provider: the ones it lists, and
+  // overrides of the ones Pi ships (no other Gemini 4 override is expected
+  // there; one that exists keeps its other fields).
+  function setVertexLane({ priority, known = null }) {
+    const file = readJson(modelsPath, {});
+    const providers = file.providers && typeof file.providers === 'object' ? file.providers : {};
+    const cur = providers['google-vertex'];
+    if (!cur || typeof cur !== 'object') return { priority: !!priority, models: [] };
+    const touched = [];
+    const lane = id => {
+      const price = vertexPrice(id, priority);
+      return { ...(priority ? { headers: { ...PRIORITY_HEADERS } } : {}), ...(price ? { cost: price } : {}) };
+    };
+    const strip = o => { const out = { ...o }; delete out.headers; delete out.cost; return out; };
+    cur.models = (cur.models || []).map(m => {
+      if (!m || !m.chatteringListed || !isGemini4(m.id)) return m;
+      touched.push(m.id);
+      return { ...strip(m), ...lane(m.id) };
+    });
+    const builtIn = (known || Object.keys(cur.modelOverrides || {})).filter(isGemini4).filter(id => !(cur.models || []).some(m => m && m.id === id));
+    if (builtIn.length) {
+      cur.modelOverrides = { ...(cur.modelOverrides || {}) };
+      for (const id of builtIn) {
+        const rest = strip(cur.modelOverrides[id] || {});
+        const next = { ...rest, ...lane(id) };
+        if (Object.keys(next).length) cur.modelOverrides[id] = next; else delete cur.modelOverrides[id];
+        touched.push(id);
+      }
+      if (!Object.keys(cur.modelOverrides).length) delete cur.modelOverrides;
+    }
+    providers['google-vertex'] = cur;
+    writeJsonAtomic(modelsPath, { ...file, providers });
+    changed();
+    return { priority: !!priority, models: touched };
+  }
+  async function disconnectVertex() {
+    await runWorker(['logout', 'google-vertex']).done.catch(() => {});
+    const file = readJson(modelsPath, {});
+    const cur = file.providers && file.providers['google-vertex'];
+    if (cur && cur.modelOverrides) {
+      for (const id of Object.keys(cur.modelOverrides)) if (isGemini4(id)) { const o = { ...cur.modelOverrides[id] }; delete o.headers; delete o.cost; if (Object.keys(o).length) cur.modelOverrides[id] = o; else delete cur.modelOverrides[id]; }
+      if (!Object.keys(cur.modelOverrides).length) delete cur.modelOverrides;
+    }
+    if (cur && Array.isArray(cur.models)) {
+      const kept = cur.models.filter(m => m && !m.chatteringListed);
+      if (kept.length || Object.keys(cur).some(k => k !== 'models')) file.providers['google-vertex'] = { ...cur, models: kept };
+      else delete file.providers['google-vertex'];
+      writeJsonAtomic(modelsPath, file);
+    }
+    changed();
+    return { ok: true };
+  }
+
+  return { summary, list, startLogin, loginState, answer, cancel, logout, addServer, removeServer, test, setDefault, piDefault, detectServers, connectVertex, refreshVertexModels, setVertexLane, disconnectVertex };
+}
+
+// ---- Gemini on Google Cloud (design/114) ----
+const isGemini4 = id => /^gemini-4-/.test(String(id || ''));
+// How Pi asks a Gemini model to think follows its name: a token budget up to
+// Gemini 2.5, a level from Gemini 3 Pro/Flash on (Gemini 4 too since Pi 1.3;
+// before it, Gemini 4 refused the budget Pi sent).
+const THINKING_LEVELS = { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null };
+function vertexThinking(id) {
+  if (/^gemini-[12]\./.test(id)) return { reasoning: true };
+  if (/^gemini-3(?:\.\d+)?-(?:pro|flash)/.test(id) || isGemini4(id)) return { reasoning: true, thinkingLevelMap: THINKING_LEVELS };
+  return { reasoning: false };
+}
+const PRIORITY_HEADERS = { 'X-Vertex-AI-LLM-Request-Type': 'shared', 'X-Vertex-AI-LLM-Shared-Request-Type': 'priority' };
+// Google's list prices, US dollars per million tokens, global endpoint, read
+// 2026-11-19 (cloud.google.com/vertex-ai/generative-ai/pricing). Argon and
+// Carbon: the prices from December 1, 2026 (until then Google gives half
+// back as credits). Priority is 1.8 times standard for each.
+const VERTEX_PRICES = {
+  'gemini-4-neon': { input: 3, output: 15, cacheRead: 0.15 },
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5, cacheRead: 0.075 },
+  'gemini-4-argon': { input: 4, output: 20, cacheRead: 0.2 },
+  'gemini-4-carbon': { input: 4, output: 20, cacheRead: 0.2 },
+};
+function vertexPrice(id, priority) {
+  const base = VERTEX_PRICES[String(id).replace(/-cyber-permissive$/, '')];
+  if (!base) return null;
+  const k = priority ? 1.8 : 1, r = n => Math.round(n * k * 10000) / 10000;
+  return { input: r(base.input), output: r(base.output), cacheRead: r(base.cacheRead), cacheWrite: 0 };
 }
 
 // Pi's messages are for a terminal; a newcomer gets what to do.
@@ -287,4 +416,4 @@ function friendlyLoginError(message) {
   return m;
 }
 
-module.exports = { createAiAccounts, normalizeBaseUrl, serverName, listServerModels, LOCAL_SERVERS, friendlyLoginError };
+module.exports = { createAiAccounts, normalizeBaseUrl, serverName, listServerModels, LOCAL_SERVERS, friendlyLoginError, vertexThinking, vertexPrice, PRIORITY_HEADERS };

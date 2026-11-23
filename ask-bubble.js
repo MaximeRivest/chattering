@@ -51,9 +51,11 @@ function askPrefs() {
   return {
     model: raw && typeof raw.model === 'string' && raw.model.includes('/') ? raw.model : null,
     thinking: raw && THINKING_LEVELS.includes(raw.thinking) ? raw.thinking : null,
-    // Codex's own choices, kept apart: a Pi model never answers a Codex ask.
+    // Codex's and Antigravity's own choices, kept apart: a Pi model never answers their asks.
     codexModel: raw && typeof raw.codexModel === 'string' && /^[\w.:-]{1,80}$/.test(raw.codexModel) ? raw.codexModel : null,
     codexEffort: raw && typeof raw.codexEffort === 'string' && /^[a-z]{1,16}$/.test(raw.codexEffort) ? raw.codexEffort : null,
+    agyModel: raw && typeof raw.agyModel === 'string' && /^[\w.:/-]{1,80}$/.test(raw.agyModel) ? raw.agyModel : null,
+    agyEffort: raw && typeof raw.agyEffort === 'string' && /^[a-z]{1,16}$/.test(raw.agyEffort) ? raw.agyEffort : null,
     review: !(raw && raw.review === false),
     more: !!(raw && raw.more === true),
     include: { edits: inc.edits !== false, asks: inc.asks !== false, memory: inc.memory === true },
@@ -235,11 +237,17 @@ function askBubbleWire(b) {
   q('[data-ask="image"]').onclick = () => menu(() => q('.ask-files').click());
   q('[data-ask="open"]').onclick = () => menu(() => { const key = askBubbleTargetKey(); if (key) open(key, 'bottom'); });
   q('[data-ask="open"]').textContent = 'Open the conversation’s own page';
-  q('[data-ask="own-model"]').onclick = () => menu(() => { saveAskPrefs(askBubbleHarness() === 'codex' ? { codexModel: null } : { model: null }); askBubblePaintControls(); ta.focus(); });
+  q('[data-ask="own-model"]').onclick = () => menu(() => {
+    const h = askBubbleHarness();
+    saveAskPrefs(h === 'codex' ? { codexModel: null } : h === 'agy' ? { agyModel: null } : { model: null });
+    askBubblePaintControls(); ta.focus();
+  });
   q('.ask-files').onchange = e => { askBubbleAddImages(e.target.files); e.target.value = ''; };
 
   q('.ask-model').onclick = e => {
-    if (askBubbleHarness() === 'codex') return askBubbleCodexPick(e.currentTarget, 'model');
+    const h = askBubbleHarness();
+    if (h === 'codex') return askBubbleCodexPick(e.currentTarget, 'model');
+    if (h === 'agy') return askBubbleAgyPick(e.currentTarget, 'model');
     const prefs = askPrefs();
     openModelPicker(e.currentTarget, { multi: false, selected: new Set(prefs.model ? [prefs.model] : []) }, picked => {
       if (picked[0]) saveAskPrefs({ model: picked[0].provider + '/' + picked[0].modelId });
@@ -248,7 +256,9 @@ function askBubbleWire(b) {
     });
   };
   q('.ask-think').onclick = e => {
-    if (askBubbleHarness() === 'codex') return askBubbleCodexPick(e.currentTarget, 'effort');
+    const h = askBubbleHarness();
+    if (h === 'codex') return askBubbleCodexPick(e.currentTarget, 'effort');
+    if (h === 'agy') return askBubbleAgyPick(e.currentTarget, 'effort');
     const prefs = askPrefs();
     showThinkingPicker(e.currentTarget, {
       levels: ['default', ...THINKING_LEVELS], current: prefs.thinking || 'default',
@@ -369,20 +379,54 @@ function askBubblePaintWhere() {
 function askBubbleTargetKey() {
   const b = askBox;
   const v = b && b.target.value;
-  return v && v !== 'new' && v !== 'new-codex' && v !== 'auto' ? v : null;
+  return v && v !== 'new' && v !== 'new-codex' && v !== 'new-agy' && v !== 'auto' ? v : null;
 }
 
 // Which agent answers (design/87): the conversation's own; for a new one,
-// the one chosen in the list ("new Codex conversation"). Codex keys start
-// with "codex:".
+// the one chosen in the list ("new Codex / Antigravity conversation").
 function askBubbleHarness() {
   const b = askBox;
   const v = b && b.target.value;
   if (v === 'new-codex') return 'codex';
+  if (v === 'new-agy') return 'agy';
   const key = v === 'auto' ? b && b.info && b.info.continue && b.info.continue.key : askBubbleTargetKey();
-  return key && String(key).startsWith('codex:') ? 'codex' : 'pi';
+  if (key && (String(key).startsWith('agy:') || String(key).includes('@agy:'))) return 'agy';
+  return key && (String(key).startsWith('codex:') || String(key).includes('@codex:')) ? 'codex' : 'pi';
 }
 const askCodexScope = b => askBubbleTargetKey() || 'cwd:' + String(b.ws.path || '').replace(/\/[^/]*$/, '');
+const askAgyScope = b => askBubbleTargetKey() || 'cwd:' + String(b.ws.path || '').replace(/\/[^/]*$/, '');
+
+async function askBubbleAgyPick(anchor, what) {
+  const b = askBox;
+  if (!b || typeof AgyUI === 'undefined') return;
+  const scope = askAgyScope(b);
+  const menus = await AgyUI.menusFor(scope).catch(e => { errToast(e.message); return null; });
+  if (!menus || askBox !== b || askAgyScope(b) !== scope) return;
+  const prefs = askPrefs();
+  const own = menus.prefs && menus.prefs.model;
+  const model = menus.models.find(m => m.id === (prefs.agyModel || own)) || (!prefs.agyModel && own ? AgyUI.unlisted(own) : null) || menus.models.find(m => m.isDefault) || menus.models[0];
+  const key = askBubbleTargetKey();
+  if (what === 'model') {
+    AgyUI.popup(anchor, [{ value: null, label: key ? 'The conversation’s own' : 'Antigravity’s default', description: own || (model && model.displayName) || '', on: !prefs.agyModel },
+      ...menus.models.map(m => ({ value: m.id, label: m.displayName, description: m.description, on: prefs.agyModel === m.id }))], {
+      title: 'Antigravity model for asks from this box',
+      onPick: row => {
+        const picked = row.value && menus.models.find(m => m.id === row.value);
+        const patch = { agyModel: row.value };
+        if (picked && prefs.agyEffort && !picked.efforts.some(x => x.effort === prefs.agyEffort)) patch.agyEffort = null;
+        saveAskPrefs(patch); askBubblePaintControls(); b.ta.focus();
+      },
+    });
+  } else {
+    const levels = (model && model.efforts) || [];
+    if (!levels.length) return toast((model ? model.displayName : 'This model') + ' uses one fixed reasoning level.');
+    AgyUI.popup(anchor, [{ value: null, label: 'default', description: 'the conversation’s own level', on: !prefs.agyEffort },
+      ...levels.map(x => ({ value: x.effort, label: x.effort, description: x.description, on: prefs.agyEffort === x.effort }))], {
+      title: 'How hard ' + (model ? model.displayName : 'Antigravity') + ' thinks, for asks from this box',
+      onPick: row => { saveAskPrefs({ agyEffort: row.value }); askBubblePaintControls(); b.ta.focus(); },
+    });
+  }
+}
 
 // The Codex model or reasoning for asks from this box: Codex's own menus.
 async function askBubbleCodexPick(anchor, what) {
@@ -435,23 +479,27 @@ async function askBubbleLoadTarget(b) {
     const c = (info.candidates || []).find(x => x.key === beside);
     const s = typeof sessions !== 'undefined' ? sessions.find(x => x.key === beside) : null;
     const title = (c && c.title) || (s && (s.title || s.timelineTitle)) || 'the conversation beside';
-    options.push(`<option value="${esc(beside)}">↳ continues “${esc(title)}”${beside.startsWith('codex:') ? ' · Codex' : ''} (beside)</option>`);
+    const tag = beside.startsWith('codex:') ? ' · Codex' : beside.startsWith('agy:') ? ' · Antigravity' : '';
+    options.push(`<option value="${esc(beside)}">↳ continues “${esc(title)}”${tag} (beside)</option>`);
     seen.add(beside);
   }
   // The conversation of the last ask from this box comes first: the next
   // request continues where that one left off.
   const last = ws.askLast || null;
   if (last && !seen.has(last.key) && !(info.candidates || []).some(c => c.key === last.key)) {
-    options.push(`<option value="${esc(last.key)}">↳ continues “${esc(last.title || 'the last ask')}”${String(last.key).startsWith('codex:') ? ' · Codex' : ''} (last ask)</option>`);
+    const tag = String(last.key).startsWith('codex:') ? ' · Codex' : String(last.key).startsWith('agy:') ? ' · Antigravity' : '';
+    options.push(`<option value="${esc(last.key)}">↳ continues “${esc(last.title || 'the last ask')}”${tag} (last ask)</option>`);
     seen.add(last.key);
   }
   for (const c of info.candidates || []) {
     if (seen.has(c.key)) continue;
     seen.add(c.key);
-    options.push(`<option value="${esc(c.key)}">↳ continues “${esc(c.title)}”${c.harness === 'codex' ? ' · Codex' : ''} · ${esc(askAgo(c.lastMs))}${c.busy ? ' · busy (queues)' : ''}</option>`);
+    const tag = c.harness === 'codex' ? ' · Codex' : c.harness === 'agy' ? ' · Antigravity' : '';
+    options.push(`<option value="${esc(c.key)}">↳ continues “${esc(c.title)}”${tag} · ${esc(askAgo(c.lastMs))}${c.busy ? ' · busy (queues)' : ''}</option>`);
   }
   if (info.newAllowed !== false) options.push(`<option value="new">↳ new conversation in ${esc(info.project)}${info.area ? '/' + esc(info.area) : ''}</option>`);
   if (info.codexAllowed) options.push(`<option value="new-codex">↳ new Codex conversation in ${esc(info.project)}</option>`);
+  if (info.agyAllowed) options.push(`<option value="new-agy">↳ new Antigravity conversation in ${esc(info.project)}</option>`);
   b.target.innerHTML = options.join('') || '<option value="auto">no conversation can take this</option>';
   const origin = typeof fbConversationHash === 'function' ? fbConversationHash(ws.back) : null;
   const values = [...b.target.options].map(o => o.value);
@@ -533,6 +581,31 @@ function askBubblePaintCodex(b, prefs) {
   askBubblePaintCommon(b, prefs, key);
 }
 
+function askBubblePaintAgy(b, prefs) {
+  const key = askBubbleTargetKey();
+  const model = b.root.querySelector('.ask-model');
+  model.classList.add('ask-codex');
+  const paint = name => {
+    model.innerHTML = `◇ <span class="mharness">Antigravity ·</span> <span class="mname">${esc(name)}</span> ▾`;
+    model.title = 'Antigravity answers' + (key ? ' in its own conversation' : ' in a new Antigravity conversation') + ', with ' + name + (prefs.agyModel ? ' (chosen for the ask box)' : '') + '. Click to choose (Alt+M).';
+  };
+  paint(prefs.agyModel || (key ? 'its model' : 'default'));
+  if (!prefs.agyModel && typeof AgyUI !== 'undefined') {
+    const scope = askAgyScope(b);
+    AgyUI.menusFor(scope).then(menus => {
+      if (askBox !== b || askAgyScope(b) !== scope || askPrefs().agyModel) return;
+      const id = (menus.prefs && menus.prefs.model) || ((menus.models.find(m => m.isDefault) || {}).id);
+      const m = menus.models.find(x => x.id === id);
+      if (m || id) paint(m ? m.displayName : id);
+    }).catch(() => {});
+  }
+  const think = b.root.querySelector('.ask-think');
+  think.textContent = '∴ ' + (prefs.agyEffort || 'default') + ' ▾';
+  think.title = (prefs.agyEffort ? 'Antigravity reasoning for asks from this box: ' + prefs.agyEffort + '.' : 'Reasoning: the conversation’s own level.') + ' Click to choose (Shift+Tab).';
+  b.root.querySelector('[data-ask="own-model"]').hidden = !prefs.agyModel;
+  askBubblePaintCommon(b, prefs, key);
+}
+
 // The model and reasoning buttons, the menu entries that depend on the target.
 function askBubblePaintControls() {
   const b = askBox;
@@ -541,7 +614,9 @@ function askBubblePaintControls() {
   const info = b.info || {};
   const key = askBubbleTargetKey();
   const candidate = key ? (info.candidates || []).find(c => c.key === key) : null;
-  if (askBubbleHarness() === 'codex') return askBubblePaintCodex(b, prefs);
+  const h = askBubbleHarness();
+  if (h === 'codex') return askBubblePaintCodex(b, prefs);
+  if (h === 'agy') return askBubblePaintAgy(b, prefs);
   b.root.querySelector('.ask-model').classList.remove('ask-codex');
   const ownRaw = key ? candidate && candidate.model : info.defaultModel;
   const own = ownRaw && typeof ownRaw === 'object' ? ownRaw.provider + '/' + ownRaw.modelId : ownRaw || null;
@@ -559,7 +634,8 @@ function askBubblePaintControls() {
 
 // What the box shows whichever agent answers.
 function askBubblePaintCommon(b, prefs, key, shown = null) {
-  const codex = askBubbleHarness() === 'codex';
+  const h = askBubbleHarness();
+  const codex = h === 'codex', agy = h === 'agy';
   // Review needs an editor that can show it (mrmd-document 0.19+).
   const canReview = !!(b.ws.editor && b.ws.editor.review);
   const review = canReview && prefs.review;
@@ -581,8 +657,10 @@ function askBubblePaintCommon(b, prefs, key, shown = null) {
   more.textContent = prefs.more ? 'fewer options' : 'options';
   const targetText = b.target.selectedOptions[0] ? b.target.selectedOptions[0].textContent.replace(/^↳\s*/, '') : '';
   more.title = (prefs.more ? 'Hide' : 'Show') + ' the options' + (targetText ? '\nGoes to: ' + targetText : '')
-    + '\nModel: ' + (codex ? 'Codex · ' + (prefs.codexModel || (key ? 'the conversation’s own' : 'its default')) : shown || (key ? 'the conversation’s own' : 'your last pick'))
-    + ' · reasoning: ' + ((codex ? prefs.codexEffort : prefs.thinking) || 'the conversation’s own')
+    + '\nModel: ' + (codex ? 'Codex · ' + (prefs.codexModel || (key ? 'the conversation’s own' : 'its default'))
+      : agy ? 'Antigravity · ' + (prefs.agyModel || (key ? 'the conversation’s own' : 'its default'))
+      : shown || (key ? 'the conversation’s own' : 'your last pick'))
+    + ' · reasoning: ' + ((codex ? prefs.codexEffort : agy ? prefs.agyEffort : prefs.thinking) || 'the conversation’s own')
     + (canReview ? '\nChanges: ' + (review ? 'shown for approval first' : 'applied directly') : '');
   askBubblePaintChips();
   askBubblePaintHistory();
@@ -633,7 +711,7 @@ async function askBubblePreview(refresh = false) {
   if (!box.hidden && !refresh) { box.hidden = true; box.innerHTML = ''; return; }
   box.hidden = false;
   box.innerHTML = '<div class="dim">assembling…</div>';
-  const out = await postJson('/api/files/ask-preview', { path: b.ws.path, project: b.ws.project, target: b.target.value === 'new-codex' ? 'new' : b.target.value || 'auto', include: askPrefs().include, ...askBubbleSelection(b.ws).body });
+  const out = await postJson('/api/files/ask-preview', { path: b.ws.path, project: b.ws.project, target: (b.target.value === 'new-codex' || b.target.value === 'new-agy') ? 'new' : b.target.value || 'auto', include: askPrefs().include, ...askBubbleSelection(b.ws).body });
   if (askBox !== b || box.hidden) return;
   if (out.error) { box.innerHTML = `<div class="dim">⚠ ${esc(out.error)}</div>`; return; }
   box.innerHTML = `<div class="dim">~${Number(out.tokens || 0).toLocaleString()} tokens · rides in the agent’s system prompt; your request is the message${out.target === 'new' ? ' of a new conversation' : ''}</div><pre class="fw-preview">${esc(out.text)}</pre>`;
@@ -677,16 +755,19 @@ async function askSubmit(ws, { prompt, images = [], target = 'auto' }) {
   if (ws.run) { toast('an agent is already working on this file — wait, or stop it'); return null; }
   const prefs = askPrefs();
   const body = {
-    path: ws.path, project: ws.project, prompt, target: target === 'new-codex' ? 'new' : target, include: prefs.include,
+    path: ws.path, project: ws.project, prompt, target: (target === 'new-codex' || target === 'new-agy') ? 'new' : target, include: prefs.include,
     ...askBubbleSelection(ws).body,
   };
   if (target === 'new-codex') body.harness = 'codex';
-  // Both agents' choices go: the server applies the answering agent's own
+  if (target === 'new-agy') body.harness = 'agy';
+  // Each agent's choices go: the server applies the answering agent's own
   // (a target of 'auto' is resolved there).
   if (prefs.model) body.models = [askModelOf(prefs.model)];
   if (prefs.thinking) body.thinking = prefs.thinking;
   if (prefs.codexModel) body.codexModel = prefs.codexModel;
   if (prefs.codexEffort) body.codexEffort = prefs.codexEffort;
+  if (prefs.agyModel) body.agyModel = prefs.agyModel;
+  if (prefs.agyEffort) body.agyEffort = prefs.agyEffort;
   const ask = {
     prompt, mode: prefs.review && ws.editor && ws.editor.review ? 'review' : 'apply',
     model: prefs.model, thinking: prefs.thinking, include: prefs.include, selection: { line: body.line || null, range: body.range || null },

@@ -150,9 +150,8 @@ function createAccountManager(deps) {
     // Every agent's conversation folder beside their Pi one (design/108).
     const agentFolders = {};
     for (const [harness, f] of Object.entries(accountsLib.AGENT_FOLDERS)) if (harness !== 'pi') agentFolders[harness] = { home: f.home, root: accountsLib.agentRootFor(account, harness, peopleDir), name: AGENT_NAMES[harness] || harness };
-    const agyHook = '[ -z "$CHATTERING_MODE_FILE" ] && echo "{}" || ' + JSON.stringify(nodePath()) + ' ' + JSON.stringify(path.join(pub.appDir, 'harness', 'agy-mode-hook.js'));
     const setup = await runJson(setupWalls, nodePath(), [path.join(appDir, 'account-setup.js')], {
-      sessionsRoot, models, personName: user.name, agentFolders, agentPrograms: accountsLib.AGENT_PROGRAMS, agyHook,
+      sessionsRoot, models, personName: user.name, agentFolders, agentPrograms: accountsLib.AGENT_PROGRAMS,
       shared: shared ? { auth: shared.files.auth, providers: shared.files.models.providers, settingsDefaults: shared.files.settings, proxyChoice: shared.choice } : null,
     });
     if (!setup || !setup.ok) return { status: 'broken', accountName: name, account, problems: ['Setting up the account failed: ' + ((setup && setup.problems || []).join(' ') || 'no answer')] };

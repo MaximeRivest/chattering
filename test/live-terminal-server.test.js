@@ -206,6 +206,67 @@ test('a program outlives a restart of the server: same screen, same box, the rep
   await api(srv.base, '/api/live-terminal/stop', { id: key });
 });
 
+// The strip's restart (server.js restartLiveWhenIdle): a program started
+// before Chattering's update takes the new settings, tools and note. It
+// waits for the reply in progress; what was in its box is put back.
+test('restart its program: started when it is not running, at once when idle, after the reply while it works; after Chattering restarted too; not before its file', { skip, timeout: 150000 }, async t => {
+  const s = setup();
+  let srv = await boot(t, s);
+  const key = await keyOf(srv.base, 'claude');
+  const status = async () => (await api(srv.base, '/api/live-terminal/status?id=' + encodeURIComponent(key))).body;
+  const restart = () => api(srv.base, '/api/live-terminal/restart', { id: key });
+  // Not running: started now.
+  let r = await restart();
+  assert.deepEqual([r.status, r.body.when, r.body.pending], [200, 'now', false], JSON.stringify(r.body));
+  const first = (await until(async () => { const x = await status(); return x.running && x; }, 'started')).startedAt;
+  let d = await device(srv.base, key);
+  await d.until(st => st.composer && st.mode === 'compose', 'its box');
+  d.send({ t: 'text', text: 'kept words' });
+  await d.until(st => st.composer.text === 'kept words', 'typed');
+  // Idle: at once, a new program on the same conversation, its box as it was.
+  r = await restart();
+  assert.deepEqual([r.body.when, r.body.pending], ['now', false]);
+  const second = (await until(async () => { const x = await status(); return x.running && x.startedAt !== first && x; }, 'a new program')).startedAt;
+  d.close();
+  d = await device(srv.base, key);
+  await d.until(st => st.composer && st.composer.text === 'kept words', 'what was in its box, put back');
+  // Working: it waits for the reply, which is never cut off.
+  const a = await d.ask({ t: 'submit', text: 'slow work' });
+  assert.equal(a.t, 'done', JSON.stringify(a));
+  await d.until(st => st.status, 'working');
+  r = await restart();
+  assert.deepEqual([r.body.when, r.body.pending], ['once it finishes', true]);
+  assert.equal((await api(srv.base, '/api/session?id=' + encodeURIComponent(key))).body.liveTerminal.restartPending, true, 'every page knows it waits');
+  assert.deepEqual((await restart()).body.pending, true, 'asked twice: still one restart');
+  await sleep(1000);
+  assert.equal((await status()).startedAt, second, 'not in the middle of the reply');
+  await until(async () => /Done: slow work/.test(await textOf(srv.base, key)), 'the reply, whole', 30000);
+  const third = (await until(async () => { const x = await status(); return x.running && x.startedAt !== second && x; }, 'restarted once idle', 20000)).startedAt;
+  assert.equal((await textOf(srv.base, key)).split('Done: slow work').length - 1, 1, 'the reply once');
+  assert.equal((await api(srv.base, '/api/session?id=' + encodeURIComponent(key))).body.liveTerminal.restartPending, false);
+  d.close();
+  // Chattering restarted (as on an update): the program kept running, and
+  // nobody is recorded as having started it; it restarts as the one asking.
+  srv.child.kill('SIGTERM');
+  await new Promise(res => srv.child.once('exit', res));
+  srv = await boot(t, s, { port: srv.port });
+  await until(async () => { const x = await status(); return x.running && x.recovered && x; }, 'attached again');
+  assert.equal((await status()).state.mode, 'unknown', 'not drawn since it was attached again');
+  r = await restart();
+  assert.deepEqual([r.status, r.body.when], [200, 'now'], JSON.stringify(r.body));
+  await until(async () => { const x = await status(); return x.running && !x.recovered && x.startedAt !== third && x; }, 'a new program after Chattering restarted');
+  await api(srv.base, '/api/live-terminal/stop', { id: key });
+  // A new conversation that has not written its file yet: not yet.
+  const fresh = await api(srv.base, '/api/live-terminal/new', { harness: 'claude', folder: s.work });
+  assert.equal(fresh.status, 200, JSON.stringify(fresh.body));
+  const early = await api(srv.base, '/api/live-terminal/restart', { id: fresh.body.key });
+  assert.equal(early.status, 409);
+  assert.match(early.body.error, /not written yet/);
+  await api(srv.base, '/api/live-terminal/stop', { id: fresh.body.key });
+  // Not a conversation: no.
+  assert.equal((await api(srv.base, '/api/live-terminal/restart', { id: 'claude:nope.jsonl' })).status, 404);
+});
+
 function lanIp() {
   for (const list of Object.values(os.networkInterfaces())) for (const n of list || []) if (!n.internal && n.family === 'IPv4' && !n.address.startsWith('172.')) return n.address;
   return null;

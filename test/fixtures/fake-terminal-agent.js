@@ -6,10 +6,25 @@
 // conversation where each writes it, in each one's file format, so
 // Chattering's own reader shows it.
 //
-//   FAKE_AGENT_STYLE=claude|pi|codex  (default claude)
+//   FAKE_AGENT_STYLE=claude|pi|codex|agy  (default claude)
 //   claude:  --session-id ID | --resume ID
 //   pi:      --session-id ID | --session FILE
 //   codex:   (nothing: it picks an id) | resume ID
+//   agy:     (nothing: it picks an id) | --conversation ID
+//            Antigravity keeps a conversation as a SQLite database of
+//            protocol-buffer steps (harness/agy-transcript.js), written as
+//            it works: the step being written is there, growing, before
+//            it is done. Its paste key (ctrl+v) asks the clipboard tools
+//            (wl-paste, xclip) for a picture and shows it attached.
+//   FAKE_AGENT_HOOKS=1   agy: runs the hooks of ~/.gemini/config/hooks.json
+//                        as Antigravity does (PreInvocation before its model
+//                        call, PostInvocation and Stop after), and keeps each
+//                        system message they inject as a step (type 101)
+//                        "artifact please" in a message: agy writes
+//                        page.html and calls Chattering's artifact tool on
+//                        it; "widget please": its show tool (call_mcp_tool
+//                        steps, as Antigravity 1.3.4 records them);
+//                        "cite please": its answer ends with a citation
 //   FAKE_AGENT_TRUST=1   asks "trust this folder?" first
 //   FAKE_AGENT_LOG=FILE  every key it received, one JSON line each
 //   FAKE_AGENT_PRIVATE=1 its folders 0700 and its file 0600, as Claude Code
@@ -41,7 +56,7 @@ const COMMANDS = [['/clear', 'Start a new conversation'], ['/help', 'Show help']
 
 // ---------------------------------------------------------------- its file
 const now = () => new Date().toISOString();
-let sessionId = opt('--session-id') || opt('--resume') || (style === 'codex' && argv[0] === 'resume' ? argv[1] : null);
+let sessionId = opt('--session-id') || opt('--resume') || opt('--conversation') || (style === 'codex' && argv[0] === 'resume' ? argv[1] : null);
 let file = null, lastId = null;
 function locate() {
   if (style === 'pi' && opt('--session')) return opt('--session');
@@ -72,7 +87,52 @@ function findCodex(dir, id) {
   }
   return null;
 }
+// ---- Antigravity's database ----
+// Protocol-buffer messages written by field number, as its reader reads them.
+function pbVarint(n) { const o = []; let v = n; do { let b = v % 128; v = Math.floor(v / 128); if (v) b |= 0x80; o.push(b); } while (v); return Buffer.from(o); }
+function pb(pairs) {
+  return Buffer.concat(pairs.map(([no, v]) => {
+    if (typeof v === 'number') return Buffer.concat([pbVarint(no * 8), pbVarint(v)]);
+    const b = Buffer.isBuffer(v) ? v : Buffer.from(String(v), 'utf8');
+    return Buffer.concat([pbVarint(no * 8 + 2), pbVarint(b.length), b]);
+  }));
+}
+const pbTime = () => pb([[1, Math.floor(Date.now() / 1000)]]);
+let agyDb = null, agyNext = 0;
+function agyOpen() {
+  if (agyDb) return;
+  if (!sessionId) sessionId = crypto.randomUUID();
+  file = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversations', sessionId + '.db');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fresh = !fs.existsSync(file);
+  const { DatabaseSync } = require('node:sqlite');
+  agyDb = new DatabaseSync(file);
+  agyDb.exec('PRAGMA journal_mode=WAL');
+  if (fresh) {
+    agyDb.exec('CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, step_payload blob, PRIMARY KEY (idx)); CREATE TABLE trajectory_metadata_blob (id text, data blob)');
+    agyDb.prepare('insert into trajectory_metadata_blob (id, data) values (?, ?)').run('main', pb([[1, pb([[1, 'file://' + cwd]])], [2, pbTime()]]));
+  }
+  agyNext = Number((agyDb.prepare('select coalesce(max(idx), -1) + 1 as n from steps').get() || {}).n) || 0;
+}
+function agyPut(idx, type, status, payload) { agyDb.prepare('insert or replace into steps (idx, step_type, status, step_payload) values (?, ?, ?, ?)').run(idx, type, status, payload); }
+// The model's step: status 8 while it is written (its thinking so far), 3 when done.
+const agyModel = (status, thinking, text) => pb([[1, 15], [4, status], [5, pb([[1, pbTime()], ...(status === 3 ? [[9, pb([[2, 1200], [3, 80], [5, 6400]])]] : [])])], [20, pb([...(thinking ? [[3, thinking]] : []), ...(text ? [[1, text]] : [])])]]);
+let agyWriting = null; // { idx, thinking } of the step being written
+let pendingMedia = []; // pictures taken from the clipboard for the next message
+
 function append(role, text) {
+  if (style === 'agy') {
+    agyOpen();
+    if (role === 'user') {
+      agyPut(agyNext++, 14, 3, pb([[1, 14], [4, 3], [5, pb([[1, pbTime()]])], [19, pb([[2, text], ...pendingMedia.map(m => [9, pb([[1, m.mime], [2, m.bytes], [4, 'clipboard']])])])]]));
+      pendingMedia = [];
+    } else {
+      const idx = agyWriting ? agyWriting.idx : agyNext++;
+      agyPut(idx, 15, 3, agyModel(3, agyWriting ? agyWriting.thinking : '', text));
+      agyWriting = null;
+    }
+    return;
+  }
   if (!file) file = locate();
   const fresh = !fs.existsSync(file);
   const priv = process.env.FAKE_AGENT_PRIVATE === '1';
@@ -92,7 +152,8 @@ function append(role, text) {
   lastId = style === 'pi' ? id.slice(0, 8) : id;
   fs.appendFileSync(file, lines.map(l => JSON.stringify(l)).join('\n') + '\n', priv ? { mode: 0o600 } : undefined);
 }
-if (sessionId && (opt('--resume') || opt('--session') || argv[0] === 'resume')) {
+if (style === 'agy' && opt('--conversation')) agyOpen();
+else if (sessionId && (opt('--resume') || opt('--session') || argv[0] === 'resume')) {
   file = locate();
   // Continue the chain where the file left it.
   try { const last = fs.readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l)).pop(); lastId = last.uuid || last.id || null; } catch {}
@@ -126,7 +187,10 @@ function region() {
   }
   if (st.mode === 'panel') { L.push(RULE()); L.push(' Usage'); L.push(''); L.push(' Current session   0 tokens'); L.push(' Current week      1% used'); L.push(''); L.push(DIM(' Esc to close')); return { L, caret: null }; }
   const working = st.mode === 'working';
-  if (working && style !== 'pi') { L.push(''); L.push((style === 'codex' ? '• Working (' : '✻ Thinking… (') + Math.floor(st.spin / 10) + 's · esc to interrupt)'); }
+  if (working && style === 'agy') { L.push(''); L.push('⣽⣾⣷⣯⣟⡿⢿⣻'[st.spin % 8] + '  Generating...'); }
+  else if (working && style !== 'pi') { L.push(''); L.push((style === 'codex' ? '• Working (' : '✻ Thinking… (') + Math.floor(st.spin / 10) + 's · esc to interrupt)'); }
+  // Antigravity: what was pasted from the clipboard, above its box.
+  if (style === 'agy' && pendingMedia.length) L.push('  ▸ ' + pendingMedia.length + ' media attached (clipboard, ' + pendingMedia.reduce((n, m) => n + m.bytes.length, 0) + ' B, ' + pendingMedia[pendingMedia.length - 1].mime + ')  (ctrl+o to expand)');
   const lines = st.text.split('\n');
   let row = 0, col = st.caret;
   for (const l of lines) { if (col <= l.length) break; col -= l.length + 1; row++; }
@@ -137,8 +201,8 @@ function region() {
     L.push(''); // as recorded: a blank line between its box and what is under it
   } else {
     L.push(working && style === 'pi' ? '── ' + SPIN[st.spin % SPIN.length] + ' Working ' + '─'.repeat(cols() - 13) : RULE());
-    const pad = style === 'pi' ? ' ' : '❯ ';
-    lines.forEach((l, i) => { if (i === row) caret = { row: L.length, col: pad.length + col }; L.push((i && style !== 'pi' ? '  ' : pad) + (placeholder && !i ? DIM(style === 'pi' ? 'Ready when you are' : 'Try "fix the tests"') : l)); });
+    const pad = style === 'pi' ? ' ' : style === 'agy' ? '> ' : '❯ ';
+    lines.forEach((l, i) => { if (i === row) caret = { row: L.length, col: pad.length + col }; L.push((i && style !== 'pi' ? '  ' : pad) + (placeholder && !i ? (style === 'agy' ? '' : DIM(style === 'pi' ? 'Ready when you are' : 'Try "fix the tests"')) : l)); });
     L.push(RULE());
   }
   const items = menuItems();
@@ -146,7 +210,8 @@ function region() {
     st.sel = Math.min(st.sel, items.length - 1);
     // The selected row: another colour (Claude Code, Codex) or a marker (Pi).
     items.forEach(([c, d], i) => L.push(style === 'pi' ? (i === st.sel ? '→ ' : '  ') + c.padEnd(20) + d : (i === st.sel ? '\x1b[38;5;12m' : '\x1b[38;5;7m') + '  ' + c.padEnd(20) + d + '\x1b[39m'));
-  } else L.push(DIM(style === 'codex' ? '  fake-1 low · ' + cwd : '  ? for shortcuts'));
+  } else if (style === 'agy') L.push((working ? 'esc to cancel' : '? for shortcuts').padEnd(Math.max(20, cols() - 16)) + 'Fake 1 · low');
+  else L.push(DIM(style === 'codex' ? '  fake-1 low · ' + cwd : '  ? for shortcuts'));
   return { L, caret };
 }
 // Like Ink: the live region is redrawn in place under what was printed.
@@ -164,13 +229,47 @@ function draw(printed = []) {
   s += caret ? '\x1b[?25h' : '';
   out(s);
 }
-const say = text => style === 'claude' ? '● ' + text : style === 'codex' ? '• ' + text : ' ' + text;
+const say = text => style === 'claude' || style === 'agy' ? '● ' + text : style === 'codex' ? '• ' + text : ' ' + text;
 
 // ---------------------------------------------------------------- its loop
 let workTimer = null, spinTimer = null, pendingText = null;
+// Antigravity: the model's step is in its database while it is written,
+// its thinking growing word by word.
+const AGY_THOUGHT = 'Weighing what was asked before answering. Checking the folder first, then the file, then the result. '.split(' ');
+function agyThink() {
+  if (style !== 'agy') return;
+  if (!agyWriting) { agyOpen(); agyWriting = { idx: agyNext++, thinking: '', words: 0 }; }
+  agyWriting.thinking += (agyWriting.thinking ? ' ' : '') + AGY_THOUGHT[agyWriting.words++ % AGY_THOUGHT.length];
+  agyPut(agyWriting.idx, 15, 8, agyModel(8, agyWriting.thinking, ''));
+}
+// Antigravity's hooks before a model call (its documented contract): each
+// command of each named group gets the event on stdin and may answer
+// { injectSteps: [{ systemMessage: { systemMessage } }] }, kept in the
+// conversation as Antigravity keeps it.
+let agyCalls = 0;
+function agyHooks(event, extra = {}) {
+  if (style !== 'agy' || process.env.FAKE_AGENT_HOOKS !== '1') return;
+  agyOpen();
+  let groups = {};
+  try { groups = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.gemini', 'config', 'hooks.json'), 'utf8')) || {}; } catch { return; }
+  const input = JSON.stringify({ conversationId: sessionId, workspacePaths: [cwd], modelName: 'fake-1', invocationNum: agyCalls, initialNumSteps: agyNext, ...extra });
+  for (const group of Object.values(groups)) for (const h of (group && group[event]) || []) {
+    let said = {};
+    try { said = JSON.parse(require('node:child_process').execSync(h.command, { input, shell: '/bin/sh', encoding: 'utf8', timeout: (h.timeout || 10) * 1000 }) || '{}'); } catch { continue; }
+    for (const step of said.injectSteps || []) {
+      const text = step && step.systemMessage && step.systemMessage.systemMessage;
+      if (typeof text === 'string') agyPut(agyNext++, 101, 3, pb([[1, 101], [4, 3], [5, pb([[1, pbTime()]])], [114, pb([[1, 'The following system message was injected by a ' + event + ' hook:\n' + text]])]]));
+    }
+  }
+  // Its model calls are counted per turn (invocationNum: 0 for the first).
+  if (event === 'PreInvocation') agyCalls++;
+  if (event === 'Stop') agyCalls = 0;
+}
 function startWork(text) {
   st.mode = 'working'; st.spin = 0;
-  spinTimer = setInterval(() => { st.spin++; draw(); }, 100);
+  agyHooks('PreInvocation');
+  agyThink();
+  spinTimer = setInterval(() => { st.spin++; if (st.spin % 2 === 0) agyThink(); draw(); }, 100);
   const ms = /slow/.test(text) ? 15000 : delay;
   if (/permission/.test(text)) { workTimer = setTimeout(() => { clearInterval(spinTimer); st.mode = 'choice'; st.sel = 0; st.choiceFor = text; draw(); }, Math.min(ms, 300)); return; }
   if (/pause/.test(text)) {
@@ -181,10 +280,25 @@ function startWork(text) {
   workTimer = setTimeout(() => finish(text, 'Done: ' + text), ms);
   draw();
 }
+// A tool step of Chattering's MCP server, as Antigravity records one: the
+// call (call_mcp_tool { ServerName, ToolName, Arguments }) and its result.
+function agyMcpStep(tool, args, result) {
+  agyOpen();
+  const call = pb([[1, 'call_' + crypto.randomBytes(6).toString('hex')], [2, 'call_mcp_tool'], [3, JSON.stringify({ Arguments: args, ServerName: 'chattering', ToolName: tool })]]);
+  agyPut(agyNext++, 21, 3, pb([[1, 21], [4, 3], [5, pb([[1, pbTime()], [4, call]])], [140, pb([[2, pb([[1, result]])]])]]));
+}
 function finish(text, reply) {
   clearInterval(spinTimer); clearTimeout(workTimer);
   st.mode = 'compose';
+  if (style === 'agy' && /artifact please/.test(text)) {
+    fs.writeFileSync(path.join(cwd, 'page.html'), '<!doctype html><title>Kestrel</title><h1>Kestrel page</h1>\n');
+    agyMcpStep('artifact', { path: 'page.html', title: 'Kestrel page' }, 'Opened "Kestrel page" in Chattering\'s artifact panel.');
+  }
+  if (style === 'agy' && /widget please/.test(text)) agyMcpStep('show', { html: '<p id="kw">Kestrel widget</p>', title: 'Kestrel widget' }, 'Shown inline in the conversation.');
+  // "cite please": the answer ends with a numbered citation and its list.
+  if (/cite please/.test(text)) reply += '\n\nAbout 15% weight loss [1].\n\n## References\n- [1] https://doi.org/10.1056/nejmoa2032183 \u2014 Wilding 2021, NEJM';
   append('assistant', reply);
+  agyHooks('PostInvocation'); agyHooks('Stop', { executionNum: 1, terminationReason: 'NO_TOOL_CALL', fullyIdle: true });
   draw(['', say(reply), '']);
 }
 function submit() {
@@ -195,7 +309,7 @@ function submit() {
   if (text.trim() === '/settings' && style === 'pi') { st.mode = 'settings'; st.sel = 0; return draw(); }
   if (text.startsWith('/')) return draw(['❯ ' + text, '  ⎿  ' + (text.startsWith('/model') ? 'Model: fake-1' : 'ok')]);
   append('user', text);
-  draw([(style === 'codex' ? '› ' : '❯ ') + text.split('\n').join('\n  ')]);
+  draw([(style === 'codex' ? '› ' : style === 'agy' ? '> ' : '❯ ') + text.split('\n').join('\n  ')]);
   startWork(text);
 }
 function insert(s) { st.text = st.text.slice(0, st.caret) + s + st.text.slice(st.caret); st.caret += s.length; st.menuClosed = false; }
@@ -224,8 +338,26 @@ function key(k) {
     return draw();
   }
   if (st.mode === 'working') {
-    if (k === '\x1b') { clearInterval(spinTimer); clearTimeout(workTimer); st.mode = 'compose'; return draw(['  ⎿  Interrupted by user']); }
+    if (k === '\x1b') {
+      clearInterval(spinTimer); clearTimeout(workTimer); st.mode = 'compose';
+      // Antigravity: the step it was writing is marked cancelled (6).
+      if (style === 'agy' && agyWriting) { agyPut(agyWriting.idx, 15, 6, agyModel(6, agyWriting.thinking, '')); agyWriting = null; }
+      return draw(['  ⎿  Interrupted by user']);
+    }
     // Typing while it works goes into the box (queued, like the real ones).
+  }
+  // Antigravity's paste key: a picture from the system clipboard, asked of
+  // wl-paste (a Wayland desktop) or xclip, as the real one asks them.
+  if (style === 'agy' && k === '\x16') {
+    const { execFileSync } = require('node:child_process');
+    const wl = !!process.env.WAYLAND_DISPLAY;
+    try {
+      const types = String(execFileSync(wl ? 'wl-paste' : 'xclip', wl ? ['--list-types'] : ['-selection', 'clipboard', '-t', 'TARGETS', '-o'], { stdio: ['ignore', 'pipe', 'ignore'] })).split('\n').map(x => x.trim()).filter(Boolean);
+      const mime = types.find(x => /^image\//.test(x));
+      if (mime) pendingMedia.push({ mime, bytes: execFileSync(wl ? 'wl-paste' : 'xclip', wl ? ['--type', mime] : ['-selection', 'clipboard', '-t', mime, '-o'], { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }) });
+    } catch {}
+    if (keyLog) fs.appendFileSync(keyLog, JSON.stringify({ pasted: pendingMedia.length }) + '\n');
+    return draw();
   }
   const items = menuItems();
   if (k === '\r') { if (items.length && st.mode !== 'working') { st.text = items[st.sel][0]; } if (st.mode === 'working') return; return submit(); }
@@ -267,7 +399,7 @@ process.stdin.on('data', d => {
   if (d === '\x03') { out('\x1b[?2004l\r\n'); process.exit(0); }
   for (const k of keys(d)) key(k);
 });
-out((style === 'claude' ? ' ✻ Fake Code v0.0.0' : style === 'codex' ? '>_ Fake Codex (v0.0.0)' : ' fake pi v0.0.0') + '\r\n\r\n');
+out((style === 'claude' ? ' ✻ Fake Code v0.0.0' : style === 'codex' ? '>_ Fake Codex (v0.0.0)' : style === 'agy' ? ' Fake Antigravity CLI 0.0.0' : ' fake pi v0.0.0') + '\r\n\r\n');
 draw();
 setTimeout(() => { listening = true; out('\x1b[?2004h\x1b[?1004h'); }, 400);
 // FAKE_AGENT_TRUST=late: like Codex, its box first, the question a moment later.

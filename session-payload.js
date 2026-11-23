@@ -29,8 +29,8 @@ const lineCount = text => (text ? String(text).split('\n').length : 0);
 // the result (app.html delegateCallOf).
 function keptWhole(messages) {
   const calls = new Set();
-  for (const m of messages) if (m && m.role === 'tool' && m.name === 'delegate' && m.id) calls.add(m.id);
-  return m => (m.role === 'tool' && m.name === 'delegate') || (m.role === 'toolresult' && calls.has(m.tid));
+  for (const m of messages) if (m && m.role === 'tool' && (m.name === 'delegate' || m.subagent) && m.id) calls.add(m.id);
+  return m => (m.role === 'tool' && (m.name === 'delegate' || m.subagent)) || (m.role === 'toolresult' && calls.has(m.tid));
 }
 
 function leanMessage(m, whole) {

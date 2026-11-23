@@ -73,7 +73,7 @@
     const rows = [];
     for (const p of s.providers || []) {
       if (!p.configured || (s.servers || []).some(x => x.name === p.id)) continue;
-      const how = p.using === 'oauth' ? (p.oauth && p.oauth.subscription ? 'your plan' : 'signed in') : 'API key';
+      const how = p.keyless ? 'a Google sign-in, no key (Google Cloud, below)' : p.using === 'oauth' ? (p.oauth && p.oauth.subscription ? 'your plan' : 'signed in') : 'API key';
       const envKey = /env|environment/i.test(p.source || '');
       rows.push(`<li><span class="aic-dot" aria-hidden="true"></span><b>${esc(nameOf(p.id))}</b><span class="aic-how">${esc(how)}${envKey ? ' · from this computer’s environment' : ''}</span>
         ${envKey ? '' : `<button type="button" class="ghost" data-aic-logout="${esc(p.id)}">Sign out</button>`}</li>`);

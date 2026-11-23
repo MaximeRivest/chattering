@@ -95,13 +95,13 @@ function createHub({ host, profile, journal = null, events = null, liveOnly = fa
     stats.frames++;
     // What the rest of Chattering needs to know (the list's "working" mark):
     // said only when it changes.
-    if (onState) { const s = state(); const sig = JSON.stringify([s.mode, s.working, s.exited, s.waiting]); if (sig !== lastState) { lastState = sig; onState(s); } }
+    if (onState) { const s = state(); const sig = JSON.stringify([s.mode, s.working, s.exited, s.waiting, s.background]); if (sig !== lastState) { lastState = sig; onState(s); } }
   };
   // The program's state in one line: what it is doing, who is typing.
   function state() {
-    const doc = current ? current.doc : { mode: 'unknown', status: null, choice: null };
+    const doc = current ? current.doc : { mode: 'unknown', status: null, choice: null, background: false };
     return {
-      mode: doc.mode, working: !!doc.status, waiting: !!doc.choice, exited: host.exited || null,
+      mode: doc.mode, working: !!doc.status, waiting: !!doc.choice, background: !!doc.background, exited: host.exited || null,
       typist: typist && Date.now() - typist.at < TYPIST_MS ? typist.name : null,
       devices: [...clients.values()].map(c => c.name),
       lastInputAt: host.lastInputAt || 0, lastOutputAt: host.lastOutputAt || 0,
@@ -111,7 +111,7 @@ function createHub({ host, profile, journal = null, events = null, liveOnly = fa
     const doc = current.doc;
     const status = doc.status && c.calm ? { working: true, text: doc.status.text.replace(/^\S+\s+/, '').replace(/\s*\(.*$/, '') } : doc.status;
     const parts = {
-      mode: doc.mode, composer: doc.composer, menu: doc.menu, choice: doc.choice, status, footer: doc.footer, live: doc.live,
+      mode: doc.mode, composer: doc.composer, menu: doc.menu, choice: doc.choice, status, background: !!doc.background, footer: doc.footer, live: doc.live,
       screen: c.wantScreen ? current.screen : null, cursor: current.cursor, exited: current.exited,
       typist: typist && Date.now() - typist.at < TYPIST_MS ? { clientId: typist.clientId, name: typist.name } : null,
       notice: noticeText,
@@ -321,7 +321,11 @@ function createHub({ host, profile, journal = null, events = null, liveOnly = fa
     if (events && events.close) events.close();
   }
   function notice(text) { noticeText = text || null; if (current) for (const c of clients.values()) sendTo(c, true); }
-  return { attach, close, stats, clients, logEvent, state, until, submit, notice };
+  // The screen read now, its state said if it changed (onState): a program
+  // attached again after a restart of Chattering is "unknown" until it
+  // draws, and an idle one may not draw for a long time.
+  function refresh() { compute(); return state(); }
+  return { attach, close, stats, clients, logEvent, state, until, submit, notice, refresh };
 }
 
 module.exports = { createHub, diff, encodeParts, nowWindow, MAX_PATCH };

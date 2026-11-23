@@ -9,7 +9,6 @@
 //   { sessionsRoot, models: 'own' | 'shared', personName,
 //     shared: { auth, providers, settingsDefaults, proxyChoice } }   (shared only)
 //   agentFolders: { claude: { home, root, name }, ... }, agentPrograms: [...],
-//   agyHook: the command of Antigravity's prompt-mode hook   (design/108)
 // Answer:
 //   { ok, agentDir, ownAgentDir, sessions: 'linked' | 'own-folder' | 'already',
 //     ownProviders: [...], git: { name, email },
@@ -135,23 +134,6 @@ function setup(req) {
     tokenFile = path.join(home, '.local', 'state', 'chattering', 'token');
     fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 });
     write(tokenFile, process.env.CHATTERING_TOKEN + '\n');
-  }
-
-  // Antigravity reads Chattering's prompt mode through a hook in its own
-  // settings (server.js ensureAgyModeHook): theirs, written as them.
-  if (req.agyHook && programs.agy) {
-    const file = path.join(home, '.gemini', 'config', 'hooks.json');
-    const hooks = readJson(file);
-    if (hooks === null && fs.existsSync(file)) problems.push('Antigravity: ~/.gemini/config/hooks.json is not readable JSON, so Chattering\u2019s prompt modes do not reach it.');
-    else {
-      const want = { PreInvocation: [{ type: 'command', command: req.agyHook, timeout: 10 }] };
-      const all = hooks || {};
-      if (JSON.stringify(all['chattering-modes']) !== JSON.stringify(want)) {
-        all['chattering-modes'] = want;
-        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-        write(file, all);
-      }
-    }
   }
 
   return { ok: true, agentDir, ownAgentDir, sessions, ownProviders, git, agents, programs, tokenFile, problems };

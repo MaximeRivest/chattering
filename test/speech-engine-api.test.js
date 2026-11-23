@@ -42,16 +42,17 @@ async function standIn(t, word) {
 async function boot(t) {
   const parakeet = await standIn(t, 'Parakeet.');
   const myvoice = await standIn(t, 'myvoice');
+  const bark = await standIn(t, 'Bark.');
   const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'speech-engine-')));
   fs.mkdirSync(path.join(home, '.config', 'chattering'), { recursive: true });
   fs.mkdirSync(path.join(home, '.pi', 'agent', 'sessions'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.config', 'chattering', 'settings.json'), JSON.stringify({ speechUrl: parakeet.url, myVoiceUrl: myvoice.url }));
+  fs.writeFileSync(path.join(home, '.config', 'chattering', 'settings.json'), JSON.stringify({ speechUrl: parakeet.url, myVoiceUrl: myvoice.url, barkUrl: bark.url }));
   const corpus = path.join(home, 'corpus');
   const port = await freePort();
   registerConsole(port, TEST_TOKEN);
   const env = { ...process.env, ...require('./helpers/home-env.js').homeEnv(home), PORT: String(port), CHATTERING_TLS_PORT: '0', CHATTERING_HOST: '127.0.0.1', CHATTERING_LAN: '', CHATTERING_TOKEN: TEST_TOKEN, CHATTERING_NO_WATCH: '1', CHATTERING_NO_SYNC: '1',
     CHATTERING_CACHE_DIR: path.join(home, 'cache'), PI_CODING_AGENT_DIR: path.join(home, '.pi', 'agent'), CHATTERING_VOICE_CORPUS_DIR: corpus };
-  delete env.SPEECH_URL; delete env.MYVOICE_URL; delete env.SPEAKER_URL;
+  delete env.SPEECH_URL; delete env.MYVOICE_URL; delete env.BARK_URL; delete env.SPEAKER_URL;
   const child = spawn(process.execPath, ['server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = ''; child.stdout.on('data', b => log += b); child.stderr.on('data', b => log += b);
   t.after(async () => {
@@ -62,7 +63,7 @@ async function boot(t) {
   });
   const base = 'http://127.0.0.1:' + port;
   for (let i = 0; i < 300; i++) { try { if ((await fetch(base + '/api/settings')).ok) break; } catch {} await sleep(50); }
-  return { parakeet, myvoice, base, port, home, corpus, log: () => log };
+  return { parakeet, myvoice, bark, base, port, home, corpus, log: () => log };
 }
 const post = (base, p, body) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 function listen(s) {
@@ -81,7 +82,7 @@ test('Parakeet by default; "my voice" from the next utterance after the switch; 
   const s = await boot(t);
   let st = await (await fetch(s.base + '/api/voice/engine')).json();
   assert.deepEqual([st.chosen, st.active, st.fallback], ['parakeet', 'parakeet', undefined]);
-  assert.deepEqual(st.engines.map(e => [e.id, e.configured]), [['parakeet', true], ['myvoice', true]]);
+  assert.deepEqual(st.engines.map(e => [e.id, e.configured]), [['parakeet', true], ['myvoice', true], ['bark', true]]);
 
   const l = listen(s);
   await l.open;
@@ -106,6 +107,15 @@ test('Parakeet by default; "my voice" from the next utterance after the switch; 
   const r = await fetch(s.base + '/api/speech/transcribe', { method: 'POST', headers: { 'content-type': 'audio/L16;rate=16000;channels=1' }, body: words(3) });
   assert.equal(await r.text(), 'myvoice myvoice myvoice');
   assert.equal(r.headers.get('x-speech-engine'), 'myvoice');
+
+  // Bark, the third engine: the same switch, then back to my voice
+  st = await (await post(s.base, '/api/voice/engine', { engine: 'bark' })).json();
+  assert.deepEqual([st.chosen, st.active], ['bark', 'bark']);
+  const rb = await fetch(s.base + '/api/speech/transcribe', { method: 'POST', headers: { 'content-type': 'audio/L16;rate=16000;channels=1' }, body: words(3) });
+  assert.equal(await rb.text(), 'Bark. Bark. Bark.');
+  assert.equal(rb.headers.get('x-speech-engine'), 'bark');
+  assert.ok(s.bark.hits.n >= 1, 'Bark was asked');
+  assert.equal((await (await post(s.base, '/api/voice/engine', { engine: 'myvoice' })).json()).active, 'myvoice');
 
   // my voice goes down: Parakeet answers, and the fall-back is named
   await s.myvoice.close();

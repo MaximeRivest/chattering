@@ -1,0 +1,3 @@
+#!/bin/sh
+# See clip.sh beside this file (design/115).
+exec "${0%/*}/clip.sh" xclip "$@"

@@ -12,9 +12,11 @@
 //   heard       the listener's text for the whole audio, when it differs
 //   asrMs       how long the transcription took
 //   engine      which speech engine wrote `text` (speech-engines.js):
-//               "parakeet", "myvoice", or "parakeet (my voice failed: …)"
-//               when the chosen engine fell back. A training set must know:
-//               "myvoice" text is the student's own output, not a teacher's.
+//               "parakeet", "myvoice", "bark", or "parakeet (my voice
+//               failed: …)" when the chosen engine fell back. A training
+//               set must know: "myvoice" text is the student's own output,
+//               not a teacher's; "bark" text is another teacher's
+//               (Underdog Bark 3.0 Pro, punctuated, fillers kept).
 //   speaker     the voice check's verdict: mine yes/no/unsure, score, bar
 //   mode        what the page was doing: walkie (talking with the frog),
 //               command, dictation, enrol (recording a voice print)

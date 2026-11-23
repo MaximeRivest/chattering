@@ -119,8 +119,13 @@ their files.
 - **Settings.** On ("always") by default, offered only when installed
   (`agentsInstalled`); "let me choose" does not exist for agents with no
   Chattering box. Overrides: `CHATTERING_AGY`, `CHATTERING_MUSE`.
-- **Not yet.** Chattering's artifact tools are not given to them (neither
-  takes an MCP server for one run only); Antigravity stores its model as an
+- **At work, as it happens** (2026-11-20): design/115. The step in
+  progress, the model's name, pictures, the real context size.
+- **As answerers beside Pi's models** (2026-11-19): design/114. Their
+  headless modes, on a copy of a Pi conversation, side by side.
+- **Not yet.** Chattering's artifact tools are not given to Muse Code (it
+  takes no MCP server for one run only; Antigravity has them since
+  2026-11-20, "Chattering's tools in Antigravity" below); Antigravity stores its model as an
   internal id, so its model name is not shown; their file edits count in
   "files changed" but have no line diffs (no `apply_patch` equivalent
   read yet); cross-harness switching, as for the others, is not built.
@@ -164,6 +169,168 @@ through the page on a test copy:
 - **Found on the way.** Muse Code shows a grey hint in its empty box ("Type
   @ to search…"), not dim: the reader took it for typed text and every
   message sent from Chattering after a pause failed (`hintAtCaret`).
+
+## Attached context for Antigravity: built (2026-11-20)
+
+**The problem.** A new Antigravity conversation got nothing from
+Chattering: not the project's purpose, not the instructions written on the
+draft, not a chip attached. Every step dropped it: the draft took the
+purpose chip off for any agent in its own program (a rule written for
+Claude Code), `LiveTerminal.startNew` sent no context,
+`/api/live-terminal/new` read none, and the program was handed only its
+mode. Antigravity and Muse Code run only in their own program, so they never
+got any; the Context button stayed on their drafts and its chips went
+nowhere. Seen 2026-11-20: a new project's Antigravity was asked what the
+project is about and did not know the purpose written for it.
+
+**How it gets there.** Antigravity has no system-prompt option and reads
+no file of Chattering's. Its hook contract (embedded in the 1.3.4 binary)
+says a hook's `systemMessage` "persists in the conversation trajectory
+across turns". Measured before building:
+
+- a system message given by a hook was answered from at once, and again
+  after `agy --conversation ID` resumed it with nothing given again;
+- `SessionStart` fires only for a new conversation, and in the terminal
+  program only once the first message exists (no id before), right before
+  the first `PreInvocation`: there is no moment before the first message.
+
+So the existing `PreInvocation` hook (`harness/agy-mode-hook.js`, the
+modes' one) carries it: one mechanism, one file per conversation, now
+`{ v: 2, steps: [{ slot: 'context' | 'mode', id, text }] }`, with what was
+handed over per slot in `<file>.sent` (`harness/agy-instructions.js`; v1
+files and records, a mode only, read the same). The context comes before
+the mode; each goes once.
+
+- **Words.** The same bundle Pi gets in its system prompt
+  (`writeAttachedContextFile`), under a mark naming what was given and its
+  size. Made when the program starts and kept as given
+  (`DATA_DIR/agy-context/`, the conversation's `agyContext` note in
+  `agent-modes.js`): a mode switch rewrites the file with the same words,
+  never with memory documents regenerated since.
+- **Shown.** "⊕ given: Robust-AI purpose, instructions · about 300 tokens"
+  where it was given (after the first message), folded, the words a click
+  away (`agy-transcript.js` reads the mark back).
+- **Kept.** The conversation keeps its chips (`saveConversationContext`),
+  as a Pi or Codex conversation does.
+- **Draft.** The purpose chip stays when Antigravity is picked. Its size
+  line counts against the recommended size only: Antigravity picks its own
+  model, whose window is not known here, so no "too big for the window"
+  question is asked (before, the draft weighed it against a Pi model's
+  window). Moving a conversation to Antigravity carries the chips too.
+- **Others, honestly.** `LIVE_CONTEXT_GIVERS` (server.js) says whose own
+  program takes context, the page asks the server. Claude Code's and Muse
+  Code's do not yet: their drafts ask before sending without the chips,
+  and the server refuses chips for them rather than drop them.
+
+**Trade-offs.** The context comes after the first message, not before it
+(Antigravity allows nothing earlier; the model reads both before
+answering). It is given once: chips changed afterwards are not given to a
+running Antigravity conversation (its page has no Context button), and its
+words are what they were at the start. An Antigravity whose own
+summarising drops old steps may drop it too (not seen; not testable here).
+Tests: `test/agy-instructions.test.js`, `test/agy-context-app.test.js` (the
+stand-in runs Antigravity's hooks from hooks.json, `FAKE_AGENT_HOOKS`).
+
+## Chattering's tools in Antigravity: built (2026-11-20)
+
+**The problem.** In an Antigravity conversation nothing Chattering offers
+worked: no artifact panel or inline widget (it had no tools for them), its
+file links went nowhere (it writes `[name](file:///abs/path#L12-L30)`,
+which the page took for a relative file that did not exist), the files its
+1.3.4 tools read, wrote and edited were not linked (`read_file`,
+`write_file`, `edit_file` with `Path`: the reader knew only the older names
+and arguments), the plans and reports it keeps in its own artifacts folder
+(`brain/<id>/`) opened only from this computer's own browser, and it was
+never told the citation format (no instruction file of Maxime's reaches
+it).
+
+**Measured first** (agy 1.3.4, real runs): an MCP server listed in
+`~/.gemini/config/mcp_config.json` starts with the program's environment,
+in its working folder; each tool call carries the conversation's id
+(`_meta["antigravity.google/conversation_id"]`); the agent calls it through
+`call_mcp_tool { ServerName, ToolName, Arguments }`, learning each tool
+from a file Antigravity writes (`~/.gemini/antigravity-cli/mcp/<server>/`,
+with the server's MCP `instructions` as `instructions.md`). A run whose
+server lists no tools deletes those files for every run.
+
+**What it gets.**
+
+- **Tools.** Chattering's MCP server (`harness/terminal/chattering-mcp.js`,
+  Claude Code's): `artifact`, `show`, `records_search`, `records_show`,
+  named in Antigravity's settings once (it takes MCP servers nowhere else),
+  for every run, in Chattering or not: the tool list is shared by all its
+  runs, and Chattering reads every Antigravity conversation of the
+  computer, so what a run started elsewhere shows is shown here too. The
+  conversation of each call is the one its `_meta` names (its file where
+  Chattering reads it, through a person's link to the people folder). The
+  server now gives MCP `instructions` (Claude Code reads them too).
+- **Settings, as the account.** `person-ops.js` `agy.settings` writes
+  Chattering's entries (hooks `chattering-modes`, `chattering-live` for the
+  owner, MCP `chattering`) into the account's own Antigravity settings
+  each time Chattering starts it, the owner's and a person's alike (their
+  node, the published copy, their token file); everything else there is
+  kept, a broken file is left alone and said. One writer: the server's own
+  `ensureAgyModeHook` and `account-setup.js`'s hook are gone.
+- **A note, once** (`agy-instructions.js` `NOTE`, the hook's first step,
+  before the context and the mode): where it runs, the tools, links that
+  open here, the citation format. Not shown in the conversation (Claude
+  Code's like note is in its system prompt). New words, a new id: given
+  again once.
+- **Read back** (`agy-transcript.js`): `call_mcp_tool` of server
+  `chattering` is `artifact` (a card) or `show` (a widget; its page read
+  whole from the database, `agent.toolArgs`, as the account); 1.3.4's file
+  tools are `read`/`write`/`edit` with their files linked.
+- **Links** (app.html `mdRender`): `file://` links decoded (Windows drives
+  too) and `#L12` / `#L12-L30` anchors opened at the first line, on any
+  agent's answer. Its artifacts folder for a conversation opens from any
+  device, as a part of that conversation (`agyArtifactsDirOf`).
+- **Citations.** The note gives the format; the renderer was already the
+  same for every agent. On lambda, Antigravity also reads Maxime's global
+  guidance now (`~/.gemini/config/AGENTS.md`, a link to
+  `~/.pi/agent/AGENTS.md`) and the `scholars-search` and `workshop` skills
+  (`~/.gemini/config/skills/`, links): a machine's setup, not Chattering's.
+
+**Trade-offs.** The tools are in every Antigravity run, also outside
+Chattering (their names cost a few tokens per run; listing none outside
+would break the runs inside). It reads three tool files before its first
+call of them in a conversation (its own way of learning MCP tools; they show
+as steps). Its edits still have no line diffs (`edit_file`'s
+`Target`/`Replacement` could give them; not built). Answers Antigravity
+gives beside Pi's models (design/114) have the tools too, but what they
+show is not drawn in the Pi conversation. A person's settings are written
+by the published copy of Chattering, so the first start after an update
+writes them anew. Tests: `test/agy-chattering-tools.test.js`,
+`test/agy-chattering-tools-app.test.js` (the stand-in records Chattering's
+tool calls as Antigravity does).
+
+## Restarting an agent's own program: built (2026-11-20)
+
+A program keeps the settings, tools and instructions it started with, and
+outlives a restart of Chattering: after an update, an open Antigravity
+conversation had none of the new tools or note until its program ended
+(30 minutes idle, or its own exit command). The strip under every agent's
+own program now has **↻ restart**: its program closes and starts again on
+the same conversation, its box's text put back.
+
+- **Never mid-reply.** At once when idle (its box shown, nothing running,
+  no question open); else "↻ restarts when idle", and it restarts as soon
+  as it is. The same wait as a mode or account switch (they share it:
+  `restartLiveWhenIdle`, one pending restart per conversation, said to
+  every page, `live-terminal-restart`). Not running: started now. A new
+  conversation that has not written its file yet: refused, with why.
+- **Its screen, read now.** A program attached again after a restart of
+  Chattering is "unknown" until it draws, and an idle one may not draw for
+  a long time: the screen is read when a restart is asked (`hub.refresh`).
+- **Who.** It runs as the account that keeps the conversation; the one who
+  started it drives it, else the one asking (after a restart of Chattering
+  nobody is recorded: a mode or account switch on such a program restarted
+  nothing before, silently).
+- What it was given (Antigravity's note, context, mode) is in the
+  conversation already: a restart gives nothing again.
+
+Tests: `test/live-terminal-server.test.js` (idle, working, after a restart
+of Chattering, a new conversation), `test/agy-chattering-tools-app.test.js`
+(the button, through the page).
 
 ## Switching agent: built (2026-10-14)
 

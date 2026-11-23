@@ -53,8 +53,10 @@ const codexTranscript = require('./harness/codex-transcript.js');
 const codexDiffs = require('./harness/codex-diffs.js');
 const codexLinks = require('./harness/codex-links.js');
 const agyTranscript = require('./harness/agy-transcript.js');
+const liveNotify = require('./harness/live-notify.js');
 const handoffLib = require('./harness/handoff.js');
 const museTranscript = require('./harness/muse-transcript.js');
+const guestsLib = require('./harness/guests.js');
 const conversationTree = require('./conversation-tree.js');
 const fanoutMerge = require('./fanoutmerge.js');
 const usageLib = require('./usageanalytics.js');
@@ -636,6 +638,7 @@ function stepChanges(identity = null, key = '') {
       const store = keeper.kind === 'local' ? checkpoints() : keeper.io.store();
       svc = { hosts, service: require('./step-changes.js').createStepChanges({
         store: () => store, io, readSession: f => readTranscriptText(f),
+        readTools: f => keeper.op('agent.tools', 'agy', f),
         session: k => { const { sessionPath, entry } = sessionPathsFor(k); return { file: sessionPath, cwd: entry.cwd || '', source: entry.source }; },
         recorded: k => conversationDiffs(k),
       }) };
@@ -645,6 +648,7 @@ function stepChanges(identity = null, key = '') {
   }
   stepChangesService ||= require('./step-changes.js').createStepChanges({
     store: checkpoints, readSession: f => readTranscriptText(f),
+    readTools: f => localActor.op('agent.tools', 'agy', f),
     session: key => { const { sessionPath, entry } = sessionPathsFor(key); return { file: sessionPath, cwd: entry.cwd || '', source: entry.source }; },
     recorded: key => conversationDiffs(key),
     // Other conversations of the project that edited files in that time: a
@@ -968,7 +972,13 @@ function lastMessageSummary(messages) {
   if (!m) return null;
   const text = previewText(m.text);
   const lastLine = String(m.text || '').trim().split(/\n/).filter(l => l.trim()).pop() || '';
-  return { role: m.role, text, asks: m.role === 'assistant' && /\?\s*$/.test(previewText(lastLine, 400)) };
+  return {
+    role: m.role,
+    text,
+    eid: m.eid || m.id || null,
+    len: String(m.text || '').length,
+    asks: m.role === 'assistant' && /\?\s*$/.test(previewText(lastLine, 400)),
+  };
 }
 
 // A memory-briefing bootstrap prompt is the same for every launched session; it says
@@ -1203,8 +1213,10 @@ async function parseOwnFile(absPath) {
   }
   if (harnessOfSource(source) === 'agy' || harnessOfSource(source) === 'muse') {
     const st = await statTranscript(source, absPath).catch(() => null);
+    // Antigravity's through the same operation as anyone's (it also reads
+    // the pictures its steps looked at, files beside the database).
     return harnessOfSource(source) === 'agy'
-      ? agyTranscript.parseAgyConversation(absPath, { mtimeMs: st ? st.mtimeMs : null })
+      ? agyWithModels(await localActor.op('agent.transcript', 'agy', absPath, { mtimeMs: st ? st.mtimeMs : null }))
       : museTranscript.parseMuseSession(absPath, { mtimeMs: st ? st.mtimeMs : null });
   }
   if (codexTranscript.isRollout(absPath)) {
@@ -1335,6 +1347,15 @@ async function parseFile(absPath) {
         messages.push({ role: 'thinking', text: think, ts: d.timestamp || null, _eid: eid });
       }
     }
+    // Another agent's answer (design/114): what it did, kept on its entry
+    // as notes, shown as the steps of the answer. Pi never reads them.
+    if (role === 'assistant' && d.chatteringGuest && Array.isArray(d.chatteringGuest.steps)) {
+      d.chatteringGuest.steps.forEach((s, i) => {
+        const id = 'guest:' + eid + ':' + i;
+        messages.push({ role: 'tool', name: String(s.name || 'tool'), text: String(s.text || ''), path: null, paths: [], id, ts: d.timestamp || null, _eid: eid, guestStep: true });
+        if (typeof s.result === 'string' || s.err) messages.push({ role: 'toolresult', text: String(s.result || ''), images: [], paths: [], tid: id, ts: d.timestamp || null, err: !!s.err, _eid: eid });
+      });
+    }
     const text = textOf(content);
     // Claude Code's own filler when it resumes a conversation that ends on
     // a hidden note (its screen does not show it either); its other
@@ -1362,6 +1383,9 @@ async function parseFile(absPath) {
       if (role === 'assistant' && d.message) {
         if (d.message.model) msg.model = d.message.model;
         if (d.message.provider) msg.provider = d.message.provider;
+        // Given by another agent in its own program (design/114).
+        const g = d.chatteringGuest;
+        if (g && typeof g === 'object') msg.guest = { harness: g.harness, account: g.account || 'default', access: g.access === 'full' ? 'full' : 'look', record: g.record && g.record.key || null, moreSteps: g.moreSteps || undefined, denied: Array.isArray(g.denied) && g.denied.length ? g.denied : undefined, usage: g.usage || undefined, ms: g.ms || undefined };
       }
       if (role === 'user' && eid) {
         const a = authorEntries.get(parents.get(eid));
@@ -1458,7 +1482,8 @@ function keepClaudeArtifacts(messages) {
 }
 
 async function transcriptImage(key, entry, blockPath) {
-  if (!index[key] || !entry || !/^\d+(?:\.\d+)*$/.test(blockPath || '')) throw new Error('bad image reference');
+  // ("media:<n>": a picture an Antigravity step looked at.)
+  if (!index[key] || !entry || !/^(?:media:)?\d+(?:\.\d+)*$/.test(blockPath || '')) throw new Error('bad image reference');
   if (accountOfSource(index[key].source) && ['codex', 'agy', 'muse'].includes(harnessOfSource(index[key].source))) {
     const media = await actorOfSource(index[key].source).op('agent.image', harnessOfSource(index[key].source), absPathForKey(key), entry, blockPath);
     if (!media) throw Object.assign(new Error('image not found'), { status: 404 });
@@ -1466,7 +1491,7 @@ async function transcriptImage(key, entry, blockPath) {
   }
   if (harnessOfSource(index[key].source) === 'codex') return codexTranscript.codexImageAt(absPathForKey(key), entry, blockPath);
   if (harnessOfSource(index[key].source) === 'agy' || harnessOfSource(index[key].source) === 'muse') {
-    const media = harnessOfSource(index[key].source) === 'agy' ? agyTranscript.agyImageAt(absPathForKey(key), entry, blockPath) : null;
+    const media = harnessOfSource(index[key].source) === 'agy' ? await localActor.op('agent.image', 'agy', absPathForKey(key), entry, blockPath) : null;
     if (!media) throw Object.assign(new Error('image not found'), { status: 404 });
     return media;
   }
@@ -1569,7 +1594,7 @@ function pushing() {
     recipients: pushRecipients,
     canSee: (userId, key) => { const who = identityOfUserId(userId); return !!who && (!index[key] || keyVisible(who, key)); },
     // In that person's own list (a conversation they have open).
-    listed: (key, userId) => { const s = agentReadOf(userId || null); return agentReadLib.isListed(s, key, (index[key] && index[key].mtimeMs) || 0); },
+    listed: (key, userId) => { const s = agentReadOf(userId || null); return agentReadLib.isListed(s, key, liveNotify.entryActivityAt(index[key])); },
     unread: pushUnreadFor,
     log: m => console.error('[push] ' + m),
   });
@@ -1602,14 +1627,15 @@ function pushUnreadFor(userId) {
   if (!who) return { count: 0, keys: [] };
   const busy = new Set();
   for (const r of headlessRuns.values()) if (r && r.key) busy.add(r.key);
-  for (const [k, st] of liveStates) if (st && st.working) busy.add(k);
+  for (const [k, st] of liveStates) if (liveNotify.isLiveBusy(st, index[k])) busy.add(k);
   const out = [];
   const state = agentReadOf(userId);
   for (const key of Object.keys(state.opened)) {
     const e = index[key];
     if (!e || busy.has(key)) continue;
-    const at = agentReadLib.unreadAt(state, key, e.mtimeMs || 0);
-    if (!at || !agentReadLib.isListed(state, key, e.mtimeMs || 0) || !keyVisible(who, key)) continue;
+    const activity = liveNotify.entryActivityAt(e);
+    const at = agentReadLib.unreadAt(state, key, activity);
+    if (!at || !agentReadLib.isListed(state, key, activity) || !keyVisible(who, key)) continue;
     out.push([key, at]);
   }
   out.sort((a, b) => b[1] - a[1]);
@@ -1650,20 +1676,90 @@ function pushQuestion(key, detail, askedBy) {
   if (!key) return;
   try { pushing().notifier.notify('question', { key, title: () => pushTitle(key), detail, askedBy }); } catch (e) { console.error('[push] ' + e.message); }
 }
-// An agent's own program (design/91): "working" ending is a reply, unless
-// it resumes within seconds; a question it opens waits for an answer.
-function pushLiveState(key, prev, st) {
+// An agent's own program (design/91): "working" ending becomes a reply
+// notification and finished-run chime only after it stays idle for 4 s and
+// the conversation has a genuinely new assistant reply (not startup, silent
+// turns, user-stopped turns, or background tasks still running unless the
+// new reply asks a question). A modal question waits for an answer.
+const liveNotifiedReply = new Map(); // key → last known/notified assistant reply snapshot
+const liveReplyTimers = new Map();   // key → { timer, startedAt }
+const liveReadAt = new Map();        // key → server timestamp when read during a live session
+function cancelLiveReplyTimer(key) {
+  const t = liveReplyTimers.get(key);
+  if (t) { clearTimeout(t.timer); liveReplyTimers.delete(key); }
+}
+function rekeyLiveNotify(from, to) {
+  if (!from || !to || from === to) return;
+  if (liveNotifiedReply.has(from)) { liveNotifiedReply.set(to, liveNotifiedReply.get(from)); liveNotifiedReply.delete(from); }
+  if (liveReadAt.has(from)) { liveReadAt.set(to, liveReadAt.get(from)); liveReadAt.delete(from); }
+  if (pushState) pushState.notifier.cancel(from);
+  const t = liveReplyTimers.get(from);
+  if (t) {
+    clearTimeout(t.timer);
+    liveReplyTimers.delete(from);
+    scheduleLiveReplyCheck(to, t.startedAt, Math.max(200, 4000 - (Date.now() - t.startedAt)));
+  }
+}
+function agyHookStop(key, sinceMs) {
+  const entry = index[key];
+  if (!entry || harnessOfSource(entry.source) !== 'agy' || accountOfSource(entry.source)) return null;
+  const hook = agyHookState(agySessionIdOf(key));
+  if (!hook || hook.phase !== 'idle' || !hook.stop) return null;
+  if (sinceMs && (hook.stop.at || 0) < sinceMs - 10000) return null;
+  return hook.stop;
+}
+function scheduleLiveReplyCheck(key, startedAt, delayMs = 4000) {
+  cancelLiveReplyTimer(key);
+  const timer = setTimeout(() => {
+    liveReplyTimers.delete(key);
+    finishLiveReplyCheck(key, startedAt).catch(e => console.error('[push] ' + e.message));
+  }, delayMs);
+  timer.unref?.();
+  liveReplyTimers.set(key, { timer, startedAt });
+}
+async function finishLiveReplyCheck(key, startedAt) {
+  let now = liveStates.get(key);
+  if (!now || now.working || now.waiting || key.startsWith('live:')) return;
+  await reindexIfChanged(key).catch(() => {});
+  now = liveStates.get(key);
+  if (!now || now.working || now.waiting) return;
+  const stop = agyHookStop(key, startedAt);
+  const decision = liveNotify.decideLiveReply({
+    state: now,
+    entry: index[key],
+    lastSnap: liveNotifiedReply.get(key) || null,
+    hookBusy: !!(stop && stop.idle === false),
+    stopped: !!(stop && stop.reason === 'USER_CANCELED'),
+  });
+  refreshAgentsSignal();
+  if (decision.advance && decision.snap) liveNotifiedReply.set(key, decision.snap);
+  if (!decision.notify) return;
+  liveNotifiedReply.set(key, decision.snap);
+  const who = typeof liveIdentity !== 'undefined' && liveIdentity.get(key);
+  const askedBy = who && who.user ? who.user.id : null;
+  if ((liveReadAt.get(key) || 0) < startedAt) {
+    pushing().notifier.notify('reply', { key, title: () => pushTitle(key), excerpt: decision.text, askedBy }, { wait: 0 });
+  }
+  announceDone({ key, askedBy, text: decision.text }).catch(e => console.log('speak-done failed: ' + e.message));
+}
+function notifyLiveState(key, prev, st) {
   try {
     const ps = pushing();
     const who = () => { const i = typeof liveIdentity !== 'undefined' && liveIdentity.get(key); return i && i.user ? i.user.id : null; };
-    if (st && st.working) ps.notifier.cancel(key, 'reply');
-    if (prev && prev.waiting && !(st && st.waiting)) ps.notifier.cancel(key, 'question');
-    if (!st) return;
+    if (!st || st.working || st.waiting) {
+      cancelLiveReplyTimer(key);
+      ps.notifier.cancel(key, 'reply');
+    }
+    if (!st || (prev && prev.waiting && !st.waiting)) ps.notifier.cancel(key, 'question');
+    if (!st) {
+      liveNotifiedReply.delete(key);
+      liveReadAt.delete(key);
+      return;
+    }
     if (st.waiting && !(prev && prev.waiting)) {
       ps.notifier.notify('question', { key, title: () => pushTitle(key), detail: '', askedBy: who() }, { wait: 2500 });
     } else if (prev && prev.working && !st.working && !st.waiting) {
-      const excerpt = () => { const last = index[key] && index[key].last; return last && last.role === 'assistant' ? last.text : ''; };
-      ps.notifier.notify('reply', { key, title: () => pushTitle(key), excerpt, askedBy: who() }, { wait: 4000 });
+      scheduleLiveReplyCheck(key, Date.now(), 4000);
     }
   } catch (e) { console.error('[push] ' + e.message); }
 }
@@ -1966,6 +2062,14 @@ async function artifactWidget(identity, params) {
   // written: its page has no entry yet) the call is looked up by its id.
   const entryId = String(params.entry || ''), callId = String(params.call || '');
   if (!callId) throw Object.assign(new Error('Which widget?'), { status: 400 });
+  // Antigravity's: its database, read as the account that keeps it; the
+  // show tool of Chattering's MCP server (harness/agy-transcript.js).
+  if (harnessOfSource(index[key].source) === 'agy') {
+    const call = await actorOfSource(index[key].source).op('agent.toolArgs', 'agy', absPathForKey(key), entryId, callId);
+    const args = call && call.server === 'chattering' && call.tool === 'show' ? call.args : null;
+    if (!args || typeof args.html !== 'string') throw Object.assign(new Error('That widget is not in this conversation.'), { status: 404 });
+    return { html: args.html.slice(0, WIDGET_MAX), title: String(args.title || '').slice(0, 120), truncated: args.html.length > WIDGET_MAX };
+  }
   const raw = await readTranscriptText(absPathForKey(key));
   for (const line of raw.split('\n')) {
     if (!line.includes(entryId) || !line.includes(callId)) continue;
@@ -2150,6 +2254,8 @@ async function indexFile(source, relPath, stat) {
     const savedTimelineTitle = timelineTitles[key];
     // A manual (or user-requested AI) title override wins over anything re-derived here.
     const manualTitle = savedTimelineTitle && savedTimelineTitle.manual ? savedTimelineTitle : null;
+    const agyParentPath = meta.agy && meta.agy.helper && meta.agy.parentId
+      ? path.join(path.dirname(path.join(SOURCES[source], relPath)), meta.agy.parentId + '.db') : null;
     const entry = {
       v: CACHE_VERSION,
       notePath: (index[key] && index[key].notePath) || null,
@@ -2160,16 +2266,19 @@ async function indexFile(source, relPath, stat) {
       sessionId: meta.sessionId,
       rootId: meta.rootId,
       parentSession: meta.parentSession,
-      delegationId: delegated?.id || null,
+      delegationId: delegated?.id || (agyParentPath ? meta.sessionId : null),
       // People who wrote into this conversation (explicit records only; an
       // unrecorded message is the install owner's, shown as such).
       participants: participants.length ? participants : undefined,
       createdBy: firstAuthored && messages.indexOf(firstAuthored) === messages.findIndex(m => m.role === 'user') ? firstAuthored.author.id : undefined,
-      delegationParentPath: delegated?.parentSessionPath || null,
+      delegationParentPath: delegated?.parentSessionPath || agyParentPath || null,
       delegationParentEntryId: delegated?.parentEntryId || null,
       // Parallel generation forks are implementation storage, not standalone
       // conversations. Preserve their hidden group identity across re-indexes.
-      hiddenFanout: prev && prev.hiddenFanout || undefined,
+      hiddenFanout: prev && prev.hiddenFanout || guestRecordExpected(key) || undefined,
+      // Another agent's own record of an answer it gave in a Pi
+      // conversation (design/114): that conversation's key.
+      guestOf: prev && prev.guestOf || undefined,
       // An imported Codex copy of another conversation (codex-links.js),
       // and on an original, the copies. Recomputed by linkCodexImports.
       importCopyOf: prev && prev.importCopyOf || undefined,
@@ -2192,7 +2301,7 @@ async function indexFile(source, relPath, stat) {
       // Cheap activity facts for cards that summarize this conversation
       // elsewhere (a delegated worker's card in its parent transcript).
       toolCount: messages.filter(m => m.role === 'tool').length,
-      fileCount: new Set(messages.flatMap(m => m.role !== 'tool' ? [] : [...(m.path && /^(write|edit|multiedit|multi_edit|notebookedit|notebook_edit|str_replace_editor)$/i.test(m.name || '') ? [m.path] : []), ...(m.writes || [])])).size,
+      fileCount: new Set(messages.flatMap(m => m.role !== 'tool' ? [] : [...(m.path && /^(write|write_file|write_to_file|create_file|edit|edit_file|replace_file_content|multi_replace_file_content|multiedit|multi_edit|notebookedit|notebook_edit|str_replace_editor|apply_patch)$/i.test(m.name || '') ? [m.path] : []), ...(m.writes || [])])).size,
       realUserCount: messages.filter(m => m.role === 'user' && m.origin !== 'delegation' && String(m.text || '').trim() && !isBootstrapMessage(m.text)).length,
       // When a person last wrote here (the side panel's "recent" list).
       lastUserTs: [...messages].reverse().find(m => m.role === 'user' && !m.off && m.origin !== 'delegation' && String(m.text || '').trim() && !isBootstrapMessage(m.text))?.ts || null,
@@ -2210,14 +2319,26 @@ async function indexFile(source, relPath, stat) {
         source: meta.codex.source || undefined, subagent: meta.codex.subagent || undefined, forkedFromId: meta.codex.forkedFromId || undefined,
         imported: meta.codex.imported || undefined, model: meta.codex.model || undefined, effort: meta.codex.effort || undefined,
         timesApproximate: meta.codex.timesApproximate || undefined, lastMessageEid: meta.codex.lastMessageEid || undefined } : undefined,
+      agy: meta.agy && (meta.agy.helper || meta.agy.parentId) ? { parentId: meta.agy.parentId || undefined, helper: meta.agy.helper || undefined } : undefined,
       densityChat: densityProfile(messages, meta.firstTs, meta.lastTs, false),
       densityAll: densityProfile(messages, meta.firstTs, meta.lastTs, true),
     };
+    const activityAt = liveNotify.nextActivityAt(prev, entry, stat.mtimeMs);
+    if (activityAt != null) entry.activityAt = activityAt;
     // Its cached copy first, then the listing: a conversation that is listed
     // can always be read (a retitle right after indexing read nothing).
     await writeFileAtomic(cachePathFor(key), JSON.stringify({ key, relPath, ...entry, messages, entryParents }));
+    // Marks other code keeps on the listed entry are taken from it as it is
+    // now, not as it was before this file was read: a parallel answer's
+    // copy is marked right after it is made, and a second reading of the new
+    // file (the watcher's) that began before the mark finished after it and
+    // dropped it. The copy then stayed in the lists and never folded home
+    // (seen 2026-11-19, one answer of three missing).
+    const live = index[key];
+    if (live) for (const k of ['hiddenFanout', 'guestOf', 'importCopyOf', 'codexCopies', 'fanoutId', 'fanoutRootKey', 'fanoutNode', 'fanoutIndex']) entry[k] = live[k] != null ? live[k] : k === 'hiddenFanout' && guestRecordExpected(key) ? true : undefined;
     index[key] = entry;
     indexRevision++;
+    if (liveStates.has(key)) refreshAgentsSignal();
     // A conversation that just grew used its plan (design/109): an agent's
     // own program in a terminal says so nowhere else.
     if (prev && stat.mtimeMs > (prev.mtimeMs || 0) && Date.now() - stat.mtimeMs < 10 * 60000) {
@@ -2245,6 +2366,7 @@ async function indexFile(source, relPath, stat) {
     }
     saveIndexSoon();
     if (!blankAgentRun(entry)) broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
+    if (entry.agy && entry.agy.helper && entry.agy.parentId) broadcast({ type: 'delegation-update', revision: Date.now(), account: accountOfSource(source) || undefined });
     markLeafDirty(key, prev, entry, stat.mtimeMs);
     if (harnessOfSource(entry.source) === 'codex' ? entry.codex && entry.codex.imported : true) scheduleCodexImportLinks();
     if (searchIdx && !entry.importCopyOf) {
@@ -2369,10 +2491,16 @@ function startSourceLive(source) {
 
 async function fullScan() {
   const seen = new Set();
+  // Only what was listed when the scan began can have left the disk since:
+  // a conversation made while the scan runs (a new one, a parallel answer's
+  // copy) is in no folder listing read before it existed, and dropping it
+  // lost its marks; a copy asked for in the first seconds after a start
+  // then stayed in the lists and never folded home (seen 2026-11-19).
+  const listedBefore = new Set(Object.keys(index));
   let n = 0;
   for (const [source, baseDir] of Object.entries(SOURCES)) n += await scanSource(source, baseDir, seen);
   for (const key of Object.keys(index)) {
-    if (!seen.has(key)) dropIndexed(key);
+    if (!seen.has(key) && listedBefore.has(key)) dropIndexed(key);
   }
   console.log(`scan done: ${Object.keys(index).length} conversations, ${n} (re)indexed`);
   linkCodexImports();
@@ -2417,6 +2545,7 @@ function splitKey(key) {
 }
 
 function scheduleIndex(key) {
+  if (typeof agyLiveNotifyChange === 'function') agyLiveNotifyChange(key);
   const now = Date.now();
   let p = pending.get(key);
   if (!p) { p = { firstAt: now, timer: null }; pending.set(key, p); }
@@ -3240,6 +3369,14 @@ async function conversationContextResponse(key, leafId) {
       pctLeft: window ? Math.max(0, Math.min(100, Math.round(100 * (1 - used / window)))) : null,
       traceCost: 0, familyCost: 0, usedModel: e.ctx && e.ctx.model || null, usedTs: e.lastTs || null, estimate: !used };
   }
+  if (index[key] && harnessOfSource(index[key].source) === 'agy') {
+    const e = index[key], p = agyRuns().prefsOf(key);
+    const used = (e.ctx && e.ctx.used) || 0;
+    return { key, source: e.source, harness: 'agy', leaf: null, provider: 'agy', model: p.model || (e.ctx && e.ctx.model) || null,
+      thinking: p.effort || null, access: p.access, mode: agentModes.publicState(key), ctxTokens: null, usedTokens: used,
+      leftTokens: null, pctLeft: null, traceCost: 0, familyCost: 0,
+      usedModel: e.ctx && e.ctx.model || null, usedTs: e.lastTs || null, estimate: !used };
+  }
   const graph = await familyEntryGraph(key);
   const { entry, byId, all } = graph;
   const leaf = (leafId && byId.get(leafId)) || leafBoxFor(graph, key);
@@ -3400,6 +3537,7 @@ async function indexNewSessionFile(newAbs) {
     const rel = path.relative(base, newAbs);
     if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
     await indexFile(source, rel, await statTranscript(source, newAbs));
+    if (!treeWatchers.has(source)) startSourceLive(source);
     return sessionKey(source, rel);
   }
   throw new Error('pi wrote the fork outside the known session folders: ' + newAbs);
@@ -3559,6 +3697,7 @@ async function forkSessionForEdit(key, nodeId) {
     return forkCodexSession(key, nodeId, { before: true });
   }
   if (harnessOfSource(entry.source) === 'claude') throw new Error('Editing a past message needs pi. Claude conversations can only fork.');
+  if (harnessOfSource(entry.source) === 'agy') throw Object.assign(new Error('Antigravity keeps its own conversation database. Start a new conversation or use Switch agent to continue on a new path.'), { status: 409 });
   refuseOwnProgramOnly(entry, 'Editing a past message');
   await assertDelegationOwnership(sessionPath);
   const forked = await pisdk.piForkBefore({ sessionPath, cwd }, nodeId, forkPlacement(entry.cwd || cwd, key));
@@ -3588,6 +3727,8 @@ async function branchSession(key, nodeId, expectedLeaf = null, principal = null)
     throw new Error('Claude cannot branch in place — its CLI always continues at the file end. Use fork instead.');
   if (harnessOfSource(entry.source) === 'codex')
     throw Object.assign(new Error('A Codex conversation is one line: it continues from its newest message. Fork to continue from an earlier point.'), { status: 409 });
+  if (harnessOfSource(entry.source) === 'agy')
+    throw Object.assign(new Error('An Antigravity conversation is one line: it continues from its newest message.'), { status: 409 });
   refuseOwnProgramOnly(entry, 'Continuing from an earlier point');
   const sessionPath = absPathForKey(key);
   if (headlessRuns.has(sessionPath) || [...agentRunJobs.values()].some(j => j.fanoutRootKey === key && j.status === 'running')) {
@@ -3702,6 +3843,18 @@ async function composeInPi(key, input, identity) {
     if (input.action === 'cancel') return c.cancel(scoped);
     throw new Error('Unknown composer action');
   }
+  if (conversationKind(entry) === 'agy') {
+    const principal = await principalInProject(principalFor(identity), projectNameOf(entry.cwd, key));
+    assertAgyRuns(principal);
+    assertRunsHere(key, principal, 'use its commands');
+    const c = agyComposerFor(key, principal);
+    const scoped = { ...input, clientId: String(principal.user.id) + ':' + String(input.clientId || 'commands'), model: agyRuns().prefsOf(key).model };
+    if (input.action === 'commands') return { commands: await c.commands(), cwd, live: true, harness: 'agy' };
+    if (input.action === 'complete') return c.complete(scoped);
+    if (input.action === 'apply') return c.apply(scoped);
+    if (input.action === 'cancel') return c.cancel(scoped);
+    throw new Error('Unknown composer action');
+  }
   if (conversationKind(entry) !== 'pi') throw Object.assign(new Error('Live completion currently supports Pi conversations.'), { status: 400 });
   const principal = await principalInProject(principalFor(identity), projectNameOf(entry.cwd, key));
   assertPrincipalCanRun(principal, 'the composer');
@@ -3744,13 +3897,31 @@ function scanAgentProcs() {
     let kind = null;
     if (base0 === 'pi' || ((base0 === 'node' || base0 === 'bun') && base1 === 'pi')) kind = 'pi';
     else if (base0 === 'claude' || ((base0 === 'node' || base0 === 'bun') && base1 === 'claude')) kind = 'claude';
-    else if (base1 === 'chattering-bridge.py' || base1 === 'aiconvo-bridge.py') kind = 'bridge';
+    else if (base0 === 'codex' || ((base0 === 'node' || base0 === 'bun') && base1 === 'codex')) kind = 'codex';
+    else if (base0 === 'agy') {
+      const sub = String(argv[1] || '');
+      if (!['models', 'help', 'version', '--help', '-h', '--version', '-V', 'changelog', 'mcp', 'plugin', 'plugins', 'install', 'update'].includes(sub)
+        && !argv.includes('/usage') && !argv.includes('/config') && !argv.includes('/skills') && !argv.includes('/help')) kind = 'agy';
+    } else if (base0 === 'muse') {
+      const sub = String(argv[1] || '');
+      if (!sub || sub === 'exec' || sub === 'resume' || sub.startsWith('-')) kind = 'muse';
+    } else if (base1 === 'chattering-bridge.py' || base1 === 'aiconvo-bridge.py') kind = 'bridge';
     if (!kind) continue;
     if (kind === 'bridge') bridgeArgs.set(pid, argv);
-    let sessionPath = null;
+    let sessionPath = null, resumeId = null;
     const si = argv.indexOf('--session');
     if (si >= 0 && argv[si + 1]) sessionPath = argv[si + 1];
-    const rpc = argv.includes('rpc') && argv.includes('--mode');
+    for (const flag of ['--conversation', '--resume', '-r', '--session-id']) {
+      const idx = argv.indexOf(flag);
+      if (idx >= 0 && argv[idx + 1] && !String(argv[idx + 1]).startsWith('-')) { resumeId = argv[idx + 1]; break; }
+    }
+    if (!resumeId && (kind === 'codex' || kind === 'muse')) {
+      const rIdx = argv.indexOf('resume', 1);
+      if (rIdx > 0 && argv[rIdx + 1] && !String(argv[rIdx + 1]).startsWith('-')) resumeId = argv[rIdx + 1];
+    }
+    const rpc = (argv.includes('rpc') && argv.includes('--mode'))
+      || (argv.includes('--output-format') && argv.includes('stream-json'))
+      || argv.includes('app-server');
     let ageMs = null;
     if (uptime) {
       try {
@@ -3759,7 +3930,7 @@ function scanAgentProcs() {
         if (Number.isFinite(startTicks)) ageMs = Math.max(0, Math.round((uptime - startTicks / 100) * 1000));
       } catch {}
     }
-    procs.push({ pid, ppid, kind, rpc, sessionPath, ageMs });
+    procs.push({ pid, ppid, kind, rpc, sessionPath, resumeId, ageMs });
   }
   // Second pass: a pi/claude under a PTY bridge inherits the bridge's
   // launch arguments — pi uses --session <path>, claude uses --resume <id>.
@@ -3781,6 +3952,14 @@ function scanAgentProcs() {
 function agentProcsView(running) {
   const warmByPid = new Map([...pirpc.listWarmSessions(), ...pisdk.listWarmSessions()].map(w => [w.pid, w]));
   const taskByPid = new Map(delegationCoordinator.snapshot().tasks.filter(t => t.pid && (t.workerAlive || !DELEGATION_TERMINAL.has(t.status))).map(t => [t.pid, t]));
+  const headlessByPid = new Map();
+  for (const r of headlessRuns.values()) if (r.handle && r.handle.pid) headlessByPid.set(r.handle.pid, r);
+  const liveTermByPid = new Map();
+  if (liveTerminalsLib) {
+    for (const [k, s] of liveTerminalsLib.sessions) {
+      if (s.host && s.host.pid && !s.host.exited) liveTermByPid.set(s.host.pid, { key: k, s });
+    }
+  }
   const keyByBase = new Map(Object.keys(index).map(k => [path.basename(k), k]));
   const keyBySessionId = new Map();
   for (const [k, e] of Object.entries(index)) if (e.sessionId) keyBySessionId.set(e.sessionId, k);
@@ -3790,17 +3969,24 @@ function agentProcsView(running) {
   for (const pr of scanAgentProcs()) {
     if (pr.kind === 'bridge') continue; // its pi child row carries the meaning
     const warm = warmByPid.get(pr.pid);
+    const hRun = headlessByPid.get(pr.pid);
+    const ltRun = liveTermByPid.get(pr.pid);
     const tracked = runningByPid.get(pr.pid);
     const task = taskByPid.get(pr.pid);
-    const key = (task && task.key) || (pr.sessionPath && keyByBase.get(path.basename(pr.sessionPath)))
-      || (pr.resumeId && keyBySessionId.get(pr.resumeId))
+    const key = (task && task.key)
+      || (hRun && hRun.key)
+      || (ltRun && ltRun.key)
+      || (pr.sessionPath && keyByBase.get(path.basename(pr.sessionPath)))
+      || (pr.resumeId && (keyBySessionId.get(pr.resumeId) || keyByBase.get(pr.resumeId + '.db')))
       || (warm && keyByBase.get(path.basename(warm.sessionPath)))
       || (tracked && tracked.key)
       || null;
     const entry = key ? index[key] : null;
-    const run = warm ? headlessOwner(path.resolve(warm.sessionPath)) : null;
-    const owner = task ? 'delegated' : warm ? 'web'
-      : (tracked || (key && runningKeys.has(key))) ? 'terminal'
+    const run = hRun || (warm ? headlessOwner(path.resolve(warm.sessionPath)) : null);
+    const runJob = run && run.jobId ? agentRunJobs.get(run.jobId) : null;
+    const ltState = ltRun && ltRun.s.hub ? ltRun.s.hub.state() : null;
+    const owner = task ? 'delegated' : (warm || hRun) ? 'web'
+      : (ltRun || tracked || (key && runningKeys.has(key))) ? 'terminal'
       : pr.remotePi ? 'remote-pi'
       : pr.ppid === process.pid ? 'server'
       : 'untracked';
@@ -3808,7 +3994,8 @@ function agentProcsView(running) {
       pid: pr.pid, kind: pr.kind, rpc: pr.rpc, key,
       title: entry ? (entry.timelineTitle || entry.title) : null,
       cwd: entry ? entry.cwd : null, ageMs: pr.ageMs, owner,
-      busy: warm ? warm.busy : undefined, model: warm && warm.model || undefined,
+      busy: hRun ? true : warm ? warm.busy : ltState ? !!(ltState.working || ltState.waiting || ltState.background) : undefined,
+      model: (warm && warm.model) || (runJob && runJob.model) || undefined,
       jobId: run ? run.jobId : undefined, delegationId: task?.id || undefined,
     });
   }
@@ -3816,7 +4003,7 @@ function agentProcsView(running) {
   // In-process (sdk) sessions are not separate OS processes: add them as
   // virtual rows so the agents view shows and can kill every live session.
   for (const w of pisdk.listWarmSessions()) {
-    if (out.some(p => p.pid === w.pid)) continue;
+    if (out.some(p => p.pid === w.pid && p.key === (keyByBase.get(path.basename(w.sessionPath)) || null))) continue;
     const key = keyByBase.get(path.basename(w.sessionPath)) || null;
     const entry = key ? index[key] : null;
     const run = headlessOwner(path.resolve(w.sessionPath));
@@ -3825,6 +4012,24 @@ function agentProcsView(running) {
       title: entry ? (entry.timelineTitle || entry.title) : null,
       cwd: entry ? entry.cwd : null, ageMs: null, owner: 'web',
       busy: w.busy, model: w.model || undefined, jobId: run ? run.jobId : undefined,
+    });
+  }
+  // Hosted runs without a dedicated per-conversation OS pid in `out` (e.g.
+  // Codex turns multiplexing over `codex app-server`, or another account's host).
+  for (const r of headlessRuns.values()) {
+    if (!r.key || out.some(p => p.jobId === r.jobId || (r.handle && r.handle.pid && p.pid === r.handle.pid))) continue;
+    const entry = index[r.key] || null;
+    const runJob = r.jobId ? agentRunJobs.get(r.jobId) : null;
+    out.push({
+      pid: (r.handle && r.handle.pid) || process.pid,
+      kind: r.harness || (entry && conversationKind(entry)) || 'pi',
+      rpc: true, key: r.key,
+      title: entry ? (entry.timelineTitle || entry.title) : null,
+      cwd: entry ? entry.cwd : null,
+      ageMs: runJob && runJob.startedAt ? Math.max(0, Date.now() - runJob.startedAt) : null,
+      owner: 'web', busy: true,
+      model: (runJob && runJob.model) || undefined,
+      jobId: r.jobId || undefined,
     });
   }
   out.sort((a, b) => (weight[a.owner] - weight[b.owner]) || ((a.ageMs || 0) - (b.ageMs || 0)));
@@ -3890,6 +4095,19 @@ function pruneLiveRunTail(key) {
     for (let i = t.blocks.length - 1; i >= 0; i--) if (t.blocks[i].done) t.blocks.splice(i, 1);
     if (t.blocks.length !== before) t.push(true);
   }
+}
+
+function slimRunBlock(b) {
+  return b.kind === 'tool'
+    ? { id: b.id, kind: 'tool', callId: b.callId || undefined, name: b.name, args: (b.args || '').slice(0, 262144), rawArgs: b.rawArgs, argsTruncated: b.argsTruncated || undefined,
+        out: (b.out || '').slice(-4000), phase: b.phase, error: b.error || undefined, t0: b.t0 || undefined }
+    : { id: b.id, kind: 'text', text: b.text || '',
+        think: (b.think || '').slice(-8000), done: b.done || undefined };
+}
+
+function liveRunTailSnapshot(jobId) {
+  const t = liveRunTails.get(jobId);
+  return t && Array.isArray(t.blocks) && t.blocks.length ? t.blocks.map(slimRunBlock) : undefined;
 }
 
 function endLiveRunTail(jobId) {
@@ -4205,7 +4423,7 @@ function runEventForwarder(job) {
 // before this prompt (persisted by pi, like the composer's control). A send
 // queued into a running turn can carry neither: that turn's system prompt
 // and level are already fixed (the reply says so: briefDropped).
-async function startAgentRun(key, { node, provider, modelId, message, images, force, allowQueue, fanout, context, customMessage, expectedLeaf, expectedVersion, recoveryAttempts = 0, principal = null, input = 'keyboard', coauthors = null, brief = null, thinking = null, intent = null }) {
+async function startAgentRun(key, { node, provider, modelId, message, images, force, allowQueue, fanout, context, customMessage, expectedLeaf, expectedVersion, recoveryAttempts = 0, principal = null, input = 'keyboard', coauthors = null, brief = null, thinking = null, intent = null, guestAccess = null }) {
   const { entry, sessionPath, cwd } = sessionPathsFor(key);
   // The frog thinks with its own model, whoever starts its turn (design/102).
   if (typeof theFrog !== 'undefined' && key === theFrog.key && !fanout) {
@@ -4231,6 +4449,28 @@ async function startAgentRun(key, { node, provider, modelId, message, images, fo
     if (provider && provider !== 'codex') throw new Error('A Codex conversation answers with Codex\'s own models. Pick one in the model menu.');
     if (context !== undefined) saveConversationContext(key, normalizeContextItems(context));
     return codexRuns().send(key, { message, images, principal, model: modelId || null, effort: thinking || null, author, input, coauthors, node, allowQueue, brief });
+  }
+  if (conversationKind(entry) === 'agy') {
+    if (customMessage) throw new Error('This action needs a Pi conversation.');
+    if (provider && provider !== 'agy' && !String(provider).startsWith('agy-')) throw new Error('An Antigravity conversation answers with Antigravity\'s own models. Pick one in the model menu.');
+    const running = findRunningConversation(key);
+    if (running) {
+      if (!force) {
+        const err = new Error('A terminal owns this conversation (pid ' + running.pid + ').');
+        err.needsForce = true;
+        throw err;
+      }
+      await stopRunningAgent(running);
+      await waitFileQuiet(sessionPath);
+    }
+    if (context !== undefined) saveConversationContext(key, normalizeContextItems(context));
+    return agyRuns().send(key, { message, images, principal, model: modelId || null, effort: thinking || null, author, input, coauthors, allowQueue, brief });
+  }
+  // Another agent answers this one (design/114): in its own program, on a
+  // copy of the conversation that folds home like a parallel answer.
+  if (guestsLib.isGuestProvider(provider)) {
+    if (customMessage) throw Object.assign(new Error('This needs one of Pi\'s models (' + guestsLib.GUESTS[guestsLib.guestOfProvider(provider).harness].name + ' answers questions here; merging and Chattering\'s own messages are written by Pi). Pick one in the model menu.'), { status: 400 });
+    return startGuestAnswer(key, { node, provider, modelId, message, images, force, fanout, context, principal, author, input, coauthors, access: guestAccess, brief });
   }
   let modelNote = '';
   // Another Claude account than the main one is the owner's: named here, or
@@ -4825,6 +5065,41 @@ function startDelegationMonitor() {
   }).catch(e => console.error('[delegation]', e.message));
   tick(); delegationTimer = setInterval(tick, 2000); delegationTimer.unref();
 }
+function agySubagentTasksFor(account = null) {
+  const out = [];
+  for (const [childKey, e] of Object.entries(index)) {
+    if (!e || !(e.agy && e.agy.helper && e.agy.parentId) || harnessOfSource(e.source) !== 'agy') continue;
+    if ((accountOfSource(e.source) || null) !== (account || null)) continue;
+    const parentCandidate = sessionKey(e.source, e.agy.parentId + '.db');
+    const parentKey = index[parentCandidate] ? parentCandidate : null;
+    const parentEntry = parentKey ? index[parentKey] : null;
+    const parentTaskId = parentEntry && parentEntry.agy && parentEntry.agy.helper ? parentEntry.sessionId : undefined;
+    out.push({
+      version: 1,
+      id: e.sessionId,
+      key: childKey,
+      parentKey,
+      ...(parentTaskId ? { parentTaskId } : {}),
+      title: e.title || e.timelineTitle || 'Subagent',
+      role: 'subagent',
+      cwd: e.cwd || '',
+      model: (e.ctx && e.ctx.model) || 'agy',
+      status: 'succeeded',
+      review: 'accepted',
+      delivery: 'web',
+      notificationState: 'notified',
+      createdAt: e.firstTs || null,
+      updatedAt: e.lastTs || null,
+      startedAt: e.firstTs || null,
+      finishedAt: e.lastTs || null,
+      lastTs: e.lastTs || null,
+      steps: typeof e.toolCount === 'number' ? e.toolCount : 0,
+      files: typeof e.fileCount === 'number' ? e.fileCount : 0,
+      summary: e.last && e.last.text ? String(e.last.text).slice(0, 600) : '',
+    });
+  }
+  return out;
+}
 async function delegationDetail(id, account = null) {
   const records = delegationRecords(account);
   const stored = await records.get(id);
@@ -4838,6 +5113,161 @@ async function delegationDetail(id, account = null) {
     modeVerification: stored.modeVerification, reviewEvidence: stored.reviewEvidence,
     result: stored.result, permissions: stored.permissions,
     prompt: prompt.text, promptTruncated: prompt.truncated, mode: mode.text, modeTruncated: mode.truncated };
+}
+
+// ---- other agents as answerers (design/114) ----
+// Antigravity and Muse Code answer beside Pi's models: each in its own
+// program without its screen (harness/guests.js), on the person's own
+// sign-in with it, started and read by that person's actor (person-ops
+// 'guest.*'). In the model menu each is a provider (`agy`, `muse`, and
+// `agy-NAME` for another Antigravity sign-in); an answer is written on a
+// copy of the conversation and folds home like any parallel answer.
+let guestRunsLib = null;
+const googleLogins = new Set(); // Google Cloud sign-ins under way (their ids)
+const guestStatusCache = new Map(); // account ('' ours) → { at, list, pending }
+const guestExpected = new Set();    // ids of their own records of answers under way
+const GUEST_RECORD_ID = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+// An agent's own record of an answer it is giving here is not a
+// conversation of its own: out of the lists from its first indexing.
+function guestRecordExpected(key) {
+  if (!guestExpected.size) return false;
+  const h = harnessOfSource(String(key).split(':')[0]);
+  if (h !== 'agy' && h !== 'muse') return false;
+  const m = GUEST_RECORD_ID.exec(String(key));
+  return !!m && guestExpected.has(h + ':' + m[1].toLowerCase());
+}
+// On a sign-in of this computer's account, or of a person's own account
+// (their own programs, as them). Not inside a guest's walls.
+function guestRefusedFor(principal) { return !!(principal && (principal.guest || (principal.walls && principal.walls.kind !== 'account'))); }
+function guestProgramFor(harness, principal) {
+  if (principalAccount(principal)) return { bin: null, env: null }; // found on their own PATH, by their host
+  return { bin: agentProgramBin(harness), env: agentEnv(principal) };
+}
+// Who is signed in with each agent and which models it offers, for
+// whoever asks; kept a minute (the model lists ten, in guest-host.js).
+async function guestStatuses(principal, { fresh = false } = {}) {
+  const slot = principalAccount(principal) || '';
+  const had = guestStatusCache.get(slot);
+  if (!fresh && had && had.list && Date.now() - had.at < 60000) return had.list;
+  if (had && had.pending) return had.pending;
+  const actor = actorOfPrincipal(principal);
+  const pending = (async () => {
+    const one = async (harness, account) => {
+      const { bin, env } = guestProgramFor(harness, principal);
+      try { return await actor.op('guest.status', { harness, account, bin, env, fresh }); }
+      catch (e) { return { harness, account, installed: false, signedIn: false, wall: false, email: null, plan: null, models: [], modelsError: e.message }; }
+    };
+    let accounts = [];
+    try { accounts = await actor.op('guest.accounts'); } catch {}
+    const list = await Promise.all([one('agy', 'default'), ...accounts.map(a => one('agy', a)), one('muse', 'default')]);
+    guestStatusCache.set(slot, { at: Date.now(), list, pending: null });
+    return list;
+  })();
+  guestStatusCache.set(slot, { at: had ? had.at : 0, list: had ? had.list : null, pending });
+  pending.catch(() => { const cur = guestStatusCache.get(slot); if (cur && cur.pending === pending) guestStatusCache.set(slot, { ...cur, pending: null }); });
+  return pending;
+}
+function guestStatusesChanged(principal) { guestStatusCache.delete(principalAccount(principal) || ''); }
+const tokenLabel = n => !n ? '' : n >= 1e6 ? (Math.round(n / 1e5) / 10) + 'M' : Math.round(n / 1000) + 'K';
+// The rows of the model menu: every model of every agent that is signed in.
+// Muse Code's reasoning level is part of the choice (name:level), as it
+// is in Antigravity's own model names; its default level has no suffix.
+function guestModelRows(statuses) {
+  const rows = [];
+  for (const st of statuses || []) {
+    if (!st.installed || !st.signedIn) continue;
+    const provider = guestsLib.providerOf(st.harness, st.account);
+    for (const m of st.models || []) {
+      const base = { provider, guest: st.harness, name: m.name || m.id, context: m.context || null, contextLabel: tokenLabel(m.context), maxOut: null, thinking: true, images: true };
+      rows.push({ ...base, model: m.id, id: provider + '/' + m.id });
+      if (st.harness === 'muse') for (const level of ['xhigh', 'max', 'ultra']) if ((m.efforts || []).includes(level)) rows.push({ ...base, model: m.id + ':' + level, id: provider + '/' + m.id + ':' + level });
+    }
+  }
+  return rows;
+}
+// What the page needs beside the rows: each agent's name, who is signed in,
+// whether "look only" can be kept here.
+function guestProvidersView(statuses) {
+  return (statuses || []).map(st => ({
+    provider: guestsLib.providerOf(st.harness, st.account), harness: st.harness, account: st.account,
+    name: guestsLib.GUESTS[st.harness].name + (st.account !== 'default' ? ' · ' + st.account : ''), group: guestsLib.GUESTS[st.harness].group + (st.account !== 'default' ? ' · ' + st.account : ''),
+    installed: !!st.installed, signedIn: !!st.signedIn, email: st.email || null, plan: st.plan || null, wall: !!st.wall, error: st.modelsError || null,
+  }));
+}
+async function assertGuestRuns(principal, guest, access) {
+  const name = guestsLib.GUESTS[guest.harness].name + (guest.account !== 'default' ? ' (' + guest.account + ')' : '');
+  if (guestRefusedFor(principal)) throw Object.assign(new Error(name + ' answers here on a sign-in of this computer\'s account, or of a person\'s own account. Guests use Pi\'s models.'), { status: 403 });
+  const st = (await guestStatuses(principal)).find(s => s.harness === guest.harness && s.account === guest.account);
+  if (!st || !st.installed) throw Object.assign(new Error(name + ' is not installed ' + (principalAccount(principal) ? 'for you (it is not on your account\'s PATH).' : 'on this computer.')), { status: 409 });
+  if (!st.signedIn) throw Object.assign(new Error(name + ' is not signed in. Sign in from settings \u2192 AI accounts, then send again.'), { status: 409 });
+  if (access !== 'full' && !st.wall) throw Object.assign(new Error(name + ' can only look, not change, where the system can hold it to that (Linux with bubblewrap). Here, give it full access in the model menu, or leave it out.'), { status: 409 });
+}
+// The conversation so far, as the words a guest reads before the question
+// (the history a conversation moving to Antigravity or Muse Code is given,
+// harness/handoff.js). `key`: the copy it answers on, which ends where the
+// question is asked.
+const GUEST_HISTORY_CHARS = 120000;
+async function guestHistoryBlock(key, guest) {
+  const { sessionPath } = sessionPathsFor(key);
+  const parsed = await parseConversationFile(sessionPath);
+  const nameOf = m => { const g = guestsLib.guestOfProvider(m.provider); return g ? guestsLib.GUESTS[g.harness].name : m.agentName || AGENT_NAMES.pi; };
+  const { turns } = handoffLib.turnsOf((parsed.messages || []).map(m => ({ ...m, agentName: nameOf(m) })), { budget: GUEST_HISTORY_CHARS });
+  return guestsLib.historyText(turns);
+}
+async function keepGuestRecord({ file, rootKey }) {
+  const key = keyOfPath(file);
+  if (!key) return null; // another sign-in's folder: not among the listed sources
+  if (!index[key]) { try { await indexNewSessionFile(file); } catch { return null; } }
+  const e = index[key];
+  if (!e) return null;
+  Object.assign(e, { hiddenFanout: true, guestOf: rootKey });
+  saveIndexSoon();
+  broadcast({ type: 'update', key, ...e, project: projectNameOf(e.cwd, key) });
+  return key;
+}
+function guestRuns() {
+  return guestRunsLib ||= require('./harness/guest-runs.js').createGuestRuns({
+    headlessRuns, agentRunJobs, sessionPathsFor, jobChanged, runEventForwarder, reindexIfChanged, refreshUsageForKey,
+    endLiveRunTail, broadcastRunFinal, speakRunDone, settleFanout: maybeSettleFanout, recordAuthorship, withSessionOp,
+    lastEntryIdOf: async file => {
+      let last = null;
+      for (const line of String(await readTranscriptText(file)).split('\n')) {
+        if (!line.trim()) continue;
+        try { const d = JSON.parse(line); if (d.type !== 'session' && typeof d.id === 'string') last = d.id; } catch {}
+      }
+      return last;
+    },
+    appendEntries: async (file, entries) => {
+      const raw = String(await readTranscriptText(file));
+      await conversationFile(file).append((raw && !raw.endsWith('\n') ? '\n' : '') + entries.map(e => JSON.stringify(e)).join('\n') + '\n');
+    },
+    assertRuns: assertGuestRuns, actorFor: actorOfPrincipal, programFor: guestProgramFor,
+    historyBlock: guestHistoryBlock,
+    modePrefix: async key => { const def = await currentModeDef(key).catch(() => null); return def ? agentModesLib.messagePrefix(def) : ''; },
+    contextText: async (items, principal) => (items && items.length ? (await writeAttachedContextFile(items, { principal })).text : ''),
+    expectRecord: (harness, id) => { guestExpected.add(harness + ':' + String(id).toLowerCase()); },
+    keepRecord: keepGuestRecord,
+  });
+}
+// What a guest picked for this conversation may do: as saved with the pick.
+function guestAccessOf(key, provider, modelId) {
+  const m = normalizePickedModels(modelPrefs.conversations[key]).find(x => x.provider === provider && x.modelId === modelId);
+  return m && m.access === 'full' ? 'full' : 'look';
+}
+async function startGuestAnswer(key, { node, provider, modelId, message, images, force, fanout, context, principal, author, input, coauthors, access, brief = null }) {
+  const entry = index[key];
+  if (!entry || conversationKind(entry) !== 'pi') throw Object.assign(new Error('Another agent answers beside Pi\'s models in a Pi conversation.'), { status: 400 });
+  // Alone: a parallel question of one. Its copy is made by startFanOut,
+  // which comes back here with it.
+  if (!fanout) {
+    const model = { provider, modelId, access: access || guestAccessOf(key, provider, modelId) };
+    const runs = await startFanOut(key, { node, models: [model], message, images, force, context, principal, input, coauthors, brief });
+    return agentRunJobs.get(runs[0].jobId);
+  }
+  return guestRuns().start(key, {
+    provider, modelId, access: access === 'full' ? 'full' : 'look', message, images: images || [], fanout, principal, author, brief,
+    contextItems: context !== undefined ? normalizeContextItems(context) : conversationContextOf(fanout.rootKey), rootKey: fanout.rootKey,
+  });
 }
 
 // Fan out one prompt to several models: one pi-native fork per model, then
@@ -4854,9 +5284,18 @@ function markFanoutFork(key, fanout) {
   broadcast({ type: 'update', key, ...e, project: projectNameOf(e.cwd, key) });
 }
 
-async function startFanOut(key, { node, models, message, images, force, context, principal = null, input = 'keyboard', coauthors = null }) {
+async function startFanOut(key, { node, models, message, images, force, context, principal = null, input = 'keyboard', coauthors = null, brief = null }) {
   if (index[key] && harnessOfSource(index[key].source) === 'codex') throw Object.assign(new Error('Side-by-side answers need Pi. A Codex conversation answers with one Codex model.'), { status: 400 });
-  if (!Array.isArray(models) || models.length < 2) throw new Error('fan-out needs two or more models');
+  if (index[key] && harnessOfSource(index[key].source) === 'agy') throw Object.assign(new Error('Side-by-side answers need Pi. An Antigravity conversation answers with one Antigravity model.'), { status: 400 });
+  // One model alone is a parallel question of one when it is another agent
+  // (design/114): it answers on a copy, like every parallel answer.
+  if (!Array.isArray(models) || (models.length < 2 && !(models.length === 1 && guestsLib.isGuestProvider(models[0].provider)))) throw new Error('fan-out needs two or more models');
+  // Before any copy is made: every other agent asked can answer (installed,
+  // signed in, its wall there), so a question never starts half-asked.
+  for (const m of models) {
+    const guest = guestsLib.guestOfProvider(m.provider);
+    if (guest) await assertGuestRuns(principal || backgroundPrincipalFor(key), guest, m.access === 'full' ? 'full' : 'look');
+  }
   const runs = [];
   const fanoutId = 'fan:' + crypto.randomUUID().slice(0, 8);
   // "Continue at the end" still needs a real entry to copy the history to.
@@ -4870,7 +5309,7 @@ async function startFanOut(key, { node, models, message, images, force, context,
     if (contextItems.length) saveConversationContext(forked.key, contextItems);
     const fanout = { id: fanoutId, rootKey: key, node: node || null, index, count: models.length };
     markFanoutFork(forked.key, fanout);
-    const job = await startAgentRun(forked.key, { provider: m.provider, modelId: m.modelId, message, images, force, fanout, context: contextItems, principal, input, coauthors });
+    const job = await startAgentRun(forked.key, { provider: m.provider, modelId: m.modelId, guestAccess: m.access || null, message, images, force, fanout, context: contextItems, principal, input, coauthors, brief });
     runs.push({ key: forked.key, jobId: job.id, model: m.provider + '/' + m.modelId, startedAt: job.startedAt,
       fanoutId, fanoutRootKey: key, fanoutNode: node || null, fanoutIndex: index, fanoutCount: models.length });
   }
@@ -5052,7 +5491,7 @@ async function compareGroupsResponse(key) {
 // under the question. The merged reply is then one more answer to it.
 async function startMerge(key, { question, answers, provider, modelId, instruction, force, principal }) {
   const { entry } = sessionPathsFor(key);
-  if (conversationKind(entry) === 'claude') throw new Error('Merging needs a Pi conversation.');
+  if (conversationKind(entry) === 'claude' || conversationKind(entry) === 'agy') throw new Error('Merging needs a Pi conversation.');
   refuseOwnProgramOnly(entry, 'Merging answers');
   const data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'));
   const T = conversationTree.build({ ...data, messages: data.messages.map(m => ({ ...m, eid: m.eid || m._eid })) });
@@ -5076,6 +5515,7 @@ async function startRegenerate(key, { question, provider, modelId, force, princi
   if (conversationKind(entry) === 'claude') throw new Error('Claude conversations cannot branch in place. Fork to try again.');
   refuseOwnProgramOnly(entry, 'Another answer');
   if (conversationKind(entry) === 'codex') throw Object.assign(new Error('Codex keeps one line of answers. To ask again, fork before the question (edit it) or fork at its answer.'), { status: 409 });
+  if (conversationKind(entry) === 'agy') throw Object.assign(new Error('Antigravity keeps one line of answers. Ask a follow-up question below or use Switch agent.'), { status: 409 });
   if (typeof question !== 'string' || !question) throw new Error('which question?');
   const raw = await fsp.readFile(sessionPath, 'utf8');
   let found = null;
@@ -5153,6 +5593,13 @@ async function setConversationThinking(key, level, force) {
     saveModelPrefs();
     return { ok: true, level, levels: null };
   }
+  if (conversationKind(entry) === 'agy') {
+    if (typeof level !== 'string' || !/^[a-z][a-z-]{0,23}$/.test(level) || level === 'cycle') throw new Error('Pick one of the reasoning levels the model offers.');
+    agyRuns(); modelPrefs.agy = modelPrefs.agy || {};
+    modelPrefs.agy[key] = { ...(modelPrefs.agy[key] || {}), effort: level };
+    saveModelPrefs();
+    return { ok: true, level, levels: null };
+  }
   if (level !== 'cycle' && !settingsLib.THINKING_LEVELS.includes(level)) throw new Error('bad level: ' + level);
   const running = findRunningConversation(key);
   let reopen = false;
@@ -5192,6 +5639,7 @@ async function compactConversation(key, instructions, force) {
   const { entry, sessionPath, cwd } = sessionPathsFor(key);
   assertNotLive(key);
   if (conversationKind(entry) === 'claude') throw new Error('Compacting needs pi. Claude conversations compact in the terminal.');
+  if (conversationKind(entry) === 'agy') throw Object.assign(new Error('Antigravity compacts its own context automatically as turns grow; continue in Antigravity\'s own program for manual /compact.'), { status: 409 });
   refuseOwnProgramOnly(entry, 'Compacting');
   if (conversationKind(entry) === 'codex') {
     // Codex's own compaction (its /compact). It takes no focus instructions.
@@ -5349,7 +5797,11 @@ delete modelPrefs.projects; // retired per-project defaults; dropped on the next
 function normalizePickedModel(raw) {
   const provider = String(raw && raw.provider || '').trim();
   const modelId = String(raw && (raw.modelId || raw.model) || '').trim();
-  return provider && modelId ? { provider, modelId } : null;
+  if (!provider || !modelId) return null;
+  // Another agent answering beside Pi's models (design/114) carries what it
+  // may do here: 'look' (nothing on this computer changes) unless 'full'.
+  if (guestsLib.isGuestProvider(provider)) return { provider, modelId, access: raw.access === 'full' ? 'full' : 'look' };
+  return { provider, modelId };
 }
 function normalizePickedModels(raw) {
   const out = [], seen = new Set();
@@ -5401,6 +5853,8 @@ function saveConversationModels(key, raw) {
   if (!index[key]) throw new Error('conversation not found');
   const models = normalizePickedModels(raw);
   if (!models.length) throw new Error('pick at least one model');
+  // The frog thinks with one of Pi's models: its tools and memory are Pi's.
+  if (typeof theFrog !== 'undefined' && key === theFrog.key && models.some(m => guestsLib.isGuestProvider(m.provider))) throw Object.assign(new Error('The frog thinks with one of Pi\'s models. Another agent can answer in any other conversation.'), { status: 400 });
   modelPrefs.conversations[key] = models;
   saveModelPrefs();
   return models;
@@ -5484,9 +5938,12 @@ function agentReadMark(keys, who = null) {
   // Reading the frog's answer is receiving what it told (design/102).
   if (typeof theFrog !== 'undefined' && theFrog.key && keys.includes(theFrog.key) && id === usersLib.ownerOf(roster).id) setImmediate(() => frogReceived('read the frog'));
   if (pushState) for (const key of keys) pushState.notifier.cancel(key);
+  const readNow = Date.now();
   for (const key of keys) {
-    if (!key || !index[key]) continue;
-    const d = agentReadLib.markRead(state, key, { mtimeMs: index[key].mtimeMs });
+    if (!key) continue;
+    liveReadAt.set(key, readNow);
+    if (!index[key]) continue;
+    const d = agentReadLib.markRead(state, key, { mtimeMs: liveNotify.entryActivityAt(index[key]) });
     if (d) { Object.assign(merged.read, d.read); any = true; }
   }
   if (any) agentReadApply(id, merged);
@@ -5532,7 +5989,7 @@ function agentReadDismiss(keys, who = null) {
   for (const key of keys) {
     if (!key || !index[key]) continue;
     const others = !conversationPeople(key).includes(id);
-    const d = agentReadLib.dismiss(state, key, others ? { now: CLOSED_FOR_GOOD } : { mtimeMs: index[key].mtimeMs });
+    const d = agentReadLib.dismiss(state, key, others ? { now: CLOSED_FOR_GOOD } : { mtimeMs: liveNotify.entryActivityAt(index[key]) });
     if (d) { Object.assign(merged.dismissed, d.dismissed); any = true; }
   }
   if (any) agentReadApply(id, merged);
@@ -5602,7 +6059,7 @@ function fileLooseUnderGroupProjects(member, state) {
 function agentReadPruneGroups() {
   for (const id of agentReadEveryone()) {
     const state = agentReadOf(id);
-    agentReadApply(id, agentReadLib.pruneGroups(state, { listed: key => agentReadLib.isListed(state, key, index[key] ? index[key].mtimeMs : 0) }));
+    agentReadApply(id, agentReadLib.pruneGroups(state, { listed: key => agentReadLib.isListed(state, key, liveNotify.entryActivityAt(index[key])) }));
   }
 }
 setTimeout(agentReadPruneGroups, 10 * 60 * 1000).unref();
@@ -5839,7 +6296,7 @@ async function frogContextSize(entry) {
 }
 async function frogContextList({ id, all }, identity) {
   const can = receiverFor(identity);
-  const keys = id ? [frogKeyOf(id, identity)] : Object.keys(index).filter(k => can.key(k) && (agentReadLib.isListed(agentRead, k, index[k].mtimeMs || 0) || all === 'true' || all === true));
+  const keys = id ? [frogKeyOf(id, identity)] : Object.keys(index).filter(k => can.key(k) && (agentReadLib.isListed(agentRead, k, liveNotify.entryActivityAt(index[k])) || all === 'true' || all === true));
   const rows = [];
   for (const key of keys) {
     const c = await frogContextSize(index[key]);
@@ -5888,12 +6345,13 @@ async function frogWorkspace(identity) {
   for (const key of keys) {
     const entry = index[key];
     if (!entry || !can.key(key)) continue;
-    const listed = agentReadLib.isListed(agentRead, key, entry.mtimeMs || 0);
+    const activity = liveNotify.entryActivityAt(entry);
+    const listed = agentReadLib.isListed(agentRead, key, activity);
     const run = runs.get(key);
     if (!listed && !(run && run.status === 'running') && !terminals.has(key)) continue;
     const gid = agentRead.member[key];
     const ctx = entry.ctx && entry.ctx.used > 0 ? (() => { const ms = frogCatalog.models, c = entry.ctx; const hit = ms.find(m => m.provider === c.provider && m.model === c.model) || ms.find(m => m.model === c.model); const size = (hit && hit.context) || piContextTokens(); return size ? Math.round(100 * c.used / size) : 0; })() : 0;
-    rows.push({ key, entry, listed, contextPct: ctx, unread: !!agentReadLib.unreadAt(agentRead, key, entry.mtimeMs || 0),
+    rows.push({ key, entry, listed, contextPct: ctx, unread: !!agentReadLib.unreadAt(agentRead, key, activity),
       group: gid && agentRead.groups[gid] ? agentRead.groups[gid].name : null, pinned: !!agentRead.pinned[key] });
   }
   const counts = {};
@@ -5925,7 +6383,7 @@ function frogFind({ q, project, limit }, identity) {
   const n = Math.max(1, Math.min(40, Number(limit) || 12));
   return { total: hits.length, conversations: hits.slice(0, n).map(({ key, e }) => {
     const run = runs.get(key);
-    return { ...frogRow(key), when: e.lastTs || null, listed: agentReadLib.isListed(agentRead, key, e.mtimeMs || 0),
+    return { ...frogRow(key), when: e.lastTs || null, listed: agentReadLib.isListed(agentRead, key, liveNotify.entryActivityAt(e)),
       state: run && run.status === 'running' ? 'working' : e.last && e.last.asks ? 'waiting for the person' : 'idle',
       lastWords: frogLib.clip(e.last && e.last.text, 160), agent: e.source };
   }) };
@@ -6943,9 +7401,9 @@ async function agentReadDelegated(keys, who = null) {
       if (!childKey || !index[childKey]) continue;
       // Only what the callback reported. A worker conversation that moved
       // after delivery (continued in web, new terminal turn) stays unread.
-      const activity = Math.max(Number(index[childKey].mtimeMs) || 0, Number(agentRead.finished[childKey]) || 0);
+      const activity = Math.max(liveNotify.entryActivityAt(index[childKey]), Number(agentRead.finished[childKey]) || 0);
       if (activity > deliveredAt) continue;
-      const d = agentReadLib.markRead(agentRead, childKey, { mtimeMs: index[childKey].mtimeMs });
+      const d = agentReadLib.markRead(agentRead, childKey, { mtimeMs: liveNotify.entryActivityAt(index[childKey]) });
       if (d) { Object.assign(merged.read, d.read); any = true; }
     }
   }
@@ -7285,6 +7743,13 @@ async function inferredConversationModels(key, cached) {
   if (ownProgramOnly(index[key])) return [];
   const stored = normalizePickedModels(modelPrefs.conversations[key]);
   if (stored.length) return stored;
+  const h = index[key] ? harnessOfSource(index[key].source) : null;
+  if (h === 'codex' || h === 'agy') {
+    const last = [...(cached && cached.messages || [])].reverse()
+      .find(m => !m.off && m.role === 'assistant' && m.model);
+    if (last && last.model) return [{ provider: h, modelId: last.model }];
+    return [];
+  }
   const remember = models => {
     const normalized = normalizePickedModels(models);
     if (normalized.length) {
@@ -12467,6 +12932,7 @@ function jobView(job) {
     quiet: job.quiet || undefined,
     modelWait: job.status === 'running' && job.modelWait || undefined,
     canAskAgain: job.canAskAgain || undefined,
+    tail: job.type === 'agent-run' && job.status === 'running' ? liveRunTailSnapshot(job.id) : undefined,
     // Whose question it answers: only they are told it is ready or stopped.
     askedBy: job.askedBy || undefined,
   };
@@ -12477,6 +12943,7 @@ function jobChanged(job) {
   if (job.type === 'agent-run') {
     if (job.status === 'running' && typeof agentRecovery !== 'undefined') agentRecovery.advance(job.key);
     saveAgentRuns();
+    setImmediate(() => { try { refreshAgentsSignal(); } catch {} });
   }
   broadcast({ type: 'job', job: jobView(job) });
 }
@@ -13531,7 +13998,236 @@ function claudeAccountsChanged(holder, id, { signedIn = true } = {}) {
 const agentModesLib = require('./agent-modes.js');
 const agentModes = agentModesLib.createAgentModes({ file: path.join(DATA_DIR, 'agent-modes.json') });
 const AGY_MODE_HOOK = path.join(__dirname, 'harness', 'agy-mode-hook.js');
-const modeRestarts = new Set();     // key → its program restarts with the new mode once idle
+const AGY_LIVE_HOOK = path.join(__dirname, 'harness', 'agy-live-hook.js');
+const agyLiveHook = require('./harness/agy-live.js');
+const agyInstructions = require('./harness/agy-instructions.js');
+// Where that hook keeps what it is told, one small file per conversation.
+const AGY_LIVE_DIR = path.join(DATA_DIR, 'agy-live');
+
+const agyModelCaches = new Map(); // slot → { at, models, skills }
+const agyComposers = new Map();   // key + account → composer
+let agyRunsLib = null;
+
+function agyRefusedFor(p) { return !!(p && (p.guest || (p.walls && p.walls.kind !== 'account'))); }
+function agyRefused(identity) {
+  if (!identity || !identity.user) return true;
+  if (usersLib.isWalled(identity.user)) return true;
+  return !!ownAccountAgentRefusal(identity, 'agy');
+}
+function assertAgyRuns(principal) {
+  if (agyRefusedFor(principal)) throw Object.assign(new Error('Antigravity runs from Chattering as this machine\'s account or as a person\'s own account. Guests use Pi conversations.'), { status: 403 });
+  if (principalAccount(principal)) assertAgentReady('agy', principal);
+}
+function agyLiveDirFor(principal) {
+  return principalAccount(principal)
+    ? path.join(principal.walls.account.home, '.local', 'state', 'chattering', 'agy-live')
+    : AGY_LIVE_DIR;
+}
+function agyLiveDirForSource(source) {
+  const acct = accountOfSource(source);
+  if (!acct) return AGY_LIVE_DIR;
+  const person = personWithAccount(acct);
+  const mine = person && filesOfPerson(person);
+  return mine && mine.home ? path.join(mine.home, '.local', 'state', 'chattering', 'agy-live') : null;
+}
+async function prepareAgyTurnHooks(key, principal) {
+  if (key && index[key]) {
+    const items = conversationContextOf(key);
+    if (items.length) {
+      const prev = agentModes.note(key, 'agyContext');
+      const curSig = contextSig(items);
+      if (!prev || !String(prev.id || '').startsWith(curSig + '#')) {
+        await giveAgyContext(key, items, principal);
+      }
+    }
+  }
+  const file = agyModeFileFor(key, principal);
+  await writeAgyHookFileFor(key, principal);
+  return file;
+}
+async function agyMenusFor(cwd, principal, { account = 'default' } = {}) {
+  const home = principalAccount(principal) ? principal.walls.account.home : os.homedir();
+  const raw = await actorOfPrincipal(principal).op('agy.menus', {
+    cwd: cwd || home,
+    account,
+    bin: principalAccount(principal) ? null : agentProgramBin('agy'),
+    env: principalAccount(principal) ? null : agentEnv(principal),
+  });
+  const slot = (principalAccount(principal) || '') + ':' + (account || 'default');
+  if (!raw.modelsError && Array.isArray(raw.models) && raw.models.length) {
+    agyModelCaches.set(slot, { at: Date.now(), models: raw.models, skills: raw.skills || [] });
+  }
+  const cached = agyModelCaches.get(slot) || { models: [], skills: [] };
+  return {
+    models: (raw.models && raw.models.length ? raw.models : cached.models) || [],
+    modelsError: raw.modelsError || null,
+    usage: raw.usage || { buckets: [] },
+    skills: (raw.skills && raw.skills.length ? raw.skills : cached.skills) || [],
+    access: Object.entries(require('./harness/agy-runs.js').ACCESS_LABELS).map(([id, label]) => ({ id, label })),
+  };
+}
+async function agyModelsFor(principal, cwd = null) {
+  const slot = (principalAccount(principal) || '') + ':default';
+  const cache = agyModelCaches.get(slot);
+  if (cache && cache.models && cache.models.length && Date.now() - cache.at < 5 * 60 * 1000) return cache.models;
+  return (await agyMenusFor(cwd, principal)).models;
+}
+async function agySkillsFor(principal, cwd = null) {
+  const slot = (principalAccount(principal) || '') + ':default';
+  const cache = agyModelCaches.get(slot);
+  if (cache && cache.skills && Date.now() - cache.at < 5 * 60 * 1000) return cache.skills;
+  return (await agyMenusFor(cwd, principal)).skills;
+}
+function agyComposerFor(key, principal) {
+  const slot = key + '\n' + (principalAccount(principal) || '');
+  let c = agyComposers.get(slot);
+  if (!c) {
+    const { cwd } = sessionPathsFor(key);
+    const who = principal && principal.user ? { user: principal.user, tier: principal.user.role || 'member' } : null;
+    c = require('./harness/agy-composer.js').createAgyComposer({
+      fileSearch: async q => {
+        const items = await completeFilesAs(who, { root: cwd, cwd, query: q }).catch(() => []);
+        return items.map(it => {
+          let rel = String(it.value || '').replace(/^@/, '');
+          if (rel.startsWith('"')) { try { rel = JSON.parse(rel); } catch {} }
+          return { path: rel, isDir: !!it.directory };
+        });
+      },
+      models: () => agyModelsFor(principal, cwd),
+      skills: () => agySkillsFor(principal, cwd),
+    });
+    agyComposers.set(slot, c);
+    if (agyComposers.size > 64) agyComposers.delete(agyComposers.keys().next().value);
+  }
+  return c;
+}
+function agyRuns() {
+  return agyRunsLib ||= require('./harness/agy-runs.js').createAgyRuns({
+    index, headlessRuns, agentRunJobs,
+    prefs: {
+      get: key => {
+        const picked = normalizePickedModels(modelPrefs.conversations[key]).find(m => m.provider === 'agy' || String(m.provider).startsWith('agy-'));
+        const own = (modelPrefs.agy || {})[key] || {};
+        return {
+          effort: own.effort || null,
+          access: own.access || 'full',
+          account: own.account || 'default',
+          model: picked ? picked.modelId : (own.model || null),
+        };
+      },
+      set: (key, value) => {
+        const { model, ...rest } = value;
+        if (model) modelPrefs.conversations[key] = [{ provider: 'agy', modelId: model }];
+        modelPrefs.agy = modelPrefs.agy || {};
+        modelPrefs.agy[key] = { ...(modelPrefs.agy[key] || {}), ...rest };
+        saveModelPrefs();
+      },
+    },
+    actorOfPrincipal,
+    ensureAgySettings,
+    prepareAgyTurnHooks,
+    agyLiveDirFor,
+    agyMenusFor,
+    sessionPathsFor, jobChanged, runEventForwarder, reindexIfChanged, refreshUsageForKey, endLiveRunTail,
+    broadcastRunFinal, speakRunDone, recordAuthorship, indexNewSessionFile,
+    withSessionOp, sleep,
+    assertReady: principal => { if (principalAccount(principal)) assertAgentReady('agy', principal); },
+    pathHere: (p, principal) => agentPathHere('agy', p, principal),
+    repaintRun: job => { const t = liveRunTails.get(job.id); if (t && t.push) t.push(true); },
+    extraArgsFor: () => (liveTerminalConf().args && liveTerminalConf().args.agy) || [],
+  });
+}
+
+// ---- Antigravity at work, as it happens (design/115) ----
+// While an Antigravity program works here, its newest step is read from its
+// own database (both on `.db-wal` file changes and every second as fallback,
+// as the account that keeps it: person-ops 'agent.live') and joined with what
+// its hooks said (the model, which model call, the tool with Antigravity's
+// own summary, why the turn ended). The page shows it under the conversation
+// (live-terminal-ui.js). Nothing is written to Antigravity's files.
+const agyLive = new Map(); // key → { timer, fastTimer, busy, queued, last (JSON), view, endTimer }
+// hub-own: what Chattering's own hook wrote about a conversation (the model, the call, the stop reason)
+function agyHookState(sessionId) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(sessionId || ''))) return null;
+  try { return JSON.parse(fs.readFileSync(path.join(AGY_LIVE_DIR, sessionId + '.json'), 'utf8')); } catch { return null; }
+}
+const agySessionIdOf = key => { const m = /([0-9a-f]{8}-[0-9a-f-]{27})\.db$/i.exec(String(key || '')); return m ? m[1] : null; };
+async function agyLiveTick(key) {
+  const w = agyLive.get(key), entry = index[key];
+  if (!w || !entry) return;
+  if (w.busy) { w.queued = true; return; }
+  w.busy = true;
+  try {
+    const liveDir = agyLiveDirForSource(entry.source);
+    const ltSess = liveTerminalsLib && liveTerminalsLib.sessions.get(key);
+    const pid = ltSess && ltSess.host && !ltSess.host.exited ? ltSess.host.pid : null;
+    const res = await actorOfSource(entry.source).op('agent.live', 'agy', absPathForKey(key), liveDir, pid);
+    const snap = res && typeof res === 'object' && 'snap' in res ? res.snap : res;
+    const hook = res && typeof res === 'object' && 'hook' in res ? res.hook : (accountOfSource(entry.source) ? null : agyHookState(agySessionIdOf(key)));
+    const view = agyLiveHook.compose(snap, hook), text = JSON.stringify(view);
+    if (agyLive.get(key) === w && text !== w.last) {
+      const prevPhase = w.view && w.view.phase;
+      const prevSteps = (w.view && w.view.steps) || 0;
+      // When a turn finishes in Antigravity's own program, index the saved reply
+      // before telling the page to clear #ltLive so the transcript updates in lockstep.
+      if (prevPhase && prevPhase !== 'idle' && view.phase === 'idle') {
+        await reindexIfChanged(key).catch(() => {});
+      } else if (view.steps > prevSteps) {
+        scheduleIndex(key);
+      }
+      if (agyLive.get(key) === w) {
+        w.last = text; w.view = view;
+        broadcast({ type: 'agent-live', key, live: view });
+      }
+    }
+  } catch (e) { if (!w.failed) { w.failed = true; console.error('[agy live] ' + e.message); } }
+  finally {
+    w.busy = false;
+    if (w.queued && agyLive.get(key) === w) { w.queued = false; agyLiveNotifyChange(key); }
+  }
+}
+function agyLiveNotifyChange(key) {
+  const w = agyLive.get(key);
+  if (!w || w.fastTimer) return;
+  w.fastTimer = setTimeout(() => { w.fastTimer = null; agyLiveTick(key); }, 40);
+  w.fastTimer.unref?.();
+}
+// Follows the program's own state (liveStateChanged): event-driven on `.db-wal`
+// changes plus 1s safety poll while it works or asks, once more when it stops.
+function agyLiveFollow(key, st, ended) {
+  const entry = index[key];
+  if (!entry || harnessOfSource(entry.source) !== 'agy') return;
+  let w = agyLive.get(key);
+  if (ended) {
+    if (w) { clearInterval(w.timer); clearTimeout(w.fastTimer); clearTimeout(w.endTimer); agyLive.delete(key); broadcast({ type: 'agent-live', key, live: null }); }
+    return;
+  }
+  const active = !!(st && (st.working || st.waiting || st.background));
+  if (active) {
+    if (!w) { w = { timer: null, fastTimer: null, busy: false, queued: false, last: '', view: null, endTimer: null }; agyLive.set(key, w); }
+    clearTimeout(w.endTimer); w.endTimer = null;
+    if (!w.timer) { w.timer = setInterval(() => agyLiveTick(key), 1000); w.timer.unref?.(); agyLiveTick(key); }
+  } else if (w && w.timer) {
+    clearInterval(w.timer); w.timer = null;
+    agyLiveTick(key);
+    w.endTimer = setTimeout(() => agyLiveTick(key), 1500); w.endTimer.unref?.();
+  }
+}
+// A conversation read from Antigravity's database: which model wrote each
+// answer, from the hook's notes (the database keeps only an internal id).
+function agyWithModels(parsed) {
+  const hook = agyHookState(parsed && parsed.meta && parsed.meta.sessionId);
+  if (!hook) return parsed;
+  for (const m of parsed.messages || []) {
+    if (m.role !== 'assistant' || m.model) continue;
+    const idx = /^s(\d+)$/.exec(String(m.eid || ''));
+    const model = idx ? agyLiveHook.modelOfStep(hook, Number(idx[1])) : null;
+    if (model) m.model = model;
+  }
+  if (parsed.meta.ctx && !parsed.meta.ctx.model && hook.model) parsed.meta.ctx.model = hook.model;
+  return parsed;
+}
+const pendingRestarts = new Set();  // key → its program restarts on the same conversation once idle (a mode, an account, or asked)
 const piModeQueue = new Map();      // key → mode key for Pi's own program, typed once idle
 const liveIdentity = new Map();     // key → who started its program (to start it again)
 function promptModeDef(key) {
@@ -13550,41 +14246,68 @@ function claudeTakesSnapshotFlag() {
   }
   return claudeSnapshotFlag;
 }
-// Antigravity's hook, in its own settings (~/.gemini/config/hooks.json) under
-// one name of its own; other hooks there are kept as they are. It acts only
-// for an `agy` Chattering started (harness/agy-mode-hook.js).
-function ensureAgyModeHook() {
-  const file = path.join(os.homedir(), '.gemini', 'config', 'hooks.json');
-  // The shell answers "nothing" itself unless Chattering started this agy:
-  // outside Chattering no program runs, even if this node moved since.
-  const command = '[ -z "$CHATTERING_MODE_FILE" ] && echo "{}" || ' + JSON.stringify(process.execPath) + ' ' + JSON.stringify(AGY_MODE_HOOK);
-  let hooks = {};
-  try { hooks = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (e) { if (e.code !== 'ENOENT') { console.error('[agent modes] ' + file + ' is not readable JSON; its hook was not added: ' + e.message); return false; } }
-  const want = { PreInvocation: [{ type: 'command', command, timeout: 10 }] };
-  if (JSON.stringify(hooks['chattering-modes']) === JSON.stringify(want)) return true;
-  hooks['chattering-modes'] = want;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = file + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(hooks, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, file);
-    return true;
-  } catch (e) { console.error('[agent modes] Antigravity hook: ' + e.message); return false; }
+// What Chattering keeps in Antigravity's own settings for whoever runs it
+// (~/.gemini/config, written as them: person-ops.js 'agy.settings'; other
+// entries there are kept as they are):
+//   hooks.json "chattering-modes"  the hook that gives the note, the
+//       attached context and the mode (harness/agy-mode-hook.js); it acts
+//       only for an `agy` Chattering started (the shell answers "{}" itself
+//       otherwise: no program runs, even if this node moved since)
+//   hooks.json "chattering-live"   the live view's hooks (design/115), the
+//       owner's only: this server reads what they keep (AGY_LIVE_DIR)
+//   mcp_config.json "chattering"   Chattering's tools (artifact, show,
+//       records_search, records_show; harness/terminal/chattering-mcp.js),
+//       as Claude Code has them (liveClaudeTools). Antigravity takes MCP
+//       servers only in its settings, for every run; Chattering reads every
+//       Antigravity conversation of this computer, so what a run started
+//       elsewhere shows is shown here too. The token is a file's path,
+//       never the token.
+// A person's (design/108): their node and Chattering's published copy,
+// their own token file.
+async function ensureAgySettings(principal) {
+  const walls = principalAccount(principal) ? principal.walls : null;
+  const node = walls ? runtimeLib.nodePath() : process.execPath;
+  const here = p => (walls ? walls.mapPath(p) : p);
+  const spec = {
+    hooks: { 'chattering-modes': agyInstructions.modesHookGroup(node, here(AGY_MODE_HOOK)), 'chattering-live': agyLiveHook.hooksGroup(node, here(AGY_LIVE_HOOK)) },
+    mcp: { chattering: agyInstructions.mcpServer({ node, script: here(LIVE_MCP), port: PORT, tokenFile: walls ? walls.tokenFile : LAN_TOKEN_FILE }) },
+  };
+  const out = await actorOfPrincipal(principal).op('agy.settings', spec);
+  for (const p of (out && out.problems) || []) console.error('[agy settings] ' + p);
+  return out;
 }
-// The file an Antigravity program reads its mode from (one per conversation,
-// kept across restarts so the hook knows what it already handed over).
+// The file an Antigravity program reads what Chattering gives it from: the
+// conversation's attached context and its prompt mode (agy-instructions.js;
+// one per conversation, kept across restarts so the hook knows what it
+// already handed over).
 function agyModeFile(key) {
   return agentModes.note(key, 'agyFile') || path.join(DATA_DIR, 'agent-modes', 'agy-' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 20) + '.json');
 }
-function writeAgyModeFile(file, key) {
-  const c = agentModes.get(key);
-  if (!c || !c.mode) return;
+// The file's contents for this conversation: Chattering's note (where it
+// runs, its tools, links, citations), its context (as it was given: the
+// words are kept, never made again from chips whose documents changed
+// since) and its mode.
+function agyHookFileText(key) {
+  const c = agentModes.get(key) || {};
+  const mode = c.mode ? { id: c.mode.id, text: agentModesLib.switchText(c.mode.def) } : null;
+  const context = agyGivenContext(c.agyContext);
+  return JSON.stringify(agyInstructions.hookFile({ chattering: agyInstructions.noteStep(), context, mode }));
+}
+// hub-own: Chattering's own record of a context it gives an Antigravity conversation
+function agyGivenContext(given) {
+  if (!given || !given.id || !given.file) return null;
+  try { return { id: given.id, text: fs.readFileSync(given.file, 'utf8') }; }
+  catch (e) { console.error('[agy context] ' + given.file + ': ' + e.message); return null; }
+}
+// hub-own: the hook's file for the owner's Antigravity, in Chattering's data folder
+function writeAgyHookFile(file, key) {
+  const text = agyHookFileText(key);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify({ id: c.mode.id, text: agentModesLib.switchText(c.mode.def) }), { mode: 0o600 });
+    fs.writeFileSync(file, text, { mode: 0o600 });
   } catch (e) { console.error('[agent modes] ' + e.message); }
 }
-// A person's Antigravity (design/108) reads its mode file in their home and
+// A person's Antigravity (design/108) reads its file in their home and
 // marks beside it what it handed over (agy-mode-hook.js): the file is
 // theirs, written by their host. Everyone else's: agyModeFile's.
 function agyModeFileFor(key, principal) {
@@ -13593,12 +14316,86 @@ function agyModeFileFor(key, principal) {
   if (!principalAccount(principal)) return agyModeFile(key);
   return path.join(principal.walls.account.home, '.local', 'state', 'chattering', 'agent-modes', 'agy-' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 20) + '.json');
 }
-async function writeAgyModeFileFor(key, principal) {
-  if (!principalAccount(principal)) return writeAgyModeFile(agyModeFileFor(key, principal), key);
-  const c = agentModes.get(key);
-  if (!c || !c.mode) return;
+async function writeAgyHookFileFor(key, principal) {
+  if (!principalAccount(principal)) return writeAgyHookFile(agyModeFileFor(key, principal), key);
+  const text = agyHookFileText(key);
   const person = usersLib.findUser(roster, principal.user.id);
-  await accountManager.hostFor(person).call('write', agyModeFileFor(key, principal), JSON.stringify({ id: c.mode.id, text: agentModesLib.switchText(c.mode.def) }), { mkdirs: true, mode: 0o600 });
+  await accountManager.hostFor(person).call('write', agyModeFileFor(key, principal), text, { mkdirs: true, mode: 0o600 });
+}
+// ---- attached context for Antigravity's own program (design/87) ----
+// Antigravity takes no system prompt: the context a person attached on the
+// draft (its project's purpose, instructions, notes, files, conversations)
+// is given by the hook as a system message, once, before its first answer
+// (agy-instructions.js). Made here as Pi would get it, kept as it was
+// given, and remembered with the conversation (agent-modes.js note
+// `agyContext`: { id, file, labels, tokens }), so a restart of its program
+// never gives it twice and a later mode switch keeps it in the file.
+const AGY_CONTEXT_DIR = path.join(DATA_DIR, 'agy-context');
+// hub-own: the words of a context given to an Antigravity conversation (Chattering's record; the person reads them in the conversation)
+async function giveAgyContext(key, items, principal) {
+  const bundle = await writeAttachedContextFile(items, { principal });
+  const labels = items.map(contextItemLabel);
+  const text = agyInstructions.contextText(bundle.text, { labels, tokens: bundle.tokens });
+  const id = contextSig(items) + '#' + contextBundleHash(bundle.text);
+  const file = path.join(AGY_CONTEXT_DIR, crypto.createHash('sha256').update(text).digest('hex').slice(0, 32) + '.md');
+  await fsp.mkdir(AGY_CONTEXT_DIR, { recursive: true, mode: 0o700 });
+  await fsp.writeFile(file, text, { mode: 0o600 });
+  // The chips too: the conversation keeps them once its file exists
+  // (watchNewLiveConversation), as a Pi or Codex conversation does.
+  agentModes.note(key, 'agyContext', { id, file, labels, tokens: bundle.tokens, items, at: new Date().toISOString() });
+  return { labels, tokens: bundle.tokens };
+}
+// The agents whose own program is given the context attached on the draft,
+// and how (/api/live-terminal/new). Claude Code and Muse Code are not yet:
+// their drafts say so, and the server refuses rather than drop it.
+const LIVE_CONTEXT_GIVERS = { agy: giveAgyContext };
+// A context item in a few words, as its chip names it (app.html
+// contextChipParts): what the person sees was given.
+function contextItemLabel(item) {
+  if (item.type === 'note') return 'instructions';
+  if (item.type === 'chat') { const e = index[item.key]; return 'conversation: ' + String(item.title || (e && (e.title || e.timelineTitle)) || 'untitled').replace(/\s+/g, ' ').trim().slice(0, 60); }
+  if (item.type === 'doc') return (String(item.file).startsWith('epics/') ? 'epic: ' : 'note: ') + String(item.title || item.file).slice(0, 60);
+  if (item.type === 'file') return 'file: ' + path.basename(item.path);
+  return item.project + ' ' + (item.kind === 'intent' ? 'purpose' : item.kind === 'map' ? 'memory' : item.kind);
+}
+// ---- a picture into an agent's own program (design/115) ----
+// The person's clipboard is on the device they hold; the program reads the
+// clipboard of the computer it runs on. A pasted picture is saved where the
+// program's stand-in clipboard tools find it (clipboard/clip.sh, first on
+// its PATH since it started), and its own paste key is pressed: it asks,
+// gets that picture once, and shows it attached, as if pasted there.
+const LIVE_CLIPBOARD_DIR = path.join(__dirname, 'harness', 'terminal', 'clipboard');
+const LIVE_PICTURE_MAX = 15 * 1024 * 1024;
+function livePasteFile(key, principal) { return agyModeFileFor(key, principal) + '.paste'; }
+async function liveAttachPictures(key, images) {
+  const s = liveTerminalsLib && liveTerminalsLib.sessions.get(key);
+  if (!s) throw Object.assign(new Error('Its program is not running: start it, then paste the picture.'), { status: 409 });
+  const name = s.profile.name, pasteKey = s.profile.keys && s.profile.keys.pastePicture;
+  if (!pasteKey) throw Object.assign(new Error(name + '\u2019s own program cannot take a picture from here. Describe it in words, or give it the file\u2019s path.'), { status: 409 });
+  const list = (Array.isArray(images) ? images : []).filter(i => i && typeof i.data === 'string').slice(0, 8);
+  if (!list.length) throw Object.assign(new Error('no picture'), { status: 400 });
+  const principal = livePrincipalOf(key), actor = actorOfPrincipal(principal), file = livePasteFile(key, principal);
+  let attached = 0;
+  for (const img of list) {
+    const mime = String(img.mimeType || 'image/png');
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(mime)) throw Object.assign(new Error('That is not a picture ' + name + ' takes (PNG, JPEG, GIF or WebP).'), { status: 400 });
+    if (img.data.length * 0.75 > LIVE_PICTURE_MAX) throw Object.assign(new Error('That picture is too large (15 MB at most).'), { status: 413 });
+    // Its box must be the thing on screen: a question or a panel would
+    // take the key for something else.
+    const st = s.hub.state();
+    if (st.mode !== 'compose' && st.mode !== 'working') throw Object.assign(new Error(name + ' is showing something else (a question or a panel): answer or close it, then paste again.'), { status: 409 });
+    await actor.op('agent.paste', file, img.data, mime);
+    s.host.input(require('./harness/terminal/host.js').encodeKey(pasteKey, {}));
+    // Taken when the program asked for it (the file is given once).
+    let taken = false;
+    for (let i = 0; i < 60 && !taken; i++) { await sleep(100); taken = !(await actor.op('agent.paste.waiting', file)); }
+    if (!taken) {
+      await actor.op('agent.paste', file, null).catch(() => {});
+      throw Object.assign(new Error(name + ' did not take the picture' + (attached ? ' (' + attached + ' before it went in)' : '') + '. If its program was started before this version of Chattering, close it and open the conversation again.'), { status: 502 });
+    }
+    attached++;
+  }
+  return { attached };
 }
 // Who drives a conversation's own program: who started it, else whose it is.
 function livePrincipalOf(key) {
@@ -13606,29 +14403,28 @@ function livePrincipalOf(key) {
   try { return identity && identity.user ? principalFor(identity) : backgroundPrincipalFor(key); } catch { return principalFor(null); }
 }
 // What the person is told about when a switch applies.
-function deliverAgentMode(key) {
+function deliverAgentMode(key, identity = null) {
   const entry = index[key], pend = livePending.get(key);
   const harness = entry ? harnessOfSource(entry.source) : pend ? pend.harness : null;
   const running = !!(liveTerminalsLib && liveTerminalsLib.status(key).running);
   if (harness === 'agy') {
-    writeAgyModeFileFor(key, livePrincipalOf(key)).catch(e => console.error('[agent modes] ' + e.message));
+    writeAgyHookFileFor(key, livePrincipalOf(key)).catch(e => console.error('[agent modes] ' + e.message));
     return running ? 'at its next step' : 'when it next starts';
   }
   if (harness === 'muse') return 'with your next message';
   if (harness === 'codex' && !running) return 'with your next message';
   if (harness === 'claude' || harness === 'codex') {
     if (!running) return 'when it next starts';
-    modeRestarts.add(key);
-    return applyPendingModes(key) ? 'now (its program restarts on this conversation)' : 'once it finishes (its program then restarts on this conversation)';
+    return restartLiveWhenIdle(key, identity) ? 'now (its program restarts on this conversation)' : 'once it finishes (its program then restarts on this conversation)';
   }
   return 'next';
 }
 // A program that waits for a mode switch takes it once it is idle: its
-// box shown, nothing running, no question open.
+// box shown, nothing running (including background tasks), no question open.
 function liveIdle(key) {
   const st = liveTerminalsLib && liveTerminalsLib.status(key);
   const d = st && st.running && st.state;
-  return !!(d && d.mode === 'compose' && !d.working && !d.waiting);
+  return !!(d && d.mode === 'compose' && !d.working && !d.waiting && !d.background);
 }
 function applyPendingModes(key) {
   if (!liveIdle(key) || key.startsWith('live:')) return false;
@@ -13640,14 +14436,35 @@ function applyPendingModes(key) {
     s.hub.submit('/mode ' + mode).catch(e => console.error('[agent modes] Pi /mode: ' + e.message));
     return true;
   }
-  if (!modeRestarts.has(key)) return false;
-  modeRestarts.delete(key);
-  restartLiveForMode(key).catch(e => console.error('[agent modes] restart ' + key + ': ' + e.message));
+  if (!pendingRestarts.has(key)) return false;
+  restartPendingChanged(key, false);
+  restartLiveProgram(key).catch(e => console.error('[live terminal] restart ' + key + ': ' + e.message));
   return true;
 }
-async function restartLiveForMode(key) {
+// A conversation's program restarts on the same conversation: at once when
+// idle (its box shown, nothing running, no question open), else as soon as
+// it is (liveStateChanged), never in the middle of a reply. Asked for a new
+// mode or account, or by the person (the strip's restart: a program started
+// before Chattering's update takes its new settings, tools and note).
+// `identity`: who asks, the one who drives it from then on when Chattering
+// no longer knows who started it (a program that outlived a restart of
+// Chattering). True when it restarts now.
+function restartLiveWhenIdle(key, identity = null) {
+  if (identity && identity.user && !liveIdentity.has(key)) liveIdentity.set(key, identity);
+  if (!pendingRestarts.has(key)) restartPendingChanged(key, true);
+  // Whether it is idle, from its screen as it is now (not as last drawn).
+  const s = liveTerminalsLib && liveTerminalsLib.sessions.get(key);
+  if (s && s.hub && s.hub.refresh) { try { s.hub.refresh(); } catch (e) { console.error('[live terminal] ' + e.message); } }
+  return applyPendingModes(key);
+}
+// Every page showing it knows whether a restart waits (the strip's button).
+function restartPendingChanged(key, pending) {
+  if (pending) pendingRestarts.add(key); else if (!pendingRestarts.delete(key)) return;
+  broadcast({ type: 'live-terminal-restart', key, pending });
+}
+async function restartLiveProgram(key) {
   const identity = liveIdentity.get(key);
-  if (!identity) return;
+  if (!identity) { console.error('[live terminal] restart ' + key + ': nobody to start it as'); return; }
   const s = liveTerminalsLib.sessions.get(key);
   const pid = s && s.host && s.host.pid;
   liveTerminalsLib.stop(key, { keepDraft: true });
@@ -13675,7 +14492,7 @@ function handoffTargetsFor(key, identity) {
   return HANDOFF_AGENTS.filter(h => (h !== own || copy) && inst[h] !== false).filter(h => {
     if (h === 'pi') return true;
     if (liveTerminalRefusal(identity, h)) return false;
-    if (h === 'codex') return true;
+    if (h === 'codex' || h === 'agy') return true;
     return ltOk && (liveTerminalConf().agents[h] || 'off') !== 'off';
   }).map(h => ({ id: h, name: AGENT_NAMES[h] }));
 }
@@ -13729,8 +14546,8 @@ async function startHandoff(key, { harness, prompt, identity, input = 'keyboard'
   assertCan(identity, 'act', targetOf(key), 'this conversation');
   if (chains.nextOf(key)) throw Object.assign(new Error('This conversation already continued with another agent: continue it there.'), { status: 409 });
   if (!handoffTargetsFor(key, identity).some(t => t.id === harness)) throw Object.assign(new Error((AGENT_NAMES[harness] || 'That agent') + ' is not available for this conversation here.'), { status: 409 });
-  const inProgramHere = inProgram && (harness === 'pi' || harness === 'codex');
-  if (!String(prompt || '').trim() && !['agy', 'muse'].includes(harness) && !inProgramHere) throw new Error('write the message to send');
+  const inProgramHere = inProgram && (harness === 'pi' || harness === 'codex' || harness === 'agy');
+  if (!String(prompt || '').trim() && harness !== 'muse' && !(harness === 'agy' && inProgramHere) && !inProgramHere) throw new Error('write the message to send');
   let cwd = entry.cwd || os.homedir();
   if (folder != null && String(folder).trim()) {
     const where = await describeStartFolderFor(principalFor(identity), folder);
@@ -13807,8 +14624,19 @@ async function startHandoff(key, { harness, prompt, identity, input = 'keyboard'
     // Its program answers: the page sends the message there (it starts it).
     return { key: newKey, left, warnings, sendInProgram: true };
   }
-  // Antigravity, Muse Code: the page starts the program; the history goes
-  // before the first message (/api/live-terminal/new with handoffFrom).
+  if (harness === 'agy' && !inProgramHere) {
+    const agyEffort = typeof thinking === 'string' && thinking ? thinking : null;
+    const started = await startAgyConversation({
+      folder: cwd, prompt, images: rpcImagesOf(images), principal, models: picked,
+      effort: agyEffort, access: typeof access === 'string' && access !== 'config' ? access : 'full',
+      items, input, modeDef,
+      handoffPrefix: handoffLib.promptBlock(turns, info),
+      beforeIndex: p => link(keyOfPath(p)),
+    });
+    return { key: started.key, left, warnings, job: jobView(started.job) };
+  }
+  // Antigravity (in its own program), Muse Code: the page starts the program;
+  // the history goes before the first message (/api/live-terminal/new with handoffFrom).
   return { startNew: { harness, folder: cwd, mode: modeDef ? modeDef.key : null }, left, warnings };
 }
 
@@ -13829,7 +14657,7 @@ async function switchAgentMode(key, modeKey, identity) {
   const before = (agentModes.get(key) || {}).mode;
   const after = agentModes.set(key, def).mode;
   if ((before && before.id) === (after && after.id)) return { mode: agentModes.publicState(key), when: 'already (it is the current mode)' };
-  const when = deliverAgentMode(key);
+  const when = deliverAgentMode(key, identity);
   broadcast({ type: 'agent-mode', key, mode: agentModes.publicState(key), when });
   return { mode: agentModes.publicState(key), when };
 }
@@ -13871,12 +14699,13 @@ function liveTerminals() {
         return [program, ...args, ...dev, ...own];
       }
       // A person's Antigravity has the hook in its own settings (account-setup.js).
-      if (profile.program === 'agy') { if (!principalAccount(ctx.principal)) ensureAgyModeHook(); return [program, ...args, ...own]; }
+      // Its settings (hooks, Chattering's tools) are made current by liveLauncher.
+      if (profile.program === 'agy') return [program, ...args, ...own];
       if (profile.program === 'muse') return [program, ...args, ...own];
       throw new Error(profile.name + ' has no program here');
     },
     envFor: principal => agentEnv(principal),
-    // Antigravity reads its prompt mode from this conversation's file.
+    // Antigravity reads its attached context and prompt mode from this conversation's file.
     extraEnvFor: (key, profile, principal) => {
       // Claude Code as the account chosen for this conversation: the
       // owner's from this server's home; a person on their own account, one
@@ -13887,12 +14716,17 @@ function liveTerminals() {
         return id === 'default' ? null : claudeAccounts.envFor(id);
       }
       if (profile.id !== 'agy') return null;
-      // A person's mode file is in their home, written by their host before
-      // their program starts (writeAgyModeFileFor).
-      if (principalAccount(principal)) return { CHATTERING_MODE_FILE: agyModeFileFor(key, principal) };
+      // What Chattering gives it (its attached context, its mode) is read by
+      // its hook from this file; a person's is in their home, written by
+      // their host before their program starts (writeAgyHookFileFor).
+      // A picture pasted in Chattering reaches the program through its own
+      // paste key: the file it is put in, and the folder that answers for
+      // the clipboard tools first on its PATH (design/115).
+      const paste = base => ({ CHATTERING_PASTE_FILE: livePasteFile(key, principal), ...(base ? { PATH: LIVE_CLIPBOARD_DIR + path.delimiter + base } : {}) });
+      if (principalAccount(principal)) return { CHATTERING_MODE_FILE: agyModeFileFor(key, principal), CHATTERING_AGY_LIVE: agyLiveDirFor(principal), ...paste((principal.walls.env() || {}).PATH) };
       const file = agyModeFile(key);
-      writeAgyModeFile(file, key);
-      return { CHATTERING_MODE_FILE: file };
+      writeAgyHookFile(file, key);
+      return { CHATTERING_MODE_FILE: file, CHATTERING_AGY_LIVE: AGY_LIVE_DIR, ...paste(agentEnv(principal).PATH) };
     },
     // Muse Code: its prompt mode goes before the next message after a switch.
     messagePrefix: (key, profileId) => {
@@ -13987,7 +14821,10 @@ async function liveLauncher(identity, cwd, key = null, harness = null, { claudeA
   assertPrincipalCanRun(principal, 'an agent');
   if (key) assertRunsHere(key, principal);
   const root = harness ? assertAgentReady(harness, principal) : null;
-  if (harness === 'agy' && principalAccount(principal) && key) await writeAgyModeFileFor(key, principal);
+  if (harness === 'agy') {
+    await ensureAgySettings(principal);
+    if (key) await prepareAgyTurnHooks(key, principal);
+  }
   // A person's Claude Code as one of their accounts: its folder made current
   // as them (links to their ~/.claude, its settings) before it starts.
   if (harness === 'claude' && principalAccount(principal)) {
@@ -14014,10 +14851,14 @@ function liveTerminalFor(key, identity) {
   return {
     harness: profile.id, name: profile.name, setting, running: !!st.running, installed,
     use: !refusal && installed && setting !== 'off' && use, offer: !refusal && installed && setting === 'choose' && !use,
-    // Pi and Codex have Chattering's own box to go back to; Claude Code,
-    // Antigravity and Muse Code have only their own program.
+    // Pi, Codex and Antigravity have Chattering's own box to go back to;
+    // Claude Code and Muse Code have only their own program.
     canLeave: profile.box !== false,
     refusal, state: st.state || null, notice: st.notice || null, keptDraft: !!st.keptDraft,
+    // Its program restarts once it is idle (asked; a mode or an account).
+    restartPending: pendingRestarts.has(key),
+    // Antigravity: what it is doing now, from its own record (design/115).
+    ...(agyLive.has(key) && agyLive.get(key).view ? { agent: agyLive.get(key).view } : {}),
     // Claude Code: the subscription it answers as, and the others it may.
     ...(harnessOfSource(entry.source) === 'claude' ? { account: claudeAccountView(key), accounts: claudeAccountChoicesFor(identity) } : {}),
   };
@@ -14032,32 +14873,16 @@ function assertNotLive(key, what = 'This') {
     throw Object.assign(new Error(`${what} conversation is open in ${name}'s own program here: use its box below, or go back to Chattering's box first.`), { status: 409 });
   }
 }
-// An agent's own program finished a reply ("working" ended and stayed
-// ended for 4 s, as for notifications): the finished-run sound, as for a
-// web run. Its reply's words are the index's last message.
-const liveDoneSounds = new Map(); // key → timer
-function soundLiveState(key, prev, st) {
-  if (st && st.working) { clearTimeout(liveDoneSounds.get(key)); liveDoneSounds.delete(key); return; }
-  if (!st || st.waiting || !(prev && prev.working)) return;
-  clearTimeout(liveDoneSounds.get(key));
-  const who = typeof liveIdentity !== 'undefined' && liveIdentity.get(key);
-  liveDoneSounds.set(key, setTimeout(() => {
-    liveDoneSounds.delete(key);
-    const now = liveStates.get(key);
-    if (!now || now.working || now.waiting) return;
-    const last = index[key] && index[key].last;
-    const text = last && last.role === 'assistant' ? last.text : '';
-    if (!String(text || '').trim()) return;
-    announceDone({ key, askedBy: who && who.user ? who.user.id : null, text }).catch(e => console.log('speak-done failed: ' + e.message));
-  }, 4000));
-}
 function liveStateChanged(key, st) {
   const ended = !st || st.mode === 'ended' || !!st.exited;
-  pushLiveState(key, liveStates.get(key) || null, ended ? null : st);
-  soundLiveState(key, liveStates.get(key) || null, ended ? null : st);
-  if (ended) { liveStates.delete(key); for (const [f, k] of liveHeld) if (k === key) liveHeld.delete(f); modeRestarts.delete(key); piModeQueue.delete(key); }
-  else { liveStates.set(key, st); if (modeRestarts.has(key) || piModeQueue.has(key)) setImmediate(() => applyPendingModes(key)); }
-  const out = ended ? { mode: 'ended', working: false, waiting: false } : { mode: st.mode, working: !!st.working, waiting: !!st.waiting };
+  const prev = liveStates.get(key) || null;
+  if (ended) { liveStates.delete(key); for (const [f, k] of liveHeld) if (k === key) liveHeld.delete(f); restartPendingChanged(key, false); piModeQueue.delete(key); }
+  else { liveStates.set(key, st); if (pendingRestarts.has(key) || piModeQueue.has(key)) setImmediate(() => applyPendingModes(key)); }
+  notifyLiveState(key, prev, ended ? null : st);
+  if (index[key] && (ended || (prev && (prev.working || prev.waiting) && !st.working && !st.waiting))) scheduleIndex(key);
+  const out = ended ? { mode: 'ended', working: false, waiting: false, background: false }
+    : { mode: st.mode, working: !!st.working, waiting: !!st.waiting, background: !!st.background };
+  agyLiveFollow(key, st, ended);
   broadcast({ type: 'live-terminal', key, harness: st && st.harness, state: out });
   refreshAgentsSignal();
 }
@@ -14094,9 +14919,10 @@ async function liveStartExisting(key, identity) {
   if (headlessRuns.has(sessionPath) || liveHeld.has(sessionPath)) throw Object.assign(new Error('Something else started writing this conversation. Try again.'), { status: 409 });
   liveHeld.set(sessionPath, key);
   liveIdentity.set(key, identity);
+  liveNotifiedReply.set(key, liveNotify.assistantReplySnapshot(index[key]));
   try {
     await lt.start(key, { profileId: harnessOfSource(entry.source), cwd, sessionId: entry.sessionId, sessionPath, ...(await liveLauncher(identity, cwd, key, harnessOfSource(entry.source))) });
-  } catch (e) { liveHeld.delete(sessionPath); throw e; }
+  } catch (e) { liveHeld.delete(sessionPath); liveNotifiedReply.delete(key); throw e; }
 }
 // A page of someone whose account is not the one a program runs as may
 // watch it, not type into it (design/108): the reason, or null.
@@ -14262,11 +15088,21 @@ function watchNewLiveConversation(temp, pend) {
       agentModes.rekey(temp, key);
       if (claudeAccountChoices.has(temp)) { setClaudeAccount(key, claudeAccountChoices.get(temp)); claudeAccountChoices.delete(temp); saveClaudeAccountChoices(); }
       if (agyFile) agentModes.note(key, 'agyFile', agyFile);
+      // The context it was given stays attached to it (its chips).
+      const given = agentModes.note(key, 'agyContext');
+      if (given && Array.isArray(given.items) && given.items.length) { try { saveConversationContext(key, given.items); } catch (e) { console.error('[agy context] ' + e.message); } }
       if (liveIdentity.has(temp)) { liveIdentity.set(key, liveIdentity.get(temp)); liveIdentity.delete(temp); }
-      for (const set of [modeRestarts]) if (set.has(temp)) { set.delete(temp); set.add(key); }
+      if (pendingRestarts.has(temp)) { restartPendingChanged(temp, false); restartPendingChanged(key, true); }
       lt.rekey(temp, key);
       liveChooses(key, 'program');
-      broadcast({ type: 'live-terminal', key, from: temp, harness: pend.harness, state: { mode: 'compose', working: true, waiting: false } });
+      // The program's state moves to the conversation's own name with it
+      // (its "working" mark, and for Antigravity the view of the step it is
+      // writing, which starts now: until here the conversation had no name).
+      if (liveStates.has(temp)) { liveStates.set(key, liveStates.get(temp)); liveStates.delete(temp); }
+      rekeyLiveNotify(temp, key);
+      agyLiveFollow(key, liveStates.get(key) || { working: true }, false);
+      const curState = liveStates.get(key);
+      broadcast({ type: 'live-terminal', key, from: temp, harness: pend.harness, state: { mode: (curState && curState.mode) || 'compose', working: curState ? !!curState.working : true, waiting: !!(curState && curState.waiting), background: !!(curState && curState.background) } });
       // The temporary key keeps answering for a while (pages that hold it).
       setTimeout(() => livePending.delete(temp), 10 * 60000).unref?.();
     } catch (e) { console.error('[live terminal] new conversation: ' + e.message); setTimeout(tick, 1000).unref?.(); }
@@ -14287,7 +15123,13 @@ async function recoverLiveTerminals() {
       watchNewLiveConversation(key, pend);
       continue;
     }
-    try { liveHeld.set(sessionPathsFor(key).sessionPath, key); } catch { liveTerminalsLib.stop(key); }
+    try {
+      liveHeld.set(sessionPathsFor(key).sessionPath, key);
+      const st = liveStates.get(key);
+      if (!(st && st.working) && !liveNotifiedReply.has(key)) {
+        liveNotifiedReply.set(key, liveNotify.assistantReplySnapshot(index[key]));
+      }
+    } catch { liveTerminalsLib.stop(key); }
   }
 }
 
@@ -14345,10 +15187,10 @@ function conversationKind(entry) {
 }
 
 // Conversations only their agent's own program continues (Claude Code,
-// Antigravity, Muse Code): Chattering reads them; its own box, branches,
-// regenerated answers, merges and the rest work on Pi's files (or Codex's
-// through Codex) and refuse these, by the agent's name.
-const OWN_PROGRAM_ONLY = new Set(['claude', 'agy', 'muse']);
+// Muse Code): Chattering reads them; its own box, branches, regenerated
+// answers, merges and the rest work on Pi's files (or Codex's and
+// Antigravity's through their hosted harnesses) and refuse these, by name.
+const OWN_PROGRAM_ONLY = new Set(['claude', 'muse']);
 function ownProgramOnly(entry) { return !!entry && OWN_PROGRAM_ONLY.has(conversationKind(entry)); }
 function agentNameOf(entry) {
   return (liveTerminalProfiles.PROFILES[entry && harnessOfSource(entry.source)] || {}).name || 'This agent';
@@ -14391,12 +15233,12 @@ const OWN_PROGRAM_COMMANDS = {
   agy: new Set(['agent', 'agents', 'changelog', 'help', 'install', 'mcp', 'mic-serve', 'models', 'plugin', 'plugins', 'remote-control', 'update']),
   muse: new Set(['exec', 'config', 'export', 'trace', 'model-profile', 'skills', 'voice', 'plugins', 'sandbox', 'schema', 'serve', 'session-message', 'mcp', 'auth', 'login', 'logout', 'init', 'help']),
 };
-const NOT_A_CONVERSATION = new Set(['-p', '--print', '--prompt', '-h', '--help', '-V', '--version']);
+const NOT_A_CONVERSATION = new Set(['-p', '--print', '--prompt', '--input-format', '--output-format', '-h', '--help', '-V', '--version']);
 function ownProgramKindOf(args) {
   const kind = args && args.length ? agentArgName(args[0]) : null;
   if (kind !== 'agy' && kind !== 'muse') return null;
   const rest = args.slice(1).map(String);
-  if (rest.some(a => NOT_A_CONVERSATION.has(a) || OWN_PROGRAM_COMMANDS[kind].has(a))) return null;
+  if (rest.some(a => NOT_A_CONVERSATION.has(a) || a.startsWith('-p=') || a.startsWith('--prompt=') || OWN_PROGRAM_COMMANDS[kind].has(a))) return null;
   return kind;
 }
 
@@ -14546,11 +15388,12 @@ function findRunningConversation(key) {
 // browser pairs this with file mtimes and headless runs to paint a static
 // working/recent mark — no browser polling, no per-second churn (e-ink safe).
 function runningAgentKeys() {
-  // A program run live here counts while it works or waits for an answer,
-  // as its own screen says; idle, it is not "working".
-  const live = [...liveStates].filter(([, st]) => st.working || st.waiting).map(([k]) => k);
-  try { return [...new Set([...listRunningAgents().map(r => r.key).filter(Boolean), ...live])].sort(); }
-  catch { return live.sort(); }
+  // A program run live here counts while it works, waits for an answer, or
+  // runs background tasks (unless its latest reply asks a question).
+  const live = [...liveStates].filter(([k, st]) => liveNotify.isLiveBusy(st, index[k], { includeWaiting: true })).map(([k]) => k);
+  const web = [...headlessRuns.values()].map(r => r.fanoutRootKey || r.key).filter(Boolean);
+  try { return [...new Set([...listRunningAgents().map(r => r.key).filter(Boolean), ...live, ...web])].sort(); }
+  catch { return [...new Set([...live, ...web])].sort(); }
 }
 // Identifies this server process. A client that reconnects and sees a new
 // boot id knows the server (and possibly the interface) was replaced — it
@@ -15141,7 +15984,10 @@ const DIFF_CACHE_VERSION = 'v7-locations:';
 // Codex edits (harness/codex-diffs.js) came later: their own version, so
 // adding them re-reads Codex conversations only, not every Pi and Claude one.
 const CODEX_DIFF_VERSION = 'cx1:';
-const diffVersionOf = entry => DIFF_CACHE_VERSION + (entry && harnessOfSource(entry.source) === 'codex' ? CODEX_DIFF_VERSION : '');
+const AGY_DIFF_VERSION = 'ag1:';
+const diffVersionOf = entry => DIFF_CACHE_VERSION
+  + (entry && harnessOfSource(entry.source) === 'codex' ? CODEX_DIFF_VERSION : '')
+  + (entry && harnessOfSource(entry.source) === 'agy' ? AGY_DIFF_VERSION : '');
 let diffCache = {};
 const diffCacheDiskChecked = new Set();
 
@@ -15215,7 +16061,7 @@ function makeDiffEvent(key, entry, pathValue, kind, oldText, newText, ts, editIn
     id, key, source: entry.source || 'claude', project: projectOfEntry(entry, key),
     path: String(pathValue), relativePath, ts: ts || null, kind,
     conversationTitle: entry.timelineTitle || entry.title || key,
-    agent: harnessOfSource(entry.source) === 'claude' ? 'claude' : harnessOfSource(entry.source) === 'codex' ? 'codex' : 'pi', branch: entry.gitBranch || null,
+    agent: harnessOfSource(entry.source) === 'claude' ? 'claude' : harnessOfSource(entry.source) === 'codex' ? 'codex' : harnessOfSource(entry.source) === 'agy' ? 'agy' : 'pi', branch: entry.gitBranch || null,
     oldText: oldText || null, newText: newText || null, editIndex, callId,
     outcome: 'unknown', resultSummary: null,
     stats: {
@@ -15346,12 +16192,37 @@ async function conversationDiffs(key) {
   // Use disk stats, not the index, so a missed watch event cannot serve stale diffs.
   let mtimeMs = entry.mtimeMs || 0, size = entry.size || 0;
   try {
-    const st = await fsp.stat(absPathForKey(key));
+    const st = harnessOfSource(entry.source) === 'agy'
+      ? await statTranscript(entry.source, absPathForKey(key))
+      : await fsp.stat(absPathForKey(key));
     mtimeMs = st.mtimeMs; size = st.size;
   } catch {}
   const cacheKey = diffVersionOf(entry) + String(mtimeMs) + ':' + String(size);
   const cached = await loadDiffCacheRow(key);
   if (cached && cached.cacheKey === cacheKey) return cached.events;
+  if (harnessOfSource(entry.source) === 'agy') {
+    const ops = await actorOfSource(entry.source).op('agent.diffs', 'agy', absPathForKey(key), { cwd: entry.cwd || null });
+    const events = [];
+    for (const op of ops || []) {
+      if (op.kind === 'shell') {
+        for (const ev of shellMutationEvents(key, entry, { command: op.command || '' }, op.ts, op.callId)) {
+          ev.outcome = op.outcome || 'unknown';
+          ev.resultSummary = op.result ? clipped(op.result, 500) : null;
+          events.push(ev);
+        }
+        continue;
+      }
+      const ev = makeDiffEvent(key, entry, op.path, op.kind, op.oldText, op.newText, op.ts, op.editIndex, op.callId);
+      if (!ev) continue;
+      ev.outcome = op.outcome || 'unknown';
+      ev.resultSummary = op.result ? clipped(op.result, 500) : null;
+      events.push(ev);
+    }
+    events.sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')) || a.path.localeCompare(b.path) || a.editIndex - b.editIndex);
+    diffCache[key] = { cacheKey, events, createdAt: Date.now() };
+    saveDiffCacheRow(key, diffCache[key]);
+    return events;
+  }
   const raw = await readTranscriptText(absPathForKey(key));
   const records = [];
   if (harnessOfSource(entry.source) === 'codex' && /\.json$/.test(absPathForKey(key))) { try { records.push(JSON.parse(raw)); } catch {} }
@@ -16888,10 +17759,14 @@ const codexRefused = identity => {
   if (!principalAccount(p)) return false;
   return !!(p.walls.blocked || (p.walls.agentProblem && p.walls.agentProblem('codex')));
 };
-// A Codex conversation's own model, as the ask box shows it.
+// A Codex or Antigravity conversation's own model, as the ask box shows it.
 function codexOwnModel(key) {
   const m = codexRuns().prefsOf(key).model;
   return m ? { provider: 'codex', modelId: m } : null;
+}
+function agyOwnModel(key) {
+  const m = agyRuns().prefsOf(key).model;
+  return m ? { provider: 'agy', modelId: m } : null;
 }
 
 async function filesAskTargetResponse(pathValue, projectValue, identity) {
@@ -16907,18 +17782,20 @@ async function filesAskTargetResponse(pathValue, projectValue, identity) {
       if (!sn.convKey || !index[sn.convKey]) continue;
       const entry = index[sn.convKey];
       const codex = harnessOfSource(entry.source) === 'codex';
-      if ((!isPiSource(entry.source) && !codex) || isDelegatedKey(sn.convKey)) continue;
-      // Codex runs on the owner's account: not a target for guests, nor a
-      // text-only copy the Codex app imported.
+      const agy = harnessOfSource(entry.source) === 'agy';
+      if ((!isPiSource(entry.source) && !codex && !agy) || isDelegatedKey(sn.convKey) || entry.delegationId) continue;
+      // Codex and Antigravity run on the owner's or person's own account: not
+      // a target for guests, nor a text-only copy the Codex app imported.
       if (codex && (codexRefused(identity) || entry.importCopyOf || (entry.codex && entry.codex.imported))) continue;
+      if (agy && agyRefused(identity)) continue;
       if (projectOfEntry(entry, sn.convKey) !== project) continue;
       if (candidates.some(c => c.key === sn.convKey)) continue;
       if (identity && !canDo(identity, 'act', targetOf(sn.convKey))) continue;
       const lastMs = Date.parse(entry.lastTs || '') || 0;
       if (Date.now() - lastMs > ASK_CONTINUE_WINDOW_MS) continue;
       if (findRunningConversation(sn.convKey)) continue;
-      const model = codex ? codexOwnModel(sn.convKey) : normalizePickedModels(modelPrefs.conversations[sn.convKey])[0] || null;
-      candidates.push({ key: sn.convKey, title: entry.timelineTitle || entry.title || sn.convKey, lastMs, busy: headlessRuns.has(absPathForKey(sn.convKey)), model, harness: codex ? 'codex' : 'pi' });
+      const model = codex ? codexOwnModel(sn.convKey) : agy ? agyOwnModel(sn.convKey) : normalizePickedModels(modelPrefs.conversations[sn.convKey])[0] || null;
+      candidates.push({ key: sn.convKey, title: entry.timelineTitle || entry.title || sn.convKey, lastMs, busy: headlessRuns.has(absPathForKey(sn.convKey)), model, harness: codex ? 'codex' : agy ? 'agy' : 'pi' });
     }
   }
   candidates.sort((a, b) => b.lastMs - a.lastMs);
@@ -16928,6 +17805,7 @@ async function filesAskTargetResponse(pathValue, projectValue, identity) {
   return {
     path: abs, project, area, continue: candidates[0] || null, candidates: candidates.slice(0, 5), newAllowed: !!(meta && meta.cwd),
     codexAllowed: !!(meta && meta.cwd) && !codexRefused(identity) && agentsInstalledFor(identity).codex !== false,
+    agyAllowed: !!(meta && meta.cwd) && !agyRefused(identity) && agentsInstalledFor(identity).agy !== false,
     defaultModel: inherited,
     // For the box to show where things stand: the recent edits it would
     // send, and the earlier asks (with their conversation, so the box can
@@ -17078,9 +17956,10 @@ async function filesAskResponse(body, identity) {
   if (key) assertCan(identity, 'act', targetOf(key), 'this conversation');
   const brief = await fileAskBriefFor(abs, item, key, include, askSelectedOf(body));
   // Which agent answers: the conversation's own, or the one chosen for a new one.
-  const harness = key ? conversationKind(index[key]) : body.harness === 'codex' ? 'codex' : 'pi';
+  const harness = key ? conversationKind(index[key]) : body.harness === 'codex' ? 'codex' : body.harness === 'agy' ? 'agy' : 'pi';
   if (key) refuseOwnProgramOnly(index[key], 'Asking about a file from here');
   if (harness === 'codex') return filesAskCodex({ abs, body, pick, key, prompt, item, include, brief, images, principal, identity });
+  if (harness === 'agy') return filesAskAgy({ abs, body, pick, key, prompt, item, include, brief, images, principal, identity });
   let context, created = false;
   if (!key) {
     if (!pick.newAllowed) throw new Error('no project folder to start a conversation in');
@@ -17158,6 +18037,40 @@ async function filesAskCodex({ abs, body, pick, key, prompt, item, include, brie
   const rawTitle = entry ? (entry.timelineTitle || entry.title || '') : '';
   const title = created || !rawTitle || /^\(no user message\)$/.test(rawTitle) ? null : rawTitle;
   return { ok: true, key, created, harness: 'codex', queued, job: job ? jobView(job) : null, title, notes };
+}
+
+const AGY_EFFORTS = ['minimal', 'low', 'medium', 'high', 'max'];
+async function filesAskAgy({ abs, body, pick, key, prompt, item, include, brief, images, principal, identity }) {
+  if (agyRefused(identity)) throw Object.assign(new Error('Antigravity runs from Chattering as this machine\'s account or as a person\'s own account, once set up for them.'), { status: 403 });
+  const model = typeof body.agyModel === 'string' && /^[\w.:/-]{1,80}$/.test(body.agyModel) ? { provider: 'agy', modelId: body.agyModel }
+    : normalizePickedModels(body.models).find(m => m.provider === 'agy') || null;
+  const effort = typeof body.agyEffort === 'string' && AGY_EFFORTS.includes(body.agyEffort) ? body.agyEffort : null;
+  const notes = [];
+  let created = false, job, queued = false;
+  if (!key) {
+    if (!pick.newAllowed) throw new Error('no project folder to start a conversation in');
+    const meta = projectMetaFor(pick.project);
+    if (!meta || !meta.cwd) throw new Error('the project folder is missing: ' + ((meta && meta.cwd) || '(unknown)'));
+    const areaRel = pick.area ? areasLib.normalizeAreaRel(pick.area) : null;
+    const folder = areaRel && areaRel in declaredAreasFor(pick.project) ? path.join(meta.cwd, areaRel) : meta.cwd;
+    const items = [item, ...(include.memory ? [{ project: pick.project, kind: 'map' }] : [])];
+    const started = await startAgyConversation({ folder, prompt, images, principal, models: model ? [model] : [], effort, items, brief });
+    key = started.key; job = started.job; created = true;
+  } else {
+    const context = conversationContextOf(key).filter(c => !(c.type === 'file' && c.path === abs)).concat([item]);
+    const out = await startAgentRun(key, {
+      node: null, provider: model ? 'agy' : undefined, modelId: model ? model.modelId : undefined,
+      message: prompt, images, force: false, allowQueue: true, context, brief, thinking: effort, principal,
+    });
+    job = out && out.job ? out.job : out;
+    queued = !!(out && out.queued);
+    if (queued) notes.push('queued into the running reply: Antigravity reads it after this one');
+  }
+  askLog.record(abs, { prompt, key, model: job && job.model || (model ? 'agy/' + model.modelId : null), user: principal.user.id });
+  const entry = index[key];
+  const rawTitle = entry ? (entry.timelineTitle || entry.title || '') : '';
+  const title = created || !rawTitle || /^\(no user message\)$/.test(rawTitle) ? null : rawTitle;
+  return { ok: true, key, created, harness: 'agy', queued, job: job ? jobView(job) : null, title, notes };
 }
 
 // Boot: backfill every conversation, ingest Git for every active project's
@@ -17980,6 +18893,15 @@ function pathInside(abs, root) {
 // Resolve once, then apply the access policy to the canonical path. Local
 // app windows can preview paths under home and tmp. Authenticated LAN readers
 // keep the narrower project/repository policy and can never launch host apps.
+// An Antigravity conversation's own artifacts folder (brain/<id>/ beside its
+// conversations folder: its plans, reports and walkthroughs), which its
+// answers link: part of the conversation, readable from wherever it is read.
+function agyArtifactsDirOf(key) {
+  const entry = key && index[key];
+  const id = entry && harnessOfSource(entry.source) === 'agy' ? agySessionIdOf(key) : null;
+  if (!id) return null;
+  return path.join(path.dirname(path.dirname(absPathForKey(key))), 'brain', id);
+}
 async function transcriptPathInfo(key, pathValue, { local = false, maxBytes = Infinity } = {}) {
   let abs, stat;
   for (const wanted of transcriptPathCandidates(key, pathValue)) {
@@ -17994,8 +18916,9 @@ async function transcriptPathInfo(key, pathValue, { local = false, maxBytes = In
   if (stat.isFile() && stat.size > maxBytes) throw new Error('file is too large to open here');
 
   let allowed = local && (pathInside(abs, os.homedir()) || pathInside(abs, os.tmpdir()));
+  const agyArtifacts = agyArtifactsDirOf(key);
   if (!allowed) allowed = (gitRepoIndexCache.repos || []).some(repo => pathInside(abs, repo.root)) ||
-    Object.values(index).some(entry => pathInside(abs, entry.cwd));
+    Object.values(index).some(entry => pathInside(abs, entry.cwd)) || (!!agyArtifacts && pathInside(abs, agyArtifacts));
   if (!allowed) {
     const repos = await discoverGitRepos();
     allowed = repos.some(repo => pathInside(abs, repo.root));
@@ -18969,8 +19892,9 @@ async function transcriptEditResponse(body, principal = null) {
   // Only the account that keeps a conversation changes it (fork to change
   // someone else's); its file helper writes the change (conversationFile).
   assertRunsHere(key, principal || backgroundPrincipalFor(key), 'edit it');
-  // Codex owns its files: Chattering reads them and never rewrites one.
+  // Codex and Antigravity own their files: Chattering reads them and never rewrites one.
   if (harnessOfSource(sessionPathsFor(key).entry.source) === 'codex') throw Object.assign(new Error('Codex keeps its own conversation file; Chattering does not edit it. Edit the question to ask it on a new path (a fork).'), { status: 409 });
+  if (harnessOfSource(sessionPathsFor(key).entry.source) === 'agy') throw Object.assign(new Error('Antigravity keeps its own conversation database; Chattering does not rewrite it.'), { status: 409 });
   if (body.branch) {
     const { entry, sessionPath } = sessionPathsFor(key);
     if (!isPiSource(entry.source) && entry.source !== 'pi-remote') throw new Error('Branch edits need a Pi conversation.');
@@ -20940,10 +21864,52 @@ async function startCodexConversation({ folder, prompt, images = [], principal, 
   if (modeDef) { agentModes.set(started.key, modeDef); agentModes.given(started.key, 'codex'); }
   return started;
 }
+async function startAgyConversation({ folder, prompt, images = [], principal, models, effort = null, access = 'full', items = [], brief = null, input = 'keyboard', mode = null, modeDef = null, handoffPrefix = null, beforeIndex = null }) {
+  const model = normalizePickedModels(models).find(m => m.provider === 'agy' || String(m.provider).startsWith('agy-'));
+  const account = model && model.provider !== 'agy' ? String(model.provider).replace(/^agy-/, '') : 'default';
+  modeDef = modeDef || (mode ? promptModeDef(mode) : null);
+  const tempKey = 'agy-draft:' + crypto.randomUUID();
+  if (modeDef) agentModes.set(tempKey, modeDef);
+  if (items.length) await giveAgyContext(tempKey, items, principal);
+  const agyFile = agyModeFileFor(tempKey, principal);
+  agentModes.note(tempKey, 'agyFile', agyFile);
+  let started;
+  try {
+    started = await agyRuns().start({
+      folder, message: prompt, images, principal,
+      model: model ? model.modelId : null, effort: effort || null, access, account,
+      brief, author: { id: principal.user.id, name: principal.user.name, input: input || 'keyboard' },
+      input, describeStartFolder: raw => describeStartFolderFor(principal, raw),
+      handoffPrefix, beforeIndex, tempKey,
+    });
+  } catch (e) {
+    agentModes.forget(tempKey);
+    throw e;
+  }
+  agentModes.rekey(tempKey, started.key);
+  agentModes.note(started.key, 'agyFile', agyFile);
+  if (items.length) saveConversationContext(started.key, items);
+  if (model) saveConversationModels(started.key, [{ provider: 'agy', modelId: model.modelId }]);
+  return started;
+}
 async function startConversationFromDraft(p, principal = null) {
   principal = principal || principalFor(null);
   const draftId = typeof p.draftId === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(p.draftId) ? p.draftId : null;
   if (draftId && draftStarts.has(draftId)) return draftStarts.get(draftId).promise;
+  if (p.harness === 'agy') {
+    const work = (async () => {
+      const started = await startAgyConversation({
+        folder: p.folder, prompt: typeof p.prompt === 'string' ? p.prompt.trim() : '', images: rpcImagesOf(p.images), principal,
+        models: p.models, effort: typeof p.thinking === 'string' ? p.thinking : null,
+        access: typeof p.access === 'string' && p.access !== 'config' ? p.access : 'full',
+        items: normalizeContextItems(p.context), input: p.input,
+        mode: typeof p.mode === 'string' && p.mode ? p.mode : null,
+      });
+      return { key: started.key, cwd: started.cwd, project: projectNameOf(started.cwd, started.key), harness: 'agy', job: jobView(started.job), warnings: [] };
+    })();
+    if (draftId) { draftStarts.set(draftId, { at: Date.now(), promise: work }); work.catch(() => draftStarts.delete(draftId)); }
+    return work;
+  }
   if (p.harness === 'codex') {
     const work = (async () => {
       const started = await startCodexConversation({
@@ -21080,7 +22046,9 @@ async function startProjectConversation(options) {
   const requestedModels = normalizePickedModels(options.models);
   const launchModels = requestedModels.length ? requestedModels
     : kind === 'pi' ? newConversationModels(options.principal || null).models : [];
-  const leadModel = kind === 'pi' ? (launchModels[0] || null) : null;
+  // Pi starts the conversation with one of its own models: another agent
+  // picked as an answerer (design/114) answers the first message, on a copy.
+  const leadModel = kind === 'pi' ? (launchModels.find(m => !guestsLib.isGuestProvider(m.provider)) || (launchModels.length ? normalizePickedModel({ provider: readPiDefault().provider, modelId: readPiDefault().model }) : null)) : null;
   const include = { ...(options.include || {}) };
   if (areaRel) include.area = areaRel; // briefing and context go narrow-first
   // Inline-context path (pi only): the user composed and approved the bundle
@@ -21704,7 +22672,7 @@ async function deriveNotebookFromAnswer(key, entryId, identity = null) {
   if (principal) assertRunsHere(key, principal, 'make a notebook from it');
   const mine = principal ? filesOfPerson(usersLib.findUser(roster, principal.user.id) || principal.user) : null;
   const { entry, sessionPath, cwd } = sessionPathsFor(key);
-  if (harnessOfSource(entry.source) === 'claude' || harnessOfSource(entry.source) === 'codex') throw new Error('Deriving a notebook needs Pi. ' + (harnessOfSource(entry.source) === 'codex' ? 'Codex' : 'Claude') + ' conversations cannot be replayed here.');
+  if (['claude', 'codex', 'agy'].includes(harnessOfSource(entry.source))) throw new Error('Deriving a notebook needs Pi. ' + ({ codex: 'Codex', agy: 'Antigravity', claude: 'Claude' }[harnessOfSource(entry.source)]) + ' conversations cannot be replayed here.');
   const lockKey = key + '#' + entryId;
   if (derivingNotebooks.has(lockKey)) throw new Error('A notebook is already being written from this answer.');
   derivingNotebooks.add(lockKey);
@@ -21828,7 +22796,7 @@ async function probeProjectPython(root, notebooksDir, mine = null) {
 // unit that sets them keeps working; the settings page says when one does.
 // Empty means not set up: every caller refuses with a reason (or plays the
 // chime) instead of reaching for an address that is not this person's.
-const VOICE_ENV = { speechUrl: 'SPEECH_URL', myVoiceUrl: 'MYVOICE_URL', ttsUrl: 'KOKORO_URL', ttsVoice: 'KOKORO_VOICE', voiceModelUrl: 'REWRITE_URL', voiceModel: 'REWRITE_MODEL', speakerUrl: 'SPEAKER_URL' };
+const VOICE_ENV = { speechUrl: 'SPEECH_URL', myVoiceUrl: 'MYVOICE_URL', barkUrl: 'BARK_URL', ttsUrl: 'KOKORO_URL', ttsVoice: 'KOKORO_VOICE', voiceModelUrl: 'REWRITE_URL', voiceModel: 'REWRITE_MODEL', speakerUrl: 'SPEAKER_URL' };
 function voiceSetting(key) { return String(process.env[VOICE_ENV[key]] || appSettings[key] || '').trim(); }
 const speechUrl = () => voiceSetting('speechUrl').replace(/\/+$/, '');
 // Which speech engine hears a person (speech-engines.js): Parakeet
@@ -21913,6 +22881,7 @@ function voiceCapabilities() {
   return {
     speech: one(['speechUrl'], 'no speech-to-text server is set up'),
     myVoice: one(['myVoiceUrl'], 'no “my voice” speech-to-text server is set up'),
+    bark: one(['barkUrl'], 'no Bark speech-to-text server is set up'),
     tts: one(['ttsUrl'], 'no read-aloud server is set up'),
     voiceModel: one(['voiceModelUrl', 'voiceModel'], 'no model for spoken digests is set up'),
     speaker: one(['speakerUrl'], 'no voice-print server is set up'),
@@ -23285,10 +24254,12 @@ const APP_FILES = {
     '/app-update-ui.js': { file: 'app-update-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/harness-composer-ui.js': { file: 'harness-composer-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/codex-ui.js': { file: 'codex-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/agy-ui.js': { file: 'agy-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/plan-limits-ui.js': { file: 'plan-limits-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/plan-limits.css': { file: 'plan-limits.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/live-terminal-ui.js': { file: 'live-terminal-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/claude-accounts-ui.js': { file: 'claude-accounts-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/agent-accounts-ui.js': { file: 'agent-accounts-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/hotkeys-keys.js': { file: 'hotkeys-keys.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/hotkeys-ui.js': { file: 'hotkeys-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/live-terminal.css': { file: 'live-terminal.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
@@ -23990,6 +24961,7 @@ async function handleRequest(req, res) {
       // Facts linked across the index after this file was parsed.
       data.importCopyOf = index[key].importCopyOf || null;
       if (harnessOfSource(index[key].source) === 'codex') data.codexPrefs = codexRuns().prefsOf(key);
+      if (harnessOfSource(index[key].source) === 'agy') data.agyPrefs = agyRuns().prefsOf(key);
       data.codexCopies = index[key].codexCopies || null;
       // Its agent's own program (design/91): used here, offered, running.
       data.liveTerminal = liveTerminalFor(key, identity);
@@ -25023,6 +25995,114 @@ async function handleRequest(req, res) {
           images: p.images, models: p.models, thinking: p.thinking, context: p.context, access: p.access, folder: p.folder, mode: 'mode' in p ? p.mode : undefined, inProgram: p.inProgram === true,
           account: typeof p.account === 'string' ? p.account : null }));
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/agent-accounts' || u.pathname.startsWith('/api/agent-accounts/')) {
+      // Sign-ins with the other agents that answer beside Pi's models
+      // (Antigravity, Muse Code: design/114), and Google Cloud without a
+      // key. The owner's, on this server's account; a person's on their own
+      // computer account, theirs, done as them (person-ops 'guest.*').
+      //   GET → { agents, google }
+      //   POST login { harness, account } | { google: true } → { id }
+      //        login/read { id, from } · login/write { id, text } · login/stop { id }
+      //        logout { harness, account } · add { name } · remove { name }
+      //        google/connect { project, location, serviceAccount, file } · google/disconnect
+      try {
+        const principal = principalFor(identity);
+        const own = !!principalAccount(principal);
+        if (guestRefusedFor(principal) || (!own && !policy.isOwnerTier(identity))) return json(res, 403, { error: 'Only the owner of this computer can do this: these agents sign in as the owner here. Someone running as their own computer account has sign-ins of their own.' });
+        const actor = actorOfPrincipal(principal);
+        const agentsView = async (fresh = false) => {
+          const list = await guestStatuses(principal, { fresh });
+          return guestProvidersView(list).map((g, i) => ({ ...g, models: (list[i].models || []).length }));
+        };
+        // Google Cloud is this computer's Pi's: the owner's only.
+        const googleView = async () => {
+          if (own) return null;
+          const st = await actor.op('google.status', { env: agentEnv(principal) });
+          const listed = await aiAccounts.list().catch(() => null);
+          const prov = listed && (listed.providers || []).find(x => x.id === 'google-vertex');
+          return { ...st, connected: !!(prov && prov.configured), models: listed ? (listed.available || []).filter(m => m.provider === 'google-vertex').map(m => m.id) : [] };
+        };
+        if (u.pathname === '/api/agent-accounts' && req.method === 'GET') return json(res, 200, { agents: await agentsView(u.searchParams.get('fresh') === '1'), google: await googleView(), own });
+        if (req.method !== 'POST') return json(res, 404, { error: 'not found' });
+        let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 32768) throw Object.assign(new Error('request too large'), { status: 413 }); }
+        const p = JSON.parse(raw || '{}');
+        const op = u.pathname.slice('/api/agent-accounts/'.length);
+        const harness = String(p.harness || ''), account = String(p.account || 'default');
+        const program = h => guestProgramFor(h, principal);
+        if (op === 'login') {
+          if (p.google) {
+            if (own) throw Object.assign(new Error('Google Cloud is connected by the owner of this computer.'), { status: 403 });
+            const started = await actor.op('google.login', { env: agentEnv(principal) });
+            googleLogins.add(started.id);
+            return json(res, 200, started);
+          }
+          if (!guestsLib.GUESTS[harness]) throw new Error('which agent?');
+          return json(res, 200, await actor.op('guest.login', { harness, account, ...program(harness) }));
+        }
+        if (op === 'login/read') {
+          const r = await actor.op('guest.read', String(p.id || ''), Number(p.from) || 0);
+          // A new Google sign-in replaces the one Pi was given: the file Pi
+          // reads is made again from it, with the project, place and lane
+          // already chosen. Before, only "connect" did that, and a sign-in
+          // renewed after the organisation asked for one (Bigspin's asks
+          // every so often: "invalid_rapt") kept failing (2026-11-20).
+          if (r.done && googleLogins.has(String(p.id || ''))) {
+            googleLogins.delete(String(p.id || ''));
+            if (r.code === 0) {
+              try {
+                const st = await actor.op('google.status', { env: agentEnv(principal) });
+                if (st.project) {
+                  const made = await actor.op('google.connect', { project: st.project, location: st.location, serviceAccount: st.serviceAccount, file: st.file, priority: st.priority, env: agentEnv(principal) });
+                  await aiAccounts.connectVertex({ project: made.project, location: made.location, credentials: made.credentials, priority: made.priority });
+                  pisdk.retireIdle(null);
+                  await listPiModels(true).catch(() => {});
+                }
+              } catch (e) { console.error('[google cloud] the new sign-in was not handed to Pi:', e.message); }
+            }
+          }
+          // Over: whoever is signed in now is asked again, and the menus told.
+          if (r.done) { guestStatusesChanged(principal); if (own) { const person = usersLib.findUser(roster, principal.user.id); if (person) broadcastToPerson(person.id, { type: 'ai-accounts', person: true }); } else broadcast({ type: 'ai-accounts' }); }
+          return json(res, 200, { lines: r.lines.map(l => String(l).slice(0, 2000)), partial: r.partial || '', next: r.next, done: r.done, code: r.code });
+        }
+        if (op === 'login/write') return json(res, 200, { ok: await actor.op('guest.write', String(p.id || ''), String(p.text || '').trim()) });
+        if (op === 'login/stop') return json(res, 200, { ok: await actor.op('guest.stop', String(p.id || '')) });
+        if (op === 'logout') {
+          if (!guestsLib.GUESTS[harness]) throw new Error('which agent?');
+          await actor.op('guest.logout', { harness, account, ...program(harness) });
+          guestStatusesChanged(principal);
+          return json(res, 200, { agents: await agentsView(true) });
+        }
+        if (op === 'add') { await actor.op('guest.account.add', String(p.name || '')); guestStatusesChanged(principal); return json(res, 200, { agents: await agentsView(true) }); }
+        if (op === 'remove') { await actor.op('guest.account.remove', String(p.name || '')); guestStatusesChanged(principal); return json(res, 200, { agents: await agentsView(true) }); }
+        if (op === 'google/lane') {
+          // Google's priority lane for Gemini 4, on or off (design/114).
+          if (own) throw Object.assign(new Error('Google Cloud is connected by the owner of this computer.'), { status: 403 });
+          const lane = await actor.op('google.lane', { priority: p.priority === true, env: agentEnv(principal) });
+          const set = aiAccounts.setVertexLane({ priority: lane.priority });
+          pisdk.retireIdle(null);
+          await listPiModels(true).catch(() => {});
+          broadcast({ type: 'ai-accounts' });
+          return json(res, 200, { ...set, google: await googleView() });
+        }
+        if (op === 'google/connect' || op === 'google/disconnect') {
+          if (own) throw Object.assign(new Error('Google Cloud is connected by the owner of this computer.'), { status: 403 });
+          let out;
+          if (op === 'google/connect') {
+            const made = await actor.op('google.connect', { project: p.project, location: p.location, serviceAccount: p.serviceAccount, file: p.file, priority: typeof p.priority === 'boolean' ? p.priority : null, env: agentEnv(principal) });
+            out = await aiAccounts.connectVertex({ project: made.project, location: made.location, credentials: made.credentials, priority: made.priority });
+          } else {
+            out = await aiAccounts.disconnectVertex();
+            await actor.op('google.disconnect', { env: agentEnv(principal) });
+          }
+          // Pi's providers changed: idle workers are let go, the lists read again.
+          pisdk.retireIdle(null);
+          aiProvidersChanged();
+          await listPiModels(true).catch(() => {});
+          broadcast({ type: 'ai-accounts' });
+          return json(res, 200, { ...out, google: await googleView() });
+        }
+        return json(res, 404, { error: 'not found' });
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/claude-accounts' || u.pathname.startsWith('/api/claude-accounts/')) {
       // Claude subscriptions (claude-accounts.js): the owner's, in this
       // server's home; a person's on their own computer account, in theirs,
@@ -25113,8 +26193,7 @@ async function handleRequest(req, res) {
         setClaudeAccount(key, account);
         let when = 'when its program next starts';
         if (liveTerminalsLib && liveTerminalsLib.status(key).running) {
-          modeRestarts.add(key);
-          when = applyPendingModes(key) ? 'now (its program restarts on this conversation)' : 'once it finishes (its program then restarts on this conversation)';
+          when = restartLiveWhenIdle(key, identity) ? 'now (its program restarts on this conversation)' : 'once it finishes (its program then restarts on this conversation)';
         }
         const ev = { type: 'claude-account', key, account: claudeAccountView(key), when };
         const holder = claudeHolderOf(key), person = holder && personWithAccount(holder);
@@ -26428,13 +27507,13 @@ async function handleRequest(req, res) {
       if (cs && cs.provider && cs.model && listed.length && !settingsLib.findModel(listed, cs.provider, cs.model)) {
         return json(res, 400, { error: 'unknown model for context summaries: ' + cs.provider + '/' + cs.model });
       }
-      const prevSemTarget = (appSettings.semanticUrl || '') + '|' + semNs();
       // Secrets the page may never have been shown come back blank (a page
       // opened as a member, saved after its person became the owner): a
       // blank keeps what is saved. A machine's token goes with the machine
       // (removed with it, replaced by pairing again); the Tailscale key has
       // its own route; the company secret is replaced by typing a new one.
       settingsLib.keepHiddenSecrets(parsed, appSettings);
+      const prevSemTarget = (appSettings.semanticUrl || '') + '|' + semNs();
       const prevLan = lanWanted();
       appSettings = settingsLib.applyResolvedContext(parsed, listed, piDefault);
       saveAppSettings();
@@ -26462,7 +27541,13 @@ async function handleRequest(req, res) {
         // What the key proxy can serve changes with this machine's AI
         // accounts: guests and people on the owner's models see it next time.
         if (req.method === 'POST' && route !== 'POST /api/ai/test') res.on('finish', () => { if (res.statusCode < 400) aiProvidersChanged(); });
-        if (route === 'GET /api/ai') return json(res, 200, await aiAccounts.summary());
+        if (route === 'GET /api/ai') {
+          const sum = await aiAccounts.summary();
+          // Google Cloud connected on a Google sign-in (design/114): Pi files
+          // it with its keys; said as what it is.
+          try { const g = await localActor.op('google.status', { env: agentEnv(principalFor(identity)) }); if (g.credentials) for (const p of sum.providers || []) if (p.id === 'google-vertex' && p.configured) p.keyless = true; } catch {}
+          return json(res, 200, sum);
+        }
         if (route === 'POST /api/ai/login') { const p = await aiBody(req); return json(res, 200, aiAccounts.loginState(aiAccounts.startLogin(String(p.provider || ''), String(p.method || '')))); }
         if (route === 'GET /api/ai/login') return json(res, 200, aiAccounts.loginState(String(u.searchParams.get('id') || '')));
         if (route === 'POST /api/ai/login/answer') { const p = await aiBody(req); return json(res, 200, aiAccounts.answer(String(p.id || ''), String(p.prompt || ''), p.value)); }
@@ -26485,9 +27570,21 @@ async function handleRequest(req, res) {
       let models = ownerHere ? listed.models : (listed.models || []).filter(m => { const a = claudeAccountsLib.accountOfProvider(m.provider); return !a || a === 'default'; });
       const holder = claudeHolderOfIdentity(identity), holderUser = holder ? usersLib.findUser(roster, identity.user.id) : null;
       if (holder && holderUser.models !== 'shared') { await refreshPersonClaude(holder); models = [...models, ...personClaudeModelRows(models, holder)]; }
+      // Other agents as answerers (design/114): theirs, on their sign-ins.
+      // The first asking waits a little for the agents to say what they
+      // offer; after that the last answer is served and renewed behind.
+      let guestList = [];
+      const asker = principalFor(identity);
+      if (!guestRefusedFor(asker)) {
+        const had = guestStatusCache.get(principalAccount(asker) || '');
+        const asking = guestStatuses(asker, { fresh: u.searchParams.get('refresh') === '1' }).catch(() => []);
+        guestList = had && had.list && u.searchParams.get('refresh') !== '1' ? had.list : await Promise.race([asking, sleep(4000).then(() => (had && had.list) || [])]);
+        models = [...models, ...guestModelRows(guestList)];
+      }
       json(res, 200, {
         models,
-        readyProviders: readyProvidersFor(identity),
+        guests: guestProvidersView(guestList),
+        readyProviders: [...readyProvidersFor(identity), ...guestList.filter(s => s.installed && s.signedIn).map(s => guestsLib.providerOf(s.harness, s.account))],
         fetchedAt: listed.at,
         error: listed.error,
         piDefault: readPiDefault(),
@@ -26533,12 +27630,24 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/delegations' && req.method === 'GET') {
       // Each person's own delegated work (design/108): a person on their
       // own account sees their workers; the owner and the household, this
-      // server's.
-      try { json(res, 200, await delegationCoordinatorOf(delegationAccountOf(identity)).refresh()); }
+      // server's. Antigravity subagent trajectories join alongside Pi's.
+      try {
+        const acct = delegationAccountOf(identity);
+        const snap = await delegationCoordinatorOf(acct).refresh();
+        const extra = agySubagentTasksFor(acct);
+        if (!extra.length) return json(res, 200, snap);
+        const seen = new Set((snap.tasks || []).map(t => t.id));
+        json(res, 200, { ...snap, tasks: [...(snap.tasks || []), ...extra.filter(t => !seen.has(t.id))] });
+      }
       catch (e) { json(res, e.status || 500, { error: e.message }); }
     } else if (u.pathname === '/api/delegations/detail' && req.method === 'GET') {
-      try { json(res, 200, await delegationDetail(u.searchParams.get('id'), delegationAccountOf(identity))); }
-      catch (e) { json(res, 404, { error: e.message }); }
+      const id = u.searchParams.get('id'), acct = delegationAccountOf(identity);
+      try { json(res, 200, await delegationDetail(id, acct)); }
+      catch (e) {
+        const sub = agySubagentTasksFor(acct).find(t => t.id === id);
+        if (sub) return json(res, 200, { ...sub, logTail: '', logTruncated: false, stderrTail: '', prompt: sub.summary || '', promptTruncated: false, mode: '', modeTruncated: false, permissions: 'Antigravity subagent trajectory.' });
+        json(res, 404, { error: e.message });
+      }
     } else if (u.pathname === '/api/delegations/control' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) { body += chunk; if (body.length > 4096) return json(res, 413, { error: 'Request too large.' }); }
@@ -26665,14 +27774,20 @@ async function handleRequest(req, res) {
             // program continues (no "let me choose" for those).
             installed: agentsInstalledFor(identity),
             claudeAccounts: claudeAccountChoicesFor(identity),
-            boxes: Object.fromEntries(Object.values(liveTerminalProfiles.PROFILES).filter(x => x.program).map(x => [x.id, x.box !== false])) });
+            boxes: Object.fromEntries(Object.values(liveTerminalProfiles.PROFILES).filter(x => x.program).map(x => [x.id, x.box !== false])),
+            // Whose own program takes a picture pasted here (design/115).
+            pictures: Object.fromEntries(Object.values(liveTerminalProfiles.PROFILES).filter(x => x.program).map(x => [x.id, !!(x.keys && x.keys.pastePicture)])),
+            // Whose own program is given the context attached on the draft.
+            contexts: Object.fromEntries(Object.values(liveTerminalProfiles.PROFILES).filter(x => x.program).map(x => [x.id, !!LIVE_CONTEXT_GIVERS[x.id]])) });
           const pend = livePending.get(key), real = pend ? pend.key : key;
           if (real && index[real] && !canDo(identity, 'see', targetOf(real))) return json(res, 403, { error: 'This is not shared with you.' });
           if (pend && pend.userId !== identity.user.id && !policy.isOwnerTier(identity)) return json(res, 403, { error: 'This is not yours.' });
           return json(res, 200, { ...lt.status(key), resolvedKey: pend ? pend.key || null : null, indexed: !!(real && index[real]), live: real && index[real] ? liveTerminalFor(real, identity) : null });
         }
         if (!identity || !identity.user) return json(res, 401, { error: 'sign in first' });
-        let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 262144) throw Object.assign(new Error('request too large'), { status: 413 }); }
+        // (Pictures for a program's box are large; everything else is words.)
+        const bodyMax = u.pathname === '/api/live-terminal/attach' ? 8 * LIVE_PICTURE_MAX * 1.4 : 262144;
+        let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > bodyMax) throw Object.assign(new Error('request too large'), { status: 413 }); }
         const p = JSON.parse(raw || '{}');
         if (u.pathname === '/api/live-terminal/settings' && req.method === 'POST') {
           if (!policy.isOwnerTier(identity)) return json(res, 403, { error: 'only the owner changes this' });
@@ -26713,6 +27828,11 @@ async function handleRequest(req, res) {
           if ((liveTerminalConf().agents[harness] || 'off') === 'off') return json(res, 409, { error: profile.name + '\'s own program is turned off here (settings → agents).' });
           const refusal = liveTerminalRefusal(identity, harness);
           if (refusal) return json(res, 403, { error: refusal });
+          // The context attached on the draft (its chips): given to a program
+          // that takes it (LIVE_CONTEXT_GIVERS), refused for any other, never
+          // dropped in silence.
+          const contextItems = normalizeContextItems(p.context);
+          if (contextItems.length && !LIVE_CONTEXT_GIVERS[harness]) return json(res, 400, { error: profile.name + '\u2019s own program takes no attached context from here: remove the context chips to start it.' });
           const where = await describeStartFolderFor(principalFor(identity), p.folder || '');
           if (!where.exists) return json(res, 404, { error: 'folder not found: ' + where.display });
           assertPathAccess(identity, where.path, 'act');
@@ -26743,13 +27863,50 @@ async function handleRequest(req, res) {
           }
           const launcher = await liveLauncher(identity, where.path, null, harness, { claudeAccount: harness === 'claude' ? claudeAccountChoices.get(temp) || null : null });
           pend.root = launcher.root;
-          if (harness === 'agy' && principalAccount(launcher.principal)) { pend.agyFile = agyModeFileFor(temp, launcher.principal); await writeAgyModeFileFor(temp, launcher.principal); }
+          // Made before its program starts: the hook's file holds it then.
+          if (contextItems.length) {
+            try { await LIVE_CONTEXT_GIVERS[harness](temp, contextItems, launcher.principal); }
+            catch (e) { agentModes.forget(temp); throw e; }
+          }
+          if (harness === 'agy' && principalAccount(launcher.principal)) { pend.agyFile = agyModeFileFor(temp, launcher.principal); await writeAgyHookFileFor(temp, launcher.principal); }
           livePending.set(temp, pend);
           liveIdentity.set(temp, identity);
           try { await lt.start(temp, { profileId: harness, cwd: where.path, sessionId: pend.sessionId, isNew: true, mode: modeDef && harness === 'pi' ? modeDef.key : null, ...launcher }); }
-          catch (e) { livePending.delete(temp); throw e; }
+          catch (e) { livePending.delete(temp); agentModes.forget(temp); throw e; }
           watchNewLiveConversation(temp, pend);
           return json(res, 200, { ok: true, key: temp, harness });
+        }
+        if (u.pathname === '/api/live-terminal/attach' && req.method === 'POST') {
+          // Pictures pasted or dropped on the strip, into the program's own
+          // box (design/115). A new conversation's program is under a
+          // temporary key until its file exists: for who started it.
+          const key = String(p.id || ''), pend = livePending.get(key), real = pend && pend.key ? pend.key : key;
+          if (index[real]) assertCan(identity, 'act', targetOf(real), 'this conversation');
+          else if (!pend || (pend.userId && pend.userId !== identity.user.id && !policy.isOwnerTier(identity))) return json(res, 404, { error: 'no such conversation' });
+          const refusal = liveTerminalRefusal(identity, index[real] ? harnessOfSource(index[real].source) : pend.harness);
+          if (refusal) return json(res, 403, { error: refusal });
+          return json(res, 200, await liveAttachPictures(lt.sessions.has(key) ? key : real, p.images));
+        }
+        if (u.pathname === '/api/live-terminal/restart' && req.method === 'POST') {
+          // Its program closed and started again on the same conversation
+          // (the strip's restart): at once when idle, else once it is, never
+          // in the middle of a reply; text left in its box is put back. Not
+          // running: started now. A new conversation finding its file: not yet.
+          const asked = String(p.id || ''), pend = livePending.get(asked), key = pend && pend.key ? pend.key : asked;
+          if (!index[key]) return json(res, pend ? 409 : 404, pend ? { error: 'Its conversation is not written yet: send it a first message, then restart it.' } : { error: 'conversation not found' });
+          const info = liveTerminalFor(key, identity);
+          if (!info || info.setting === 'off') return json(res, 404, { error: 'This conversation does not run in an agent\'s own program here.' });
+          if (info.refusal) return json(res, 403, { error: info.refusal });
+          assertCan(identity, 'act', targetOf(key), 'this conversation');
+          if (!lt.status(key).running) {
+            await liveStartExisting(key, identity);
+            liveChooses(key, 'program');
+            return json(res, 200, { ok: true, when: 'now', pending: false });
+          }
+          // Only the account that keeps it types into it (design/108).
+          assertRunsHere(key, principalFor(identity));
+          const now = restartLiveWhenIdle(key, identity);
+          return json(res, 200, { ok: true, when: now ? 'now' : 'once it finishes', pending: !now });
         }
         if (u.pathname === '/api/live-terminal/stop' && req.method === 'POST') {
           // Back to Chattering's own box: the program ends first (one
@@ -26818,6 +27975,53 @@ async function handleRequest(req, res) {
         assertCan(identity, 'act', targetOf(p.id), 'this conversation');
         json(res, 200, { ok: true, released: await codexDriver.release(index[p.id].sessionId) });
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/agy/menus' && req.method === 'GET') {
+      try {
+        const key = u.searchParams.get('id');
+        if (key && !index[key]) return json(res, 404, { error: 'conversation not found' });
+        if (key) assertCan(identity, 'see', targetOf(key), 'this conversation');
+        const principal = principalFor(identity);
+        const cwd = key ? sessionPathsFor(key).cwd : u.searchParams.get('cwd') ? (await describeStartFolderFor(principal, u.searchParams.get('cwd'))).path : null;
+        assertAgyRuns(principal);
+        const prefs = key ? agyRuns().prefsOf(key) : null;
+        const menus = await agyMenusFor(cwd, principal, { account: (prefs && prefs.account) || 'default' });
+        if (key) menus.prefs = prefs;
+        json(res, 200, menus);
+      } catch (e) { json(res, e.code === 'AGY_MISSING' ? 503 : e.status || 500, { error: e.message, code: e.code || undefined }); }
+    } else if (u.pathname === '/api/agy/prefs' && req.method === 'PUT') {
+      try {
+        let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 16384) throw Object.assign(new Error('request too large'), { status: 413 }); }
+        const p = JSON.parse(raw || '{}');
+        if (!index[p.id] || harnessOfSource(index[p.id].source) !== 'agy') return json(res, 404, { error: 'Antigravity conversation not found' });
+        assertCan(identity, 'act', targetOf(p.id), 'this conversation');
+        const patch = {};
+        if (p.access !== undefined) { if (!(p.access in require('./harness/agy-runs.js').ACCESS)) throw new Error('unknown access mode'); patch.access = p.access; }
+        if (p.model !== undefined) {
+          if (typeof p.model !== 'string' || !/^[\w.:/-]{1,80}$/.test(p.model)) throw new Error('bad model id');
+          saveConversationModels(p.id, [{ provider: 'agy', modelId: p.model }]);
+          patch.model = p.model;
+        }
+        if (p.effort !== undefined) {
+          if (p.effort !== null && (typeof p.effort !== 'string' || !/^[a-z][a-z-]{0,23}$/.test(p.effort))) throw new Error('bad reasoning level');
+          patch.effort = p.effort;
+        }
+        if (p.account !== undefined) {
+          if (typeof p.account !== 'string' || !/^[\w-]{1,40}$/.test(p.account)) throw new Error('bad account');
+          patch.account = p.account;
+        }
+        modelPrefs.agy = modelPrefs.agy || {};
+        modelPrefs.agy[p.id] = { ...(modelPrefs.agy[p.id] || {}), ...patch };
+        saveModelPrefs();
+        json(res, 200, { ok: true, prefs: agyRuns().prefsOf(p.id) });
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/agy/open-terminal' && req.method === 'POST') {
+      try {
+        let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 4096) throw Object.assign(new Error('request too large'), { status: 413 }); }
+        const p = JSON.parse(raw || '{}');
+        if (!index[p.id] || harnessOfSource(index[p.id].source) !== 'agy') return json(res, 404, { error: 'Antigravity conversation not found' });
+        assertCan(identity, 'act', targetOf(p.id), 'this conversation');
+        json(res, 200, await openConversationInTerminal(p.id, { focus: true }));
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/node/compose' && req.method === 'POST') {
       try {
         let raw = ''; for await (const chunk of req) {
@@ -26843,7 +28047,7 @@ async function handleRequest(req, res) {
       const key = u.searchParams.get('id');
       const entry = key && index[key];
       if (!entry) return json(res, 404, { error: 'not found' });
-      if (!['pi', 'codex'].includes(conversationKind(entry))) return json(res, 400, { error: 'slash commands need a Pi or Codex conversation' });
+      if (!['pi', 'codex', 'agy'].includes(conversationKind(entry))) return json(res, 400, { error: 'slash commands need a Pi, Codex, or Antigravity conversation' });
       try {
         const live = await composeInPi(key, { action: 'commands' }, identity);
         if (live.supported !== false) return json(res, 200, live);
@@ -26880,14 +28084,27 @@ async function handleRequest(req, res) {
           if (!theirs(sessionPath)) return json(res, 403, { error: 'That run is not yours.' });
           await releaseHeadless(path.resolve(sessionPath), 'killed from the agents view');
           stopAnyWarmSession(sessionPath);
-          return json(res, 200, { ok: true, pid, kind: 'pi', owner: 'web', engine: 'sdk' });
+          return json(res, 200, { ok: true, pid, kind: conversationKind(index[key]) || 'pi', owner: 'web', engine: 'sdk' });
         }
         const tasks = await delegationRecords(mine ? mine.account : null).list();
         const delegated = tasks.find(t => t.pid === pid && (t.workerAlive || !DELEGATION_TERMINAL.has(t.status)));
         if (delegated) return json(res, 409, { error: 'Use Stop delegated work. It cancels owned descendants and preserves their records.' });
+        const hRun = [...headlessRuns.values()].find(r => r.handle && r.handle.pid === pid);
+        if (hRun && hRun.sessionPath) {
+          if (!theirs(hRun.sessionPath)) return json(res, 403, { error: 'That run is not yours.' });
+          await releaseHeadless(path.resolve(hRun.sessionPath), 'killed from the agents view');
+          return json(res, 200, { ok: true, pid, kind: hRun.harness || 'agy', owner: 'web' });
+        }
+        const ltHit = liveTerminalsLib && [...liveTerminalsLib.sessions.entries()].find(([, s]) => s.host && s.host.pid === pid && !s.host.exited);
+        if (ltHit) {
+          const [ltKey, ltSess] = ltHit;
+          if (index[ltKey]) assertCan(identity, 'act', targetOf(ltKey), 'this conversation');
+          liveTerminalsLib.stop(ltKey, { keepDraft: true });
+          return json(res, 200, { ok: true, pid, kind: ltSess.profile ? ltSess.profile.id : 'terminal', owner: 'terminal' });
+        }
         const warm = [...pirpc.listWarmSessions(), ...pisdk.listWarmSessions()].find(w => w.pid === pid);
         const proc = scanAgentProcs().find(x => x.pid === pid) || (warm && { kind: 'pi' });
-        if (!proc) return json(res, 404, { error: 'pid ' + pid + ' is not a pi/claude/bridge process (already gone?)' });
+        if (!proc) return json(res, 404, { error: 'pid ' + pid + ' is not a tracked agent process (already gone?)' });
         if (warm) {
           if (!theirs(warm.sessionPath)) return json(res, 403, { error: 'That run is not yours.' });
           await releaseHeadless(path.resolve(warm.sessionPath), 'killed from the agents view');
@@ -27304,7 +28521,7 @@ async function handleRequest(req, res) {
       const now = speechEngines.resolve(me);
       json(res, 200, { chosen: speechEngines.chosen(me), active: now.id, ...(now.fallback ? { fallback: now.fallback } : {}), engines: speechEngines.list() });
     } else if (u.pathname === '/api/voice/engine' && req.method === 'POST') {
-      // {engine: 'parakeet' | 'myvoice'}: this person's choice, nobody else's.
+      // {engine: 'parakeet' | 'myvoice' | 'bark'}: this person's choice, nobody else's.
       const refusal = voiceRefusal(identity);
       if (refusal) return json(res, 403, { error: refusal });
       try {

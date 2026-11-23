@@ -90,17 +90,31 @@ function draftSummary(d) {
 }
 // The agents a continuing draft can go to (what the server offered when it
 // began, harness/handoff.js; the send checks again).
+function draftAgyAvailable() {
+  const c = window.LiveTerminal && LiveTerminal.conf;
+  if (!c) return true;
+  if ((c.installed || {}).agy === false) return false;
+  if ((c.refusals || {}).agy) return false;
+  return true;
+}
 function draftHarnessChoices(d) {
-  if (d.continues) return (d.continues.targets || []).map(t => [t.id, t.name, t.name + ': it gets this conversation so far' + (t.id === 'pi' || t.id === 'codex' ? '' : '; its own program, shown here')]);
-  return [['pi', 'Pi', 'Pi: every provider, modes, parallel answers'], ['codex', 'Codex', 'Codex: OpenAI\'s agent, on your ChatGPT plan'], ...(draftOwnProgramChoice('claude') !== 'off' ? [['claude', 'Claude Code', 'Claude Code: its own program, shown here']] : []), ...(draftOwnProgramChoice('agy') !== 'off' ? [['agy', 'Antigravity', 'Antigravity CLI: Google\'s agent, on your Google plan; its own program, shown here']] : []), ...(draftOwnProgramChoice('muse') !== 'off' ? [['muse', 'Muse Code', 'Muse Code: Meta\'s agent, on your Meta plan; its own program, shown here']] : [])];
+  if (d.continues) return (d.continues.targets || []).map(t => [t.id, t.name, t.name + ': it gets this conversation so far' + (t.id === 'pi' || t.id === 'codex' || t.id === 'agy' ? '' : '; its own program, shown here')]);
+  return [
+    ['pi', 'Pi', 'Pi: every provider, modes, parallel answers'],
+    ['codex', 'Codex', 'Codex: OpenAI\'s agent, on your ChatGPT plan'],
+    ...(draftAgyAvailable() ? [['agy', 'Antigravity', 'Antigravity: Google\'s agent in Chattering\'s box (fast live streaming, model & mode pickers), or check "in its own program" for interactive approvals and native / commands']] : []),
+    ...(draftOwnProgramChoice('claude') !== 'off' ? [['claude', 'Claude Code', 'Claude Code: its own program, shown here']] : []),
+    ...(draftOwnProgramChoice('muse') !== 'off' ? [['muse', 'Muse Code', 'Muse Code: Meta\'s agent, on your Meta plan; its own program, shown here']] : []),
+  ];
 }
 
 // ---- the draft as the composer's "current" conversation ----
 // The draft's own pick, else what a new conversation starts with: the
 // person's last pick (pi's default before their first), from the server.
 function draftModels(d, defaults) {
-  // A Codex draft answers with Codex's own models (none picked: Codex's default).
+  // Codex and Antigravity drafts answer with their own models (none picked: their default).
   if (d.harness === 'codex') return (d.models || []).filter(m => m.provider === 'codex');
+  if (d.harness === 'agy') return (d.models || []).filter(m => m.provider === 'agy');
   if (d.models && d.models.length) return d.models;
   return defaults && Array.isArray(defaults.models) ? defaults.models : [];
 }
@@ -112,8 +126,15 @@ function draftUsesOwnProgram(d) {
   const h = d.harness || 'pi', choice = draftOwnProgramChoice(h);
   return choice === 'always' || (choice === 'choose' && (h === 'claude' || d.ownProgram === true));
 }
+// Whether the context attached on the draft (its chips) reaches the agent:
+// always in Chattering's box; in an agent's own program only where it is
+// given it (Antigravity's, through its hook; LiveTerminal.takesContext).
+function draftContextReaches(d) {
+  return !draftUsesOwnProgram(d) || !!(window.LiveTerminal && LiveTerminal.takesContext && LiveTerminal.takesContext(d.harness || 'pi'));
+}
 function draftAsCurrent(d) {
-  return { key: draftKey(d.id), draft: true, source: d.harness === 'codex' ? 'codex' : 'pi', messages: [], selectedModels: draftModels(d, null).slice(), attachedContext: (d.context || []).slice(), cwd: null };
+  const src = d.harness === 'codex' ? 'codex' : d.harness === 'agy' ? 'agy' : 'pi';
+  return { key: draftKey(d.id), draft: true, source: src, messages: [], selectedModels: draftModels(d, null).slice(), attachedContext: (d.context || []).slice(), cwd: null };
 }
 function draftScheduleSave() {
   if (!draftState) return;
@@ -162,6 +183,7 @@ function draftSetMode(key) {
 function draftPickThinking(anchor) {
   if (!isDraftOpen()) return;
   if (draftState.d.harness === 'codex' && window.CodexUI) return CodexUI.pickEffort(anchor);
+  if (draftState.d.harness === 'agy' && window.AgyUI) return AgyUI.pickEffort(anchor);
   const draft = draftState.d, key = activeRel;
   showThinkingPicker(anchor, {
     levels: draftState.defaults?.thinkingLevels || THINKING_LEVELS,
@@ -346,7 +368,7 @@ function draftSetupHtml(d) {
       <span class="ds-harness" role="radiogroup" aria-label="${d.continues ? 'Which agent continues this conversation' : 'Which agent runs this conversation'}">${draftHarnessChoices(d).map(([h, label, title]) => `<button type="button" role="radio" class="ghost${(d.harness || 'pi') === h ? ' on' : ''}" aria-checked="${(d.harness || 'pi') === h}" data-harness="${h}" title="${esc(title)}">${label}</button>`).join('')}</span>
       ${d.continues ? `<span class="ds-sep">·</span>in <b class="ds-folder">${esc(d.folder || '~')}</b><span class="ds-implies"></span>` : ''}
       ${draftClaudeAccounts(d) ? `<span class="ds-account">as <button type="button" class="ghost ds-account-pick" title="The Claude subscription Claude Code answers as (settings → AI accounts)">${esc((draftClaudeAccounts(d).find(a => a.id === (d.claudeAccount || 'default')) || draftClaudeAccounts(d)[0]).name)} ▾</button></span>` : ''}
-      ${draftOwnProgramChoice(d.harness || 'pi') === 'choose' ? `<label class="ds-own" title="${esc('Run it in ' + draftAgentName(d.harness || 'pi') + '\'s own program, shown here: its own box, commands and questions')}"><input type="checkbox" class="ds-own-input"${draftUsesOwnProgram(d) ? ' checked' : ''}> in its own program</label>` : ''}
+      ${draftOwnProgramChoice(d.harness || 'pi') === 'choose' ? `<label class="ds-own" title="${esc('Use ' + draftAgentName(d.harness || 'pi') + '\'s own interactive program here instead of Chattering\'s box — best when you need interactive approvals, questions, or its native / commands')}"><input type="checkbox" class="ds-own-input"${draftUsesOwnProgram(d) ? ' checked' : ''}> in its own program</label>` : ''}
       <button type="button" class="ghost ds-toggle" aria-expanded="false" aria-controls="draftSetupPanel">setup</button>
     </div>
     <div class="ds-panel" id="draftSetupPanel" hidden>
@@ -356,7 +378,7 @@ function draftSetupHtml(d) {
       <div class="ds-folder-status dim"></div>
       <label class="ds-cap" for="dsInstr">instructions for this conversation — added to the system prompt and kept for every reply. Not a saved mode; the mode button below picks those.</label>
       <textarea id="dsInstr" class="ds-instr" rows="3" placeholder="optional — e.g. answer in French; be terse; never run git commands" spellcheck="true">${esc(draftNoteText(d))}</textarea>
-      <div class="ds-hint dim">Mode ▣, reasoning ∴, model ◇, and Context are the buttons in the box below, exactly as in a started conversation. Pi's own base prompt and the AGENTS.md files listed above are always present. A project's purpose, when someone wrote one, is attached as a chip you can remove; nothing else from your work memory rides along unless you attach it.</div>
+      <div class="ds-hint dim">Mode ▣, reasoning ∴, model ◇, and Context are the buttons in the box below, exactly as in a started conversation. The agent's own base prompt and the AGENTS.md files listed above are always present. A project's purpose, when someone wrote one, is attached as a chip you can remove; nothing else from your work memory rides along unless you attach it.</div>
       <div class="ds-foot"><span class="ds-volatile dim"${d.imagesVolatile ? '' : ' hidden'}>images are kept for this page only (too large to store)</span><button type="button" class="ghost ds-discard">discard draft</button><button type="button" class="ds-done">done</button></div>
     </div>
   </div>`;
@@ -413,17 +435,21 @@ function draftApplyFolderInfo(info) {
 // draft that will run in the project carries it: a visible chip, removable
 // like any context. Removed once, it stays removed for that project; moving
 // the draft to another folder takes along only the chip it added itself.
-// Claude Code in its own program takes no attached context, so no chip there.
+// An agent's own program that is given no context (Claude Code's, Muse
+// Code's) gets no chip there.
 function draftIsPurpose(c, project) { return !!c && !c.type && c.project === project && c.kind === 'intent'; }
 function draftSyncPurpose(info) {
   if (!draftState) return;
   const d = draftState.d;
-  const want = info && info.exists && info.known && info.purpose && !draftUsesOwnProgram(d) ? info.project : null;
+  const want = info && info.exists && info.known && info.purpose && draftContextReaches(d) ? info.project : null;
   let items = (isDraftOpen() ? attachedContext() : d.context || []).slice(), changed = false;
   if (d.purposeAuto && d.purposeAuto !== want) {
     const n = items.length;
     items = items.filter(c => !draftIsPurpose(c, d.purposeAuto));
     changed = items.length !== n;
+    // Taken off here (another folder, or an agent it cannot reach), not by
+    // the person: it may be offered again.
+    if (changed) d.purposeOffered = null;
     d.purposeAuto = null;
   }
   if (want && d.purposeOffered !== want) {
@@ -583,15 +609,22 @@ async function sendDraft(btn) {
   if (draftState.folderInfo && !draftState.folderInfo.exists) { draftToggleSetup(true); return errToast('that folder does not exist — create it as a project, or pick another'); }
   if (prompt.startsWith('/')) return errToast('slash commands need a started conversation — send a first message, then use /');
   if (window._draftSendBusy) return;
-  // Antigravity and Muse Code run only in their own program: never sent
-  // through Pi when that program is off here or missing.
-  if ((d.harness === 'agy' || d.harness === 'muse') && !draftUsesOwnProgram(d)) return errToast(draftAgentName(d.harness) + ' is not available here (settings → agents). Pick another agent.');
+  // Muse Code runs only in its own program: never sent through Pi when off.
+  if (d.harness === 'muse' && !draftUsesOwnProgram(d)) return errToast(draftAgentName(d.harness) + ' is not available here (settings → agents). Pick another agent.');
   // An agent's own program takes words only: images attached here would be
   // dropped in silence. Said before sending, not after.
-  if (draftUsesOwnProgram(d) && (window._agentImages || []).length) return errToast(draftAgentName(d.harness || 'pi') + '\'s own program cannot take images from here. Remove them, or pick Pi or Codex in Chattering\'s box.');
+  // Pictures go into an own program that takes a pasted picture
+  // (Antigravity, design/115); the others take words only.
+  const ownTakesPictures = window.LiveTerminal && LiveTerminal.takesPictures && LiveTerminal.takesPictures(d.harness || 'pi');
+  if (draftUsesOwnProgram(d) && (window._agentImages || []).length && !ownTakesPictures) return errToast(draftAgentName(d.harness || 'pi') + '\'s own program cannot take images from here. Remove them, or pick Pi, Codex or Antigravity in Chattering\'s box.');
   // Attached context that would crowd the model is said first (design/110).
-  if (!draftUsesOwnProgram(d) && typeof contextSendGuard === 'function' && !(await contextSendGuard())) return;
+  const reaches = draftContextReaches(d);
+  if (reaches && typeof contextSendGuard === 'function' && !(await contextSendGuard())) return;
   if (d.continues) return sendHandoffDraft(d, ta, prompt, btn);
+  // An own program that is given no context: said before sending, never
+  // dropped in silence.
+  const chips = attachedContext().length;
+  if (!reaches && chips && !confirm(draftAgentName(d.harness || 'pi') + '\'s own program cannot be given the attached context (' + chips + (chips === 1 ? ' item' : ' items') + ') from here: only your message would go.\n\nSend without it? (Cancel to keep the draft; Pi, Codex and Antigravity in Chattering\'s box — and Antigravity in its own program — take it.)')) return;
   if (draftUsesOwnProgram(d)) {
     // The agent's own program, started in the folder; its live part takes
     // the box's place (it may ask whether to trust the folder), the message
@@ -600,9 +633,17 @@ async function sendDraft(btn) {
     d.text = ta.value; saveDraft(d);
     const state = $('draftSetup') && $('draftSetup').querySelector('.ds-state');
     try {
-      const key = await LiveTerminal.startNew(d.harness || 'pi', d.folder || '', prompt, text => { if (state) state.textContent = text; }, d.mode || null, null, d.harness === 'claude' ? d.claudeAccount || null : null);
+      // Its pictures, as the program itself takes pasted ones, before the words.
+      const pictures = [];
+      if (ownTakesPictures) for (const img of (window._agentImages || [])) pictures.push(await shrinkAgentImage(img));
+      const key = await LiveTerminal.startNew(d.harness || 'pi', d.folder || '', prompt, {
+        onProgress: text => { if (state) state.textContent = text; }, mode: d.mode || null,
+        account: d.harness === 'claude' ? d.claudeAccount || null : null, pictures,
+        context: reaches ? attachedContext() : [],
+      });
       deleteDraft(d.id);
       draftState = null;
+      window._agentImages = [];
       // Started beside a file: the conversation keeps it there.
       if (d.beside && window.Pair) Pair.carryInto(key, d.beside);
       // Started with a group's + : it joins that group (design/96).
@@ -629,15 +670,19 @@ async function sendDraft(btn) {
       draftId: d.id, folder: d.folder || '', mode: d.mode || null, models,
       thinking: d.thinking || null, context: attachedContext(), prompt, images,
       ...(d.harness === 'codex' ? { harness: 'codex', access: d.access || 'config', mode: d.mode || null } : {}),
+      ...(d.harness === 'agy' ? { harness: 'agy', access: d.access || 'full', mode: d.mode || null } : {}),
     };
     const out = await postJson('/api/conversation/start-loose', payload);
     if (!out || out.error || !out.key) throw new Error((out && out.error) || 'no conversation came back');
     // The session exists: the draft is done, whatever happens to the run.
     deleteDraft(d.id);
     draftState = null;
-    if (Array.isArray(out.runs)) for (const r of out.runs) {
-      const seed = { ...r, key: r.key, status: 'running', statusText: 'starting', startedAt: Date.now(), tail: [] };
-      activeRuns.set(r.jobId, seed); ledgerAbsorb(seed);
+    const initialRuns = Array.isArray(out.runs) ? out.runs : out.job ? [{ ...out.job, jobId: out.job.id || out.job.jobId, key: out.key }] : [];
+    for (const r of initialRuns) {
+      const jid = r.jobId || r.id;
+      if (!jid) continue;
+      const seed = { ...r, jobId: jid, key: r.key || out.key, status: 'running', statusText: r.statusText || 'starting', startedAt: r.startedAt || Date.now(), tail: [] };
+      activeRuns.set(jid, seed); ledgerAbsorb(seed);
     }
     if (out.runError) {
       // The words are not in the session: hand them back in the composer.
@@ -688,12 +733,13 @@ async function sendHandoffDraft(d, ta, prompt, btn) {
   const progress = t => { if (state) state.textContent = t; };
   if (btn) { btn.disabled = true; btn.textContent = 'moving…'; }
   progress('moving the conversation…');
-  // Attached context and instructions reach Pi and Codex; an agent's own
-  // program takes the history and the message only.
-  if (own && attachedContext().length) errToast(draftAgentName(h) + '\'s own program takes no attached context or instructions from here: the history and your message go, the chips stay behind.');
+  // Attached context and instructions reach Pi, Codex and Antigravity; the
+  // other agents' own programs take the history and the message only.
+  const reaches = draftContextReaches(d);
+  if (!reaches && attachedContext().length) errToast(draftAgentName(h) + '\'s own program takes no attached context or instructions from here: the history and your message go, the chips stay behind.');
   try {
-    if (h === 'agy' || h === 'muse') {
-      const key = await LiveTerminal.startNew(h, d.folder || '', prompt, progress, d.mode || null, from.key);
+    if (h === 'muse' || (h === 'agy' && own)) {
+      const key = await LiveTerminal.startNew(h, d.folder || '', prompt, { onProgress: progress, mode: d.mode || null, handoffFrom: from.key, context: reaches ? attachedContext() : [] });
       deleteDraft(d.id); draftState = null;
       await open(key, 'bottom');
       return;
@@ -707,6 +753,7 @@ async function sendHandoffDraft(d, ta, prompt, btn) {
       id: from.key, harness: h, prompt, images, folder: d.folder || '', mode, context: attachedContext(), inProgram: own,
       ...(h === 'pi' ? { models: draftModels(d, draftState.defaults), thinking: d.thinking || null } : {}),
       ...(h === 'codex' ? { models: draftModels(d, null), thinking: d.thinking || null, access: d.access || 'config' } : {}),
+      ...(h === 'agy' ? { models: draftModels(d, null), thinking: d.thinking || null, access: d.access || 'full' } : {}),
       ...(h === 'claude' && d.claudeAccount ? { account: d.claudeAccount } : {}),
     };
     const out = await postJson('/api/conversation/handoff', payload);

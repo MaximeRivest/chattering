@@ -240,6 +240,7 @@ const computeSendTrace = computeTrace;
 // The raw entry a send continues from (the head, plus settings written below it).
 function sendNodeFor(d) {
   if (!d || !d.entryParents) return null;
+  if (['codex', 'agy', 'muse'].includes(String(d.source || '').split('@')[0])) return null;
   const T = treeFor(d);
   return CT.sendNode(T, headOf(d));
 }
@@ -293,6 +294,7 @@ function cardModelName(c) {
   if (c.key === 'merge') return 'Merged';
   if (c.key === 'both') return 'All answers';
   if (c.key === 'edit') return 'Your correction';
+  if (typeof answerModelName === 'function' && c.model) return answerModelName(c.model, c.provider);
   return typeof shortModelName === 'function' && c.model ? shortModelName(c.model) : c.model || 'Answer';
 }
 function layoutSwitchHtml(layout) {
@@ -369,8 +371,16 @@ function pathsHtml(b) {
   const list = b.options.map((o, i) => `<button type="button" class="rd-path" data-rd-go="${esc(o.id)}" data-at="${esc(anchor)}"${i === b.index ? ' aria-current="true"' : ''}><b>${esc(o.kind)}${i === b.index ? ' · reading' : ''}</b><span>${esc(o.text || '')}</span><small>${o.count} message${o.count === 1 ? '' : 's'}</small></button>`).join('');
   return `<div class="rd-paths" data-flow-anchor="${esc(anchor)}">${stepperHtml(anchor, b.index, b.options.length, prev && prev.id, next && next.id, 'Paths from here')}<details><summary>${b.options.length} paths continue from here</summary><div class="rd-path-list">${list}</div></details></div>`;
 }
-function blockSig(b, T) {
-  if (b.type === 'nodes') return 'n:' + b.ids.join(',');
+function isHidingUnfinished(d) {
+  return !!(d && ((typeof hasLiveRun === 'function' && hasLiveRun(d.key))
+    || (window.LiveTerminal && LiveTerminal.isWorking && LiveTerminal.isWorking(d.key))));
+}
+function blockSig(b, T, d) {
+  if (b.type === 'nodes') {
+    const tailRows = T && b.ids.length ? rowsFor(T, b.ids.slice(-3)) : [];
+    const tail = tailRows.map(m => `${m.role}:${m.unfinished ? 'u' : ''}:${(m.text || '').length}:${m._result ? (m._result.text || '').length : ''}`).join('|');
+    return 'n:' + b.ids.join(',') + '#' + (isHidingUnfinished(d) ? '1' : '0') + ':' + tail;
+  }
   if (b.type === 'answers') return 'a:' + b.question + ':' + cardLayoutFor(b.columns.length) + ':' + b.columns.map(c => c.key + '=' + c.shown.start + (c.selected ? '*' : '') + '/' + c.versions.length + ':' + c.nodes.length).join(',');
   if (b.type === 'versions') return 'v:' + b.at + ':' + b.index + '/' + b.versions.length;
   return 'p:' + b.at + ':' + b.index + '/' + b.options.length;
@@ -450,7 +460,7 @@ function patchPieces(el, pieces) {
 // stays, a block of plain turns is patched piece by piece, anything else is
 // replaced. Returns the top-level elements that are new.
 function patchTranscriptBlocks(host, d, T, L) {
-  const wanted = L.blocks.map(b => ({ b, sig: blockSig(b, T) }));
+  const wanted = L.blocks.map(b => ({ b, sig: blockSig(b, T, d) }));
   const existing = [...host.querySelectorAll(':scope > .rd-block')];
   const tail = host.querySelector(':scope > .rd-unlinked');
   const added = [];
@@ -495,7 +505,7 @@ async function prepareConversationReading(d, scroll) {
   }
   const L = CT.layout(T, layoutState(d));
   const q = typeof scroll === 'string' && scroll.startsWith('hit:') ? transcriptQuery : '';
-  const drawn = L.blocks.map(b => ({ sig: blockSig(b, T), ...renderBlock(d, T, b, q, entry) }));
+  const drawn = L.blocks.map(b => ({ sig: blockSig(b, T, d), ...renderBlock(d, T, b, q, entry) }));
   const html = drawn.map(r => wrapBlock(r.sig, r.html)).join('');
   const unlinked = d.messages.filter(m => !m.eid || !T.rows.has(m.eid));
   const unlinkedHtml = unlinked.length ? `<details class="rd-unlinked" data-flow-anchor="unlinked" data-sig="${esc(unlinked.map(m => m.eid || m.ts).join(','))}"${entry && unlinked.some(m => m.eid === entry) ? ' open' : ''}><summary>${unlinked.length} messages without a recorded path</summary>${transcriptFragmentHtml(d, unlinked, { exact: entry })}</details>` : '';
@@ -703,7 +713,12 @@ function followSend(key, { from, node = null, jobs, prefer = null, prompt = '', 
       activeRuns.set(jobId, seed); ledgerAbsorb(seed);
     }
     const L = runLedgers.get(jobId);
-    if (L && prompt) L.prompt = { text: prompt, ts: new Date().toISOString() };
+    if (L) {
+      if (prompt) L.prompt = { text: prompt, ts: new Date().toISOString() };
+      if (L.afterEid === undefined && key === current?.key && Array.isArray(current.messages)) {
+        L.afterEid = current.messages.at(-1)?.eid ?? null;
+      }
+    }
   }
   if (!ids.length || !starts.length || from === undefined) return;
   const d = key === current?.key ? current : readerSessions.get(key);
@@ -941,7 +956,9 @@ function openConversationMerge(key, question) {
   const state = mergeDrafts.get(question) || { sources: answers.filter(a => a.key !== 'merge').map(a => a.id), instruction: '', model: null };
   mergeDrafts.set(question, state);
   const models = typeof fanModels === 'function' ? fanModels() : [];
-  if (!state.model && models[0]) state.model = models[0];
+  // A merge is written by one of Pi's models, never by another agent picked
+  // as an answerer (design/114: those carry `access`).
+  if (!state.model) state.model = models.find(m => !m.access) || null;
   const trigger = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'flow-merge-dialog';
@@ -1043,7 +1060,7 @@ function renderLiveInGroups() {
         if (col) col.after(card); else strip.appendChild(card);
         section.style.setProperty('--cols', String(strip.children.length));
       }
-      setLiveText(card.querySelector('b'), L.intent.kind === 'merge' ? 'Merged' : (typeof shortModelName === 'function' && L.model ? shortModelName(L.model.split(/[\\/]/).pop()) : 'New version'));
+      setLiveText(card.querySelector('b'), L.intent.kind === 'merge' ? 'Merged' : (typeof answerModelName === 'function' && L.model ? answerModelName(L.model) : 'New version'));
       setLiveText(card.querySelector('.rd-sub'), L.statusText && !/^(running|starting)$/.test(L.statusText) ? L.statusText : 'writing…');
       renderLiveReplyLedger(card.querySelector('.rd-card-body'), jobId, L);
     }
@@ -1266,16 +1283,27 @@ function transcriptFragmentPieces(d, messages, { after = new Map(), before = new
     // folded steps, where the answer is read.
     const artifacts = work.filter(m => m.role === 'tool' && m.artifact);
     if (artifacts.length && typeof artifactCardsHtml === 'function') out.push(artifactCardsHtml(d.key, artifacts));
-    const launches = work.filter(m => m.role === 'tool' && m.name === 'delegate');
+    const launches = work.filter(m => m.role === 'tool' && (m.name === 'delegate' || m.subagent));
     if (launches.length) out.push('<div class="dg-cards">' + launches.map((m, ordinal) => {
       const dg = delegateCallOf(m);
       return `<div class="dg-card" data-dg-key="${esc(d.key)}" data-dg-eid="${esc(m.eid || '')}" data-dg-call="${esc(m.id || '')}" data-dg-id="${esc(dg.taskId || '')}" data-dg-title="${esc(dg.title)}" data-dg-ordinal="${ordinal}"></div>`;
     }).join('') + '</div>');
     work = [];
   };
+  const hideUnfinished = (typeof hasLiveRun === 'function' && hasLiveRun(d.key))
+    || !!(window.LiveTerminal && LiveTerminal.isWorking && LiveTerminal.isWorking(d.key));
+  // Only hide unfinished rows at the trailing end (the step currently shown
+  // live below). Older backgrounded steps that already have finished steps
+  // after them stay put instead of disappearing and popping back mid-turn.
+  let lastFinished = msgs.length - 1;
+  if (hideUnfinished) {
+    while (lastFinished >= 0 && msgs[lastFinished].unfinished) lastFinished--;
+  }
   if (after.has('')) out.push(after.get(''));
   for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i], first = i === 0 || msgs[i - 1].eid !== m.eid;
+    const m = msgs[i];
+    if (hideUnfinished && m.unfinished && i > lastFinished && m.eid !== exact) continue;
+    const first = i === 0 || msgs[i - 1].eid !== m.eid;
     if (first && m.role === 'user') { flush(); endTurn(); }
     if (first && before.has(m.eid)) { flush(); out.push(before.get(m.eid)); }
     if (pairedIds.has(m.eid)) {
@@ -1413,13 +1441,21 @@ function openLazyGroups(root) {
 
 // Live replies share the transcript renderer, not the work monitor.
 function savedLiveReplies(ledger, messages) {
+  const norm = s => String(s || '').replace(/\r\n/g, '\n').trim();
   const matches = new Map();
   let after = -1;
+  if (ledger.afterEid) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i] && messages[i].eid === ledger.afterEid) { after = i; break; }
+    }
+  }
   for (const id of ledger.order) {
     const b = ledger.blocks.get(id);
     if (b.kind === 'tool' || !b.text || (!b.done && !ledger.done)) continue;
+    const want = norm(b.text);
+    if (!want) continue;
     const index = messages.findIndex((m, i) => i > after && m.role === 'assistant'
-      && Date.parse(m.ts) >= ledger.startedAt && m.text === b.text);
+      && Date.parse(m.ts) >= ledger.startedAt && norm(m.text) === want);
     if (index >= 0) { matches.set(id, messages[index]); after = index; }
   }
   return matches;
@@ -1434,7 +1470,7 @@ function liveReplyUnits(L) {
       if (!work) { work = { kind: 'work', id, order: [], blocks: new Map() }; units.push(work); }
       work.order.push(id); work.blocks.set(id, b);
     }
-    if (b.kind !== 'tool' && b.text) {
+    if (b.kind !== 'tool' && String(b.text || '').trim()) {
       units.push({ kind: 'reply', id, block: b }); work = null;
     }
   }
@@ -1570,6 +1606,23 @@ function renderOpenLiveStream(L, jobId) {
   if (pin) host.scrollTop = host.scrollHeight;
 }
 
+function livePromptSaved(L, messages) {
+  if (!L || !L.prompt || !Array.isArray(messages)) return false;
+  const norm = s => String(s || '').replace(/\r\n/g, '\n').trim();
+  const want = norm(L.prompt.text);
+  if (!want) return false;
+  let after = -1;
+  if (L.afterEid) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i] && messages[i].eid === L.afterEid) { after = i; break; }
+    }
+  }
+  const since = Number.isFinite(Number(L.startedAt)) ? Number(L.startedAt) - 2000 : 0;
+  return messages.some((m, i) => i > after && m.role === 'user'
+    && (!since || (Number.isFinite(Date.parse(m.ts)) && Date.parse(m.ts) >= since))
+    && norm(m.text) === want);
+}
+
 function renderLiveReplies() {
   renderLiveInGroups();
   const host = $('liveReplies');
@@ -1578,34 +1631,42 @@ function renderLiveReplies() {
   const t = computeTrace(current);
   for (const run of [...host.children]) {
     const owner = runLedgers.get(run.dataset.replyRun);
-    if (!owner || owner.key !== activeRel) discardPart(run);
+    if (!owner || owner.key !== activeRel || (owner.intent && owner.intent.question) || (owner.fanoutId && owner.fanoutRootKey === activeRel)) discardPart(run);
   }
-  for (const [jobId, L] of runLedgers) {
-    if (L.key !== activeRel || (L.fanoutId && L.fanoutRootKey === activeRel)) continue;
+  const keyLedgers = [...runLedgers.entries()].filter(([, L]) => L.key === activeRel && !(L.fanoutId && L.fanoutRootKey === activeRel) && !(L.intent && L.intent.question));
+  const newestRunAt = keyLedgers.reduce((max, [, L]) => Math.max(max, Number(L.startedAt) || 0), 0);
+  for (const [jobId, L] of keyLedgers) {
     let run = host.querySelector(`[data-reply-run="${CSS.escape(jobId)}"]`);
-    // Regenerations and merges stream inside their answer group instead.
-    if (L.intent && L.intent.question) { if (run) discardPart(run); continue; }
     // A reply shows where it continues the path being read, nowhere else.
     const place = liveRunPlace(t, L.node, L.startedAt);
     if (!place.show) { if (run) run.hidden = true; continue; }
+    const promptSaved = place.question != null || livePromptSaved(L, current.messages);
     // A run that ended without writing its question sent nothing: no prompt
     // stays on screen as if it had been asked.
-    if (L.done && !L.order.length && place.question == null) { if (run) discardPart(run); continue; }
+    if (L.done && !L.order.length && !promptSaved) { if (run) discardPart(run); continue; }
+    const saved = savedLiveReplies(L, current.messages);
+    const texts = L.order.filter(id => String(L.blocks.get(id).text || '').trim());
+    const superseded = L.done && !L.fanoutId && newestRunAt > (Number(L.startedAt) || 0);
+    const refreshedAfter = !!(L.done && current._fetchedAt && L.doneAtLocal && current._fetchedAt >= L.doneAtLocal);
+    const settled = L.done && (
+      (texts.length > 0 && texts.every(id => saved.has(id)))
+      || superseded
+      || (refreshedAfter && (L.status !== 'error' || !texts.length || promptSaved))
+    );
+    if (settled) { if (run) discardPart(run); continue; }
     if (!run) {
       run = document.createElement('div'); run.dataset.replyRun = jobId;
       run.innerHTML = '<div data-live-body></div>';
       host.appendChild(run);
     }
-    const saved = savedLiveReplies(L, current.messages);
-    const texts = L.order.filter(id => L.blocks.get(id).text);
-    if (L.done && texts.length && texts.every(id => saved.has(id))) { discardPart(run); continue; }
     // Live text belongs to one visible surface: the open stream or the
     // transcript. Both are projections of this conversation's same ledger.
     run.hidden = liveOpen && selectedLiveStream()[1] === L;
     // The prompt sent from this screen, until the saved question replaces it.
-    renderLivePrompt(run, L.prompt, place.question == null);
+    renderLivePrompt(run, L.prompt, !promptSaved);
     if (!run.hidden) renderLiveReplyLedger(run.querySelector(':scope > [data-live-body]'), jobId, L, saved);
   }
+  if (typeof renderQueuedPrompts === 'function') renderQueuedPrompts();
 }
 // The words just sent, drawn as the question they become when saved.
 function renderLivePrompt(host, prompt, show) {
@@ -1718,7 +1779,7 @@ function renderReaderParallel(stage, entries) {
       };
     }
     card.setAttribute('aria-current', String(i === chosen));
-    setLiveText(card.querySelector('b'), typeof shortModelName === 'function' && L.model ? shortModelName(L.model.split(/[\\/]/).pop()) : L.model || 'model');
+    setLiveText(card.querySelector('b'), typeof answerModelName === 'function' && L.model ? answerModelName(L.model) : L.model || 'model');
     setLiveText(card.querySelector('.rd-sub'), L.done ? (L.status === 'error' ? 'failed · ' + (L.error || L.statusText || '') : 'done') : (L.statusText && !/^(running|starting)$/.test(L.statusText) ? L.statusText : 'writing…'));
     card.querySelector('.rd-stop').hidden = !!L.done;
     renderLiveReplyLedger(card.querySelector('.rd-card-body'), jobId, L);

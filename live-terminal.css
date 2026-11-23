@@ -17,6 +17,21 @@
 .lt-now, .lt-panel pre { font-family: var(--font-mono); font-size: 12px; line-height: 1.35; white-space: pre; overflow: auto; margin: 0; }
 .lt-now { max-height: 30vh; border: 1px dashed var(--border); border-radius: var(--r); padding: 8px 12px; background: var(--surface-1); }
 .lt-cap { font: var(--fs-micro) var(--font); color: var(--text-faint); margin-bottom: 4px; }
+/* What the agent is doing now, from its own record (design/115). */
+.lt-live { border: 1px solid var(--border); border-radius: var(--r); padding: 8px 12px; background: var(--surface-1); }
+.lt-live[hidden] { display: none; }
+.lt-live-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; font-size: var(--fs-label); }
+.lt-live-what { color: var(--text); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.lt-live-facts { color: var(--text-faint); font-size: var(--fs-micro); margin-left: auto; }
+.lt-live-body { margin: 6px 0 0; max-height: 11.5em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font); font-size: var(--fs-label); line-height: 1.45; color: var(--text-dim); }
+.lt-live-body[hidden] { display: none; }
+.lt-live[data-kind="cmd"] .lt-live-body { font-family: var(--font-mono); font-size: 12px; line-height: 1.4; }
+.lt-live[data-kind="think"] .lt-live-body { font-style: italic; }
+.lt-live[data-kind="text"] .lt-live-body { color: var(--text); font-size: var(--fs-label); }
+.lt-live[data-kind="stop"] .lt-live-what { color: var(--warn); font-weight: 500; }
+.lt-live-think { margin: 6px 0 2px; font-size: var(--fs-meta); color: var(--text-dim); }
+.lt-live-think > summary { cursor: pointer; user-select: none; color: var(--text-faint); }
+.lt-live-think-body { margin: 4px 0 0; max-height: 7.5em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font); font-style: italic; line-height: 1.4; color: var(--text-dim); }
 .lt-panel { border: 1px solid var(--border); border-radius: var(--r); padding: 8px 12px; background: var(--surface-1); max-height: 50vh; overflow: auto; }
 .lt-choice { border: 1px solid var(--accent); border-radius: var(--r-dialog); padding: 12px 14px; background: var(--surface-1); }
 .lt-q { white-space: pre-wrap; font-size: var(--fs-body); margin-bottom: 10px; max-height: 30vh; overflow: auto; }
@@ -71,3 +86,6 @@
 @media (prefers-reduced-motion: reduce) { .lt-spin, .lt-caret { animation: none; } }
 /* The draft screen's "in its own program" choice. */
 .ds-own { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-meta); color: var(--text-dim); margin-left: 8px; cursor: pointer; }
+
+/* Pictures dropped on the strip go into the program's own box (design/115). */
+.lt-dock.lt-drop { outline: 2px dashed var(--accent); outline-offset: -2px; }

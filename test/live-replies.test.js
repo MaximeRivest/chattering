@@ -45,3 +45,23 @@ test('long replies are matched without losing their beginning', () => {
   const L = ledger([{ text, done: true }]);
   assert.equal(savedReplies(L, [message(text, 1200, 'long')]).get('0').eid, 'long');
 });
+test('trailing newline mismatch between stream-json and SQLite still settles', () => {
+  const L = ledger([{ text: 'Done!\n', done: true }]);
+  assert.equal(savedReplies(L, [message('Done!', 1200, 's5')]).get('0').eid, 's5');
+  const L2 = { ...ledger([{ text: 'Same\r\n', done: true }]), afterEid: 's2' };
+  const matches = savedReplies(L2, [message('Same', 1100, 's2'), message('Same', 1300, 's4')]);
+  assert.equal(matches.get('0').eid, 's4');
+});
+test('ledgerAbsorb transfers queued prompt to a newly started run and stamps doneAtLocal', () => {
+  const app = fs.readFileSync(require('node:path').join(__dirname, '../app.html'), 'utf8');
+  const queuedPrompts = new Map([['agy:1.db', [{ text: 'Follow up', ts: '2026-11-23T08:00:00Z', queuedAt: 1000 }]]]);
+  const ctx = vm.createContext({ current: { key: 'agy:1.db', messages: [{ eid: 's3' }] }, activeRel: 'agy:1.db', activeRuns: new Map(), readerLiveMessages: new Map(), savedLiveReplies: savedReplies, queuedPrompts });
+  vm.runInContext(app.slice(app.indexOf('const runLedgers = new Map();'), app.indexOf('\nfunction setLiveText(', app.indexOf('function ledgerAbsorb('))), ctx);
+  vm.runInContext(`ledgerAbsorb({jobId:'job-2',key:'agy:1.db',startedAt:2000,tail:[]});
+    ledgerAbsorb({jobId:'job-2',key:'agy:1.db',status:'done',final:true,finishedAt:2500});`, ctx);
+  const L = vm.runInContext(`runLedgers.get('job-2')`, ctx);
+  assert.equal(L.prompt.text, 'Follow up');
+  assert.equal(L.afterEid, 's3');
+  assert.equal(queuedPrompts.size, 0);
+  assert.ok(Number.isFinite(L.doneAtLocal) && L.doneAtLocal > 0);
+});

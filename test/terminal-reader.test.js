@@ -163,7 +163,7 @@ test('Muse Code at work: its "esc to interrupt" line, and the spinner in its win
   const idle = readDocument({ ...screen([RULE, '❯ ', RULE], { x: 2, y: 1 }), title: 'work' }, PROFILES.muse);
   assert.equal(idle.status, null);
 });
-test('Antigravity: its box, its / list read as a choice, "Generating...", and its question before a command', () => {
+test('Antigravity: its box, "Generating...", and its question before a command', () => {
   const box = readDocument(screen([RULE, '> ', RULE, '? for shortcuts                                  Gemini 3.8 Flash · high'], { x: 2, y: 1 }), PROFILES.agy);
   assert.equal(box.mode, 'compose'); assert.equal(box.composer.text, '');
   const working = readDocument(screen(['> Run it', '⣽  Generating...', RULE, '> ', RULE, 'esc to cancel'], { x: 2, y: 3 }), PROFILES.agy);
@@ -172,6 +172,109 @@ test('Antigravity: its box, its / list read as a choice, "Generating...", and it
     '  2. Yes, and always allow in this conversation', '  4. No, cancel', '', '  ↑/↓ Navigate · tab Amend', 'esc to cancel'], { x: 0, y: 10 }), PROFILES.agy);
   assert.equal(ask.mode, 'choice');
   assert.deepEqual(ask.choice.options.map(o => o.label), ['Yes, run command', 'Yes, and always allow in this conversation', 'No, cancel']);
+});
+test('Antigravity: its / completion list is a menu (not a modal choice), and background tasks mark doc.background', () => {
+  // Recorded from agy 1.3.4 on 2026-11-20.
+  const slash = readDocument(screen([
+    '  Done.',
+    '',
+    RULE,
+    '> /',
+    RULE,
+    '> /add-dir             Add a directory to the workspace',
+    '  /agents              List available custom agents',
+    '  /artifact            View and review artifacts',
+    '  /btw                 Ask a side question without interrupting the current task',
+    '   ↓ 43 more',
+    '',
+    '  ↑/↓ Navigate · enter Select · tab Complete',
+    'esc to cancel                                                                  Gemini 4 Neon · xhigh',
+  ], { x: 3, y: 3 }), PROFILES.agy);
+  assert.equal(slash.mode, 'compose');
+  assert.equal(slash.choice, null);
+  assert.deepEqual(slash.menu && slash.menu.items.map(i => i.label), ['/add-dir', '/agents', '/artifact', '/btw']);
+  assert.equal(slash.menu.selected, 0);
+  assert.equal(slash.live.length, 0);
+  assert.ok(slash.footer.some(f => /tab Complete/.test(f.text)));
+
+  // One filtered completion left under "/" (including fuzzy matches) stays a menu too.
+  const one = readDocument(screen([
+    RULE,
+    '> /im',
+    RULE,
+    '> /grill-me  Interview me to align on a plan.',
+    '',
+    '  ↑/↓ Navigate · enter Select · tab Complete',
+    'esc to cancel                                                                  Gemini 4 Neon · xhigh',
+  ], { x: 5, y: 1 }), PROFILES.agy);
+  assert.equal(one.mode, 'compose');
+  assert.equal(one.choice, null);
+  assert.deepEqual(one.menu && one.menu.items.map(i => i.label), ['/grill-me']);
+
+  // Background tasks in the footer set doc.background without setting doc.status (box stays usable).
+  const bg = readDocument(screen([
+    '  Step 2 is running now; I will report back.',
+    '',
+    RULE,
+    '> ',
+    RULE,
+    '  ● [08:31:59] 180s timer running',
+    '  ● [08:30:33] python train.py running',
+    RULE,
+    '? for shortcuts                                           Gemini 4 Neon · xhigh · 2 task(s) · /tasks',
+  ], { x: 2, y: 3 }), PROFILES.agy);
+  assert.equal(bg.mode, 'compose');
+  assert.equal(bg.status, null);
+  assert.equal(bg.background, true);
+
+  // Opening "/" while background tasks run still detects background tasks in the footer.
+  const slashBg = readDocument(screen([
+    RULE,
+    '> /',
+    RULE,
+    '> /add-dir             Add a directory to the workspace',
+    '  /tasks               Show background tasks',
+    '',
+    '  ↑/↓ Navigate · enter Select · tab Complete',
+    'esc to cancel                                             Gemini 4 Neon · xhigh · 1 task(s) · /tasks',
+  ], { x: 3, y: 1 }), PROFILES.agy);
+  assert.equal(slashBg.mode, 'compose');
+  assert.equal(slashBg.choice, null);
+  assert.equal(slashBg.background, true);
+
+  // Conversation text mentioning "3 task(s) · /tasks" above the box does NOT set doc.background.
+  const mentioned = readDocument(screen([
+    '  I fixed the bug with 3 task(s) · /tasks in the footer.',
+    '',
+    RULE,
+    '> ',
+    RULE,
+    '? for shortcuts                                                                Gemini 4 Neon · xhigh',
+  ], { x: 2, y: 3 }), PROFILES.agy);
+  assert.equal(mentioned.mode, 'compose');
+  assert.equal(mentioned.background, false);
+});
+test('Antigravity: an echoed two-line message is never offered as the answers to a question', () => {
+  // "> first line" / "  second line" looks like a marked option and its
+  // sibling. Seen 2026-11-20: with the real question right under it, that
+  // question's last option ("No, cancel") passed for the message's own "how
+  // to answer", and the message's two lines were shown as buttons.
+  const echo = ['> Think carefully about whether 2027 is a prime number. Then run the shell command: uname -s . Then', '  read the file /home/maxime/.cache/agy-probe-ws/note.txt. Answer in two short sentences.'];
+  const question = ['Run this command?', '> 1. Yes, run command', '  2. Yes, and always allow in this conversation for commands that start with \'uname\'', '  4. No, cancel', '', '  ↑/↓ Navigate · tab Amend', 'esc to cancel'];
+  const read = rows => readDocument(screen(rows, { x: 0, y: rows.length - 1 }), PROFILES.agy);
+  const under = read([...echo, ...question]);
+  assert.equal(under.mode, 'choice');
+  assert.deepEqual(under.choice.options.map(o => o.label), ['Yes, run command', 'Yes, and always allow in this conversation for commands that start with \'uname\'', 'No, cancel']);
+  assert.equal(under.choice.question, 'Run this command?');
+  // A thought under the message that says "cancel", the box off screen: no question at all.
+  const thought = read([...echo, '', '○ Press nothing: I cancel the old run first', '⣽  Generating...']);
+  assert.equal(thought.choice, null);
+  assert.equal(thought.mode, 'working');
+  // "esc" inside a word is the conversation's text.
+  assert.equal(read([...echo, 'Let me describe the approach, then center the patch.', '⣽  Generating...']).choice, null);
+  // Its own unnumbered question (trusting a folder) still reads, with its hint right under it.
+  const trust = readDocument(screen(['Do you trust the contents of this project?', '', '> Yes, I trust this folder', '  No, exit', '', '  ↑/↓ Navigate · enter Confirm', '', 'Gemini 4 Neon · xhigh'], { x: 0, y: 7 }), PROFILES.agy);
+  assert.deepEqual(trust.choice.options.map(o => o.label), ['Yes, I trust this folder', 'No, exit']);
 });
 test('Muse Code\'s hint in its empty box (a plain grey, not dim) is not text; typed text is', () => {
   const hint = { text: '❯ Type @ to search and insert workspace file paths', runs: [{ s: '||', t: '❯ ' }, { s: '|r6777972|', t: 'Type @ to search and insert workspace file paths' }] };

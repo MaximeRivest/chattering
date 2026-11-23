@@ -146,12 +146,21 @@ function modelPrefsHarness(piDefault) {
     usersLib: { ownerOf: () => ({ id: 'owner' }) }, roster: {},
     readPiDefault: () => piDefault,
     saveModelPrefs: () => saves.push(JSON.stringify(context.modelPrefs.last)),
+    // Another agent picked as an answerer keeps what it may do (design/114).
+    guestsLib: require('../harness/guests.js'),
   };
   vm.createContext(context);
   vm.runInContext(slice(serverSource, 'function normalizePickedModel(', 'function saveModelPrefs('), context);
   vm.runInContext(slice(serverSource, '// Whose pick: a principal', 'function saveConversationModels('), context);
   return { ...context, saves };
 }
+
+test('another agent picked as an answerer keeps what it may do: look only unless full access was chosen', () => {
+  const h = modelPrefsHarness({ provider: 'pi', model: 'pi-default' });
+  const kept = h.rememberModelPick({ user: { id: 'maxime' } }, [{ provider: 'anthropic', modelId: 'fable', access: 'full' }, { provider: 'agy', modelId: 'gemini-4-neon-high' }, { provider: 'muse', modelId: 'muse-wonder-1.0:max', access: 'full' }, { provider: 'agy-work', modelId: 'x', access: 'anything' }]);
+  assert.deepEqual(plain(kept), [{ provider: 'anthropic', modelId: 'fable' }, { provider: 'agy', modelId: 'gemini-4-neon-high', access: 'look' }, { provider: 'muse', modelId: 'muse-wonder-1.0:max', access: 'full' }, { provider: 'agy-work', modelId: 'x', access: 'look' }]);
+  assert.deepEqual(plain(h.newConversationModels({ user: { id: 'maxime' } }).models), plain(kept));
+});
 
 test('a new conversation starts with the person\u2019s last pick; pi\u2019s default only before the first', () => {
   const h = modelPrefsHarness({ provider: 'pi', model: 'pi-default' });

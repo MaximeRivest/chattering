@@ -47,7 +47,17 @@ const ENTRY = 'server.js';
 // runs): the sanctioned path, not counted.
 // reading-store.js is the files of a person's reading list: reached only
 // through person-ops.js 'reading' (design/111), never required by the hub.
-const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js']);
+// harness/guest-host.js starts and reads a person's Antigravity or Muse
+// Code on their own sign-in: reached only through person-ops.js 'guest.*'
+// (design/114), never required by the hub. google-cloud-host.js: their own
+// Google sign-in for Vertex AI, through person-ops.js 'google.*', likewise.
+// harness/agy-media.js reads the pictures an Antigravity step looked at,
+// through person-ops.js ('agent.transcript', 'agent.image'); harness/
+// agy-live-hook.js is run by the person's own Antigravity (its hook), never
+// by the hub (design/115); harness/agy-host.js runs and reads the person's
+// Antigravity turns and menus through person-ops.js ('agy.*'), never required
+// by the hub.
+const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js', 'harness/guest-host.js', 'google-cloud-host.js', 'harness/agy-media.js', 'harness/agy-live-hook.js', 'harness/agy-host.js']);
 const FS_MODULES = new Set(['fs', 'node:fs']);
 const FSP_MODULES = new Set(['fs/promises', 'node:fs/promises']);
 const CP_MODULES = new Set(['child_process', 'node:child_process']);

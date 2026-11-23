@@ -62,6 +62,42 @@ Codex in `test/fixtures/fake-codex.js`, and the page in Chromium).
 - `muse-transcript.js`: Muse Code's event-log sessions into the same shape.
 - Their live part: profiles `agy` and `muse` in `terminal/profiles.js`.
   See design/87, "Antigravity CLI and Muse Code".
+- `agy-mode-hook.js`: run by Antigravity before each model call; gives what
+  Chattering keeps for the conversation (its attached context once, each
+  prompt-mode switch once) as system messages. `agy-instructions.js`: that
+  file's shape and the context's words, shared with the server and the
+  transcript reader. Pure. See design/87, "Attached context for
+  Antigravity". Tests: `test/agy-instructions.test.js`,
+  `test/agy-context-app.test.js`.
+- Chattering's tools in Antigravity: `terminal/chattering-mcp.js` (also
+  Claude Code's) named in its settings by `person-ops.js` `agy.settings`;
+  its calls read back as artifacts and widgets by `agy-transcript.js`
+  (`agyToolArgs` for a widget's page). See design/87, "Chattering's tools
+  in Antigravity". Tests: `test/agy-chattering-tools.test.js`,
+  `test/agy-chattering-tools-app.test.js`.
+
+## Antigravity CLI and Muse Code as answerers beside Pi's models (design/114)
+
+- `guests.js`: what Chattering knows of the two programs' headless modes
+  (arguments, the lines they write as Pi-shaped events, the "look only"
+  wall, the answer as Pi session entries). Pure.
+- `guest-host.js`: starts and reads the program as the person (reached only
+  through `person-ops.js` `guest.*`): one run, sign-ins, who is signed in.
+- `guest-runs.js`: one answer as a run (job, live card, stop), written on a
+  copy of the conversation that folds home like a parallel answer.
+
+Tests: `test/guests.test.js`, `test/guest-answers-api.test.js`,
+`test/guest-answers-app.test.js` (stand-ins in `test/fixtures/fake-guest.js`).
+
+## Antigravity at work, as it happens (design/115)
+
+- `agy-transcript.js` `liveStep`: the step being written, from its database.
+- `agy-media.js`: the pictures a step looked at (through person-ops).
+- `agy-live-hook.js`: run by Antigravity's own hooks (four moments, never
+  the one before a tool); `agy-live.js`: its hooks.json entry and what the
+  page is told.
+
+Tests: `test/agy-live.test.js`, `test/agy-live-app.test.js`.
 
 ## Prototypes, not routed to normal conversations yet
 

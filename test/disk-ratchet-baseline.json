@@ -1,6 +1,6 @@
 {
  "about": "design/106: places in the hub that touch files or start programs directly. May only go down. Update: node scripts/disk-ratchet.js --update",
- "total": 1190,
+ "total": 1184,
  "places": {
   "access.js › loadRules": 1,
   "access.js › saveRules": 2,
@@ -290,7 +290,6 @@
   "server.js › dropIndexed": 1,
   "server.js › duBytes": 2,
   "server.js › endpoint": 1,
-  "server.js › ensureAgyModeHook": 4,
   "server.js › ensureBothBridge": 1,
   "server.js › ensureFrogHome": 4,
   "server.js › ensureFrogMode": 11,
@@ -553,7 +552,6 @@
   "server.js › withEarlierParts": 1,
   "server.js › workFolderOf": 1,
   "server.js › write": 1,
-  "server.js › writeAgyModeFile": 2,
   "server.js › writeAttachedContextFile": 1,
   "server.js › writeFileAtomic": 3,
   "server.js › writeGitHistoryDisk": 2,

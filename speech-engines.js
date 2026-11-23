@@ -1,13 +1,16 @@
 'use strict';
 // Which speech-to-text engine hears a person (design/102, ~/Projects/myvoice).
 //
-// Two engines can be set up (Settings → sound → voice services), each an
+// Three engines can be set up (Settings → sound → voice services), each an
 // address that answers /transcribe and /stream the same way:
 //   parakeet  the speech-to-text server (speechUrl): the big general model,
 //             every person's default, unchanged;
 //   myvoice   a second server (myVoiceUrl): a small model trained on one
 //             person's voice and commands. It writes lowercase, without
 //             punctuation or digits; that is its design.
+//   bark      a third server (barkUrl): Underdog Bark 3.0 Pro, a fine-tune
+//             of the same Parakeet model by another lab, English only,
+//             there to be tried against the other two.
 // Each person chooses their own engine (Settings → sound → voice commands),
 // kept here per user id; nobody else's listening changes. The choice is
 // read at every transcription, so a switch applies to the next utterance,
@@ -22,6 +25,7 @@ const path = require('path');
 const ENGINES = Object.freeze([
   Object.freeze({ id: 'parakeet', name: 'Parakeet', key: 'speechUrl', note: 'the big general model (627 M weights): capitals, punctuation, 25 languages' }),
   Object.freeze({ id: 'myvoice', name: 'my voice', key: 'myVoiceUrl', note: 'the small model trained on your voice and your commands (32 M weights): lowercase, no punctuation, numbers as words, English' }),
+  Object.freeze({ id: 'bark', name: 'Bark 3.0 Pro', key: 'barkUrl', note: 'Underdog Bark 3.0 Pro, Parakeet fine-tuned by Conway Research (627 M weights): capitals and punctuation, keeps “uh” and “um”, English only' }),
 ]);
 const DEFAULT_ENGINE = 'parakeet';
 const isEngine = id => ENGINES.some(e => e.id === id);

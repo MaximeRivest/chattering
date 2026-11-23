@@ -69,12 +69,42 @@
     ws.onmessage = ev => onMessage(S, JSON.parse(ev.data), ev.data.length);
   }
   const statusOf = key => fetch('/api/live-terminal/status?id=' + encodeURIComponent(key)).then(r => r.json());
+  // The program is over (it ended, was stopped, or was closed from outside
+  // Chattering): the connection to it is let go too, so the next message
+  // starts it again from the conversation's file. Kept open, the page went
+  // on sending to the ended program and every message came back with "the
+  // program has ended" (2026-11-20).
+  function over(S) {
+    S.ended = true; S.running = false; S.agent = null;
+    if (S.state) { S.state.status = null; S.state.now = null; S.state.choice = null; }
+    try { if (S.ws && S.ws.readyState <= 1) S.ws.close(); } catch {}
+  }
+  function onWorkingSettled(S) {
+    if (!S) return;
+    S.settledAt = Date.now();
+    if (typeof current !== 'undefined' && current && current.key === S.key) {
+      const atTail = typeof readerAtTail === 'function' && readerAtTail();
+      if (atTail && typeof liveRefresh !== 'undefined') liveRefresh.jump = true;
+      if (typeof rerenderReading === 'function') rerenderReading(null);
+      if (atTail) { const v = $('view'); if (v) v.scrollTop = v.scrollHeight; }
+      if (typeof refreshTranscript === 'function') {
+        refreshTranscript();
+        setTimeout(() => {
+          if (typeof current !== 'undefined' && current && current.key === S.key) {
+            if (atTail && typeof liveRefresh !== 'undefined') liveRefresh.jump = true;
+            refreshTranscript();
+          }
+        }, 350);
+      }
+    }
+  }
   function onMessage(S, m, size) {
-    if (m.t === 'ended') { S.ended = true; S.running = false; paint(S); return; }
+    const wasWorking = LT.isWorking(S.key);
+    if (m.t === 'ended') { over(S); paint(S); if (wasWorking && !LT.isWorking(S.key)) onWorkingSettled(S); return; }
     if (m.t === 'patch') {
       S.stats.frames++; S.stats.bytes += size;
       Object.assign(S.state, m.set);
-      if (S.state.exited) { S.ended = true; S.running = false; }
+      if (S.state.exited) over(S);
       // Text typed in the plain box before the program ran goes into its own
       // box once it is ready (a keyboard then types there directly).
       if (!touch() && S.draft && !S.submitting && !S.carrying && S.state.composer && !S.state.choice && !S.state.status) {
@@ -90,6 +120,7 @@
       }
       for (const a of m.acks || []) { const n = +String(a.id).split(':')[1]; const p = S.pending.get(n); if (p) { S.stats.latency.push(performance.now() - p.t0); S.pending.delete(n); } }
       paint(S);
+      if (wasWorking && !LT.isWorking(S.key)) onWorkingSettled(S);
       return;
     }
     const r = S.replies.get(m.seq); if (r) { S.replies.delete(m.seq); r(m); }
@@ -121,17 +152,105 @@
   LT.onEvent = ev => {
     if (ev.from && newWaiters.has(ev.from)) newWaiters.get(ev.from)(ev.key);
     if (ev.from && sessions.has(ev.from) && !sessions.has(ev.key)) { const S = sessions.get(ev.from); sessions.delete(ev.from); S.key = ev.key; sessions.set(ev.key, S); }
+    const wasWorking = LT.isWorking(ev.key);
     const S = sessions.get(ev.key);
     const ended = ev.state && ev.state.mode === 'ended';
     if (S) {
-      if (ended) { S.ended = true; S.running = false; } else if (!S.open && !S.starting) { S.ended = false; S.running = true; connect(S); }
+      if (ended) over(S); else if (!S.open && !S.starting) { S.ended = false; S.running = true; connect(S); }
       paint(S);
     }
+    if (wasWorking && !LT.isWorking(ev.key)) onWorkingSettled(S);
     // Started on another device while this one shows Chattering's box.
     if (!ended && typeof activeRel !== 'undefined' && activeRel === ev.key && typeof current !== 'undefined' && current && !document.querySelector('[data-live-terminal="1"]') && current.liveTerminal && !current.liveTerminal.running) {
       if (typeof open === 'function') open(ev.key, 'preserve');
     }
   };
+
+  // Its program closed and started again on the same conversation, once it
+  // is idle (server.js restartLiveWhenIdle): new settings, tools and
+  // instructions for a program started before them.
+  LT.restart = async key => {
+    const S = session(key);
+    const out = await postJson('/api/live-terminal/restart', { id: key }).catch(e => ({ error: e.message }));
+    if (!out || out.error) return note(S, (out && out.error) || 'it did not restart');
+    S.restartPending = !!out.pending;
+    const name = S.name || 'Its program';
+    note(S, out.pending ? name + ' restarts once it finishes; nothing is cut off.' : 'Restarting ' + name + '…');
+  };
+  // A restart waits, or no longer does (asked here or on another device; a
+  // mode or an account switch waits the same way).
+  LT.onRestart = ev => {
+    const S = sessions.get(ev.key);
+    if (!S) return;
+    S.restartPending = !!ev.pending;
+    paint(S);
+  };
+
+  // What the agent is doing now, from its own record (design/115:
+  // Antigravity's newest step, with what its hooks said). null: nothing.
+  LT.onLive = ev => {
+    const S = sessions.get(ev.key);
+    if (!S) return;
+    const wasWorking = LT.isWorking(ev.key);
+    S.agent = ev.live || null;
+    paint(S);
+    if (wasWorking && !LT.isWorking(ev.key)) onWorkingSettled(S);
+  };
+  LT.isWorking = key => {
+    const S = sessions.get(key);
+    if (!S || S.ended) return false;
+    return !!(S.state && S.state.status) || !!(S.agent && S.agent.phase && S.agent.phase !== 'idle');
+  };
+  LT.justSettled = key => {
+    const S = sessions.get(key);
+    return !!(S && S.settledAt && Date.now() - S.settledAt < 4000);
+  };
+  // Update session metadata from a refreshed /api/session payload without
+  // rebuilding the DOM shell or dropping focus / IME composition.
+  LT.syncFromSession = d => {
+    if (!d || !d.key || !d.liveTerminal) return;
+    const S = sessions.get(d.key);
+    if (!S) return;
+    const live = d.liveTerminal;
+    S.running = live.running || S.open;
+    if (!live.running && !S.open) S.ended = true;
+    if (live.notice !== undefined) S.state.notice = live.notice;
+    if (live.agent && S.agent == null) S.agent = live.agent;
+    S.restartPending = !!live.restartPending;
+    paint(S);
+  };
+  const tokens = n => (typeof fmtTokens === 'function' ? fmtTokens(n) : n >= 1000 ? Math.round(n / 1000) + 'k' : String(n));
+  // One line saying what it does, and the words or output so far.
+  function liveView(a, name, working = false) {
+    if (!a) return null;
+    const st = a.step, tool = a.tool, label = t => (t ? t.summary || t.name || 'a tool' : 'a tool');
+    let head = '', body = '', kind = '', thinkNote = '';
+    if (st && st.kind === 'model') {
+      head = st.text ? 'Writing its answer' : st.think ? 'Thinking' : 'Asking the model';
+      body = st.text || st.think || ''; kind = st.text ? 'text' : 'think';
+      if (st.text && st.think) thinkNote = st.think;
+      if (!body && st.calls && st.calls.length) { head = 'Preparing: ' + label(st.calls[st.calls.length - 1]); body = st.calls[st.calls.length - 1].text || ''; kind = 'cmd'; }
+    } else if (st && st.kind === 'tool') {
+      head = (st.state === 'waiting' ? 'Waiting for your answer: ' : st.state === 'queued' ? 'Next: ' : 'Running: ') + label(tool);
+      body = (tool && tool.text ? '$ ' + tool.text : '') + (st.out ? '\n' + st.out : ''); kind = 'cmd';
+    } else if (Array.isArray(a.background) && a.background.length) {
+      const first = a.background[0];
+      head = 'Running in background: ' + (a.background.length > 1 ? a.background.length + ' tasks' : String(first.command || 'task').slice(0, 80));
+      body = a.background.map(b => '$ ' + b.command + (b.out ? '\n' + b.out : '')).join('\n\n'); kind = 'cmd';
+    } else if (a.phase === 'between' || (working && !a.stop)) {
+      // Between two steps (or its screen still says it works, a moment
+      // before the next step is in its record): no gap in what is shown.
+      head = 'Working';
+    } else if (a.stop) {
+      head = 'Stopped: ' + a.stop; kind = 'stop';
+    } else return null;
+    const facts = [];
+    if (a.call && kind !== 'stop') facts.push('model call ' + a.call);
+    if (a.model) facts.push(a.model);
+    // What the newest finished model call had before it: read anew + kept by the provider.
+    if (a.last) { const had = (a.last.input || 0) + (a.last.cacheRead || 0); if (had > 0) facts.push(tokens(had) + ' tokens of context' + (a.last.cacheRead ? ' (' + tokens(a.last.cacheRead) + ' cached)' : '')); }
+    return { head, body, thinkNote, kind, facts, since: st && st.startedAt ? Date.parse(st.startedAt) : 0 };
+  }
 
   // ---- the dock in the page ----
   const KEYS = [['Escape', 'Esc', 'Escape'], ['Tab', 'Tab', 'Tab'], ['Tab', '⇧Tab', 'Shift Tab', 1], ['ArrowLeft', '←', 'Left arrow'], ['ArrowUp', '↑', 'Up arrow'], ['ArrowDown', '↓', 'Down arrow'], ['ArrowRight', '→', 'Right arrow'], ['Enter', 'Enter', 'Enter']];
@@ -143,6 +262,7 @@
     <div class="lt-note" id="ltNote" hidden role="status"></div>
     <div class="lt-body" id="ltBody">
       <div class="lt-status" id="ltStatus" hidden><span class="lt-spin" aria-hidden="true">◌</span><span id="ltStatusText"></span><button type="button" id="ltStop" title="Stop ${name}'s reply (Esc)">Stop</button></div>
+      <div class="lt-live" id="ltLive" hidden role="region" aria-label="What ${name} is doing now"></div>
       <div class="lt-now" id="ltNow" hidden aria-label="In the terminal now"></div>
       <div class="lt-choice" id="ltChoice" hidden role="group"></div>
       <div class="lt-panel" id="ltPanel" hidden role="region" aria-label="${name}'s panel"></div>
@@ -153,7 +273,7 @@
         <textarea id="ltKeys" class="lt-keys" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="ltMenu" aria-label="Message to ${name}, typed into its own box" autocomplete="off" autocapitalize="off" spellcheck="false" rows="1"></textarea>
         <div class="lt-touchrow"><textarea id="ltDraft" class="lt-draft" rows="1" aria-label="Message to ${name}" placeholder="Message ${name}"></textarea><button type="button" class="primary lt-send" id="ltSend">Send</button></div>
         <div class="lt-footer" id="ltFooter"></div>
-        <div class="lt-meta"><span class="lt-who" id="ltWho">${name}'s own program</span><button type="button" class="ghost lt-mode" id="ltMode" title="Prompt mode: instructions added to ${name}'s own (Alt+O)">▣ mode</button>${d.liveTerminal && d.liveTerminal.accounts ? `<button type="button" class="ghost lt-mode" id="ltAccount" title="The Claude subscription this conversation answers as. Switching restarts its program on the same conversation.">◉ ${esc(((d.liveTerminal.account || {}).name) || 'account')}</button>` : ''}${(d.handoffTargets || []).length ? `<button type="button" class="ghost lt-mode" id="ltHandoff" title="Continue this conversation with another agent: it gets the conversation so far">⇄ agent</button>` : ''}${lt.canLeave ? `<button type="button" class="ghost lt-leave" id="ltLeave" title="End ${name}'s program and use Chattering's own box again">Use Chattering's box</button>` : ''}</div>
+        <div class="lt-meta"><span class="lt-who" id="ltWho">${name}'s own program</span><button type="button" class="ghost lt-mode" id="ltMode" title="Prompt mode: instructions added to ${name}'s own (Alt+O)">▣ mode</button>${String(d.key).startsWith('live:') ? '' : `<button type="button" class="ghost lt-mode" id="ltRestart" title="Close ${name}'s program and start it again on this conversation, once it is idle (never in the middle of a reply): it takes Chattering's newest settings, tools and instructions. Text in its box is kept.">↻ restart</button>`}${d.liveTerminal && d.liveTerminal.accounts ? `<button type="button" class="ghost lt-mode" id="ltAccount" title="The Claude subscription this conversation answers as. Switching restarts its program on the same conversation.">◉ ${esc(((d.liveTerminal.account || {}).name) || 'account')}</button>` : ''}${(d.handoffTargets || []).length ? `<button type="button" class="ghost lt-mode" id="ltHandoff" title="Continue this conversation with another agent: it gets the conversation so far">⇄ agent</button>` : ''}${lt.canLeave ? `<button type="button" class="ghost lt-leave" id="ltLeave" title="End ${name}'s program and use Chattering's own box again">Use Chattering's box</button>` : ''}</div>
       </div>
     </div>
   </div>`;
@@ -167,7 +287,7 @@
     S.name = dock.dataset.name || 'the agent';
     mounted = S;
     const live = typeof current !== 'undefined' && current && current.key === key ? current.liveTerminal : null;
-    if (live) { S.running = live.running || S.open; if (!live.running && !S.open) S.ended = true; if (live.notice) S.state.notice = live.notice; }
+    if (live) { S.running = live.running || S.open; if (!live.running && !S.open) S.ended = true; if (live.notice) S.state.notice = live.notice; if (live.agent && S.agent === undefined) S.agent = live.agent; S.restartPending = !!live.restartPending; }
     dock.classList.toggle('lt-touch', touch()); dock.classList.toggle('lt-eink', calm());
     wire(S);
     // The page was redrawn while typing here: the focus comes back where it was.
@@ -184,7 +304,7 @@
 
   // The program, started for this conversation (from its file).
   async function ensureStarted(S) {
-    if (S.open || S.starting) return;
+    if ((S.open && !S.ended) || S.starting) return;
     S.starting = true; paint(S);
     const out = await postJson('/api/live-terminal/start', { id: S.key }).catch(e => ({ error: e.message }));
     S.starting = false;
@@ -227,6 +347,7 @@
       LT.paintMode();
     }
     if ($('ltHandoff')) $('ltHandoff').onclick = () => { if (typeof openHandoffDialog === 'function') openHandoffDialog(); };
+    if ($('ltRestart')) $('ltRestart').onclick = () => LT.restart(S.key);
     if ($('ltLeave')) $('ltLeave').onclick = () => LT.leave(S.key);
     $('ltKeybar').querySelectorAll('button').forEach(b => b.onclick = e => { e.preventDefault(); send(S, { t: 'key', key: b.dataset.key, shift: !!b.dataset.shift }); });
     // A keyboard: every key to the program's editor.
@@ -265,7 +386,14 @@
     // Anything that edited the field anyway (a dictation, an autofill): its
     // text goes as typed text; the field shows the program's again.
     keys.addEventListener('input', e => { if (composing) return; if (e.inputType === 'insertText' && e.data) typeText(e.data); else if (e.inputType === 'deleteContentBackward') send(S, { t: 'key', key: 'Backspace' }); mirror(S, true); });
-    keys.addEventListener('paste', e => { e.preventDefault(); e.stopPropagation(); const text = e.clipboardData.getData('text/plain'); if (text) send(S, { t: 'paste', text }); });
+    // Pasted pictures go into the program's own box as attachments
+    // (attachPictures); pasted words as words.
+    keys.addEventListener('paste', e => {
+      e.preventDefault(); e.stopPropagation();
+      const pics = picturesOf(e.clipboardData);
+      if (pics.length) return attachPictures(S, pics);
+      const text = e.clipboardData.getData('text/plain'); if (text) send(S, { t: 'paste', text });
+    });
     // A touch keyboard, or a program that has ended: an ordinary box.
     const draft = $('ltDraft');
     draft.value = S.draft;
@@ -274,6 +402,14 @@
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(S); }
     });
     draft.addEventListener('focus', () => { S.draftFocused = true; if (S.ended || !S.running) ensureStarted(S); });
+    // The ordinary box (a touch keyboard, a program not running yet): a
+    // pasted picture goes to the program too; pasted words stay here.
+    draft.addEventListener('paste', e => { const pics = picturesOf(e.clipboardData); if (pics.length) { e.preventDefault(); e.stopPropagation(); attachPictures(S, pics); } });
+    // Pictures dropped anywhere on the strip.
+    const dock = document.querySelector('[data-live-terminal="1"]');
+    dock.addEventListener('dragover', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) { e.preventDefault(); dock.classList.add('lt-drop'); } });
+    dock.addEventListener('dragleave', () => dock.classList.remove('lt-drop'));
+    dock.addEventListener('drop', e => { dock.classList.remove('lt-drop'); const pics = picturesOf(e.dataTransfer); if (pics.length) { e.preventDefault(); e.stopPropagation(); attachPictures(S, pics); } });
     // Kept through a redraw of the page like the keyboard field (a phone's
     // keyboard stays open, the caret where it was).
     draft.addEventListener('blur', () => {
@@ -303,6 +439,51 @@
     }
   }
 
+  // ---- pictures (design/115) ----
+  // The pictures in what was pasted or dropped.
+  function picturesOf(data) {
+    const out = [];
+    for (const f of (data && data.files) || []) if (/^image\/(png|jpeg|gif|webp)$/.test(f.type)) out.push(f);
+    if (!out.length) for (const it of (data && data.items) || []) if (it.kind === 'file' && /^image\/(png|jpeg|gif|webp)$/.test(it.type)) { const f = it.getAsFile(); if (f) out.push(f); }
+    return out;
+  }
+  const dataOf = file => new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1] || ''); r.onerror = () => reject(r.error || new Error('could not read the picture')); r.readAsDataURL(file); });
+  // Into the program's own box, the way it takes a pasted picture itself:
+  // the server hands it over and the program shows it attached. A program
+  // that cannot take one says so here (before, the picture was dropped
+  // without a word).
+  async function attachPictures(S, files) {
+    const harness = (document.querySelector('[data-live-terminal="1"]') || {}).dataset ? document.querySelector('[data-live-terminal="1"]').dataset.harness : '';
+    if (LT.conf && LT.conf.pictures && LT.conf.pictures[harness] === false) return note(S, S.name + '\u2019s own program cannot take a picture from here: describe it, or give it the file\u2019s path');
+    if (S.attaching) return note(S, 'still handing over the last picture');
+    S.attaching = true;
+    note(S, files.length === 1 ? 'handing the picture to ' + S.name + '\u2026' : 'handing ' + files.length + ' pictures to ' + S.name + '\u2026');
+    try {
+      // Not running: it starts from the conversation's file first.
+      if (!S.open || S.ended) {
+        await ensureStarted(S);
+        for (let i = 0; i < 150 && !(S.open && S.state && S.state.composer); i++) await new Promise(r => setTimeout(r, 100));
+        if (!S.open) throw new Error(S.name + ' did not start');
+      }
+      const images = [];
+      for (const f of files.slice(0, 8)) images.push({ data: await dataOf(f), mimeType: f.type });
+      const out = await postJson('/api/live-terminal/attach', { id: S.key, images }).catch(e => ({ error: e.message }));
+      if (!out || out.error) throw new Error((out && out.error) || 'the picture was not handed over');
+      note(S, out.attached === 1 ? 'picture attached in ' + S.name + '\u2019s box' : out.attached + ' pictures attached in ' + S.name + '\u2019s box');
+    } catch (e) { note(S, e.message); }
+    finally { S.attaching = false; paint(S); }
+  }
+  // For the page (a new conversation's first message with pictures).
+  LT.attach = async (key, images) => {
+    const out = await postJson('/api/live-terminal/attach', { id: key, images }).catch(e => ({ error: e.message }));
+    if (!out || out.error) throw new Error((out && out.error) || 'the pictures were not handed over');
+    return out;
+  };
+  LT.takesPictures = harness => !!(LT.conf && LT.conf.pictures && LT.conf.pictures[harness]);
+  // Whose own program is given the context attached on the draft (server.js
+  // LIVE_CONTEXT_GIVERS: Antigravity's, through its hook).
+  LT.takesContext = harness => !!(LT.conf && LT.conf.contexts && LT.conf.contexts[harness]);
+
   async function syncDraft(S) {
     clearTimeout(S.draftTimer); S.draftTimer = null;
     if (S.submitting || !S.open) return;
@@ -320,15 +501,22 @@
     if (textOverride == null) { S.draft = ''; S.draftDirty = false; const d = $('ltDraft'); if (d && mounted === S) d.value = ''; }
     S.sentText = text; S.sentAt = performance.now(); S.submitting = true;
     let r;
-    if (!S.open) {
-      // Ended: the server starts it again and sends the message.
+    // Ended: the server starts it again and sends the message.
+    const restart = async () => {
       paint(S);
       const out = await postJson('/api/live-terminal/send', { id: S.key, text }).catch(e => ({ error: e.message }));
-      r = out && !out.error ? { t: 'done' } : { t: 'error', error: (out && out.error) || 'not sent' };
-      if (out && out.question) r = out.queued ? { t: 'done' } : { t: 'error', error: S.name + ' asks something first: answer it, then send again' };
+      let res = out && !out.error ? { t: 'done' } : { t: 'error', error: (out && out.error) || 'not sent' };
+      if (out && out.question) res = out.queued ? { t: 'done' } : { t: 'error', error: S.name + ' asks something first: answer it, then send again' };
       if (out && out.queued) note(S, S.name + ' asks something first: answer it above, and your message goes next');
       S.ended = false; S.running = true; connect(S);
-    } else r = await ask(S, { t: 'submit', text });
+      return res;
+    };
+    if (!S.open || S.ended) r = await restart();
+    else {
+      r = await ask(S, { t: 'submit', text });
+      // It ended between two messages and the page had not heard: the same.
+      if (r.t === 'error' && /program has ended/.test(r.error || '')) { over(S); r = await restart(); }
+    }
     S.submitting = false;
     if (r.t === 'done') { S.known = ''; if (S.draft) syncDraft(S); }
     else if (textOverride == null) { S.draft = text + (S.draft ? '\n' + S.draft : ''); S.draftDirty = true; const d = $('ltDraft'); if (d && mounted === S) d.value = S.draft; note(S, (r.error || 'not sent') + ' — your message is back in the box'); }
@@ -416,10 +604,18 @@
   const queued = new Set();
   function paint(S) { if (queued.has(S)) return; queued.add(S); requestAnimationFrame(() => { queued.delete(S); if (mounted === S && document.querySelector('[data-live-terminal="1"]')) render(S); }); }
   function render(S) {
+    const v = !calm() ? $('view') : null;
+    const wasAtTail = !!(v && typeof readerAtTail === 'function' && readerAtTail());
     const st = S.state, name = S.name;
     const live = S.open && !S.ended;
     const dock = document.querySelector('[data-live-terminal="1"]');
     dock.classList.toggle('lt-ended', !live);
+    const rb = $('ltRestart');
+    if (rb) {
+      rb.disabled = !!S.restartPending;
+      rb.textContent = S.restartPending ? '↻ restarts when idle' : '↻ restart';
+      rb.setAttribute('aria-busy', S.restartPending ? 'true' : 'false');
+    }
     // Notes: ours for a few seconds, the server's while they hold.
     const n = $('ltNote');
     let noteText = S.note && Date.now() - S.noteAt < 4000 ? S.note : '';
@@ -430,20 +626,61 @@
     n.hidden = !noteText; n.textContent = noteText; n.classList.toggle('lt-warn', !!st.notice && noteText === st.notice);
     // Ended or not started: an ordinary box; the program starts on focus or Send.
     if (!live) {
-      for (const id of ['ltStatus', 'ltNow', 'ltChoice', 'ltPanel', 'ltKeybar', 'ltMenu']) $(id).hidden = true;
+      for (const id of ['ltStatus', 'ltLive', 'ltNow', 'ltChoice', 'ltPanel', 'ltKeybar', 'ltMenu']) $(id).hidden = true;
       $('ltCompose').classList.remove('off');
       const draft = $('ltDraft');
       draft.placeholder = S.ended ? `Message ${name} — it starts again from this conversation` : `Message ${name}`;
       $('ltSend').disabled = S.submitting;
       $('ltFooter').textContent = '';
       say(S, S.ended ? name + ' is not running. Your next message starts it again.' : '');
+      if (wasAtTail && v) v.scrollTop = v.scrollHeight;
       return;
     }
     // working
     $('ltStatus').hidden = !st.status;
     if (st.status) $('ltStatusText').textContent = calm() ? 'Working…' : st.status.text;
-    const now = $('ltNow'); now.hidden = !st.now || calm();
-    if (st.now && !calm()) now.innerHTML = `<div class="lt-cap">in the terminal now</div><pre>${st.now.map(cells).join('\n')}</pre>`;
+    // What it is doing, from its own record: the step being written, the
+    // command and its output so far. Replaces the raw lines of its screen.
+    const lv = liveView(S.agent, name, !!st.status), liveEl = $('ltLive');
+    liveEl.hidden = !lv;
+    if (lv) {
+      // On a calm screen (e-ink): the line only, no growing text.
+      const body = calm() ? '' : lv.body;
+      const thinkNote = calm() ? '' : (lv.thinkNote || '');
+      const k = JSON.stringify([lv.head, lv.facts, lv.kind, body.length, body.slice(-200), thinkNote.length]);
+      if (liveEl.dataset.k !== k) {
+        liveEl.dataset.k = k;
+        liveEl.dataset.kind = lv.kind;
+        if (!liveEl.firstChild) liveEl.innerHTML = '<div class="lt-live-head"><span class="lt-live-what"></span><span class="lt-live-facts"></span></div><details class="lt-live-think" hidden><summary>Thought</summary><pre class="lt-live-think-body"></pre></details><pre class="lt-live-body"></pre>';
+        liveEl.querySelector('.lt-live-what').textContent = lv.head;
+        liveEl.querySelector('.lt-live-facts').textContent = lv.facts.join(' \u00b7 ');
+        const thinkEl = liveEl.querySelector('.lt-live-think');
+        if (thinkEl) {
+          thinkEl.hidden = !thinkNote;
+          if (thinkNote) thinkEl.querySelector('.lt-live-think-body').textContent = thinkNote;
+        }
+        const pre = liveEl.querySelector('.lt-live-body');
+        pre.hidden = !body;
+        // Kept at its end while it grows, unless the reader scrolled up.
+        const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+        pre.textContent = body;
+        if (atEnd) pre.scrollTop = pre.scrollHeight;
+      }
+    }
+    // Idle: the model and how full its context is stay in the caption.
+    const who = $('ltWho');
+    if (who) {
+      const a = S.agent, bits = [name + "'s own program"];
+      if (a && a.model) bits.push(a.model);
+      if (a && a.last) { const had = (a.last.input || 0) + (a.last.cacheRead || 0) + (a.last.output || 0); if (had > 0) bits.push(tokens(had) + ' tokens of context'); }
+      const text = bits.join(' \u00b7 ');
+      if (who.textContent !== text) who.textContent = text;
+    }
+    // Suppress raw terminal rows whenever agent-live is tracking the turn
+    // (including `between` steps) so `#ltNow` never flashes ANSI chrome.
+    const hideNow = !!(lv && (lv.body || (S.agent && S.agent.phase === 'between')));
+    const now = $('ltNow'); now.hidden = !st.now || calm() || hideNow;
+    if (st.now && !calm() && !hideNow) now.innerHTML = `<div class="lt-cap">in the terminal now</div><pre>${st.now.map(cells).join('\n')}</pre>`;
     // a question
     const ch = $('ltChoice'); ch.hidden = !st.choice;
     if (st.choice) {
@@ -508,6 +745,7 @@
       menu.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
     } else keys.removeAttribute('aria-activedescendant');
     $('ltFooter').innerHTML = (st.footer || []).map(f => `<span>${esc(f.text)}</span>`).join('');
+    if (wasAtTail && v) v.scrollTop = v.scrollHeight;
   }
 
   // ---- a new conversation, from the draft screen ----
@@ -517,10 +755,19 @@
   // message goes once its box is ready; the conversation opens once the
   // program has written it.
   const newWaiters = new Map();
-  // handoffFrom: the conversation this one continues (its history goes
-  // before the first message, harness/handoff.js).
-  LT.startNew = async function (harness, folder, prompt, onProgress = () => {}, mode = null, handoffFrom = null, account = null) {
-    const out = await postJson('/api/live-terminal/new', { harness, folder, ...(mode ? { mode } : {}), ...(handoffFrom ? { handoffFrom } : {}), ...(account && account !== 'default' ? { account } : {}) });
+  // opts:
+  //   onProgress(text)  what is happening, for the draft's line
+  //   mode         the prompt mode's key
+  //   handoffFrom  the conversation this one continues (its history goes
+  //                before the first message, harness/handoff.js)
+  //   account      the Claude account Claude Code answers as
+  //   pictures     [{ data (base64), mimeType }] attached in the program's
+  //                own box before the first message (a program that takes
+  //                pasted pictures, LT.takesPictures)
+  //   context      the draft's context chips, given to a program that takes
+  //                them (LT.takesContext; the server refuses them otherwise)
+  LT.startNew = async function (harness, folder, prompt, { onProgress = () => {}, mode = null, handoffFrom = null, account = null, pictures = [], context = [] } = {}) {
+    const out = await postJson('/api/live-terminal/new', { harness, folder, ...(mode ? { mode } : {}), ...(handoffFrom ? { handoffFrom } : {}), ...(account && account !== 'default' ? { account } : {}), ...(context && context.length ? { context } : {}) });
     if (!out || out.error || !out.key) throw new Error((out && out.error) || 'it did not start');
     const temp = out.key;
     const named = new Promise(resolve => newWaiters.set(temp, resolve));
@@ -536,6 +783,11 @@
     let r = null;
     for (let i = 0; i < 20; i++) {
       await until(() => S.open && S.state.composer && !S.state.choice && !S.state.status, 10 * 60 * 1000);
+      if (pictures && pictures.length) {
+        onProgress(pictures.length === 1 ? 'attaching the picture…' : 'attaching ' + pictures.length + ' pictures…');
+        const given = pictures; pictures = []; // once, whatever the message then does
+        await LT.attach(temp, given.map(p => ({ data: p.data, mimeType: p.mimeType || p.mime || 'image/png' })));
+      }
       onProgress('sending…');
       r = await submit(S, prompt);
       if (r.t === 'done') break;
@@ -593,7 +845,7 @@
     <details class="set-field"><summary>start them with options</summary>
       ${Object.keys(names).map(id => `<label for="ltArgs_${esc(id)}">${esc(names[id])}</label><input id="ltArgs_${esc(id)}" data-args="${esc(id)}" type="text" spellcheck="false" autocomplete="off" value="${esc(((c.args || {})[id] || []).map(a => /[\s"']/.test(a) ? JSON.stringify(a) : a).join(' '))}" placeholder="${id === 'claude' ? '--permission-mode default' : id === 'codex' ? '-c approval_policy="on-request"' : ''}"${dis}>`).join('')}
       <div class="set-help">Words added to the program's command each time it starts here, for that run only: nothing is written into the agent's own settings. Quote a word that holds spaces.</div></details>
-    <div class="set-help">"When I choose": Chattering's own box, with "Continue in its own program" in the + menu. "Always": its program, with Chattering's box a click away. Claude Code, Antigravity and Muse Code have no box of Chattering's own: set to "never", Claude Code's conversations open in a terminal window on this computer instead, and Antigravity's and Muse Code's are only read here.</div>
+    <div class="set-help">"When I choose": Chattering's own box (live word-by-word streaming, model &amp; mode pickers), with "Continue in its own program" in the + menu whenever you need its interactive approvals, questions or native / commands. "Always": its own interactive program embedded right here, with "Use Chattering's box" a click away (for Pi, Codex and Antigravity). Claude Code and Muse Code have no box of Chattering's own: set to "never", Claude Code opens in a desktop terminal window instead, and Muse Code is read-only here.</div>
     <div class="set-field"><label for="ltSetArtifacts">pages Claude Code makes</label>
       <select id="ltSetArtifacts"${dis}>${[['chattering', 'open in Chattering'], ['both', 'open in Chattering; on claude.ai when I ask for a link'], ['agent', 'on claude.ai only']].map(([v, l]) => `<option value="${v}"${(c.artifacts || 'chattering') === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
       <div class="set-help">"Open in Chattering": Claude Code gets Chattering's artifact tools (the panel beside the conversation, and small visuals inline), as Pi has, and its own claude.ai publishing is off while Chattering runs it. Pages it does publish to claude.ai show here as well, a copy kept with each version, with the claude.ai link beside it (claude.ai cannot be shown inside Chattering). Applies to programs started after the change.</div></div>
@@ -604,7 +856,7 @@
     <div class="set-help">Everything the program showed and every key it received, kept like the conversation's own file (compressed, readable only by this computer's account, in Chattering's data folder). It is how a glitch is replayed and fixed. It holds whatever passed through the program, including anything typed into it.</div>
     <h3>what to know</h3>
     <ul class="set-help">
-      <li>Replies appear in the conversation as each message is written to its file. Word by word only where the program prints it so (Pi does; Claude Code and Codex print a reply when it is done).</li>
+      <li>Replies appear in the conversation as each message is written to its file. In Chattering's own box, Pi, Codex and Antigravity stream word by word; inside their own program, updates follow what the program writes to its file (Pi prints live; Antigravity flushes every few seconds; Claude Code and Codex write when done).</li>
       <li>An update of an agent can change what its program shows. Chattering reads it with general rules and a small profile per agent, checked against recorded sessions; anything it does not understand is shown as drawn, with keys to answer it.</li>
       <li>It runs as this computer's account, with its own sign-in to each agent: for you and your household, not for guests or people walled in a shared project.</li>
       <li>Using a personal plan from other devices, or for other people, may not be what an agent's terms allow: check them.</li>

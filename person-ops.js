@@ -45,7 +45,15 @@ let folderIndex = null;
 // The agents whose conversations are read in their own formats (design/108).
 const AGENT_READERS = {
   codex: () => { const t = require('./harness/codex-transcript.js'); return { parse: t.parseCodexRollout, image: t.codexImageAt }; },
-  agy: () => { const t = require('./harness/agy-transcript.js'); return { parse: t.parseAgyConversation, image: t.agyImageAt }; },
+  // Antigravity: its database, and the pictures its steps looked at (files
+  // beside it, design/115; "media:<n>" names one of those).
+  agy: () => {
+    const t = require('./harness/agy-transcript.js'), media = require('./harness/agy-media.js');
+    return {
+      parse: (file, opts = {}) => t.parseAgyConversation(file, { ...opts, media: media.mediaOf(file) }),
+      image: (file, entry, at) => { const m = /^media:(\d+)$/.exec(String(at)); return m ? media.mediaAt(file, entry, m[1]) : t.agyImageAt(file, entry, at); },
+    };
+  },
   muse: () => { const t = require('./harness/muse-transcript.js'); return { parse: t.parseMuseSession, image: null }; },
 };
 const agentReader = harness => {
@@ -55,6 +63,9 @@ const agentReader = harness => {
 };
 // This account's Claude subscriptions (its own home's folders).
 const claudeAccounts = () => require('./claude-accounts.js').createClaudeAccounts();
+const guestHost = () => require('./harness/guest-host.js');
+const agyHost = () => require('./harness/agy-host.js');
+const googleCloud = () => require('./google-cloud-host.js');
 const OPS = {
   // ---- agents' own conversation files (design/108) ----
   // Codex, Antigravity and Muse Code conversations, read in their own
@@ -62,7 +73,74 @@ const OPS = {
   // readable only by its owner once its program has closed it, and a reader
   // that follows a reference of the file (a Codex fork's parent) must reach
   // only what this account may.
+  // A picture for an agent's own program to paste (design/115,
+  // harness/terminal/clipboard/clip.sh): its bytes in `file`, its type in
+  // `file`.type, readable by this account only. data null: taken away.
+  // 'agent.paste.waiting': still there (the program has not asked for it).
+  'agent.paste': async (file, data, mime) => {
+    const f = abs(file);
+    if (!/\.paste$/.test(f)) throw Object.assign(new Error('not a paste file'), { code: 'EINVAL' });
+    if (data == null) { await fsp.rm(f, { force: true }); await fsp.rm(f + '.type', { force: true }); return false; }
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(String(mime))) throw Object.assign(new Error('not a picture this program takes'), { code: 'EINVAL' });
+    await fsp.mkdir(path.dirname(f), { recursive: true, mode: 0o700 });
+    await fsp.writeFile(f + '.type', String(mime) + '\n', { mode: 0o600 });
+    const tmp = f + '.' + process.pid + '.tmp';
+    await fsp.writeFile(tmp, Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'base64'), { mode: 0o600 });
+    await fsp.rename(tmp, f);
+    return true;
+  },
+  'agent.paste.waiting': async file => { try { await fsp.access(abs(file)); return true; } catch { return false; } },
+  // What the program is doing now: its newest step, still being written
+  // (design/115). Antigravity only; cheap whatever the conversation's length.
+  'agent.live': (harness, file, liveDir = null, pid = null) => {
+    if (harness !== 'agy') throw Object.assign(new Error('no live reader for ' + harness), { code: 'EINVAL' });
+    if (liveDir || pid) return agyHost().liveWithHook(abs(file), liveDir ? abs(liveDir) : null, pid || null);
+    return require('./harness/agy-transcript.js').liveStep(abs(file));
+  },
+  'agent.diffs': (harness, file, opts = {}) => {
+    if (harness !== 'agy') throw Object.assign(new Error('no diff reader for ' + harness), { code: 'EINVAL' });
+    return require('./harness/agy-diffs.js').agyEditOps(abs(file), { cwd: opts && typeof opts.cwd === 'string' ? opts.cwd : null });
+  },
+  'agent.tools': (harness, file) => {
+    if (harness !== 'agy') throw Object.assign(new Error('no tool-list reader for ' + harness), { code: 'EINVAL' });
+    return require('./harness/agy-diffs.js').agyToolList(abs(file)).tools;
+  },
   'agent.transcript': async (harness, file, opts = {}) => agentReader(harness).parse(abs(file), { mtimeMs: opts && Number.isFinite(opts.mtimeMs) ? opts.mtimeMs : null }),
+  // The arguments of one tool call, whole: a widget's page (design/87).
+  'agent.toolArgs': (harness, file, entry, callId) => {
+    if (harness !== 'agy') throw Object.assign(new Error('no tool reader for ' + harness), { code: 'EINVAL' });
+    return require('./harness/agy-transcript.js').agyToolArgs(abs(file), entry, callId);
+  },
+  // Hosted Antigravity menus and turns, run as this account (harness/agy-host.js).
+  'agy.menus': spec => agyHost().menus(spec || {}),
+  'agy.run.start': spec => agyHost().start(spec || {}),
+  'agy.run.read': (id, from) => agyHost().read(id, from),
+  'agy.run.stop': id => agyHost().stop(id),
+  // What Chattering keeps in this account's Antigravity settings (design/87,
+  // harness/agy-instructions.js): named hook groups in hooks.json, named MCP
+  // servers in mcp_config.json; everything else there stays as it is. A
+  // file that is not readable JSON is left alone, and said.
+  // spec: { hooks: { name: group }, mcp: { name: server } }.
+  'agy.settings': async (spec = {}) => {
+    const dir = path.join(require('os').homedir(), '.gemini', 'config');
+    const problems = [];
+    const merge = async (name, put) => {
+      const file = path.join(dir, name);
+      let data = {};
+      try { const text = await fsp.readFile(file, 'utf8'); data = text.trim() ? JSON.parse(text) : {}; }
+      catch (e) { if (e.code !== 'ENOENT') { problems.push('~/.gemini/config/' + name + ' is not readable JSON (' + e.message + '): Chattering\u2019s entries were not added.'); return; } }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) { problems.push('~/.gemini/config/' + name + ' is not a JSON object: Chattering\u2019s entries were not added.'); return; }
+      const next = put(data);
+      if (JSON.stringify(next) === JSON.stringify(data)) return;
+      await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+      const tmp = file + '.' + process.pid + '.tmp';
+      await fsp.writeFile(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+      await fsp.rename(tmp, file);
+    };
+    if (spec.hooks && typeof spec.hooks === 'object') await merge('hooks.json', data => ({ ...data, ...spec.hooks }));
+    if (spec.mcp && typeof spec.mcp === 'object') await merge('mcp_config.json', data => ({ ...data, mcpServers: { ...(data.mcpServers && typeof data.mcpServers === 'object' ? data.mcpServers : {}), ...spec.mcp } }));
+    return { ok: !problems.length, problems };
+  },
   // ---- their people folder, readable here as declared (design/108) ----
   // The people folder grants the server read (an ACL, design/105), but a
   // program that creates its files 0600 and folders 0700 (Claude Code,
@@ -166,6 +244,37 @@ const OPS = {
       return { email: st.email || null, plan: st.subscriptionType || null, ok: !!st.loggedIn };
     } catch { return { email: null, plan: null, ok: false }; }
   },
+  // ---- other agents as answerers (design/114) ----
+  // Antigravity and Muse Code answering one question without their screen,
+  // on this account's own sign-in with them (harness/guest-host.js): who is
+  // signed in and which models, one run (start, read its lines, stop), its
+  // own record of the run read with the agent's reader, signing in.
+  'guest.status': spec => guestHost().status(spec || {}),
+  'guest.start': spec => guestHost().start(spec),
+  'guest.read': (id, from) => guestHost().read(id, from),
+  'guest.stop': id => guestHost().stop(id),
+  'guest.write': (id, text) => guestHost().write(id, text),
+  'guest.login': spec => guestHost().loginStart(spec || {}),
+  'guest.logout': spec => guestHost().logout(spec || {}),
+  'guest.accounts': () => guestHost().listAccounts(),
+  'guest.account.add': name => guestHost().addAccount(String(name || '').trim().toLowerCase()),
+  'guest.account.remove': name => guestHost().removeAccount(String(name || '')),
+  'guest.record': async (spec = {}) => {
+    const found = guestHost().recordFile(spec);
+    if (!found) return null;
+    const parsed = await agentReader(String(spec.harness)).parse(found.file, {});
+    const ctx = parsed && parsed.meta && parsed.meta.ctx;
+    return { file: found.file, messages: (parsed && parsed.messages) || [], used: ctx && Number(ctx.used) || null };
+  },
+  // ---- Google Cloud without a key (design/114, google-cloud-host.js) ----
+  // Their own Google sign-in for Gemini on Vertex AI: who is signed in,
+  // Google's own sign-in program (read and answered like guest.login), the
+  // file Pi reads.
+  'google.status': spec => googleCloud().status(spec || {}),
+  'google.login': spec => googleCloud().loginStart(spec || {}),
+  'google.connect': spec => googleCloud().connect(spec || {}),
+  'google.lane': spec => googleCloud().setLane(spec || {}),
+  'google.disconnect': spec => googleCloud().disconnect(spec || {}),
   // ---- their processes ----
   // A signal to one of their processes: Linux allows only their own.
   'process.signal': (pid, signal = 'SIGTERM') => {
