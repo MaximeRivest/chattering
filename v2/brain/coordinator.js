@@ -28,9 +28,11 @@ function autoTitleFromText(text) {
 }
 
 class AgentCoordinator {
-  constructor({ notebook, hands }) {
+  constructor({ notebook, hands, resolveMode = null, onUsage = null }) {
     this.notebook = notebook;
     this.hands = hands;
+    this.resolveMode = resolveMode;
+    this.onUsage = onUsage;
     this.activeRuns = new Map();       // runId -> runState
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
@@ -104,12 +106,14 @@ class AgentCoordinator {
     }
 
     const parentId = rawEnvelope.parentId !== undefined ? rawEnvelope.parentId : conv.headNodeId;
+    const modeKey = rawEnvelope.modeKey !== undefined ? String(rawEnvelope.modeKey || '') : (conv.modeKey || '');
     const callerEnvelope = {
       text,
       parts,
       images,
       accessMode,
       targets,
+      modeKey,
       explicitParentId: rawEnvelope.parentId !== undefined ? rawEnvelope.parentId : null,
       intent: rawEnvelope.intent || 'send',
     };
@@ -154,9 +158,28 @@ class AgentCoordinator {
     const parentId = envelope.parentId !== undefined ? envelope.parentId : conv.headNodeId;
     const pathBeforeUser = parentId ? this.notebook.getPathToNode(conv.id, parentId) : [];
 
-    // Update default title on first user turn.
+    // Update default title on first user turn, and persist prompt mode if changed.
+    const convPatch = {};
     if (conv.title === 'New conversation' && envelope.text) {
-      this.notebook.updateConversation(conv.id, { title: autoTitleFromText(envelope.text) });
+      convPatch.title = autoTitleFromText(envelope.text);
+    }
+    const prevModeKey = conv.modeKey || '';
+    const nextModeKey = envelope.modeKey !== undefined ? String(envelope.modeKey || '') : prevModeKey;
+    if (nextModeKey !== prevModeKey) {
+      convPatch.modeKey = nextModeKey;
+    }
+    if (Object.keys(convPatch).length) {
+      this.notebook.updateConversation(conv.id, convPatch);
+    }
+
+    // Inject prompt mode instructions when starting a fresh session or switching mode.
+    let modePrefix = '';
+    if (nextModeKey && typeof this.resolveMode === 'function') {
+      const modeObj = this.resolveMode(nextModeKey);
+      if (modeObj && modeObj.instructions && (pathBeforeUser.length === 0 || nextModeKey !== prevModeKey)) {
+        const hdr = `<!-- chattering-mode ${JSON.stringify({ key: modeObj.key, label: modeObj.label || modeObj.key })} -->`;
+        modePrefix = `${hdr}\n# Current prompt mode: ${modeObj.label || modeObj.key}\n${String(modeObj.instructions).trim()}\n<!-- /chattering-mode -->\n\n`;
+      }
     }
 
     // Store images metadata in parts (never duplicating huge base64 strings twice).
@@ -184,7 +207,7 @@ class AgentCoordinator {
       setHead: true,
     });
 
-    const promptText = renderUserPartsIntoPrompt(envelope.text, envelope.parts);
+    const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, envelope.parts);
     const assistantNodes = [];
 
     for (let i = 0; i < envelope.targets.length; i++) {
@@ -415,6 +438,19 @@ class AgentCoordinator {
         });
       }
 
+      if (finalStatus === 'completed' && latestUsage && typeof this.onUsage === 'function') {
+        try {
+          this.onUsage({
+            conversationId: conv.id,
+            nodeId: node.id,
+            agentId: target.agentId,
+            accountId,
+            modelId: node.modelId,
+            usage: latestUsage,
+          });
+        } catch {}
+      }
+
       if (finalStatus === 'cancelled') {
         this.notebook.holdQueue(conv.id);
       } else {
@@ -585,6 +621,163 @@ class AgentCoordinator {
     this.notebook.resumeQueue(conversationId);
     this._maybeDrainQueue(conversationId);
     return { queue: this.notebook.listQueue(conversationId) };
+  }
+
+  // Regenerate a sibling answer for an existing user node (creates a side-by-side sibling).
+  async regenerateAnswer(conversationId, userNodeId, { target = null, accessMode = null } = {}) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const userNode = this.notebook.getNode(userNodeId);
+    if (!userNode || userNode.conversationId !== conversationId || userNode.kind !== 'user') {
+      throw Object.assign(new Error('User turn not found.'), { status: 404 });
+    }
+    const existingSiblings = this.notebook.getConversationNodes(conversationId)
+      .filter(n => n.parentId === userNodeId && n.kind === 'assistant');
+    const prev = existingSiblings[existingSiblings.length - 1] || null;
+    const chosen = target || (prev ? {
+      agentId: prev.agentId || 'agy',
+      accountId: prev.accountId || 'default',
+      modelId: prev.modelId || null,
+      modelLabel: prev.modelLabel || prev.modelId || prev.agentId || 'AI',
+      effort: prev.effort || 'normal',
+    } : { agentId: 'agy', accountId: 'default', modelId: null, modelLabel: 'AI', effort: 'normal' });
+
+    const effectiveAccess = ACCESS_IDS.has(accessMode)
+      ? accessMode
+      : (prev && ACCESS_IDS.has(prev.accessMode) ? prev.accessMode : (userNode.accessMode || 'full'));
+
+    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
+    const accountId = chosen.accountId || 'default';
+    const conn = this._connectionFor(chosen.agentId, accountId);
+    const agentLabel = (conn && conn.accountLabel) || chosen.agentId;
+
+    const pathBeforeUser = userNode.parentId ? this.notebook.getPathToNode(conv.id, userNode.parentId) : [];
+    const binding = userNode.parentId
+      ? this.notebook.getNativeBinding(conv.id, chosen.agentId, accountId, userNode.parentId)
+      : null;
+
+    let handoffTurns = null;
+    let handoffReceipt = null;
+    if (!binding && pathBeforeUser.length > 0) {
+      const h = buildHandoffContext(pathBeforeUser, {
+        targetAgentName: agentLabel,
+        targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
+      });
+      handoffTurns = h.turns;
+      handoffReceipt = h.receipt;
+    }
+
+    const assistantNode = this.notebook.createNode({
+      conversationId: conv.id,
+      parentId: userNode.id,
+      kind: 'assistant',
+      status: 'running',
+      author: chosen.agentId,
+      agentId: chosen.agentId,
+      accountId,
+      modelId: chosen.modelId || (conn && conn.defaultModelId) || null,
+      modelLabel: chosen.modelLabel || chosen.modelId || agentLabel,
+      effort: chosen.effort || 'normal',
+      accessMode: effectiveAccess,
+      text: '',
+      blocks: [],
+      handoffReceipt,
+      setHead: true,
+    });
+
+    const promptText = renderUserPartsIntoPrompt(userNode.text, (userNode.parts || []).filter(p => p.kind !== 'image'));
+    await this._launchRun({
+      conv,
+      node: assistantNode,
+      target: chosen,
+      accountId,
+      promptText,
+      images: [],
+      accessMode: effectiveAccess,
+      binding,
+      handoffTurns,
+    });
+
+    return { assistantNode };
+  }
+
+  // "Ask again": aborts a stuck run (0 output) and retries cleanly on the same user turn.
+  async askAgain(conversationId, nodeId) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const stuck = this.notebook.getNode(nodeId);
+    if (!stuck || stuck.conversationId !== conversationId || !stuck.parentId) {
+      throw Object.assign(new Error('Running reply not found.'), { status: 404 });
+    }
+    await this.stopConversation(conversationId, nodeId);
+    this.notebook.updateNode(nodeId, {
+      status: 'cancelled',
+      errorText: 'Timed out waiting for first word — asked again.',
+    }, { eventType: 'node_status' });
+    return this.regenerateAnswer(conversationId, stuck.parentId, {
+      target: {
+        agentId: stuck.agentId || 'agy',
+        accountId: stuck.accountId || 'default',
+        modelId: stuck.modelId || null,
+        modelLabel: stuck.modelLabel || stuck.modelId || stuck.agentId || 'AI',
+        effort: stuck.effort || 'normal',
+      },
+      accessMode: stuck.accessMode || 'full',
+    });
+  }
+
+  // Compact the active branch into a single crisp summary checkpoint node.
+  async compactConversation(conversationId, { target = null, instructions = '' } = {}) {
+    const conv = this.notebook.getConversation(conversationId);
+    if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    if (!conv.headNodeId) throw Object.assign(new Error('Nothing to compact yet.'), { status: 400 });
+    const pathNodes = this.notebook.getPathToNode(conversationId, conv.headNodeId);
+    if (pathNodes.length < 2) throw Object.assign(new Error('Conversation is already short.'), { status: 400 });
+
+    const lastAssistant = [...pathNodes].reverse().find(n => n.kind === 'assistant' || n.kind === 'merge');
+    const chosen = target || (lastAssistant ? {
+      agentId: lastAssistant.agentId || 'agy',
+      accountId: lastAssistant.accountId || 'default',
+      modelId: lastAssistant.modelId || null,
+      modelLabel: lastAssistant.modelLabel || lastAssistant.modelId || lastAssistant.agentId || 'AI',
+      effort: 'normal',
+    } : { agentId: 'agy', accountId: 'default', modelId: null, modelLabel: 'AI', effort: 'normal' });
+
+    const h = buildHandoffContext(pathNodes, { targetAgentName: chosen.modelLabel || chosen.agentId });
+    const transcript = h.turns.map(t => `${t.role === 'user' ? 'USER' : 'ASSISTANT'}:\n${t.text}`).join('\n\n---\n\n');
+    const extra = instructions && String(instructions).trim() ? `\nExtra focus requested by user: ${String(instructions).trim()}\n` : '';
+    const promptText = `Summarize this conversation so another AI can seamlessly pick up right where it left off. Keep: key goals, decisions made, files modified or inspected (exact paths), commands/tests run and their results, and open next steps. Be concise, accurate, and structured.${extra}\n\n${transcript}`;
+
+    const compactNode = this.notebook.createNode({
+      conversationId: conv.id,
+      parentId: conv.headNodeId,
+      kind: 'compact',
+      status: 'running',
+      author: chosen.agentId,
+      agentId: chosen.agentId,
+      accountId: chosen.accountId || 'default',
+      modelId: chosen.modelId,
+      modelLabel: `Compacted by ${chosen.modelLabel || chosen.agentId}`,
+      effort: chosen.effort || 'normal',
+      accessMode: 'look',
+      text: '',
+      blocks: [],
+      setHead: true,
+    });
+
+    await this._launchRun({
+      conv,
+      node: compactNode,
+      target: chosen,
+      accountId: chosen.accountId || 'default',
+      promptText,
+      images: [],
+      accessMode: 'look',
+      binding: null,
+      handoffTurns: null,
+    });
+
+    return { compactNode };
   }
 }
 

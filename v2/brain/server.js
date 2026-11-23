@@ -189,6 +189,14 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
 
     // ---- REST API (/api/v2/*) ----
     try {
+      if (method === 'GET' && pathname === '/api/v2/modes') {
+        return sendJson(res, 200, { modes: [] }, cookieHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/api/v2/plan-limits') {
+        return sendJson(res, 200, { planLimits: null }, cookieHeaders);
+      }
+
       if (method === 'GET' && pathname === '/api/v2/agents') {
         const refresh = urlObj.searchParams.get('refresh') === '1';
         const cwd = urlObj.searchParams.get('cwd') || null;
@@ -336,6 +344,26 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           const body = await readJsonBody(req);
           const result = await coordinator.mergeAnswers(convId, body.userNodeId, body);
           return sendJson(res, 200, result, cookieHeaders);
+        }
+        if (sub === 'regenerate' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await coordinator.regenerateAnswer(convId, body.userNodeId, body);
+          return sendJson(res, 200, result, cookieHeaders);
+        }
+        if (sub === 'ask-again' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await coordinator.askAgain(convId, body.nodeId);
+          return sendJson(res, 200, result, cookieHeaders);
+        }
+        if (sub === 'compact' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await coordinator.compactConversation(convId, body);
+          return sendJson(res, 200, result, cookieHeaders);
+        }
+        if (sub === 'mode' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const updated = notebook.updateConversation(convId, { modeKey: String(body.modeKey || '') });
+          return sendJson(res, 200, { conversation: updated }, cookieHeaders);
         }
         if (sub === 'queue/resume' && method === 'POST') {
           const result = coordinator.resumeQueue(convId);

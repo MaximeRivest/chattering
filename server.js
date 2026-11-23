@@ -23380,6 +23380,15 @@ const APP_FILES = {
     '/recent-files.js': { file: 'recent-files.js', type: 'application/javascript; charset=utf-8', cache: 'no-cache' },
     '/sidebar-projects.js': { file: 'sidebar-projects.js', type: 'application/javascript; charset=utf-8', cache: 'no-cache' },
     '/project-scope.js': { file: 'project-scope.js', type: 'application/javascript; charset=utf-8', cache: 'no-cache' },
+    // Chattering v2 unified chat UI modules (embedded in app.html via toggle).
+    '/v2/ui/app.js': { file: 'v2/ui/app.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/state.js': { file: 'v2/ui/state.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/composer.js': { file: 'v2/ui/composer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/timeline.js': { file: 'v2/ui/timeline.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/markdown.js': { file: 'v2/ui/markdown.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/tree-drawer.js': { file: 'v2/ui/tree-drawer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/workspace-panel.js': { file: 'v2/ui/workspace-panel.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/styles.css': { file: 'v2/ui/styles.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/icon-192.png': { file: 'icons/icon-192.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
     '/icon-512.png': { file: 'icons/icon-512.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
     '/apple-touch-icon.png': { file: 'icons/apple-touch-icon.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
@@ -24209,6 +24218,29 @@ async function handleRequest(req, res) {
           g.notePath = e.notePath || null;
         }
       }
+      // Also include matching Chattering v2 Master Notebook conversations for this person.
+      try {
+        const v2Hits = getV2Bridge().searchForUser(identity, q, 15);
+        if (v2Hits.length) {
+          const seenKeys = new Set(out.groups.map(g => g.key).filter(Boolean));
+          for (const h of v2Hits) {
+            if (seenKeys.has(h.key)) continue;
+            out.groups.unshift({
+              key: h.key,
+              v2: true,
+              v2Id: h.v2Id,
+              title: h.title,
+              timelineTitle: h.title,
+              project: h.project,
+              cwd: h.cwd,
+              source: 'v2',
+              lastTs: h.mtime,
+              hits: h.snippet ? [{ role: 'assistant', text: h.snippet, snippet: h.snippet }] : [],
+            });
+            out.total = (Number(out.total) || 0) + 1;
+          }
+        }
+      } catch {}
       json(res, 200, { q, tookMs: Date.now() - t0, sem: semanticEnabled(), ...out });
     } else if (u.pathname === '/api/search/semantic') {
       // Stage two: late-interaction hits from the GPU server. Failures are
@@ -27824,7 +27856,10 @@ async function handleRequest(req, res) {
       sweepOrphanFanouts();
       await refreshProjectFolds().catch(() => {});
       syncSearchIndex();
+      try { getV2Bridge().notifyExternalChange(identity); } catch {}
       json(res, 200, { ok: true, count: Object.keys(index).length });
+    } else if (u.pathname.startsWith('/api/v2/')) {
+      return getV2Bridge().handleRequest(req, res, u, identity);
     } else {
       json(res, 404, { error: 'not found' });
     }
@@ -27857,10 +27892,84 @@ function ensureLanTls() {
 // already landed, mark each job with a visible reason, write the durable
 // snapshot, then exit. Without this, a restart killed the warm pi children
 // mid-answer and the run vanished with no trace.
+// ---------- Chattering v2 unified chat engine (Master Notebook + per-account Hands) ----------
+let v2BridgeInstance = null;
+function getV2Bridge() {
+  if (v2BridgeInstance) return v2BridgeInstance;
+  const { createV2Bridge } = require('./v2/brain/v1-bridge.js');
+  const { createHost } = require('./account-manager.js');
+  const dbPath = process.env.CHATTERING_V2_DB || path.join(DIRS.data, 'v2-notebook.db');
+  v2BridgeInstance = createV2Bridge({
+    dbPath,
+    appDir: __dirname,
+    nodePath: () => process.env.CHATTERING_NODE || process.execPath,
+    createHost,
+    principalFor,
+    isOwnerTier: policy.isOwnerTier,
+    listPromptModes,
+    getPlanLimits: async identity => {
+      try {
+        const who = planViewerOf(identity);
+        return { ...planLimits.view(who), reserve: Number(appSettings.planReserve) || 0 };
+      } catch {
+        return null;
+      }
+    },
+    observePlanUsage: (identity, info) => {
+      try {
+        const acct = principalAccount(principalFor(identity)) || '';
+        planLimits.used(acct, { harness: info.agentId === 'pi' ? '' : info.agentId, provider: info.modelId || '' });
+      } catch {}
+    },
+    resolveV1Session: async (identity, v1Key) => {
+      const entry = index[v1Key];
+      if (!entry || !keyVisible(identity, v1Key)) return null;
+      const harness = harnessOfSource(entry.source);
+      const { sessionPath } = sessionPathsFor(v1Key);
+      if (!sessionPath) return null;
+      return {
+        sourceKey: `${harness}:${sessionPath}`,
+        harness,
+        sourcePath: sessionPath,
+        title: entry.title || entry.timelineTitle || 'Conversation',
+        cwd: entry.cwd || '',
+        projectId: entry.project || '',
+        mtimeMs: Number(entry.mtimeMs || Date.now()),
+      };
+    },
+    startLiveTerminalForV2: async (identity, { conv, agentId, accountId, nativeSessionId }) => {
+      const lt = liveTerminals();
+      const profile = liveTerminalProfiles.PROFILES[agentId];
+      if (!profile || !profile.program) throw Object.assign(new Error('No embedded terminal profile for ' + agentId), { status: 400 });
+      const refusal = liveTerminalRefusal(identity, agentId);
+      if (refusal) throw Object.assign(new Error(refusal), { status: 403 });
+      const cwd = conv.cwd || process.env.HOME || '/';
+      const temp = 'live:v2-' + conv.id + '-' + crypto.randomBytes(4).toString('hex');
+      const sid = nativeSessionId || lt.newSessionId(agentId);
+      const isNew = !nativeSessionId;
+      const pend = { harness: agentId, cwd, sessionId: sid, startedAt: Date.now(), key: null, userId: identity.user ? identity.user.id : 'owner' };
+      const launcher = await liveLauncher(identity, cwd, null, agentId, { claudeAccount: agentId === 'claude' && accountId && accountId !== 'default' ? accountId : null });
+      pend.root = launcher.root;
+      livePending.set(temp, pend);
+      liveIdentity.set(temp, identity);
+      try {
+        await lt.start(temp, { profileId: agentId, cwd, sessionId: sid, isNew, ...launcher });
+      } catch (e) {
+        livePending.delete(temp);
+        throw e;
+      }
+      return { ok: true, key: temp, harness: agentId, name: profile.name || agentId, resumed: !isNew };
+    },
+    log: msg => console.error(msg),
+  });
+  return v2BridgeInstance;
+}
+
 let shuttingDown = false;
 async function shutdownGracefully() {
   if (shuttingDown) return;
   shuttingDown = true;
+  try { if (v2BridgeInstance) v2BridgeInstance.close(); } catch {}
   // Shared documents: typing not yet on disk is written, histories saved.
   try { collab.flushAll(); } catch {}
   const sharedSaves = Promise.race([Promise.allSettled([...collabSaving]), sleep(3000)]);
@@ -28921,6 +29030,7 @@ function upgradeRequestInner(req, socket, head) {
   const gate = policy.checkRoute(identity, 'GET', u.pathname, u.searchParams, (key, right) => !index[key] || canDo(identity, right, targetOf(key)));
   if (!gate.ok) return refuseUpgrade(socket, 403, 'Forbidden');
   if (u.pathname.startsWith('/api/collab/')) return collabUpgrade(req, socket, head).catch(() => { try { socket.destroy(); } catch {} });
+  if (u.pathname === '/api/v2/ws') return getV2Bridge().handleUpgrade(req, socket, head, identity);
   if (u.pathname === '/api/voice/listen') return voiceListenUpgrade(req, socket, head);
   if (u.pathname === '/api/live-terminal/ws') {
     const lt = liveTerminals(), key = u.searchParams.get('id') || '';

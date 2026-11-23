@@ -12,6 +12,7 @@
 
 const files = require('./files.js');
 const registry = require('./adapters/registry.js');
+const externalSessions = require('./external-sessions.js');
 
 const activeRuns = new Map(); // runId -> { abort, respondApproval }
 
@@ -68,6 +69,14 @@ const OPS = {
 
   async gitDiff(cwd) {
     return files.gitDiff(cwd);
+  },
+
+  async scanExternalSessions(opts = {}) {
+    return externalSessions.scanExternalFiles(process.env, opts || {});
+  },
+
+  async parseExternalSession(harness, sourcePath, opts = {}) {
+    return externalSessions.parseExternalSessionFile(harness, sourcePath, opts || {});
   },
 
   // Start an AI turn via the requested adapter and stream canonical events back.

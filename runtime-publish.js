@@ -27,7 +27,7 @@ const { execFile } = require('child_process');
 
 // vendor: its scripts only (APP_FILE): a person's own process writes the
 // marked copy of a paper with pdf.js (reading-export.js, design/113).
-const APP_DIRS = ['extensions', 'harness', 'models', 'vendor'];
+const APP_DIRS = ['extensions', 'harness', 'models', 'vendor', 'v2'];
 const APP_FILE = /\.(?:js|cjs|mjs|ts|json)$/;
 const KEEP_RECENT = 3;
 const KEEP_YOUNGER_MS = 2 * 24 * 3600 * 1000;

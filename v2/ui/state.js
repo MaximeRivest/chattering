@@ -25,7 +25,9 @@ export async function api(path, { method = 'GET', body = null } = {}) {
 }
 
 export class Store {
-  constructor() {
+  constructor({ wsPath = '/ws' } = {}) {
+    this.wsPath = wsPath;
+    this.disposed = false;
     this.listeners = new Set();
     this.ws = null;
     this.wsState = 'connecting'; // connecting | live | offline
@@ -34,6 +36,8 @@ export class Store {
     this.agents = [];
     this.accessModes = [];
     this.effortLevels = [];
+    this.modes = [];
+    this.planLimits = null;
     this.projects = [];
     this.conversations = [];
     this.imported = [];
@@ -52,6 +56,17 @@ export class Store {
     this.selectedTargets = this._loadJson('ch2_targets', []);
     this.selectedEffort = localStorage.getItem('ch2_effort') || 'normal';
     this.selectedAccess = localStorage.getItem('ch2_access') || 'full';
+    this.selectedModeKey = localStorage.getItem('ch2_mode') || '';
+  }
+
+  destroy() {
+    this.disposed = true;
+    clearTimeout(this.reconnectTimer);
+    if (this.ws) {
+      try { this.ws.close(); } catch {}
+      this.ws = null;
+    }
+    this.listeners.clear();
   }
 
   _loadJson(key, fallback) {
@@ -68,6 +83,7 @@ export class Store {
       localStorage.setItem('ch2_targets', JSON.stringify(this.selectedTargets));
       localStorage.setItem('ch2_effort', this.selectedEffort);
       localStorage.setItem('ch2_access', this.selectedAccess);
+      localStorage.setItem('ch2_mode', this.selectedModeKey || '');
     } catch {}
   }
 
@@ -77,6 +93,7 @@ export class Store {
   }
 
   emit(reason = 'change') {
+    if (this.disposed) return;
     for (const fn of this.listeners) {
       try { fn(reason, this); } catch {}
     }
@@ -84,11 +101,13 @@ export class Store {
 
   async bootstrap() {
     this.connectWs();
-    const [agentsRes, projectsRes, convsRes, impRes] = await Promise.all([
+    const [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes] = await Promise.all([
       api('/api/v2/agents').catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
       api('/api/v2/projects').catch(() => ({ projects: [] })),
       api('/api/v2/conversations').catch(() => ({ conversations: [] })),
       api('/api/v2/imported').catch(() => ({ items: [] })),
+      api('/api/v2/modes').catch(() => ({ modes: [] })),
+      api('/api/v2/plan-limits').catch(() => ({ planLimits: null })),
     ]);
 
     this.agents = agentsRes.connections || [];
@@ -97,6 +116,8 @@ export class Store {
     this.projects = projectsRes.projects || [];
     this.conversations = convsRes.conversations || [];
     this.imported = impRes.items || [];
+    this.modes = modesRes.modes || [];
+    this.planLimits = limitsRes.planLimits || null;
 
     this._ensureValidTargets();
     this.emit('bootstrap');
@@ -144,6 +165,9 @@ export class Store {
     const snap = await api(`/api/v2/conversations/${encodeURIComponent(convId)}`);
     this.activeConvId = convId;
     this.conversation = snap.conversation;
+    if (snap.conversation && snap.conversation.modeKey !== undefined) {
+      this.selectedModeKey = snap.conversation.modeKey || this.selectedModeKey;
+    }
     this.nodes = new Map((snap.nodes || []).map(n => [n.id, n]));
     this.approvals = new Map((snap.approvals || []).map(a => [a.id, a]));
     this.queue = snap.queue || [];
@@ -151,6 +175,15 @@ export class Store {
     this._subscribeWsToActive();
     this.emit('conversation_opened');
     return snap;
+  }
+
+  async openV1Key(v1Key) {
+    const res = await api('/api/v2/open-v1', { method: 'POST', body: { key: v1Key } });
+    if (res && res.conversation && res.conversation.id) {
+      await this.loadConversations();
+      return this.openConversation(res.conversation.id);
+    }
+    return null;
   }
 
   startBlankDraft({ cwd = '', projectId = '' } = {}) {
@@ -197,20 +230,23 @@ export class Store {
 
   // ---- WebSocket connection with automatic afterSeq catch-up ----
   connectWs() {
+    if (this.disposed) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const ws = new WebSocket(`${proto}//${location.host}${this.wsPath}`);
     this.ws = ws;
     this.wsState = 'connecting';
     this.emit('ws');
 
     ws.onopen = () => {
+      if (this.disposed) { try { ws.close(); } catch {} return; }
       this.wsState = 'live';
       this._subscribeWsToActive();
       this.emit('ws');
     };
 
     ws.onmessage = ev => {
+      if (this.disposed) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'subscribed') {
@@ -226,6 +262,7 @@ export class Store {
 
     ws.onclose = () => {
       this.ws = null;
+      if (this.disposed) return;
       this.wsState = 'offline';
       this.emit('ws');
       clearTimeout(this.reconnectTimer);

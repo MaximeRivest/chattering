@@ -18,6 +18,9 @@ export class ComposerController {
     onInspectPart = null,
     onToast = null,
     onSubmitted = null,
+    onOpenContext = null,
+    onOpenLiveTerminal = null,
+    wireSpeech = null,
     initialParts = [],
     allowDestinationToggle = false,
   } = {}) {
@@ -27,6 +30,9 @@ export class ComposerController {
     this.onInspectPart = onInspectPart;
     this.onToast = onToast || (() => {});
     this.onSubmitted = onSubmitted || (() => {});
+    this.onOpenContext = onOpenContext;
+    this.onOpenLiveTerminal = onOpenLiveTerminal;
+    this.wireSpeech = wireSpeech;
     this.allowDestinationToggle = allowDestinationToggle;
 
     this.parts = [...initialParts]; // { id, kind, label, text, path?, startLine?, endLine? }
@@ -69,6 +75,7 @@ export class ComposerController {
         <div class="composer-controls">
           <div class="dial-group">
             <button type="button" class="dial-btn" data-model-btn title="Choose who answers (check 2+ to compare side by side)"></button>
+            <select class="dial-select" data-mode-select hidden aria-label="Prompt mode" title="Prompt mode"></select>
             <div class="segmented" data-effort-seg role="group" aria-label="How hard it thinks">
               <button type="button" data-effort="quick">Quick</button>
               <button type="button" data-effort="normal">Normal</button>
@@ -82,6 +89,8 @@ export class ComposerController {
             </div>
           </div>
           <div class="send-group">
+            <button type="button" class="ghost-btn" data-ctx-btn hidden title="Find and attach past chats, notes, or files">+ Context</button>
+            <button type="button" class="icon-btn" data-mic-btn hidden title="Voice dictation" aria-label="Voice dictation">🎤</button>
             <label class="icon-btn" title="Attach image" aria-label="Attach image">
               📎
               <input type="file" accept="image/*" multiple hidden data-file-input />
@@ -110,8 +119,11 @@ export class ComposerController {
       input: this.hostEl.querySelector('[data-input]'),
       capNote: this.hostEl.querySelector('[data-cap-note]'),
       modelBtn: this.hostEl.querySelector('[data-model-btn]'),
+      modeSelect: this.hostEl.querySelector('[data-mode-select]'),
       effortSeg: this.hostEl.querySelector('[data-effort-seg]'),
       accessSeg: this.hostEl.querySelector('[data-access-seg]'),
+      ctxBtn: this.hostEl.querySelector('[data-ctx-btn]'),
+      micBtn: this.hostEl.querySelector('[data-mic-btn]'),
       fileInput: this.hostEl.querySelector('[data-file-input]'),
       stopBtn: this.hostEl.querySelector('[data-stop-btn]'),
       sendBtn: this.hostEl.querySelector('[data-send-btn]'),
@@ -191,6 +203,39 @@ export class ComposerController {
       this._reconcileAccessForTargets();
       this.sync();
       if (this.pickerOpen) this._renderPicker();
+    });
+
+    this.el.modeSelect.addEventListener('change', async () => {
+      const val = this.el.modeSelect.value || '';
+      this.store.selectedModeKey = val;
+      this.store.savePreferences();
+      if (this.store.activeConvId) {
+        api(`/api/v2/conversations/${encodeURIComponent(this.store.activeConvId)}/mode`, {
+          method: 'POST',
+          body: { modeKey: val },
+        }).catch(() => {});
+      }
+    });
+
+    if (this.onOpenContext) {
+      this.el.ctxBtn.hidden = false;
+      this.el.ctxBtn.addEventListener('click', () => this.onOpenContext());
+    }
+
+    if (typeof this.wireSpeech === 'function') {
+      try {
+        this.el.micBtn.hidden = false;
+        this.wireSpeech(this.el.input, this.el.micBtn, () => this._autoGrow());
+      } catch {
+        this.el.micBtn.hidden = true;
+      }
+    }
+
+    this.el.capNote.addEventListener('click', e => {
+      const btn = e.target.closest('[data-open-live-term]');
+      if (btn && this.onOpenLiveTerminal) {
+        this.onOpenLiveTerminal();
+      }
     });
 
     this.el.effortSeg.addEventListener('click', e => {
@@ -349,6 +394,19 @@ export class ComposerController {
     this.parts = this.parts.filter(p => p.kind !== 'project-memory');
     if (mem) this.parts.unshift(mem);
     this._renderChips();
+  }
+
+  removePart(id) {
+    this.parts = this.parts.filter(p => p.id !== id);
+    this._renderChips();
+  }
+
+  getParts() {
+    return this.parts.slice();
+  }
+
+  getDraftText() {
+    return this.el && this.el.input ? this.el.input.value : '';
   }
 
   setBranchMode(parentId, bannerText, prefillText = '') {
@@ -569,6 +627,22 @@ export class ComposerController {
       this.el.modelBtn.classList.add('multi');
     }
 
+    // Prompt mode selector (when v1 modes are available)
+    const modes = Array.isArray(this.store.modes) ? this.store.modes : [];
+    if (modes.length && !this.compact) {
+      this.el.modeSelect.hidden = false;
+      const modeSig = modes.map(m => `${m.key}:${m.label}`).join('|');
+      if (this.el.modeSelect.dataset.sig !== modeSig) {
+        this.el.modeSelect.dataset.sig = modeSig;
+        this.el.modeSelect.innerHTML = `<option value="">Mode: Default</option>` +
+          modes.map(m => `<option value="${esc(m.key)}">Mode: ${esc(m.label || m.key)}</option>`).join('');
+      }
+      const curMode = this.store.selectedModeKey || '';
+      if (this.el.modeSelect.value !== curMode) this.el.modeSelect.value = curMode;
+    } else {
+      this.el.modeSelect.hidden = true;
+    }
+
     // Effort dial
     for (const b of this.el.effortSeg.querySelectorAll('[data-effort]')) {
       b.classList.toggle('active', b.dataset.effort === this.store.selectedEffort);
@@ -587,7 +661,14 @@ export class ComposerController {
       if (!ok && mode === 'ask') note = sup[mode].reason;
     }
     this.el.capNote.hidden = !note;
-    this.el.capNote.textContent = note;
+    if (note) {
+      const liveBtn = this.onOpenLiveTerminal
+        ? ` <button type="button" class="text-btn" data-open-live-term>Open in agent’s own screen →</button>`
+        : '';
+      this.el.capNote.innerHTML = `${esc(note)}${liveBtn}`;
+    } else {
+      this.el.capNote.innerHTML = '';
+    }
 
     // Busy state: Send vs Queue next + Stop button
     const busy = !this.compact && this.store.isActiveBusy();
@@ -608,6 +689,30 @@ export class ComposerController {
     if (this.submitting) return;
     const text = this.el.input.value.trim();
     if (!text && !this.parts.length && !this.images.length) return;
+
+    // Built-in `/compact` command works across every AI!
+    const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(text);
+    if (compactMatch && this.store.activeConvId) {
+      this.submitting = true;
+      this.sync();
+      try {
+        const target = (this.store.selectedTargets && this.store.selectedTargets[0]) || null;
+        await api(`/api/v2/conversations/${encodeURIComponent(this.store.activeConvId)}/compact`, {
+          method: 'POST',
+          body: { target, instructions: (compactMatch[1] || '').trim() },
+        });
+        this.el.input.value = '';
+        this._autoGrow();
+        this.onToast('Compacting conversation into a crisp summary…');
+      } catch (e) {
+        this.onToast(e.message || 'Could not compact conversation.');
+      } finally {
+        this.submitting = false;
+        this.sync();
+      }
+      return;
+    }
+
     const targets = (this.store.selectedTargets || []).map(t => ({
       ...t,
       effort: this.store.selectedEffort,
@@ -632,6 +737,7 @@ export class ComposerController {
             title: text.slice(0, 64) || 'New conversation',
             cwd,
             projectId: proj ? proj.id : (this.store.selectedProjectId || ''),
+            modeKey: this.store.selectedModeKey || '',
           },
         });
         convId = created.conversation.id;
@@ -645,6 +751,7 @@ export class ComposerController {
         parts: this.parts,
         images: this.images.map(i => ({ label: i.label, mimeType: i.mimeType, data: i.data })),
         accessMode: this.store.selectedAccess,
+        modeKey: this.store.selectedModeKey || '',
         targets,
         ...(this.branchParentId !== null ? { parentId: this.branchParentId, intent: 'branch' } : {}),
       };

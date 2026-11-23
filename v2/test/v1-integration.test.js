@@ -1,0 +1,427 @@
+'use strict';
+// End-to-end verification of the Chattering v2 Heart Transplant inside v1's
+// real `server.js` + `app.html`:
+//   1. Branch-preserving Pi JSONL tree import (no linear flattening)
+//   2. Coordinator prompt modes, Regenerate, Ask Again, and /compact checkpointing
+//   3. Real v1 server.js: /api/v2/* routes, /api/v2/ws, /api/search integration
+//   4. Strict multi-user isolation (Owner vs Member cannot see each other's v2 chats)
+//   5. Real headless Chromium against v1 app.html: 1-click v2 toggle, rich v1
+//      markdown + tables, smooth zero-wipe in-place DOM reconciliation,
+//      Context Finder bridge, and 1-click return to Classic view.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const net = require('node:net');
+const path = require('node:path');
+const { spawn, execFileSync } = require('node:child_process');
+
+const { MasterNotebook } = require('../brain/notebook.js');
+const { AgentCoordinator } = require('../brain/coordinator.js');
+const { buildHandoffContext } = require('../protocol/handoff.js');
+const { parseExternalSessionFile } = require('../hands/external-sessions.js');
+
+const ROOT = path.join(__dirname, '..', '..');
+
+async function freePort() {
+  const s = net.createServer();
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const port = s.address().port;
+  await new Promise(r => s.close(r));
+  return port;
+}
+
+const until = async (fn, ms = 25000, what = 'condition') => {
+  const t0 = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t0 > ms) throw new Error('Timed out waiting for ' + what);
+    await new Promise(r => setTimeout(r, 120));
+  }
+};
+
+function findChrome() {
+  for (const bin of ['chromium', 'google-chrome', 'chromium-browser']) {
+    try {
+      const p = execFileSync('which', [bin], { encoding: 'utf8' }).trim();
+      if (p) return p;
+    } catch {}
+  }
+  return null;
+}
+
+test('Branch-preserving Pi JSONL import preserves sibling edits and parallel branches', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-pi-tree-'));
+  const file = path.join(tmp, 'session.jsonl');
+  const lines = [
+    JSON.stringify({ type: 'session', version: 3, id: 'pi-tree-1', cwd: '/tmp/proj' }),
+    JSON.stringify({ type: 'message', id: 'u1', parentId: null, message: { role: 'user', content: 'First question' } }),
+    JSON.stringify({ type: 'message', id: 'a1', parentId: 'u1', message: { role: 'assistant', provider: 'anthropic', model: 'claude', content: [{ type: 'text', text: 'Answer A' }] } }),
+    JSON.stringify({ type: 'message', id: 'a2', parentId: 'u1', message: { role: 'assistant', provider: 'google', model: 'gemini', content: [{ type: 'text', text: 'Answer B' }] } }),
+    JSON.stringify({ type: 'message', id: 'u2', parentId: 'a2', message: { role: 'user', content: 'Follow up on B' } }),
+  ];
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+
+  const nb = new MasterNotebook(':memory:');
+  try {
+    const parsed = await parseExternalSessionFile('pi', file);
+    assert.equal(parsed.isTree, true);
+    assert.equal(parsed.nodes.length, 4);
+
+    const conv = nb.importParsedConversation({
+      sourceKey: 'pi:' + file,
+      harness: 'pi',
+      sourcePath: file,
+      title: 'Tree test',
+      cwd: '/tmp/proj',
+      projectId: 'proj',
+    }, parsed, { ownerId: 'owner' });
+
+    const nodes = nb.getConversationNodes(conv.id);
+    assert.equal(nodes.length, 4);
+    const u1 = nodes.find(n => n.text === 'First question');
+    const a1 = nodes.find(n => n.text === 'Answer A');
+    const a2 = nodes.find(n => n.text === 'Answer B');
+    const u2 = nodes.find(n => n.text === 'Follow up on B');
+    assert.equal(a1.parentId, u1.id);
+    assert.equal(a2.parentId, u1.id);
+    assert.equal(u2.parentId, a2.id);
+    assert.equal(conv.headNodeId, u2.id);
+
+    const binding = nb.getNativeBinding(conv.id, 'pi', 'default', u2.id);
+    assert.ok(binding && binding.nativeSessionId === 'pi-tree-1');
+  } finally {
+    nb.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Coordinator: prompt modes, regenerate sibling, ask-again, and /compact handoff slicing', async () => {
+  const nb = new MasterNotebook(':memory:');
+  const promptsSeen = [];
+  const fakeHands = {
+    async call(op) {
+      if (op === 'discover') {
+        return [{
+          connectionId: 'agy:default',
+          agentId: 'agy',
+          account: 'default',
+          accountLabel: 'Antigravity',
+          available: true,
+          defaultModelId: 'gemini-4-neon',
+          models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }],
+          capabilities: {
+            look: { state: 'supported' },
+            ask: { state: 'unsupported', reason: 'use fallback' },
+            full: { state: 'supported' },
+            images: { state: 'supported' },
+          },
+        }];
+      }
+      return {};
+    },
+    async startRun(spec, handlers) {
+      promptsSeen.push(spec.promptText);
+      if (spec.promptText.includes('STUCK_TURN') && promptsSeen.length === 1) {
+        // Stay stuck with 0 output until aborted
+        this._stuck = { runId: spec.runId, handlers };
+        return { started: true };
+      }
+      setTimeout(() => {
+        const reply = spec.promptText.includes('Summarize this conversation')
+          ? 'COMPACT SUMMARY: decided on heart transplant.'
+          : `Reply #${promptsSeen.length}`;
+        handlers.onEvent({ kind: 'text_delta', delta: reply });
+        handlers.onDone({ status: 'completed', text: reply, nativeSessionId: 'sess-' + promptsSeen.length });
+      }, 15);
+      return { started: true };
+    },
+    async abortRun(runId) {
+      if (this._stuck && this._stuck.runId === runId) {
+        const h = this._stuck.handlers;
+        this._stuck = null;
+        h.onDone({ status: 'cancelled', text: '' });
+      }
+      return { ok: true };
+    },
+    async respondApproval() { return { ok: true }; },
+  };
+
+  const coord = new AgentCoordinator({
+    notebook: nb,
+    hands: fakeHands,
+    resolveMode: key => key === 'coding' ? { key: 'coding', label: 'Coding', instructions: 'Be concise and practical.' } : null,
+  });
+
+  try {
+    const conv = nb.createConversation({ title: 'Power test', cwd: '/tmp', ownerId: 'owner' });
+
+    // 1. Prompt mode injected on first turn + stuck run recovered by askAgain
+    const r1 = await coord.sendMessage(conv.id, {
+      text: 'STUCK_TURN hello',
+      modeKey: 'coding',
+      accessMode: 'full',
+      targets: [{ agentId: 'agy', accountId: 'default', modelId: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', effort: 'normal' }],
+    });
+    assert.match(promptsSeen[0], /Current prompt mode: Coding/);
+    assert.match(promptsSeen[0], /Be concise and practical/);
+
+    const retry = await coord.askAgain(conv.id, r1.assistantNodes[0].id);
+    await until(() => nb.getNode(retry.assistantNode.id).status === 'completed', 5000, 'askAgain completion');
+    assert.equal(nb.getNode(r1.assistantNodes[0].id).status, 'cancelled');
+    assert.equal(nb.getNode(retry.assistantNode.id).parentId, r1.userNode.id);
+
+    // 2. Regenerate creates another sibling on the same user turn
+    const regen = await coord.regenerateAnswer(conv.id, r1.userNode.id);
+    await until(() => nb.getNode(regen.assistantNode.id).status === 'completed', 5000, 'regenerate completion');
+    const siblings = nb.getConversationNodes(conv.id).filter(n => n.parentId === r1.userNode.id);
+    assert.equal(siblings.length, 3);
+
+    // 3. Compact creates a `compact` checkpoint node and slices handoff history from it!
+    const comp = await coord.compactConversation(conv.id);
+    await until(() => nb.getNode(comp.compactNode.id).status === 'completed', 5000, 'compact completion');
+    const pathNodes = nb.getPathToNode(conv.id, comp.compactNode.id);
+    const handoff = buildHandoffContext(pathNodes, { targetAgentName: 'Claude' });
+    assert.equal(handoff.turns.length, 2);
+    assert.match(handoff.turns[0].text, /COMPACT SUMMARY: decided on heart transplant/);
+  } finally {
+    nb.close();
+  }
+});
+
+test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 toggle, rich markdown, and zero-wipe streaming', { timeout: 90000 }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-v1-int-'));
+  const agentDir = path.join(home, '.pi', 'agent');
+  fs.mkdirSync(path.join(agentDir, 'extensions'), { recursive: true });
+  fs.writeFileSync(path.join(agentDir, 'auth.json'), '{}');
+  fs.writeFileSync(path.join(agentDir, 'settings.json'), '{}');
+
+  const port = await freePort();
+  const tlsPort = await freePort();
+  const { homeEnv } = require('../../test/helpers/home-env.js');
+
+  let log = '';
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      ...homeEnv(home),
+      PORT: String(port),
+      CHATTERING_TLS_PORT: String(tlsPort),
+      CHATTERING_NO_WATCH: '1',
+      CHATTERING_NO_LEDGER: '1',
+      CHATTERING_NO_SYNC: '1',
+      CHATTERING_CACHE_DIR: path.join(home, 'cache'),
+      CHATTERING_CHECKPOINT_DIR: path.join(home, 'checkpoints'),
+      CHATTERING_DELEGATION_ROOT: path.join(home, 'delegations'),
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_AGENT_DIR: agentDir,
+      CHATTERING_HOST: '127.0.0.1',
+      CHATTERING_LAN: '0',
+      CHATTERING_PUBLIC_URL: '',
+      CHATTERING_TOKEN: 'test-tok',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', d => { log += d; });
+  child.stderr.on('data', d => { log += d; });
+
+  t.after(async () => {
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 300));
+    try { child.kill('SIGKILL'); } catch {}
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  const ownerAuth = { Authorization: 'Bearer test-tok' };
+  const get = (p, cookie) => fetch(base + p, { headers: cookie ? { Cookie: cookie } : ownerAuth });
+  const post = (p, body, cookie) => fetch(base + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : ownerAuth) },
+    body: JSON.stringify(body),
+  });
+
+  try {
+    await until(async () => {
+      try { return (await get('/api/v2/health')).ok; } catch { return false; }
+    }, 30000, 'v1 server with v2 bridge');
+  } catch (e) {
+    throw new Error(e.message + '\n--- server log ---\n' + log.slice(-3000));
+  }
+
+  // 1. Health + Modes + Plan Limits endpoints
+  const health = await (await get('/api/v2/health')).json();
+  assert.equal(health.ok, true);
+  assert.equal(health.embedded, true);
+
+  const modesRes = await (await get('/api/v2/modes')).json();
+  assert.ok(Array.isArray(modesRes.modes), 'returns prompt modes list');
+
+  // 2. Multi-user isolation: Owner vs Member (Lilly)
+  const ownerConv = (await (await post('/api/v2/conversations', { title: 'Owner private roadmap', cwd: home })).json()).conversation;
+  assert.ok(ownerConv && ownerConv.id);
+
+  const added = await (await post('/api/users/add', { name: 'LillyTest' })).json();
+  assert.ok(added.inviteLink, 'invite link created: ' + JSON.stringify(added));
+  const tok = new URL(added.inviteLink).searchParams.get('token');
+  const signIn = await fetch(base + '/?token=' + encodeURIComponent(tok), { redirect: 'manual' });
+  const lillyCookie = (signIn.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(lillyCookie, 'Lilly received session cookie');
+
+  // Lilly MUST NOT see Owner's v2 conversation
+  const lillyList = await (await get('/api/v2/conversations', lillyCookie)).json();
+  assert.equal(lillyList.conversations.some(c => c.id === ownerConv.id), false, 'Lilly must not see owner v2 chats');
+  const lillyPeek = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
+  assert.equal(lillyPeek.status, 403, 'Lilly direct fetch of owner v2 chat must return 403');
+
+  // Lilly creates her own v2 conversation; Owner MUST NOT see it; /api/search finds it for Lilly!
+  const lillyConv = (await (await post('/api/v2/conversations', { title: 'Lilly quantum spectroscopy notes', cwd: home }, lillyCookie)).json()).conversation;
+  assert.ok(lillyConv && lillyConv.id);
+  const ownerList = await (await get('/api/v2/conversations')).json();
+  assert.equal(ownerList.conversations.some(c => c.id === lillyConv.id), false, 'Owner must not see Lilly private v2 chat');
+
+  const lillySearch = await (await get('/api/search?q=spectroscopy', lillyCookie)).json();
+  assert.ok(lillySearch.groups.some(g => g.v2 && g.v2Id === lillyConv.id), 'v1 /api/search finds Lilly v2 chat');
+  const ownerSearch = await (await get('/api/search?q=spectroscopy')).json();
+  assert.equal(ownerSearch.groups.some(g => g.v2Id === lillyConv.id), false, 'v1 /api/search respects multi-user isolation');
+
+  // 3. Real Headless Chromium E2E against v1 app.html + v2 Heart Transplant!
+  const chrome = findChrome();
+  if (!chrome) return;
+
+  const debugPort = await freePort();
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-v1-chrome-'));
+  const chromeProc = spawn(chrome, [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    `--remote-debugging-port=${debugPort}`,
+    `--user-data-dir=${profileDir}`,
+    'about:blank',
+  ], { stdio: 'ignore' });
+
+  t.after(() => {
+    try { chromeProc.kill('SIGKILL'); } catch {}
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  });
+
+  const wsUrl = await until(async () => {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${debugPort}/json`)).json();
+      const page = list.find(x => x.type === 'page' && x.webSocketDebuggerUrl);
+      return page ? page.webSocketDebuggerUrl : null;
+    } catch { return null; }
+  }, 15000, 'Chromium CDP');
+
+  const cdp = new WebSocket(wsUrl);
+  t.after(() => {
+    try { cdp.close(); } catch {}
+  });
+  await new Promise((resolve, reject) => {
+    cdp.addEventListener('open', resolve, { once: true });
+    cdp.addEventListener('error', reject, { once: true });
+  });
+  let cdpId = 1;
+  const cdpWait = new Map();
+  const consoleErrors = [];
+  cdp.addEventListener('message', ev => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && cdpWait.has(msg.id)) {
+      const { resolve, reject } = cdpWait.get(msg.id);
+      cdpWait.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    } else if (msg.method === 'Runtime.exceptionThrown') {
+      consoleErrors.push(msg.params.exceptionDetails.text || 'Runtime exception');
+    }
+  });
+  const sendCdp = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = cdpId++;
+    cdpWait.set(id, { resolve, reject });
+    cdp.send(JSON.stringify({ id, method, params }));
+  });
+  const evalJs = async expr => {
+    const r = await sendCdp('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+    return r.result ? r.result.value : undefined;
+  };
+
+  await sendCdp('Runtime.enable');
+  await sendCdp('Page.enable');
+  await sendCdp('Page.navigate', { url: base + '/?token=test-tok' });
+
+  // Wait for v1 app.html to finish initial boot & route dispatch
+  await until(() => evalJs(`window.appBooted === true && Boolean(document.getElementById('v2ToggleBtn'))`), 15000, 'v1 app shell');
+
+  // Click 1-click v2 toggle button
+  await evalJs(`document.getElementById('v2ToggleBtn').click()`);
+  await until(() => evalJs(`Boolean(document.querySelector('.v2-chat-root.v2-embedded [data-input]') && window.__chatteringV2)`), 15000, 'embedded v2 chat mount');
+
+  // Verify v2 composer is NOT hijacked by v1's fixed-position composer-dock!
+  const compPos = await evalJs(`getComputedStyle(document.querySelector('.v2-chat-root .composer-dock')).position`);
+  assert.equal(compPos, 'static', 'v2 composer-dock stays static inside v1 shell');
+
+  // Verify rich v1 markdown (tables + code) AND zero-wipe in-place streaming reconciliation!
+  const streamCheck = await evalJs(`(async () => {
+    const h = window.__chatteringV2;
+    const s = h.store;
+    s.activeConvId = 'sim_conv';
+    s.conversation = { id: 'sim_conv', title: 'Sim', cwd: '/tmp', headNodeId: 'a2' };
+    s.nodes = new Map([
+      ['u1', { id: 'u1', parentId: null, kind: 'user', status: 'completed', text: 'Turn 1', updatedAt: '2026-11-23T10:00:00Z' }],
+      ['a1', { id: 'a1', parentId: 'u1', kind: 'assistant', status: 'completed', agentId: 'agy', modelLabel: 'Gemini 4 Neon', text: '| A | B |\\n|---|---|\\n| 1 | 2 |', blocks: [{ kind: 'text', text: '| A | B |\\n|---|---|\\n| 1 | 2 |' }], updatedAt: '2026-11-23T10:00:01Z' }],
+      ['u2', { id: 'u2', parentId: 'a1', kind: 'user', status: 'completed', text: 'Turn 2', updatedAt: '2026-11-23T10:00:02Z' }],
+      ['a2', { id: 'a2', parentId: 'u2', kind: 'assistant', status: 'running', agentId: 'agy', modelLabel: 'Gemini 4 Neon', text: 'Hel', blocks: [{ kind: 'thinking', text: 'Deep thought' }, { kind: 'text', text: 'Hel' }], updatedAt: '2026-11-23T10:00:03Z' }],
+    ]);
+    s.emit('timeline');
+
+    const turn1ElBefore = document.querySelector('[data-node-id="a1"]');
+    const hasTable = Boolean(turn1ElBefore && turn1ElBefore.querySelector('table'));
+    const det = document.querySelector('[data-node-id="a2"] details');
+    if (det) det.open = false; // user collapses thinking mid-stream!
+
+    // Simulate streaming chunk on a2:
+    s.nodes.set('a2', {
+      id: 'a2', parentId: 'u2', kind: 'assistant', status: 'running', agentId: 'agy', modelLabel: 'Gemini 4 Neon',
+      text: 'Hello streaming world!',
+      blocks: [{ kind: 'thinking', text: 'Deep thought' }, { kind: 'text', text: 'Hello streaming world!' }],
+      updatedAt: '2026-11-23T10:00:04Z',
+    });
+    s.emit('timeline');
+
+    const turn1ElAfter = document.querySelector('[data-node-id="a1"]');
+    const detAfter = document.querySelector('[data-node-id="a2"] details');
+    const a2Text = document.querySelector('[data-node-id="a2"] .md-body')?.textContent || '';
+    return {
+      hasTable,
+      sameTurn1DomNode: turn1ElBefore === turn1ElAfter,
+      detailsStayedClosed: detAfter ? detAfter.open === false : false,
+      a2Text,
+    };
+  })()`);
+
+  assert.equal(streamCheck.hasTable, true, 'v1 mdRender renders tables inside v2');
+  assert.equal(streamCheck.sameTurn1DomNode, true, 'Turn 1 DOM node is NOT wiped during Turn 2 streaming');
+  assert.equal(streamCheck.detailsStayedClosed, true, 'User-collapsed <details> stays closed while streaming');
+  assert.match(streamCheck.a2Text, /Hello streaming world!/);
+
+  // Verify Context Finder API bridge works for v2!
+  const ctxBridgeOk = await evalJs(`(() => {
+    const api = window.contextFinderApi('v2:sim_conv');
+    api.add({ type: 'note', label: 'Architecture Note', text: 'Key decision' });
+    const items = api.items();
+    return items.some(x => x.label === 'Architecture Note');
+  })()`);
+  assert.equal(ctxBridgeOk, true, 'Context Finder bridge attaches chips to v2 composer');
+
+  // Verify 1-click return to Classic view!
+  await evalJs(`document.querySelector('[data-v2="classicBtn"]').click()`);
+  await until(() => evalJs(`!document.body.classList.contains('v2-view') && !document.querySelector('.v2-chat-root')`), 5000, 'return to classic view');
+
+  assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
+  cdp.close();
+});

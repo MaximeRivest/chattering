@@ -16,6 +16,12 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=frog">
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/surfaces.css">
+<link rel="stylesheet" href="/v2/ui/styles.css">
+<style>
+  body.v2-view #view { padding: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; height: 100% !important; max-width: none !important; }
+  body.v2-view #view > .v2-chat-root { flex: 1; min-height: 0; }
+  #v2ToggleBtn.on, #sideV2Btn.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+</style>
 <script src="/document-look.js"></script>
 <script src="/citations.js"></script>
 <link rel="stylesheet" href="/citations.css">
@@ -2425,6 +2431,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
   <button id="ticker" hidden title="Open the latest active conversation"></button>
   <span class="count" id="count"></span>
   <button id="activeBtn" hidden title="Agents and replies (a)"><span id="activeGlyph">⚇</span><span id="agentUnreadCount" aria-label="Unread replies"></span></button>
+  <button id="v2ToggleBtn" type="button" title="Toggle Unified Chat (v2) — one chat box for every AI">v2</button>
   <button id="machineBtn" hidden title="Switch to another Chattering machine"></button>
   <button id="settingsBtn" title="Your profile and Settings (,)" aria-label="Open settings and profile"><span class="user-bubble me">?</span></button>
   <button id="phoneMore" title="More for this conversation" aria-label="More for this conversation" aria-haspopup="menu">⋯</button>
@@ -2458,6 +2465,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
   <div id="sideAgents"></div>
   <div class="side-foot">
     <span id="sideFootSlot"></span>
+    <button id="sideV2Btn" type="button" title="Toggle Unified Chat (v2) — one chat box for every AI">v2</button>
     <button id="sideFold" title="Hide the side panel (`)" aria-label="Hide side panel">◂</button>
   </div>
   </div>
@@ -2763,6 +2771,7 @@ function setRouteKind(kind) {
   // The file workspace (files mode) owns an editor too: leaving it saves
   // the draft and destroys the editor. Re-entering rebuilds from scratch.
   if (kind !== 'file' && kind !== 'files-project' && !besideFile && typeof fileWs !== 'undefined' && fileWs) closeFileWorkspace();
+  if (kind !== 'v2' && typeof unmountV2Chat === 'function') unmountV2Chat();
   const fromConversation = viewKind === 'conversation';
   viewKind = kind;
   timelineControls?.setActive(kind === 'home');
@@ -2785,6 +2794,7 @@ function setRouteKind(kind) {
   if (kind !== 'conversation' && $('matchHud')) $('matchHud').remove();
   document.body.classList.toggle('home', kind === 'home');
   document.body.classList.toggle('reading-page', kind === 'reading');
+  document.body.classList.toggle('v2-view', kind === 'v2');
   if (kind === 'home' && homeTimelineStale) render();
   // A draft (a conversation before its first message) uses the conversation
   // header layout; body.draft hides what needs a started session.
@@ -2881,6 +2891,7 @@ function describeRoute(h) {
   const base = p => String(p || '').split('/').filter(Boolean).pop() || p;
   const json = s => { try { return JSON.parse(s.startsWith('{') ? s : dec(s)); } catch { return null; } };
   if (!h) return { kind: 'home', title: 'Gantt' };
+  if (h === 'v2' || h.startsWith('v2=')) return { kind: 'v2', title: 'unified chat' };
   if (h === 'settings' || h.startsWith('settings=') || h.startsWith('hotkeys-connect=')) return { kind: 'settings', title: 'settings' };
   if (h === 'usage') return { kind: 'usage', title: 'usage' };
   if (h === 'programs' || h === 'program-new' || h.startsWith('program=')) return window.Programs ? Programs.describe(h) : { kind: 'programs', title: 'AI programs' };
@@ -2934,6 +2945,11 @@ function projectNameForRoot(root) {
 // The route dispatcher: one hash grammar for every view.
 function dispatchHash(h, { restore = false } = {}) {
   if (!h) return goHome();
+  if (h === 'v2' || h.startsWith('v2=')) {
+    const arg = h.startsWith('v2=') ? decodeURIComponent(h.slice(3)) : '';
+    if (arg.startsWith('v1:')) return showV2Chat({ v1Key: arg.slice(3) });
+    return showV2Chat({ convId: arg || null });
+  }
   if (h === 'settings' || h.startsWith('settings=')) return showSettings(settingsPaneOf(h));
   // A computer asks to run this person's hotkeys (design/93): its code, to approve.
   if (h.startsWith('hotkeys-connect=') && window.Hotkeys) { Hotkeys.pendingCode(decodeURIComponent(h.slice('hotkeys-connect='.length))); return showSettings('hotkeys'); }
@@ -13356,6 +13372,47 @@ function openAtPalette(seed) {
 // What the finder may do to its conversation's attached context: only
 // while that conversation is the one on screen (the composer's).
 window.contextFinderApi = function (key) {
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    const getComp = () => (window._v2ChatHandle && window._v2ChatHandle.mainComposer) || null;
+    const live = () => viewKind === 'v2' && !!getComp();
+    const toV1 = p => ({ type: p.kind === 'file' ? 'file' : p.kind === 'project-memory' ? 'memory' : 'note', path: p.path || '', label: p.label || p.kind, text: p.text || '', _v2Id: p.id });
+    const fromV1 = item => ({
+      id: item._v2Id || ('ctx_' + (item.path || item.key || item.file || item.label || Math.random().toString(36).slice(2, 8))),
+      kind: item.type === 'file' ? 'file' : item.type === 'memory' ? 'project-memory' : 'note',
+      label: item.label || item.title || item.path || item.file || item.type || 'Context',
+      path: item.path || item.file || '',
+      text: item.text || item.summary || item.content || '',
+    });
+    const ids = list => new Set((Array.isArray(list) ? list : [list]).map(c => c._v2Id || c.path || c.key || c.file || c.label));
+    return {
+      key,
+      live,
+      project: (window._v2ChatHandle && window._v2ChatHandle.store && window._v2ChatHandle.store.selectedProjectId) || currentProjectName(),
+      items: () => { const c = getComp(); return c ? c.getParts().map(toV1) : []; },
+      add: item => { const c = getComp(); if (!c) return false; c.addPart(fromV1(item)); return true; },
+      remove: list => {
+        const c = getComp(); if (!c) return false;
+        const gone = ids(list);
+        for (const p of c.getParts()) {
+          if (gone.has(p.id) || gone.has(p.path) || gone.has(p.label)) c.removePart(p.id);
+        }
+        return true;
+      },
+      replace: (list, item) => {
+        const c = getComp(); if (!c) return false;
+        const gone = ids(list);
+        for (const p of c.getParts()) {
+          if (gone.has(p.id) || gone.has(p.path) || gone.has(p.label)) c.removePart(p.id);
+        }
+        c.addPart(fromV1(item));
+        return true;
+      },
+      draftText: () => { const c = getComp(); return c ? c.getDraftText() : ''; },
+      window: contextWindowTokens,
+      recommended: contextRecommendedTokens,
+      focusComposer: () => { const c = getComp(); if (c) c.focus(); },
+    };
+  }
   const live = () => activeRel === key;
   const save = items => {
     if (!live()) return false;
@@ -15615,7 +15672,16 @@ function flashCopied(btn) {
 let progressStream = null;
 let conversationLoadSeq = 0;
 
-async function open(rel, scroll, routeHash = null, { fromList = false } = {}) {
+async function open(rel, scroll, routeHash = null, { fromList = false, classic = false } = {}) {
+  if (typeof rel === 'string' && rel.startsWith('v2:')) {
+    return showV2Chat({ convId: rel.slice(3) });
+  }
+  if (!classic && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
+    const frogKey = window._frogKey || null;
+    if (!frogKey || rel !== frogKey) {
+      return showV2Chat({ v1Key: rel });
+    }
+  }
   if (scroll == null && viewKind === 'file' && current?.key === rel) scroll = 'restore';
   const seq = ++conversationLoadSeq;
   const navigating = viewKind !== 'conversation' || activeRel !== rel || !current || current.key !== rel;
@@ -18165,6 +18231,9 @@ function paneAppearance() {
     <div class="set-help">Saved in this browser, like the theme, so a phone and a desk can differ.</div>
     <label class="set-check"><input id="setRailCounts" type="checkbox"${showRailCounts() ? ' checked' : ''}> Show unread counts when the side panel is hidden</label>
     <div class="set-help">Off by default: the floating reopen button uses a quiet dot for unread replies or interruptions. Counts show unread replies across all projects. Saved on this device.</div>
+    <h3>unified chat (v2) on this device</h3>
+    <label class="set-check"><input id="setChatV2" type="checkbox"${chatV2Enabled() ? ' checked' : ''}> Use the new unified chat view (v2) by default</label>
+    <div class="set-help">One chat screen for every AI (Antigravity, Claude Code, Codex, Pi, Muse) with project memory for all models, side-by-side comparison, clickable approvals, and smooth in-place streaming. Voice, Reading, Ink notes, Artifacts, and Settings stay right where they are, and you can switch back to Classic in one click anytime.</div>
     <div class="set-field">
       <label for="setPiTheme">pi theme for hosted extension views</label>
       <input id="setPiTheme" class="medium" type="text" value="${esc(piTheme)}" spellcheck="false" list="setPiThemeList">
@@ -18176,6 +18245,10 @@ function paneAppearance() {
 function bindPaneAppearance(root) {
   wireFileViewControls(root);
   $('setRailCounts').onchange = e => { agentSecState.railCounts = e.target.checked; saveAgentSecState(); paintRailBadges(); };
+  if ($('setChatV2')) $('setChatV2').onchange = e => {
+    setChatV2Pref(e.target.checked);
+    toast(e.target.checked ? 'Unified chat (v2) enabled — opening new chats in v2' : 'Classic chat view restored');
+  };
   $('setAppFont').onchange = e => {
     window.setAppFont(e.target.value);
     try { localStorage.setItem('chattering.font', e.target.value); } catch {}
@@ -18659,8 +18732,142 @@ function sideNewProject() {
   const p = workspaceScope();
   return p && p !== LOOSE_PROJECT ? p : '';
 }
+// ---- Chattering v2 unified chat view (embedded inside v1 shell) ----
+let _v2ModulePromise = null;
+window._v2ChatHandle = null;
+
+function chatV2Enabled() {
+  try { return localStorage.getItem('chattering.chatV2') === '1'; } catch { return false; }
+}
+function paintV2ToggleButtons() {
+  const on = chatV2Enabled() || viewKind === 'v2';
+  for (const id of ['v2ToggleBtn', 'sideV2Btn']) {
+    const b = $(id);
+    if (!b) continue;
+    b.classList.toggle('on', on);
+    b.textContent = on ? 'v2 ✓' : 'v2';
+    b.setAttribute('aria-pressed', String(on));
+  }
+}
+function setChatV2Pref(on) {
+  try { localStorage.setItem('chattering.chatV2', on ? '1' : '0'); } catch {}
+  paintV2ToggleButtons();
+}
+function unmountV2Chat() {
+  if (window._v2ChatHandle) {
+    try { window._v2ChatHandle.destroy(); } catch {}
+    window._v2ChatHandle = null;
+  }
+}
+async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftProjectId = '' } = {}) {
+  markSettingsClosed();
+  if (progressStream) { progressStream.close(); progressStream = null; }
+  const hash = v1Key
+    ? 'v2=' + encodeURIComponent('v1:' + v1Key)
+    : convId
+      ? 'v2=' + encodeURIComponent(convId)
+      : 'v2';
+  const alreadyMounted = viewKind === 'v2' && window._v2ChatHandle;
+  if (alreadyMounted) {
+    currentHash = hash;
+    history.replaceState(null, '', '#' + hash);
+    if (v1Key) return window._v2ChatHandle.openV1Key(v1Key);
+    if (convId) return window._v2ChatHandle.openConversation(convId);
+    return window._v2ChatHandle.startDraft({ cwd: draftCwd, projectId: draftProjectId });
+  }
+  unmountV2Chat();
+  setRoute('v2', hash);
+  paintV2ToggleButtons();
+  const viewEl = $('view');
+  if (!viewEl) return;
+  viewEl.innerHTML = '<div style="padding:24px;color:var(--text-dim)">Loading unified chat (v2)…</div>';
+  try {
+    _v2ModulePromise ||= import('/v2/ui/app.js');
+    const mod = await _v2ModulePromise;
+    if (viewKind !== 'v2') return;
+    window._v2ChatHandle = mod.mountV2Chat(viewEl, {
+      embedded: true,
+      wsPath: '/api/v2/ws',
+      convId,
+      v1Key,
+      draftCwd,
+      draftProjectId,
+      v1Bridge: {
+        renderMarkdown: src => typeof mdRender === 'function' ? mdRender(src) : src,
+        wireSpeech: typeof wireAgentSpeech === 'function' ? wireAgentSpeech : null,
+        openContext: typeof window.openContextPanel === 'function' ? opts => window.openContextPanel(opts) : null,
+        onNodeRendered: (el, cwd) => {
+          if (window.Artifacts && typeof Artifacts.wire === 'function') {
+            try { Artifacts.wire(el); } catch {}
+          }
+          for (const btn of el.querySelectorAll('[data-transcript-path]')) {
+            if (!btn._v2PathWired) {
+              btn._v2PathWired = true;
+              btn.addEventListener('click', e => {
+                if (typeof handleFileControlClick === 'function') handleFileControlClick(e, btn);
+              });
+            }
+          }
+          if (cwd) {
+            const cands = [...el.querySelectorAll('[data-path-candidate]')];
+            if (cands.length) {
+              const base = String(cwd).replace(/\/+$/, '');
+              for (const c of cands) {
+                const rel = c.dataset.pathCandidate;
+                if (!rel) continue;
+                c.removeAttribute('data-path-candidate');
+                c.dataset.transcriptPath = rel.startsWith('/') ? rel : (base + '/' + rel.replace(/^\.\//, ''));
+                c.setAttribute('role', 'button');
+                c.tabIndex = 0;
+                c.addEventListener('click', e => {
+                  if (typeof handleFileControlClick === 'function') handleFileControlClick(e, c);
+                });
+              }
+            }
+          }
+        },
+        liveTerminal: window.LiveTerminal || null,
+        toast: msg => toast(msg),
+      },
+      onBackToClassic: conv => {
+        setChatV2Pref(false);
+        if (conv && conv.meta && conv.meta.v1Key) open(conv.meta.v1Key, null, null, { classic: true });
+        else goHome();
+      },
+      onConvChanged: id => {
+        if (viewKind !== 'v2') return;
+        currentHash = id ? 'v2=' + encodeURIComponent(id) : 'v2';
+        history.replaceState(null, '', '#' + currentHash);
+      },
+    });
+  } catch (e) {
+    viewEl.innerHTML = '<div style="padding:24px;color:var(--danger)">Could not load unified chat (v2): ' + esc(e && e.message || e) + '</div>';
+  }
+}
+for (const id of ['v2ToggleBtn', 'sideV2Btn']) {
+  const btn = $(id);
+  if (btn) btn.addEventListener('click', () => {
+    if (viewKind === 'v2') {
+      const conv = window._v2ChatHandle && window._v2ChatHandle.store && window._v2ChatHandle.store.conversation;
+      setChatV2Pref(false);
+      if (conv && conv.meta && conv.meta.v1Key) open(conv.meta.v1Key, null, null, { classic: true });
+      else goHome();
+    } else {
+      setChatV2Pref(true);
+      if (viewKind === 'conversation' && activeRel) showV2Chat({ v1Key: activeRel });
+      else showV2Chat({ draftProjectId: sideNewProject() || '' });
+    }
+  });
+}
+window.addEventListener('chattering:route', paintV2ToggleButtons);
+paintV2ToggleButtons();
+
 function startScopedConversation() {
   const project = sideNewProject();
+  if (chatV2Enabled()) {
+    const pObj = project ? (sessions.find(s => projectOf(s) === project && s.cwd) || null) : null;
+    return showV2Chat({ draftProjectId: project || '', draftCwd: (pObj && pObj.cwd) || '' });
+  }
   if (!project) return startLooseConversation();
   if (current && !current.draft && viewKind === 'conversation' && projectOf(current) === project) return startSiblingConversation();
   return startReviewedConversation(project);
@@ -19796,6 +20003,7 @@ document.addEventListener('keydown', e => {
   if (agentsTrayOpen()) { agentsPopKeydown(e); return; }
   // Native task buttons and disclosures own Tab, Space, and Enter.
   if (e.target.closest('.dg-card, .dg-origin')) return;
+  if (viewKind === 'v2' && e.target.closest('.v2-chat-root')) return;
   // Composer controls stay one chord away, including while the user types.
   // Use code, not key, so keyboard layout and Alt characters do not matter.
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat) {

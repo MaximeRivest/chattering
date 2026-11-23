@@ -11,9 +11,10 @@
 const { acceptWebSocket } = require('../../wsserver.js');
 
 class EventBus {
-  constructor(notebook) {
+  constructor(notebook, { authorizeEvent = null } = {}) {
     this.notebook = notebook;
-    this.clients = new Set(); // { ws, conversationId, closed }
+    this.authorizeEvent = authorizeEvent;
+    this.clients = new Set(); // { ws, conversationId, identity }
     this.unsub = notebook.onEvent(evt => this._broadcast(evt));
     this._pingTimer = setInterval(() => {
       for (const c of this.clients) {
@@ -34,10 +35,15 @@ class EventBus {
     this.clients.clear();
   }
 
-  handleUpgrade(req, socket, head) {
+  _canSee(client, conversationId, evt = null) {
+    if (typeof this.authorizeEvent !== 'function') return true;
+    try { return !!this.authorizeEvent(client.identity, conversationId, evt); } catch { return false; }
+  }
+
+  handleUpgrade(req, socket, head, identity = null) {
     const ws = acceptWebSocket(req, socket, head);
     if (!ws) return;
-    const client = { ws, conversationId: null };
+    const client = { ws, conversationId: null, identity };
     this.clients.add(client);
 
     ws.on('message', raw => {
@@ -45,7 +51,12 @@ class EventBus {
       try { msg = JSON.parse(String(raw)); } catch { return; }
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'subscribe') {
-        client.conversationId = msg.conversationId || null;
+        const wantConv = msg.conversationId || null;
+        if (wantConv && !this._canSee(client, wantConv, null)) {
+          this._send(ws, { type: 'error', error: 'Forbidden' });
+          return;
+        }
+        client.conversationId = wantConv;
         const afterSeq = Number(msg.afterSeq || 0);
         if (client.conversationId) {
           const missed = this.notebook.eventsSince(afterSeq, { conversationId: client.conversationId, limit: 400 });
@@ -87,6 +98,7 @@ class EventBus {
     for (const c of this.clients) {
       if (c.ws.readyState !== 'open') continue;
       if (c.conversationId === evt.conversationId || sidebarEvent) {
+        if (!this._canSee(c, evt.conversationId, evt)) continue;
         try { c.ws.send(wire); } catch {}
       }
     }

@@ -62,10 +62,30 @@ function buildHandoffContext(pathNodes, {
   let carriedToolSteps = 0;
   const sourceAgents = new Set();
 
-  for (const node of pathNodes || []) {
+  const nodes = Array.isArray(pathNodes) ? pathNodes : [];
+  // If the user compacted this branch earlier, start from the latest compact summary!
+  let startIdx = 0;
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    if (nodes[i] && nodes[i].kind === 'compact' && nodes[i].status === 'completed' && (nodes[i].text || '').trim()) {
+      startIdx = i;
+      break;
+    }
+  }
+
+  for (let idx = startIdx; idx < nodes.length; idx++) {
+    const node = nodes[idx];
     if (!node) continue;
     const parts = Array.isArray(node.parts) ? node.parts : [];
     const blocks = Array.isArray(node.blocks) ? node.blocks : [];
+
+    if (node.kind === 'compact') {
+      const summary = String(node.text || '').trim();
+      if (summary) {
+        rawTurns.push({ role: 'user', text: `[Compacted summary of earlier conversation]\n${summary}`, nodeId: node.id });
+        rawTurns.push({ role: 'assistant', text: 'Understood — I have the summary of everything up to this point and am ready to continue.', nodeId: node.id });
+      }
+      continue;
+    }
 
     if (node.kind === 'user') {
       const pieces = [];

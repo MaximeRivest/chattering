@@ -31,6 +31,7 @@ class MasterNotebook {
   constructor(dbPath) {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
+      // hub-own: v2 master notebook SQLite database directory
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
@@ -192,6 +193,17 @@ class MasterNotebook {
         tokenize = 'unicode61'
       );
     `);
+
+    // Additive multi-user + prompt-mode columns (idempotent on existing DBs).
+    const convCols = new Set(this.db.prepare('PRAGMA table_info(conversations)').all().map(r => r.name));
+    if (!convCols.has('owner_id')) this.db.exec("ALTER TABLE conversations ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''");
+    if (!convCols.has('owner_account')) this.db.exec("ALTER TABLE conversations ADD COLUMN owner_account TEXT NOT NULL DEFAULT ''");
+    if (!convCols.has('mode_key')) this.db.exec("ALTER TABLE conversations ADD COLUMN mode_key TEXT NOT NULL DEFAULT ''");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_conv_owner ON conversations(owner_id, archived, pinned DESC, updated_at DESC)');
+
+    const impCols = new Set(this.db.prepare('PRAGMA table_info(imported_index)').all().map(r => r.name));
+    if (!impCols.has('owner_id')) this.db.exec("ALTER TABLE imported_index ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_imported_owner ON imported_index(owner_id, mtime_ms DESC)');
   }
 
   transaction(fn) {
@@ -261,6 +273,9 @@ class MasterNotebook {
       headNodeId: row.head_node_id || null,
       sourceOrigin: row.source_origin,
       sourceKey: row.source_key || null,
+      ownerId: row.owner_id || '',
+      ownerAccount: row.owner_account || '',
+      modeKey: row.mode_key || '',
       pinned: !!row.pinned,
       archived: !!row.archived,
       meta: safeParse(row.meta_json, {}),
@@ -269,13 +284,24 @@ class MasterNotebook {
     };
   }
 
-  createConversation({ id = null, title = 'New conversation', cwd = '', projectId = '', sourceOrigin = 'v2', sourceKey = null, meta = {} } = {}) {
+  createConversation({
+    id = null,
+    title = 'New conversation',
+    cwd = '',
+    projectId = '',
+    sourceOrigin = 'v2',
+    sourceKey = null,
+    ownerId = '',
+    ownerAccount = '',
+    modeKey = '',
+    meta = {},
+  } = {}) {
     const convId = id || makeId('conv');
     const ts = nowIso();
     this.db.prepare(`
-      INSERT INTO conversations (id, title, cwd, project_id, head_node_id, source_origin, source_key, meta_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-    `).run(convId, title, cwd, projectId, sourceOrigin, sourceKey, JSON.stringify(meta || {}), ts, ts);
+      INSERT INTO conversations (id, title, cwd, project_id, head_node_id, source_origin, source_key, owner_id, owner_account, mode_key, meta_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(convId, title, cwd, projectId, sourceOrigin, sourceKey, String(ownerId || ''), String(ownerAccount || ''), String(modeKey || ''), JSON.stringify(meta || {}), ts, ts);
     this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(convId, '', title, '');
     const conv = this.getConversation(convId);
     this.appendEvent(convId, 'conversation_created', { conversation: conv });
@@ -287,8 +313,10 @@ class MasterNotebook {
     return this._hydrateConversation(row);
   }
 
-  getConversationBySourceKey(sourceKey) {
-    const row = this.db.prepare('SELECT * FROM conversations WHERE source_key = ?').get(sourceKey);
+  getConversationBySourceKey(sourceKey, ownerId = null) {
+    const row = ownerId != null
+      ? this.db.prepare("SELECT * FROM conversations WHERE source_key = ? AND (owner_id = ? OR owner_id = '')").get(sourceKey, String(ownerId))
+      : this.db.prepare('SELECT * FROM conversations WHERE source_key = ?').get(sourceKey);
     return this._hydrateConversation(row);
   }
 
@@ -300,13 +328,14 @@ class MasterNotebook {
     const cwd = patch.cwd !== undefined ? String(patch.cwd) : existing.cwd;
     const projectId = patch.projectId !== undefined ? String(patch.projectId) : existing.projectId;
     const headNodeId = patch.headNodeId !== undefined ? patch.headNodeId : existing.headNodeId;
+    const modeKey = patch.modeKey !== undefined ? String(patch.modeKey || '') : existing.modeKey;
     const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : (existing.pinned ? 1 : 0);
     const archived = patch.archived !== undefined ? (patch.archived ? 1 : 0) : (existing.archived ? 1 : 0);
     const meta = patch.meta !== undefined ? { ...existing.meta, ...patch.meta } : existing.meta;
     this.db.prepare(`
-      UPDATE conversations SET title = ?, cwd = ?, project_id = ?, head_node_id = ?, pinned = ?, archived = ?, meta_json = ?, updated_at = ?
+      UPDATE conversations SET title = ?, cwd = ?, project_id = ?, head_node_id = ?, mode_key = ?, pinned = ?, archived = ?, meta_json = ?, updated_at = ?
       WHERE id = ?
-    `).run(title, cwd, projectId, headNodeId, pinned, archived, JSON.stringify(meta), ts, id);
+    `).run(title, cwd, projectId, headNodeId, modeKey, pinned, archived, JSON.stringify(meta), ts, id);
     if (patch.title !== undefined) {
       this.db.prepare("DELETE FROM search_fts WHERE conversation_id = ? AND node_id = ''").run(id);
       this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(id, '', title, '');
@@ -322,11 +351,19 @@ class MasterNotebook {
     this.appendEvent(id, 'conversation_deleted', { id });
   }
 
-  listConversations({ projectId = null, includeArchived = false, limit = 200 } = {}) {
+  listConversations({ projectId = null, ownerId = null, includeLegacyUnowned = false, includeArchived = false, limit = 200 } = {}) {
     const where = [];
     const params = [];
     if (!includeArchived) where.push('c.archived = 0');
     if (projectId) { where.push('c.project_id = ?'); params.push(projectId); }
+    if (ownerId != null) {
+      if (includeLegacyUnowned) {
+        where.push("(c.owner_id = ? OR c.owner_id = '')");
+      } else {
+        where.push('c.owner_id = ?');
+      }
+      params.push(String(ownerId));
+    }
     const sql = `
       SELECT c.*,
         (SELECT COUNT(*) FROM nodes n WHERE n.conversation_id = c.id) AS node_count,
@@ -694,11 +731,12 @@ class MasterNotebook {
   }
 
   // ---- Imported v1 index (read-only discovery) ----
-  upsertImportedIndex(entries) {
+  upsertImportedIndex(entries, { ownerId = '' } = {}) {
     const stmt = this.db.prepare(`
-      INSERT INTO imported_index (source_key, harness, source_path, title, cwd, project_id, mtime_ms, size_bytes, message_count, preview, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO imported_index (source_key, owner_id, harness, source_path, title, cwd, project_id, mtime_ms, size_bytes, message_count, preview, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source_key) DO UPDATE SET
+        owner_id = excluded.owner_id,
         title = excluded.title,
         cwd = excluded.cwd,
         project_id = excluded.project_id,
@@ -708,10 +746,11 @@ class MasterNotebook {
         preview = excluded.preview,
         updated_at = excluded.updated_at
     `);
+    const own = String(ownerId || '');
     this.transaction(() => {
       for (const e of entries) {
         stmt.run(
-          e.sourceKey, e.harness, e.sourcePath, e.title || 'Untitled',
+          e.sourceKey, e.ownerId !== undefined ? String(e.ownerId || '') : own, e.harness, e.sourcePath, e.title || 'Untitled',
           e.cwd || '', e.projectId || '', Number(e.mtimeMs || 0), Number(e.sizeBytes || 0),
           Number(e.messageCount || 0), String(e.preview || '').slice(0, 180), e.updatedAt || nowIso()
         );
@@ -719,10 +758,24 @@ class MasterNotebook {
     });
   }
 
-  listImportedIndex({ query = '', harness = null, limit = 120 } = {}) {
+  getImportedKnownMap({ ownerId = null } = {}) {
+    const rows = ownerId != null
+      ? this.db.prepare('SELECT source_key, mtime_ms, size_bytes FROM imported_index WHERE owner_id = ?').all(String(ownerId))
+      : this.db.prepare('SELECT source_key, mtime_ms, size_bytes FROM imported_index').all();
+    const out = {};
+    for (const r of rows) out[r.source_key] = { mtimeMs: Number(r.mtime_ms || 0), sizeBytes: Number(r.size_bytes || 0) };
+    return out;
+  }
+
+  listImportedIndex({ query = '', harness = null, ownerId = null, includeLegacyUnowned = false, limit = 250 } = {}) {
     const where = [];
     const params = [];
     if (harness) { where.push('i.harness = ?'); params.push(harness); }
+    if (ownerId != null) {
+      if (includeLegacyUnowned) where.push("(i.owner_id = ? OR i.owner_id = '')");
+      else where.push('i.owner_id = ?');
+      params.push(String(ownerId));
+    }
     if (query && query.trim()) {
       where.push('(i.title LIKE ? OR i.preview LIKE ? OR i.cwd LIKE ? OR i.project_id LIKE ?)');
       const pat = `%${query.trim()}%`;
@@ -739,6 +792,7 @@ class MasterNotebook {
     params.push(limit);
     return this.db.prepare(sql).all(...params).map(r => ({
       sourceKey: r.source_key,
+      ownerId: r.owner_id || '',
       harness: r.harness,
       sourcePath: r.source_path,
       title: r.title,
@@ -758,6 +812,7 @@ class MasterNotebook {
     if (!r) return null;
     return {
       sourceKey: r.source_key,
+      ownerId: r.owner_id || '',
       harness: r.harness,
       sourcePath: r.source_path,
       title: r.title,
@@ -771,37 +826,126 @@ class MasterNotebook {
     };
   }
 
+  // Import parsed session (preserving branching trees for Pi!) into Master Notebook.
+  importParsedConversation(entry, parsed, { ownerId = '', ownerAccount = '' } = {}) {
+    const existing = this.getConversationBySourceKey(entry.sourceKey);
+    if (existing) return existing;
+
+    const cwd = (parsed.meta && parsed.meta.cwd) || entry.cwd || '';
+    const projectId = entry.projectId || (cwd ? path.basename(cwd) : '');
+    const conv = this.createConversation({
+      title: entry.title || (parsed.meta && parsed.meta.title) || 'Imported conversation',
+      cwd,
+      projectId,
+      sourceOrigin: `imported:${entry.harness}`,
+      sourceKey: entry.sourceKey,
+      ownerId,
+      ownerAccount,
+      meta: { importedFrom: entry.harness, sourcePath: entry.sourcePath, v1Key: entry.v1Key || null },
+    });
+
+    let headNodeId = null;
+    if (parsed.isTree && Array.isArray(parsed.nodes)) {
+      const idMap = new Map(); // native entryId -> notebook nodeId
+      for (const m of parsed.nodes) {
+        const mappedParent = m.parentEntryId ? (idMap.get(m.parentEntryId) || null) : null;
+        const node = this.createNode({
+          conversationId: conv.id,
+          parentId: mappedParent,
+          kind: m.role === 'user' ? 'user' : 'assistant',
+          status: 'completed',
+          author: m.role === 'user' ? 'user' : entry.harness,
+          agentId: m.role === 'assistant' ? entry.harness : null,
+          accountId: m.role === 'assistant' ? 'default' : null,
+          modelId: m.modelId || null,
+          modelLabel: m.modelId || entry.harness,
+          text: m.text || '',
+          blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          setHead: false,
+          silent: true,
+        });
+        if (m.entryId) idMap.set(m.entryId, node.id);
+        headNodeId = node.id;
+      }
+      if (parsed.meta && parsed.meta.headEntryId && idMap.has(parsed.meta.headEntryId)) {
+        headNodeId = idMap.get(parsed.meta.headEntryId);
+      }
+      if (headNodeId) {
+        this.db.prepare('UPDATE conversations SET head_node_id = ? WHERE id = ?').run(headNodeId, conv.id);
+      }
+    } else {
+      let parentId = null;
+      for (const m of parsed.messages || []) {
+        const node = this.createNode({
+          conversationId: conv.id,
+          parentId,
+          kind: m.role === 'user' ? 'user' : 'assistant',
+          status: 'completed',
+          author: m.role === 'user' ? 'user' : entry.harness,
+          agentId: m.role === 'assistant' ? entry.harness : null,
+          accountId: m.role === 'assistant' ? 'default' : null,
+          modelId: m.modelId || null,
+          modelLabel: m.modelId || entry.harness,
+          text: m.text || '',
+          blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          setHead: true,
+          silent: true,
+        });
+        parentId = node.id;
+        headNodeId = node.id;
+      }
+    }
+
+    if (headNodeId && parsed.meta && parsed.meta.sessionId) {
+      this.setNativeBinding({
+        conversationId: conv.id,
+        agentId: entry.harness,
+        accountId: 'default',
+        syncedNodeId: headNodeId,
+        nativeSessionId: parsed.meta.sessionId,
+        nativeSessionPath: entry.sourcePath,
+        meta: { imported: true },
+      });
+    }
+
+    return this.getConversation(conv.id);
+  }
+
   // ---- Search (FTS5 across v2 conversations + LIKE across imported v1 index) ----
-  search(query, limit = 30) {
+  search(query, limit = 30, { ownerId = null, includeLegacyUnowned = false } = {}) {
     const q = String(query || '').trim();
     if (!q) return { conversations: [], imported: [] };
     const safeFts = q.replace(/["*^():]/g, ' ').trim().split(/\s+/).filter(Boolean).map(w => `"${w}"*`).join(' ');
     let convHits = [];
     if (safeFts) {
       try {
+        const ownerClause = ownerId != null
+          ? (includeLegacyUnowned ? "AND (c.owner_id = ? OR c.owner_id = '')" : 'AND c.owner_id = ?')
+          : '';
+        const params = ownerId != null ? [safeFts, String(ownerId), limit * 4] : [safeFts, limit * 4];
         const rows = this.db.prepare(`
           SELECT search_fts.conversation_id AS id,
-                 c.title, c.cwd, c.project_id, c.updated_at,
+                 c.title, c.cwd, c.project_id, c.updated_at, c.owner_id,
                  snippet(search_fts, 3, '«', '»', '…', 18) AS snip
           FROM search_fts
           JOIN conversations c ON c.id = search_fts.conversation_id
-          WHERE search_fts MATCH ? AND c.archived = 0
+          WHERE search_fts MATCH ? AND c.archived = 0 ${ownerClause}
           ORDER BY bm25(search_fts)
           LIMIT ?
-        `).all(safeFts, limit * 4);
+        `).all(...params);
         const seen = new Set();
         for (const r of rows) {
           if (seen.has(r.id)) continue;
           seen.add(r.id);
           convHits.push({
             id: r.id, title: r.title, cwd: r.cwd, projectId: r.project_id,
-            updatedAt: r.updated_at, snippet: r.snip || '',
+            updatedAt: r.updated_at, ownerId: r.owner_id || '', snippet: r.snip || '',
           });
           if (convHits.length >= limit) break;
         }
       } catch {}
     }
-    const importedHits = this.listImportedIndex({ query: q, limit });
+    const importedHits = this.listImportedIndex({ query: q, ownerId, includeLegacyUnowned, limit });
     return { conversations: convHits, imported: importedHits };
   }
 

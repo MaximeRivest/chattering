@@ -1,5 +1,15 @@
-// Fast, safe, zero-dependency Markdown renderer for Chattering v2.
-// Escapes all raw HTML first so model output can never inject scripts.
+// Fast, safe Markdown renderer for Chattering v2.
+// - Standalone: zero-dependency GFM renderer (tables, headings, code blocks,
+//   task lists, strikethrough, blockquotes, horizontal rules, safe links).
+// - Embedded inside v1: delegates to v1's full `window.mdRender()` so syntax
+//   highlighting, Mermaid diagrams, scientific paper citation cards, and
+//   clickable file paths all work natively.
+
+let customMarkdownRenderer = null;
+
+export function setMarkdownRenderer(fn) {
+  customMarkdownRenderer = typeof fn === 'function' ? fn : null;
+}
 
 export function esc(s) {
   return String(s == null ? '' : s)
@@ -13,6 +23,8 @@ function renderInline(line) {
   let out = esc(line);
   // Inline code
   out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
+  // Strikethrough
+  out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   // Bold + italic
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
@@ -21,7 +33,16 @@ function renderInline(line) {
   return out;
 }
 
-export function renderMarkdown(mdText) {
+function isTableSep(line) {
+  return /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+}
+
+function splitTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map(c => c.trim());
+}
+
+export function renderMarkdownBuiltin(mdText) {
   const src = String(mdText || '').replace(/\r\n/g, '\n');
   if (!src.trim()) return '';
 
@@ -55,6 +76,28 @@ export function renderMarkdown(mdText) {
       continue;
     }
 
+    // Horizontal rule
+    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+      html.push('<hr />');
+      i++;
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map(h => `<th>${renderInline(h)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows.map(r => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      html.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
+      continue;
+    }
+
     // Heading
     const h = /^(#{1,4})\s+(.+)$/.exec(line);
     if (h) {
@@ -75,11 +118,18 @@ export function renderMarkdown(mdText) {
       continue;
     }
 
-    // Unordered list
+    // Unordered list (including GFM task lists)
     if (/^\s*[-*•]\s+/.test(line)) {
       const items = [];
       while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-        items.push(`<li>${renderInline(lines[i].replace(/^\s*[-*•]\s+/, ''))}</li>`);
+        const body = lines[i].replace(/^\s*[-*•]\s+/, '');
+        const task = /^\[([ xX])\]\s+(.*)$/.exec(body);
+        if (task) {
+          const checked = task[1].toLowerCase() === 'x';
+          items.push(`<li class="md-task"><input type="checkbox" disabled ${checked ? 'checked' : ''} /> ${renderInline(task[2])}</li>`);
+        } else {
+          items.push(`<li>${renderInline(body)}</li>`);
+        }
         i++;
       }
       html.push(`<ul>${items.join('')}</ul>`);
@@ -106,7 +156,9 @@ export function renderMarkdown(mdText) {
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^\s*([-*_])\1{2,}\s*$/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
     ) {
       para.push(renderInline(lines[i]));
       i++;
@@ -115,6 +167,13 @@ export function renderMarkdown(mdText) {
   }
 
   return html.join('');
+}
+
+export function renderMarkdown(mdText) {
+  if (customMarkdownRenderer) {
+    try { return customMarkdownRenderer(String(mdText || '')); } catch {}
+  }
+  return renderMarkdownBuiltin(mdText);
 }
 
 export function renderDiffHtml(diffText) {
