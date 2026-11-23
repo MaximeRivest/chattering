@@ -17,6 +17,62 @@ function makeFakeBin(dir, name, jsBody) {
   return file;
 }
 
+test('Antigravity reads captured CLI envelopes, tool errors and usage without duplicating the final answer', () => {
+  const events = [];
+  const merger = agy.createAgyStreamMerger(e => events.push(e));
+  const lines = fs.readFileSync(path.join(__dirname, '../../test/fixtures/guests/agy-look-only.jsonl'), 'utf8').trim().split('\n');
+  let result;
+  for (const line of lines) result = merger.feedStreamLine(line);
+  const native = JSON.parse(lines.at(-1)).result;
+  assert.equal(events.filter(e => e.kind === 'text_delta').map(e => e.delta).join(''), native.response.trimEnd());
+  assert.equal(events.filter(e => e.kind === 'tool_start').length, 3);
+  assert.equal(events.find(e => e.kind === 'tool_start').args.Path, '/mnt/scratch/guest-probe/ws/note.txt');
+  const failure = events.find(e => e.kind === 'tool_end' && e.isError);
+  assert.match(failure.output, /read-only file system/);
+  assert.equal(result.conversationId, native.conversation_id);
+  assert.deepEqual(result.usage, native.usage);
+  assert.equal(result.error, null);
+
+  const deniedLines = fs.readFileSync(path.join(__dirname, '../../test/fixtures/guests/agy-denied.jsonl'), 'utf8').trim().split('\n');
+  const denied = agy.createAgyStreamMerger(() => {});
+  for (const line of deniedLines) result = denied.feedStreamLine(line);
+  assert.match(result.error, /approval.*RunCommand/);
+});
+
+test('Antigravity consumes real WAL snapshot shape and keeps lagging snapshots out of the timeline', () => {
+  const events = [];
+  const merger = agy.createAgyStreamMerger(e => events.push(e));
+  merger.feedWalSnapshot({ steps: 2, step: { idx: 1, kind: 'model', think: 'Thinking' } });
+  merger.feedStreamLine(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', text_delta: 'Hello' } }));
+  merger.feedWalSnapshot({ steps: 2, step: { idx: 1, kind: 'model', think: 'Thinking more (stale)' } });
+  merger.feedWalSnapshot({ steps: 3, step: { idx: 2, kind: 'tool', rawName: 'run_command', rawArgs: { CommandLine: 'pwd' }, tool: { name: 'bash' }, out: '/work' } });
+  merger.feedStreamLine(JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', tool_name: 'run_command', tool_info: { output: '/work' } } }));
+  merger.feedWalSnapshot({ steps: 3, step: null });
+  assert.deepEqual(events.filter(e => e.kind === 'thinking_delta').map(e => e.delta), ['Thinking']);
+  assert.equal(events.filter(e => e.kind === 'tool_start').length, 1);
+  assert.equal(events.find(e => e.kind === 'tool_start').name, 'run_command');
+  assert.equal(events.find(e => e.kind === 'tool_end').output, '/work');
+});
+
+test('Antigravity handles a final result without a trailing newline, including failure with exit code zero', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-result-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const bin = makeFakeBin(tmp, 'agy', `
+    process.stdin.resume();
+    process.stdin.on('end', () => process.stdout.write(JSON.stringify({ event: 'result', result: {
+      conversation_id: 'result-session', status: process.env.FIXTURE_FAIL ? 'ERROR' : 'SUCCESS',
+      error: process.env.FIXTURE_FAIL ? {message: 'Service unavailable'} : undefined,
+      response: process.env.FIXTURE_FAIL ? '' : 'Final answer', usage: {output_tokens: 3}
+    }})));
+  `);
+  const req = { cwd: tmp, promptText: 'hi', accessMode: 'full', env: { ...process.env, CHATTERING_AGY: bin } };
+  const out = await agy.runTurn(req, () => {}).done;
+  assert.equal(out.text, 'Final answer');
+  assert.equal(out.nativeSessionId, 'result-session');
+  assert.deepEqual(out.usage, { output_tokens: 3 });
+  await assert.rejects(agy.runTurn({ ...req, env: { ...req.env, FIXTURE_FAIL: '1' } }, () => {}).done, /Service unavailable/);
+});
+
 test('Antigravity high-water-mark merger blocks lagging WAL snapshots from emitting earlier steps out of order', () => {
   const events = [];
   const merger = agy.createAgyStreamMerger(e => events.push(e));

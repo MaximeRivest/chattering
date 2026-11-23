@@ -267,6 +267,11 @@ function createAgyStreamMerger(emit) {
     if (!trimmed.startsWith('{')) return null;
     let rec;
     try { rec = JSON.parse(trimmed); } catch { return null; }
+    // The CLI nests payloads under step_update/result; the envelope only
+    // carries the event name. Keep flat records readable for older fixtures.
+    const event = rec.event;
+    if (event === 'step_update' && rec.step_update) rec = { ...rec.step_update, event };
+    if (event === 'result' && rec.result) rec = { ...rec.result, event };
 
     if (rec.event === 'init') {
       const cid = rec.conversation_id || (rec.state && rec.state.conversation_id) || null;
@@ -279,13 +284,14 @@ function createAgyStreamMerger(emit) {
       if (idx != null) markStep(idx);
 
       const type = String(rec.step_type || rec.type || '').toUpperCase();
-      const status = String(rec.status || '').toUpperCase();
-      const done = status === 'DONE' || status === 'COMPLETED' || status === 'ERROR' || status === 'CANCELED';
+      const status = String(rec.state || rec.status || '').toUpperCase();
+      const done = ['DONE', 'COMPLETED', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED'].includes(status);
+      const streamDelta = rec.text_delta ?? rec.delta;
 
-      if (typeof rec.delta === 'string' && rec.delta.length > 0) {
+      if (typeof streamDelta === 'string' && streamDelta.length > 0) {
         // Strip trailing synthetic newline on final DONE chunk cleanly at finalization,
         // stream normal text immediately.
-        const delta = done && rec.delta === '\n' ? '' : rec.delta;
+        const delta = done && streamDelta === '\n' ? '' : streamDelta;
         if (delta) {
           if (idx != null) stepTextSent.set(idx, (stepTextSent.get(idx) || 0) + delta.length);
           emit({ kind: 'text_delta', delta });
@@ -309,15 +315,17 @@ function createAgyStreamMerger(emit) {
       }
 
       // Tool events
-      const toolName = rec.tool_name || rec.toolName || (rec.tool && rec.tool.name) || null;
+      const toolInfo = rec.tool_info || {};
+      const toolName = rec.tool_name || toolInfo.name || rec.toolName || (rec.tool && rec.tool.name) || null;
       const callId = rec.call_id || rec.tool_call_id || (idx != null ? `agy_s${idx}` : null);
       if (toolName && callId) {
         if (!openTools.has(callId)) {
-          const args = rec.tool_args || rec.args || (rec.tool && rec.tool.args) || {};
+          const args = toolInfo.parameters || rec.tool_args || rec.args || (rec.tool && rec.tool.args) || {};
           openTools.set(callId, { idx, name: toolName, output: '' });
           emit({ kind: 'tool_start', callId, name: toolName, args, summary: summarizeArgs(toolName, args) });
         }
-        const out = rec.tool_output || rec.output || rec.stdout || '';
+        const toolError = toolInfo.error || rec.error;
+        const out = toolInfo.output || rec.tool_output || rec.output || rec.stdout || (toolError && (toolError.message || String(toolError))) || '';
         if (out) {
           const cur = openTools.get(callId);
           if (cur && out !== cur.output) {
@@ -333,7 +341,7 @@ function createAgyStreamMerger(emit) {
             callId,
             name: cur.name,
             output: String(out || cur.output || ''),
-            isError: status === 'ERROR' || !!rec.is_error,
+            isError: status === 'ERROR' || status === 'FAILED' || !!toolError || !!rec.is_error,
           });
         }
       }
@@ -343,15 +351,24 @@ function createAgyStreamMerger(emit) {
     }
 
     if (rec.event === 'result') {
+      const denied = (rec.denied_actions || []).map(a => a.display_name || a.action).filter(Boolean);
+      const error = rec.is_error || rec.error || (rec.status && rec.status !== 'SUCCESS')
+        ? String((rec.error && rec.error.message) || rec.error || rec.message || `Antigravity ended as ${rec.status}`)
+        : denied.length ? `Antigravity needs approval for: ${denied.join(', ')}. Open its own program to continue.` : null;
+      // Some turns deliver only a final response. Never duplicate text that
+      // already arrived as deltas, and never discard a result-only answer.
+      if (!stepTextSent.size && typeof rec.response === 'string' && rec.response.trim()) {
+        emit({ kind: 'text_delta', delta: rec.response.replace(/\n+$/, '') });
+      }
       // Close any remaining open tools cleanly.
       for (const [callId, t] of openTools) {
-        emit({ kind: 'tool_end', callId, name: t.name, output: t.output || '', isError: !!rec.is_error });
+        emit({ kind: 'tool_end', callId, name: t.name, output: t.output || '', isError: !!error });
       }
       openTools.clear();
       return {
         done: true,
         conversationId: rec.conversation_id || null,
-        error: rec.is_error || rec.error ? String(rec.error || rec.message || 'Antigravity failed') : null,
+        error,
         usage: rec.usage || null,
       };
     }
@@ -361,6 +378,7 @@ function createAgyStreamMerger(emit) {
 
   // Enrich with `.db-wal` liveStep snapshot — ONLY for steps >= highWaterIdx and not already closed!
   function feedWalSnapshot(snap) {
+    if (snap && Object.hasOwn(snap, 'step')) snap = snap.step;
     if (!snap || typeof snap !== 'object') return;
     const idx = typeof snap.idx === 'number' ? snap.idx : null;
     if (idx == null) return;
@@ -368,24 +386,27 @@ function createAgyStreamMerger(emit) {
     if (idx < highWaterIdx || closedSteps.has(idx)) return;
     markStep(idx);
 
-    if (snap.thinking && typeof snap.thinking === 'string') {
+    const thinking = snap.think ?? snap.thinking;
+    if (thinking && typeof thinking === 'string') {
       const prev = stepThinkingSent.get(idx) || '';
-      if (snap.thinking.length > prev.length) {
-        const delta = snap.thinking.startsWith(prev) ? snap.thinking.slice(prev.length) : snap.thinking;
-        stepThinkingSent.set(idx, snap.thinking);
+      if (thinking.length > prev.length) {
+        const delta = thinking.startsWith(prev) ? thinking.slice(prev.length) : thinking;
+        stepThinkingSent.set(idx, thinking);
         if (delta) emit({ kind: 'thinking_delta', delta });
       }
     }
 
-    if (snap.tool && snap.output) {
+    const output = snap.out ?? snap.output;
+    if (snap.tool && output) {
       const callId = `agy_s${idx}`;
       if (!openTools.has(callId)) {
-        openTools.set(callId, { idx, name: snap.tool, output: '' });
-        emit({ kind: 'tool_start', callId, name: snap.tool, args: {}, summary: snap.summary || '' });
+        const name = snap.rawName || snap.tool.name || snap.tool;
+        openTools.set(callId, { idx, name, output: '' });
+        emit({ kind: 'tool_start', callId, name, args: snap.rawArgs || {}, summary: snap.tool.summary || snap.summary || '' });
       }
       const cur = openTools.get(callId);
-      if (cur && snap.output !== cur.output) {
-        cur.output = String(snap.output);
+      if (cur && output !== cur.output) {
+        cur.output = String(output);
         emit({ kind: 'tool_update', callId, output: cur.output });
       }
     }
@@ -506,6 +527,17 @@ function runTurn(req, emit) {
 
     child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
     child.on('error', err => finish(null, err));
+    child.stdin.on('error', err => finish(null, err));
+
+    const feedLine = line => {
+      const info = merger.feedStreamLine(line);
+      if (info && info.conversationId) conversationId = info.conversationId;
+      if (info && info.usage) {
+        usage = info.usage;
+        emit({ kind: 'usage', usage });
+      }
+      if (info && info.error) resultError = info.error;
+    };
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
@@ -514,18 +546,13 @@ function runTurn(req, emit) {
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).replace(/\r$/, '');
         buf = buf.slice(nl + 1);
-        const info = merger.feedStreamLine(line);
-        if (info && info.conversationId) conversationId = info.conversationId;
-        if (info && info.usage) {
-          usage = info.usage;
-          emit({ kind: 'usage', usage });
-        }
-        if (info && info.error) resultError = info.error;
+        feedLine(line);
       }
     });
 
-    child.on('exit', code => {
-      if (buf.trim()) merger.feedStreamLine(buf);
+    // close follows stdout draining; exit can precede the final result bytes.
+    child.on('close', code => {
+      if (buf.trim()) feedLine(buf);
       if (aborted) {
         return finish({
           status: 'cancelled',

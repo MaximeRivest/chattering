@@ -120,6 +120,7 @@ function createV2Bridge({
   nodePath = () => process.execPath,
   createHost,
   principalFor,
+  localAgentEnv = principal => ({ ...process.env, ...(principal && principal.env) }),
   isOwnerTier = () => true,
   canAccessConversation = null,
   resolvePiSessionDir = null,
@@ -222,7 +223,10 @@ function createV2Bridge({
       if (principal.walls.blocked) principal.walls.launch(); // throws clean 503 with reason
       walls = principal.walls;
     } else {
-      const env = (principal && principal.env) || process.env;
+      // principal.env contains identity overrides, not a complete launch
+      // environment. Keep the owner's HOME, PATH, XDG and agent configuration.
+      // Account/guest workers above still get only their own walls' environment.
+      const env = localAgentEnv(principal);
       walls = {
         kind: 'local',
         account: { name: 'local' },

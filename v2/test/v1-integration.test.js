@@ -202,6 +202,33 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
   const tlsPort = await freePort();
   const { homeEnv } = require('../../test/helpers/home-env.js');
 
+  // Exercise the real server -> account host -> Hands -> CLI boundary. The
+  // standalone smoke test inherited process.env and missed the integrated
+  // launch dropping HOME/PATH in favour of the two identity variables.
+  const fakeAgy = path.join(home, 'agy-fixture');
+  fs.writeFileSync(fakeAgy, `#!${process.execPath}
+const assert = require('node:assert/strict');
+assert.equal(process.env.HOME, ${JSON.stringify(home)});
+assert.ok(process.env.PATH, 'PATH must reach the CLI');
+assert.equal(process.env.XDG_CACHE_HOME, ${JSON.stringify(path.join(home, '.cache'))});
+assert.ok(process.env.CHATTERING_USER, 'identity must reach the CLI too');
+if (process.argv.includes('--version')) { console.log('fixture-agy'); process.exit(0); }
+if (process.argv.includes('models')) {
+  console.log(JSON.stringify({command:{data:{models:[{id:'gemini-4-neon-high',label:'Gemini 4 Neon (High)'}]}}}));
+  process.exit(0);
+}
+if (process.argv.includes('/usage')) { console.log('{}'); process.exit(0); }
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const msg = JSON.parse(line);
+  assert.equal(msg.event, 'user');
+  console.log(JSON.stringify({event:'init',conversation_id:'fixture-agy-env'}));
+  console.log(JSON.stringify({event:'step_update',step_update:{step_index:1,text_delta:'Antigravity environment OK',state:'DONE'}}));
+  console.log(JSON.stringify({event:'result',result:{conversation_id:'fixture-agy-env',status:'SUCCESS'}}));
+});
+`, { mode: 0o755 });
+  const unusedCli = path.join(home, 'unused-cli');
+  fs.writeFileSync(unusedCli, `#!${process.execPath}\nprocess.exit(1);\n`, { mode: 0o755 });
+
   let log = '';
   const child = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
@@ -222,6 +249,11 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
       CHATTERING_LAN: '0',
       CHATTERING_PUBLIC_URL: '',
       CHATTERING_TOKEN: 'test-tok',
+      CHATTERING_AGY: fakeAgy,
+      CHATTERING_CLAUDE: unusedCli,
+      CHATTERING_CODEX: unusedCli,
+      CHATTERING_PI: unusedCli,
+      CHATTERING_MUSE: unusedCli,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -283,6 +315,22 @@ test('Real v1 server.js + Chromium E2E: multi-user isolation, /api/search, v2 to
 
   const ownerConv = (await (await post('/api/v2/conversations', { title: 'Owner private roadmap', cwd: home })).json()).conversation;
   assert.ok(ownerConv && ownerConv.id);
+
+  const agents = await (await get('/api/v2/agents')).json();
+  const agyConnection = agents.connections.find(c => c.agentId === 'agy' && c.account === 'default');
+  assert.ok(agyConnection && agyConnection.available, agyConnection?.unavailableReason || 'Antigravity must be available');
+  assert.equal(agyConnection.defaultModelId, 'gemini-4-neon');
+  const sent = await post(`/api/v2/conversations/${ownerConv.id}/send`, {
+    text: 'Check the launch environment', accessMode: 'full',
+    targets: [{ agentId: 'agy', modelId: 'gemini-4-neon', effort: 'normal' }],
+  });
+  assert.equal(sent.status, 200, await sent.text());
+  const answered = await until(async () => {
+    const snap = await (await get(`/api/v2/conversations/${ownerConv.id}`)).json();
+    return snap.nodes.find(n => n.kind === 'assistant' && n.status !== 'running');
+  }, 5000, 'Antigravity reply through the integrated Hands worker');
+  assert.equal(answered.status, 'completed', answered.errorText);
+  assert.equal(answered.text, 'Antigravity environment OK');
 
   const added = await (await post('/api/users/add', { name: 'LillyTest' })).json();
   assert.ok(added.inviteLink, 'invite link created: ' + JSON.stringify(added));

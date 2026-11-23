@@ -29250,6 +29250,7 @@ function getV2Bridge() {
     nodePath: () => process.env.CHATTERING_NODE || process.execPath,
     createHost,
     principalFor,
+    localAgentEnv: agentEnv,
     isOwnerTier: policy.isOwnerTier,
     canAccessConversation: (identity, conv, right = 'see') => {
       if (!identity || !conv) return false;
