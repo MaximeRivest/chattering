@@ -10,7 +10,9 @@
   },
   "scripts": {
     "start": "node server.js",
+    "v2": "node v2/brain/main.js",
     "test": "node scripts/test-each.js",
+    "test:v2": "node --test v2/test/*.test.js",
     "runtime": "npm ci --prefix runtime --no-audit --no-fund"
   }
 }

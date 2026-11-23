@@ -1,0 +1,841 @@
+'use strict';
+// Master Notebook — Chattering v2's single source of truth (node:sqlite WAL + FTS5).
+//
+// Every conversation is a Chattering conversation stored as a branching tree
+// of nodes, with ONE strictly monotonic timeline event sequence (`seq`) that
+// drives every connected browser, phone, and tablet.
+//
+// Native AI sessions (Pi JSONL, Antigravity SQLite, Claude Code JSONL, Codex
+// threads, Muse sessions) are tracked in `native_bindings` as acceleration
+// bookmarks — never as the owner of the conversation.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+function makeId(prefix = '') {
+  return (prefix ? prefix + '_' : '') + crypto.randomBytes(8).toString('hex');
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function safeParse(str, fallback) {
+  if (str == null || str === '') return fallback;
+  try { return JSON.parse(str); } catch { return fallback; }
+}
+
+class MasterNotebook {
+  constructor(dbPath) {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this._migrate();
+    this._listeners = new Set();
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  onEvent(fn) {
+    this._listeners.add(fn);
+    return () => this._listeners.delete(fn);
+  }
+
+  _emit(evt) {
+    for (const fn of this._listeners) {
+      try { fn(evt); } catch {}
+    }
+  }
+
+  _migrate() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT 'New conversation',
+        cwd TEXT NOT NULL DEFAULT '',
+        project_id TEXT NOT NULL DEFAULT '',
+        head_node_id TEXT,
+        source_origin TEXT NOT NULL DEFAULT 'v2',
+        source_key TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(archived, pinned DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_project ON conversations(project_id, updated_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_conv_source_key ON conversations(source_key) WHERE source_key IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS nodes (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_id TEXT,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'completed',
+        author TEXT NOT NULL DEFAULT 'user',
+        agent_id TEXT,
+        account_id TEXT,
+        model_id TEXT,
+        model_label TEXT,
+        effort TEXT,
+        access_mode TEXT,
+        text TEXT NOT NULL DEFAULT '',
+        parts_json TEXT NOT NULL DEFAULT '[]',
+        blocks_json TEXT NOT NULL DEFAULT '[]',
+        usage_json TEXT,
+        handoff_receipt_json TEXT,
+        native_bookmark_json TEXT,
+        error_text TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_nodes_conv ON nodes(conversation_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(conversation_id, parent_id);
+
+      CREATE TABLE IF NOT EXISTS timeline_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_events_conv_seq ON timeline_events(conversation_id, seq ASC);
+
+      CREATE TABLE IF NOT EXISTS native_bindings (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        synced_node_id TEXT NOT NULL,
+        native_session_id TEXT NOT NULL,
+        native_session_path TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, agent_id, account_id, synced_node_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        native_request_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'permission',
+        subject TEXT NOT NULL,
+        detail_json TEXT NOT NULL DEFAULT '{}',
+        choices_json TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL DEFAULT 'pending',
+        resolution_json TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_approvals_conv_state ON approvals(conversation_id, state);
+
+      CREATE TABLE IF NOT EXISTS queue (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        target_parent_id TEXT,
+        idempotency_key TEXT,
+        envelope_json TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued',
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_queue_conv_state ON queue(conversation_id, state, position ASC);
+
+      CREATE TABLE IF NOT EXISTS idempotency (
+        key TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        envelope_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS imported_index (
+        source_key TEXT PRIMARY KEY,
+        harness TEXT NOT NULL,
+        source_path TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cwd TEXT NOT NULL DEFAULT '',
+        project_id TEXT NOT NULL DEFAULT '',
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        preview TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_imported_updated ON imported_index(updated_at DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+        conversation_id UNINDEXED,
+        node_id UNINDEXED,
+        title,
+        body,
+        tokenize = 'unicode61'
+      );
+    `);
+  }
+
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      this.db.exec('COMMIT');
+      return res;
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+  }
+
+  // ---- Timeline Events (strictly monotonic seq) ----
+  appendEvent(conversationId, type, payload) {
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      'INSERT INTO timeline_events (conversation_id, type, payload_json, created_at) VALUES (?, ?, ?, ?)'
+    );
+    const info = stmt.run(conversationId, type, JSON.stringify(payload || {}), ts);
+    const evt = {
+      seq: Number(info.lastInsertRowid),
+      conversationId,
+      type,
+      payload: payload || {},
+      createdAt: ts,
+    };
+    this._emit(evt);
+    return evt;
+  }
+
+  latestSeq(conversationId = null) {
+    if (conversationId) {
+      const row = this.db.prepare('SELECT MAX(seq) AS s FROM timeline_events WHERE conversation_id = ?').get(conversationId);
+      return Number(row && row.s ? row.s : 0);
+    }
+    const row = this.db.prepare('SELECT MAX(seq) AS s FROM timeline_events').get();
+    return Number(row && row.s ? row.s : 0);
+  }
+
+  eventsSince(afterSeq = 0, { conversationId = null, limit = 500 } = {}) {
+    const rows = conversationId
+      ? this.db.prepare(
+          'SELECT seq, conversation_id, type, payload_json, created_at FROM timeline_events WHERE conversation_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+        ).all(conversationId, Number(afterSeq) || 0, limit)
+      : this.db.prepare(
+          'SELECT seq, conversation_id, type, payload_json, created_at FROM timeline_events WHERE seq > ? ORDER BY seq ASC LIMIT ?'
+        ).all(Number(afterSeq) || 0, limit);
+    return rows.map(r => ({
+      seq: Number(r.seq),
+      conversationId: r.conversation_id,
+      type: r.type,
+      payload: safeParse(r.payload_json, {}),
+      createdAt: r.created_at,
+    }));
+  }
+
+  // ---- Conversations ----
+  _hydrateConversation(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      title: row.title,
+      cwd: row.cwd,
+      projectId: row.project_id,
+      headNodeId: row.head_node_id || null,
+      sourceOrigin: row.source_origin,
+      sourceKey: row.source_key || null,
+      pinned: !!row.pinned,
+      archived: !!row.archived,
+      meta: safeParse(row.meta_json, {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  createConversation({ id = null, title = 'New conversation', cwd = '', projectId = '', sourceOrigin = 'v2', sourceKey = null, meta = {} } = {}) {
+    const convId = id || makeId('conv');
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO conversations (id, title, cwd, project_id, head_node_id, source_origin, source_key, meta_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+    `).run(convId, title, cwd, projectId, sourceOrigin, sourceKey, JSON.stringify(meta || {}), ts, ts);
+    this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(convId, '', title, '');
+    const conv = this.getConversation(convId);
+    this.appendEvent(convId, 'conversation_created', { conversation: conv });
+    return conv;
+  }
+
+  getConversation(id) {
+    const row = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+    return this._hydrateConversation(row);
+  }
+
+  getConversationBySourceKey(sourceKey) {
+    const row = this.db.prepare('SELECT * FROM conversations WHERE source_key = ?').get(sourceKey);
+    return this._hydrateConversation(row);
+  }
+
+  updateConversation(id, patch = {}) {
+    const existing = this.getConversation(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    const title = patch.title !== undefined ? String(patch.title) : existing.title;
+    const cwd = patch.cwd !== undefined ? String(patch.cwd) : existing.cwd;
+    const projectId = patch.projectId !== undefined ? String(patch.projectId) : existing.projectId;
+    const headNodeId = patch.headNodeId !== undefined ? patch.headNodeId : existing.headNodeId;
+    const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : (existing.pinned ? 1 : 0);
+    const archived = patch.archived !== undefined ? (patch.archived ? 1 : 0) : (existing.archived ? 1 : 0);
+    const meta = patch.meta !== undefined ? { ...existing.meta, ...patch.meta } : existing.meta;
+    this.db.prepare(`
+      UPDATE conversations SET title = ?, cwd = ?, project_id = ?, head_node_id = ?, pinned = ?, archived = ?, meta_json = ?, updated_at = ?
+      WHERE id = ?
+    `).run(title, cwd, projectId, headNodeId, pinned, archived, JSON.stringify(meta), ts, id);
+    if (patch.title !== undefined) {
+      this.db.prepare("DELETE FROM search_fts WHERE conversation_id = ? AND node_id = ''").run(id);
+      this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(id, '', title, '');
+    }
+    const updated = this.getConversation(id);
+    this.appendEvent(id, 'conversation_updated', { conversation: updated });
+    return updated;
+  }
+
+  deleteConversation(id) {
+    this.db.prepare('DELETE FROM search_fts WHERE conversation_id = ?').run(id);
+    this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+    this.appendEvent(id, 'conversation_deleted', { id });
+  }
+
+  listConversations({ projectId = null, includeArchived = false, limit = 200 } = {}) {
+    const where = [];
+    const params = [];
+    if (!includeArchived) where.push('c.archived = 0');
+    if (projectId) { where.push('c.project_id = ?'); params.push(projectId); }
+    const sql = `
+      SELECT c.*,
+        (SELECT COUNT(*) FROM nodes n WHERE n.conversation_id = c.id) AS node_count,
+        (SELECT COUNT(*) FROM nodes n WHERE n.conversation_id = c.id AND n.status IN ('running', 'waiting_approval')) AS active_runs,
+        (SELECT COUNT(*) FROM approvals a WHERE a.conversation_id = c.id AND a.state = 'pending') AS pending_approvals,
+        (SELECT n.text FROM nodes n WHERE n.conversation_id = c.id AND n.text != '' ORDER BY n.created_at DESC LIMIT 1) AS last_preview
+      FROM conversations c
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY c.pinned DESC, c.updated_at DESC
+      LIMIT ?
+    `;
+    params.push(limit);
+    return this.db.prepare(sql).all(...params).map(row => ({
+      ...this._hydrateConversation(row),
+      nodeCount: Number(row.node_count || 0),
+      activeRuns: Number(row.active_runs || 0),
+      pendingApprovals: Number(row.pending_approvals || 0),
+      preview: String(row.last_preview || '').slice(0, 140),
+    }));
+  }
+
+  // ---- Nodes (the branching tree) ----
+  _hydrateNode(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      conversationId: row.conversation_id,
+      parentId: row.parent_id || null,
+      kind: row.kind,
+      status: row.status,
+      author: row.author,
+      agentId: row.agent_id || null,
+      accountId: row.account_id || null,
+      modelId: row.model_id || null,
+      modelLabel: row.model_label || null,
+      effort: row.effort || null,
+      accessMode: row.access_mode || null,
+      text: row.text || '',
+      parts: safeParse(row.parts_json, []),
+      blocks: safeParse(row.blocks_json, []),
+      usage: safeParse(row.usage_json, null),
+      handoffReceipt: safeParse(row.handoff_receipt_json, null),
+      nativeBookmark: safeParse(row.native_bookmark_json, null),
+      errorText: row.error_text || null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      finishedAt: row.finished_at || null,
+      // snake_case aliases for handoff projector convenience
+      agent_id: row.agent_id || null,
+      model_label: row.model_label || null,
+      error_text: row.error_text || null,
+    };
+  }
+
+  createNode({
+    id = null,
+    conversationId,
+    parentId = null,
+    kind,
+    status = 'completed',
+    author = 'user',
+    agentId = null,
+    accountId = null,
+    modelId = null,
+    modelLabel = null,
+    effort = null,
+    accessMode = null,
+    text = '',
+    parts = [],
+    blocks = [],
+    usage = null,
+    handoffReceipt = null,
+    nativeBookmark = null,
+    errorText = null,
+    setHead = false,
+    silent = false,
+  }) {
+    const nodeId = id || makeId('n');
+    const ts = nowIso();
+    const finishedAt = ['completed', 'incomplete', 'cancelled', 'failed'].includes(status) ? ts : null;
+    this.db.prepare(`
+      INSERT INTO nodes (
+        id, conversation_id, parent_id, kind, status, author,
+        agent_id, account_id, model_id, model_label, effort, access_mode,
+        text, parts_json, blocks_json, usage_json, handoff_receipt_json, native_bookmark_json, error_text,
+        created_at, updated_at, finished_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      nodeId, conversationId, parentId, kind, status, author,
+      agentId, accountId, modelId, modelLabel, effort, accessMode,
+      String(text || ''), JSON.stringify(parts || []), JSON.stringify(blocks || []),
+      usage ? JSON.stringify(usage) : null,
+      handoffReceipt ? JSON.stringify(handoffReceipt) : null,
+      nativeBookmark ? JSON.stringify(nativeBookmark) : null,
+      errorText, ts, ts, finishedAt
+    );
+
+    if (setHead) {
+      this.db.prepare('UPDATE conversations SET head_node_id = ?, updated_at = ? WHERE id = ?').run(nodeId, ts, conversationId);
+    } else {
+      this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(ts, conversationId);
+    }
+
+    if (String(text || '').trim()) {
+      this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(conversationId, nodeId, '', String(text).slice(0, 20000));
+    }
+
+    const node = this.getNode(nodeId);
+    if (!silent) this.appendEvent(conversationId, 'node_created', { node, headNodeId: setHead ? nodeId : undefined });
+    return node;
+  }
+
+  getNode(id) {
+    const row = this.db.prepare('SELECT * FROM nodes WHERE id = ?').get(id);
+    return this._hydrateNode(row);
+  }
+
+  updateNode(id, patch = {}, { emitEvent = true, eventType = 'node_updated', eventDelta = null } = {}) {
+    const cur = this.getNode(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    const status = patch.status !== undefined ? patch.status : cur.status;
+    const text = patch.text !== undefined ? String(patch.text) : cur.text;
+    const blocks = patch.blocks !== undefined ? patch.blocks : cur.blocks;
+    const usage = patch.usage !== undefined ? patch.usage : cur.usage;
+    const handoffReceipt = patch.handoffReceipt !== undefined ? patch.handoffReceipt : cur.handoffReceipt;
+    const nativeBookmark = patch.nativeBookmark !== undefined ? patch.nativeBookmark : cur.nativeBookmark;
+    const errorText = patch.errorText !== undefined ? patch.errorText : cur.errorText;
+    const modelId = patch.modelId !== undefined ? patch.modelId : cur.modelId;
+    const modelLabel = patch.modelLabel !== undefined ? patch.modelLabel : cur.modelLabel;
+    const finishedAt = ['completed', 'incomplete', 'cancelled', 'failed'].includes(status)
+      ? (cur.finishedAt || ts)
+      : cur.finishedAt;
+
+    this.db.prepare(`
+      UPDATE nodes SET
+        status = ?, text = ?, blocks_json = ?, usage_json = ?,
+        handoff_receipt_json = ?, native_bookmark_json = ?, error_text = ?,
+        model_id = ?, model_label = ?, updated_at = ?, finished_at = ?
+      WHERE id = ?
+    `).run(
+      status, text, JSON.stringify(blocks || []),
+      usage ? JSON.stringify(usage) : null,
+      handoffReceipt ? JSON.stringify(handoffReceipt) : null,
+      nativeBookmark ? JSON.stringify(nativeBookmark) : null,
+      errorText, modelId, modelLabel, ts, finishedAt, id
+    );
+    this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(ts, cur.conversationId);
+
+    if (patch.text !== undefined && ['completed', 'incomplete', 'cancelled', 'failed'].includes(status)) {
+      this.db.prepare('DELETE FROM search_fts WHERE conversation_id = ? AND node_id = ?').run(cur.conversationId, id);
+      if (text.trim()) {
+        this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(cur.conversationId, id, '', text.slice(0, 20000));
+      }
+    }
+
+    const updated = this.getNode(id);
+    if (emitEvent) {
+      if (eventDelta) {
+        this.appendEvent(cur.conversationId, eventType, { nodeId: id, ...eventDelta });
+      } else {
+        this.appendEvent(cur.conversationId, eventType, { node: updated });
+      }
+    }
+    return updated;
+  }
+
+  getConversationNodes(conversationId) {
+    const rows = this.db.prepare('SELECT * FROM nodes WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC').all(conversationId);
+    return rows.map(r => this._hydrateNode(r));
+  }
+
+  // Return the linear path from root to targetNodeId (inclusive).
+  getPathToNode(conversationId, targetNodeId) {
+    if (!targetNodeId) return [];
+    const all = this.getConversationNodes(conversationId);
+    const byId = new Map(all.map(n => [n.id, n]));
+    const chain = [];
+    const seen = new Set();
+    let cur = byId.get(targetNodeId);
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      chain.push(cur);
+      cur = cur.parentId ? byId.get(cur.parentId) : null;
+    }
+    chain.reverse();
+    return chain;
+  }
+
+  // ---- Native Session Bindings ----
+  setNativeBinding({ conversationId, agentId, accountId = 'default', syncedNodeId, nativeSessionId, nativeSessionPath = null, meta = {} }) {
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO native_bindings (conversation_id, agent_id, account_id, synced_node_id, native_session_id, native_session_path, meta_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id, agent_id, account_id, synced_node_id) DO UPDATE SET
+        native_session_id = excluded.native_session_id,
+        native_session_path = excluded.native_session_path,
+        meta_json = excluded.meta_json,
+        updated_at = excluded.updated_at
+    `).run(conversationId, agentId, accountId || 'default', syncedNodeId, nativeSessionId, nativeSessionPath, JSON.stringify(meta || {}), ts);
+  }
+
+  getNativeBinding(conversationId, agentId, accountId = 'default', syncedNodeId) {
+    if (!syncedNodeId) return null;
+    const row = this.db.prepare(`
+      SELECT * FROM native_bindings
+      WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND synced_node_id = ?
+    `).get(conversationId, agentId, accountId || 'default', syncedNodeId);
+    if (!row) return null;
+    return {
+      conversationId: row.conversation_id,
+      agentId: row.agent_id,
+      accountId: row.account_id,
+      syncedNodeId: row.synced_node_id,
+      nativeSessionId: row.native_session_id,
+      nativeSessionPath: row.native_session_path || null,
+      meta: safeParse(row.meta_json, {}),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  // ---- Approvals ----
+  _hydrateApproval(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      conversationId: row.conversation_id,
+      nodeId: row.node_id,
+      runId: row.run_id,
+      agentId: row.agent_id,
+      nativeRequestId: row.native_request_id,
+      kind: row.kind,
+      subject: row.subject,
+      detail: safeParse(row.detail_json, {}),
+      choices: safeParse(row.choices_json, []),
+      state: row.state,
+      resolution: safeParse(row.resolution_json, null),
+      createdAt: row.created_at,
+      resolvedAt: row.resolved_at || null,
+    };
+  }
+
+  createApproval({ id = null, conversationId, nodeId, runId, agentId, nativeRequestId, kind = 'permission', subject, detail = {}, choices = [] }) {
+    const appId = id || makeId('apr');
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO approvals (id, conversation_id, node_id, run_id, agent_id, native_request_id, kind, subject, detail_json, choices_json, state, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+    `).run(appId, conversationId, nodeId, runId, agentId, String(nativeRequestId || ''), kind, String(subject || ''), JSON.stringify(detail || {}), JSON.stringify(choices || []), ts);
+    const approval = this.getApproval(appId);
+    this.appendEvent(conversationId, 'approval_requested', { approval });
+    return approval;
+  }
+
+  getApproval(id) {
+    return this._hydrateApproval(this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id));
+  }
+
+  listApprovals(conversationId, { pendingOnly = false } = {}) {
+    const rows = pendingOnly
+      ? this.db.prepare("SELECT * FROM approvals WHERE conversation_id = ? AND state = 'pending' ORDER BY created_at ASC").all(conversationId)
+      : this.db.prepare('SELECT * FROM approvals WHERE conversation_id = ? ORDER BY created_at ASC').all(conversationId);
+    return rows.map(r => this._hydrateApproval(r));
+  }
+
+  resolveApproval(id, { state = 'resolved', resolution = {} } = {}) {
+    const existing = this.getApproval(id);
+    if (!existing || existing.state !== 'pending') return null;
+    const ts = nowIso();
+    this.db.prepare('UPDATE approvals SET state = ?, resolution_json = ?, resolved_at = ? WHERE id = ? AND state = \'pending\'')
+      .run(state, JSON.stringify(resolution || {}), ts, id);
+    const updated = this.getApproval(id);
+    this.appendEvent(existing.conversationId, 'approval_resolved', { approval: updated });
+    return updated;
+  }
+
+  cancelPendingApprovalsForRun(runId) {
+    const rows = this.db.prepare("SELECT id FROM approvals WHERE run_id = ? AND state = 'pending'").all(runId);
+    for (const r of rows) this.resolveApproval(r.id, { state: 'cancelled', resolution: { reason: 'run_ended' } });
+  }
+
+  // ---- Queue (always rendered below active turn) ----
+  _hydrateQueueItem(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      conversationId: row.conversation_id,
+      targetParentId: row.target_parent_id || null,
+      idempotencyKey: row.idempotency_key || null,
+      envelope: safeParse(row.envelope_json, {}),
+      state: row.state,
+      position: Number(row.position || 0),
+      createdAt: row.created_at,
+    };
+  }
+
+  enqueueMessage({ conversationId, targetParentId = null, idempotencyKey = null, envelope }) {
+    const id = makeId('q');
+    const ts = nowIso();
+    const maxRow = this.db.prepare("SELECT COALESCE(MAX(position), 0) AS m FROM queue WHERE conversation_id = ? AND state = 'queued'").get(conversationId);
+    const position = Number(maxRow.m || 0) + 1;
+    this.db.prepare(`
+      INSERT INTO queue (id, conversation_id, target_parent_id, idempotency_key, envelope_json, state, position, created_at)
+      VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+    `).run(id, conversationId, targetParentId, idempotencyKey, JSON.stringify(envelope || {}), position, ts);
+    const item = this._hydrateQueueItem(this.db.prepare('SELECT * FROM queue WHERE id = ?').get(id));
+    this.appendEvent(conversationId, 'queue_updated', { queue: this.listQueue(conversationId) });
+    return item;
+  }
+
+  listQueue(conversationId) {
+    return this.db.prepare("SELECT * FROM queue WHERE conversation_id = ? AND state IN ('queued', 'held') ORDER BY position ASC, created_at ASC")
+      .all(conversationId)
+      .map(r => this._hydrateQueueItem(r));
+  }
+
+  popNextQueued(conversationId) {
+    const row = this.db.prepare("SELECT * FROM queue WHERE conversation_id = ? AND state = 'queued' ORDER BY position ASC, created_at ASC LIMIT 1").get(conversationId);
+    if (!row) return null;
+    this.db.prepare("UPDATE queue SET state = 'dispatched' WHERE id = ?").run(row.id);
+    const item = this._hydrateQueueItem(row);
+    this.appendEvent(conversationId, 'queue_updated', { queue: this.listQueue(conversationId) });
+    return item;
+  }
+
+  cancelQueueItem(conversationId, queueId) {
+    const info = this.db.prepare("UPDATE queue SET state = 'cancelled' WHERE id = ? AND conversation_id = ? AND state IN ('queued', 'held')").run(queueId, conversationId);
+    if (info.changes > 0) {
+      this.appendEvent(conversationId, 'queue_updated', { queue: this.listQueue(conversationId) });
+      return true;
+    }
+    return false;
+  }
+
+  holdQueue(conversationId) {
+    const info = this.db.prepare("UPDATE queue SET state = 'held' WHERE conversation_id = ? AND state = 'queued'").run(conversationId);
+    if (info.changes > 0) this.appendEvent(conversationId, 'queue_updated', { queue: this.listQueue(conversationId) });
+  }
+
+  resumeQueue(conversationId) {
+    const info = this.db.prepare("UPDATE queue SET state = 'queued' WHERE conversation_id = ? AND state = 'held'").run(conversationId);
+    if (info.changes > 0) this.appendEvent(conversationId, 'queue_updated', { queue: this.listQueue(conversationId) });
+  }
+
+  // ---- Idempotency ----
+  checkIdempotency(key) {
+    if (!key) return null;
+    const row = this.db.prepare('SELECT * FROM idempotency WHERE key = ?').get(key);
+    if (!row) return null;
+    return {
+      key: row.key,
+      conversationId: row.conversation_id,
+      envelopeHash: row.envelope_hash,
+      response: safeParse(row.response_json, null),
+    };
+  }
+
+  recordIdempotency(key, conversationId, envelopeHash, response) {
+    if (!key) return;
+    this.db.prepare(`
+      INSERT OR REPLACE INTO idempotency (key, conversation_id, envelope_hash, response_json, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(key, conversationId, envelopeHash, JSON.stringify(response || {}), nowIso());
+  }
+
+  // ---- Imported v1 index (read-only discovery) ----
+  upsertImportedIndex(entries) {
+    const stmt = this.db.prepare(`
+      INSERT INTO imported_index (source_key, harness, source_path, title, cwd, project_id, mtime_ms, size_bytes, message_count, preview, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source_key) DO UPDATE SET
+        title = excluded.title,
+        cwd = excluded.cwd,
+        project_id = excluded.project_id,
+        mtime_ms = excluded.mtime_ms,
+        size_bytes = excluded.size_bytes,
+        message_count = excluded.message_count,
+        preview = excluded.preview,
+        updated_at = excluded.updated_at
+    `);
+    this.transaction(() => {
+      for (const e of entries) {
+        stmt.run(
+          e.sourceKey, e.harness, e.sourcePath, e.title || 'Untitled',
+          e.cwd || '', e.projectId || '', Number(e.mtimeMs || 0), Number(e.sizeBytes || 0),
+          Number(e.messageCount || 0), String(e.preview || '').slice(0, 180), e.updatedAt || nowIso()
+        );
+      }
+    });
+  }
+
+  listImportedIndex({ query = '', harness = null, limit = 120 } = {}) {
+    const where = [];
+    const params = [];
+    if (harness) { where.push('i.harness = ?'); params.push(harness); }
+    if (query && query.trim()) {
+      where.push('(i.title LIKE ? OR i.preview LIKE ? OR i.cwd LIKE ? OR i.project_id LIKE ?)');
+      const pat = `%${query.trim()}%`;
+      params.push(pat, pat, pat, pat);
+    }
+    const sql = `
+      SELECT i.*, c.id AS imported_conv_id
+      FROM imported_index i
+      LEFT JOIN conversations c ON c.source_key = i.source_key
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY i.mtime_ms DESC
+      LIMIT ?
+    `;
+    params.push(limit);
+    return this.db.prepare(sql).all(...params).map(r => ({
+      sourceKey: r.source_key,
+      harness: r.harness,
+      sourcePath: r.source_path,
+      title: r.title,
+      cwd: r.cwd,
+      projectId: r.project_id,
+      mtimeMs: Number(r.mtime_ms || 0),
+      sizeBytes: Number(r.size_bytes || 0),
+      messageCount: Number(r.message_count || 0),
+      preview: r.preview,
+      updatedAt: r.updated_at,
+      conversationId: r.imported_conv_id || null,
+    }));
+  }
+
+  getImportedEntry(sourceKey) {
+    const r = this.db.prepare('SELECT * FROM imported_index WHERE source_key = ?').get(sourceKey);
+    if (!r) return null;
+    return {
+      sourceKey: r.source_key,
+      harness: r.harness,
+      sourcePath: r.source_path,
+      title: r.title,
+      cwd: r.cwd,
+      projectId: r.project_id,
+      mtimeMs: Number(r.mtime_ms || 0),
+      sizeBytes: Number(r.size_bytes || 0),
+      messageCount: Number(r.message_count || 0),
+      preview: r.preview,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  // ---- Search (FTS5 across v2 conversations + LIKE across imported v1 index) ----
+  search(query, limit = 30) {
+    const q = String(query || '').trim();
+    if (!q) return { conversations: [], imported: [] };
+    const safeFts = q.replace(/["*^():]/g, ' ').trim().split(/\s+/).filter(Boolean).map(w => `"${w}"*`).join(' ');
+    let convHits = [];
+    if (safeFts) {
+      try {
+        const rows = this.db.prepare(`
+          SELECT search_fts.conversation_id AS id,
+                 c.title, c.cwd, c.project_id, c.updated_at,
+                 snippet(search_fts, 3, '«', '»', '…', 18) AS snip
+          FROM search_fts
+          JOIN conversations c ON c.id = search_fts.conversation_id
+          WHERE search_fts MATCH ? AND c.archived = 0
+          ORDER BY bm25(search_fts)
+          LIMIT ?
+        `).all(safeFts, limit * 4);
+        const seen = new Set();
+        for (const r of rows) {
+          if (seen.has(r.id)) continue;
+          seen.add(r.id);
+          convHits.push({
+            id: r.id, title: r.title, cwd: r.cwd, projectId: r.project_id,
+            updatedAt: r.updated_at, snippet: r.snip || '',
+          });
+          if (convHits.length >= limit) break;
+        }
+      } catch {}
+    }
+    const importedHits = this.listImportedIndex({ query: q, limit });
+    return { conversations: convHits, imported: importedHits };
+  }
+
+  // ---- Crash recovery on server startup ----
+  recoverInterruptedRuns() {
+    const running = this.db.prepare("SELECT id, conversation_id FROM nodes WHERE status IN ('running', 'waiting_approval')").all();
+    for (const r of running) {
+      this.updateNode(r.id, {
+        status: 'incomplete',
+        errorText: 'Server restarted while this reply was in progress.',
+      });
+    }
+    const pending = this.db.prepare("SELECT id FROM approvals WHERE state = 'pending'").all();
+    for (const a of pending) {
+      this.resolveApproval(a.id, { state: 'expired', resolution: { reason: 'server_restarted' } });
+    }
+    return running.length;
+  }
+
+  // Full snapshot of a conversation for initial load or resync.
+  getConversationSnapshot(conversationId) {
+    const conversation = this.getConversation(conversationId);
+    if (!conversation) return null;
+    return {
+      conversation,
+      nodes: this.getConversationNodes(conversationId),
+      approvals: this.listApprovals(conversationId),
+      queue: this.listQueue(conversationId),
+      latestSeq: this.latestSeq(conversationId),
+    };
+  }
+}
+
+module.exports = {
+  MasterNotebook,
+  makeId,
+};
