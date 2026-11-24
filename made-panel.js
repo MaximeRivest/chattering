@@ -25,7 +25,12 @@
   const n = x => Number(x || 0).toLocaleString();
   const plural = (count, one, many = one + 's') => `${n(count)} ${count === 1 ? one : many}`;
   const age = ms => (typeof tinyAge === 'function' ? tinyAge(Date.now() - ms) : new Date(ms).toLocaleTimeString());
-  const currentKey = () => (typeof current !== 'undefined' && current && !current.draft && current.key) || '';
+  const currentKey = () => {
+    if (typeof viewKind !== 'undefined' && viewKind === 'v2') {
+      return (typeof activeRel === 'string' && activeRel.startsWith('v2:')) ? activeRel : '';
+    }
+    return (typeof current !== 'undefined' && current && !current.draft && current.key) || '';
+  };
   const busyKeys = () => { try { return typeof agentBusyKeys === 'function' ? agentBusyKeys() : new Set(); } catch { return new Set(); } };
   const isWorking = (key, data) => {
     const busy = busyKeys();

@@ -133,6 +133,7 @@ function createV2Bridge({
   startLiveTerminalForV2 = null,
   onConversationSynced = null,
   onConversationDeleted = null,
+  onRunStateChange = null,
   log = () => {},
 }) {
   const notebook = new MasterNotebook(dbPath);
@@ -155,7 +156,10 @@ function createV2Bridge({
     if (typeof onConversationSynced === 'function' && convId) {
       try {
         const snap = notebook.getConversationSnapshot(convId);
-        if (snap) onConversationSynced(convId, snap);
+        if (snap) {
+          snap.nativePaths = notebook.listNativePathsForConversation(convId);
+          onConversationSynced(convId, snap);
+        }
       } catch {}
     }
   }
@@ -254,6 +258,11 @@ function createV2Bridge({
         }
       },
       onConversationSynced: convId => notifySynced(convId),
+      onRunStateChange: info => {
+        if (typeof onRunStateChange === 'function') {
+          try { onRunStateChange(identity, info); } catch {}
+        }
+      },
     });
     const entry = {
       poolKey,
@@ -757,6 +766,7 @@ function createV2Bridge({
     for (const c of all) {
       const snap = notebook.getConversationSnapshot(c.id);
       if (snap) {
+        snap.nativePaths = notebook.listNativePathsForConversation(c.id);
         onConversationSynced(c.id, snap);
         count++;
       }

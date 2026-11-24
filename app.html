@@ -4324,7 +4324,7 @@ function markAgentRead(key, at = Date.now(), { live = false } = {}) {
 // state; this only keeps the local copy current until its SSE delta lands.
 function markAgentFinished(key, at = Date.now()) {
   if (!key) return;
-  if (key === activeRel && viewKind === 'conversation' && !document.hidden) {
+  if (key === activeRel && (viewKind === 'conversation' || viewKind === 'v2') && !document.hidden) {
     markAgentRead(key, at);
     return;
   }
@@ -4333,7 +4333,7 @@ function markAgentFinished(key, at = Date.now()) {
   updateActiveBtn();
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && activeRel && viewKind === 'conversation') markAgentRead(activeRel);
+  if (!document.hidden && activeRel && (viewKind === 'conversation' || viewKind === 'v2')) markAgentRead(activeRel);
 });
 
 function updateActiveBtn() {
@@ -4379,7 +4379,7 @@ let agentsPids = new Map(); // key → terminal pid, from the last server fetch
 let agentsProcs = [];       // every pi/claude process, from the last server fetch
 const delegationUI = DelegationUI.createController({
   document, fetch: (...args) => fetch(...args),
-  visible: () => !document.hidden && (!$('agentsPop').hidden || viewKind === 'conversation' || viewKind === 'tree'),
+  visible: () => !document.hidden && (!$('agentsPop').hidden || viewKind === 'conversation' || viewKind === 'v2' || viewKind === 'tree'),
   confirm: message => confirm(message),
   openTarget: target => { if (!$('agentsPop').hidden) toggleAgents(false); open(target.key, target.entryId ? 'entry:' + target.entryId : undefined); },
   titleForKey: key => { const s = sessions.find(s => s.key === key); return s && (s.title || s.timelineTitle); },
@@ -4722,7 +4722,13 @@ function setWorkspaceScope(project, { stamp = true } = {}) {
   agentSecState.projectScope = next;
   saveAgentSecState();
   if (stamp && nav.current()?.id === navShownId) nav.rememberScope(navShownId, next);
-  if (changed) panelListLimits.delete('files');
+  if (changed) {
+    panelListLimits.delete('files');
+    if (viewKind === 'v2' && window._v2ChatHandle && !window._v2ChatHandle.store.activeConvId) {
+      const proj = next && next !== LOOSE_PROJECT ? next : '';
+      window._v2ChatHandle.startDraft({ projectId: proj, cwd: proj ? projectCwdFor(proj) : '' });
+    }
+  }
   renderSideNew(); renderAgentsPopSoon(); updateActiveBtn();
 }
 function adoptWorkspaceProject(project, { select = false, stamp = false } = {}) {
@@ -5024,7 +5030,7 @@ async function renderAgentsPop(refetch) {
     // (the context line only once it is nearly full: said on every row it
     // would bury the titles).
     const said = [isUnread ? 'unread' : '', stateWord[state], quietClass(state, key) ? 'quiet' : '', fill && fill.warn ? 'context nearly full' : ''].filter(Boolean).join(', ');
-    return `<div class="ag-row${state ? ' ' + state : ''}${quietClass(state, key)}${isUnread ? ' unread' : ''}${key === activeRel && ['conversation', 'tree'].includes(viewKind) ? ' current' : ''}${agentIsPinned(key) ? ' pinned' : ''}${peek ? ' peek' : ''}${ListGroups.selected(key) ? ' selected' : ''}" data-key="${esc(key)}"${s && grouping && ListGroups.dragOn() ? ' draggable="true"' : ''}>` +
+    return `<div class="ag-row${state ? ' ' + state : ''}${quietClass(state, key)}${isUnread ? ' unread' : ''}${key === activeRel && ['conversation', 'v2', 'tree'].includes(viewKind) ? ' current' : ''}${agentIsPinned(key) ? ' pinned' : ''}${peek ? ' peek' : ''}${ListGroups.selected(key) ? ' selected' : ''}" data-key="${esc(key)}"${s && grouping && ListGroups.dragOn() ? ' draggable="true"' : ''}>` +
       `<span class="ag-main"><span class="ag-title" title="${esc(tip)}"><span>${esc(title)}</span>${said ? `<span class="sr-only">, ${esc(said)}</span>` : ''}${isUnread || state === 'asks' || state === 'stopped' ? markHtml : ''}${state === 'working' ? typingHtml : ''}${presenceSlotHtml(key)}${s ? participantsHtml(s) : ''}${s && s.mirror ? `<span class="badge-mirror" title="Mirrored from ${esc(s.mirror.peerName)}: read here, driven there">${esc(s.mirror.peerName)}</span>` : ''}<span class="ag-age">${esc(activity ? tinyAge(now - activity) : '')}</span></span>` +
       (sub || o.badge ? `<span class="ag-sub"><span class="ag-dir">${sub}</span>${o.badge}</span>` : '') + `</span>` +
       `<span class="ag-acts">${acts}</span>` +
@@ -5046,7 +5052,7 @@ async function renderAgentsPop(refetch) {
   // Groups (design/96, list-groups.js): loose rows on top, then each group
   // as a tray of its header and rows; a folded group shows only what needs
   // the person and the conversation on screen. Pages count loose rows.
-  const currentKey = ['conversation', 'tree'].includes(viewKind) ? activeRel : null;
+  const currentKey = ['conversation', 'v2', 'tree'].includes(viewKind) ? activeRel : null;
   const rowInfo = key => ({ state: stateOf(byKey(key), key), unread: unreadKeys.has(key) });
   ListGroups.remember({ listed, info: rowInfo, current: currentKey });
   const lay = ListGroups.layout(listed, { info: rowInfo, current: currentKey });
@@ -5563,7 +5569,7 @@ function applyFilter() {
   const dir = $('dir').value, src = $('src').value, project = $('ganttProject').value, who = $('who') ? $('who').value : '';
   shown = sessions.filter(s =>
     (!dir || shortDir(s.cwd) === dir) &&
-    (!src || agentOf(s.source || 'claude') === src) &&
+    (!src || (s.v2Agent || agentOf(s.source || 'claude')) === src) &&
     (!who || sessionInvolves(s, who)) &&
     projectFilterMatch(project, projectOf(s)));
   render();
@@ -5697,7 +5703,10 @@ function collapseFamilies(list) {
     return merged;
   });
 }
-function famIsActive(s) { return s._famMembers ? s._famMembers.some(m => m.key === activeRel) : s.key === activeRel; }
+function famIsActive(s) {
+  const match = m => m.key === activeRel || (m.v1Key && m.v1Key === activeRel);
+  return s._famMembers ? s._famMembers.some(match) : match(s);
+}
 let runningKeys = new Set(); // keys owned by a live terminal agent (SSE 'agents')
 let serverBoot = null;       // server boot id — change after reconnect = offer reload
 const hasLiveRun = key => { for (const r of activeRuns.values()) if (r.key === key) return true; return false; };
@@ -6215,7 +6224,8 @@ function mobileConversationCard(s) {
   const project = projectOf(s);
   const live = isActive(s) || (s._famMembers || []).some(isActive);
   const work = isWorking(s) || (s._famMembers || []).some(isWorking);
-  const source = s.source === 'pi-remote' ? 'R' : isPiSource(s.source) ? 'P' : agentOf(s.source) === 'codex' ? 'X' : agentOf(s.source) === 'agy' ? 'A' : agentOf(s.source) === 'muse' ? 'M' : 'C';
+  const srcAgent = s.v2Agent || agentOf(s.source);
+  const source = s.source === 'pi-remote' ? 'R' : srcAgent === 'pi' ? 'P' : srcAgent === 'codex' ? 'X' : srcAgent === 'agy' ? 'A' : srcAgent === 'muse' ? 'M' : 'C';
   return `<div class="item mobile-work${live || work ? ' live' : ''}" data-rel="${esc(s._openKey || s.key)}">
     <div class="mobile-work-mark">${work ? '●' : live ? '○' : source}</div>
     <div class="mobile-work-body"><div class="title">${esc(s.title || s.timelineTitle || '(untitled)')}</div>
@@ -6321,7 +6331,7 @@ function renderTimeline() {
     const { s, start, end, lane, clusterId, members, project: rowProject } = row;
     const profile = ($('densityTools').checked ? s.densityAll : s.densityChat) || [];
     const bins = end > start && profile.length ? profile : [Math.max(1, ...(profile || []))];
-    const src = s.source || 'claude';
+    const src = s.v2Agent || s.source || 'claude';
     const project = rowProject || projectOf(s);
     const fam = s._famMembers || null;
     const shortTitle = String(s.timelineTitle || fallbackTimelineTitle(s)).slice(0, 10) + (fam ? ' ⤑' + fam.length : '');
@@ -6347,7 +6357,11 @@ function renderTimeline() {
   // A click lowers straight to the note or the epic — no tab switch needed.
   if (layout.projects) {
     const projRow = new Map(layout.projects.map(row => [row.project, row]));
-    const sessionByKey = new Map(sessions.map(s => [s.key, s]));
+    const sessionByKey = new Map();
+    for (const s of sessions) {
+      sessionByKey.set(s.key, s);
+      if (s.v1Key) sessionByKey.set(s.v1Key, s);
+    }
     for (const epic of epicsList || []) {
       const s0 = (epic.sessionIds || []).map(id => sessionByKey.get(id)).find(Boolean);
       const row = s0 && projRow.get(projectOf(s0));
@@ -6558,7 +6572,7 @@ function showMarkPop(item, rel) {
   const live = isWorking(s) ? '● working now' : isActive(s) ? '○ active in the last 5 min' : '';
   const pop = $('markPop');
   pop.innerHTML = `<h4>${esc(s.title || s.timelineTitle || '(untitled)')}</h4>` +
-    `<div class="mp-meta">project ${esc(projectOf(s))} · ${esc(s.source || 'claude')}\n${fmtDate(s.firstTs)} → ${fmtDate(s.lastTs)}\n${s.userCount || 0} user · ${s.assistantCount || 0} assistant${$('densityTools').checked ? ' · tool calls included' : ''}${live ? '\n' + live : ''}${fam ? `\n⤑ ${fam.length} linked branches (fan-out / forks)` : ''}</div>` +
+    `<div class="mp-meta">project ${esc(projectOf(s))} · ${esc(s.v2Agent || s.source || 'claude')}\n${fmtDate(s.firstTs)} → ${fmtDate(s.lastTs)}\n${s.userCount || 0} user · ${s.assistantCount || 0} assistant${$('densityTools').checked ? ' · tool calls included' : ''}${live ? '\n' + live : ''}${fam ? `\n⤑ ${fam.length} linked branches (fan-out / forks)` : ''}</div>` +
     `<div class="mp-hint">${matchMedia('(pointer: coarse)').matches ? 'tap here to open' : 'double click to open'}</div>`;
   pop.dataset.rel = rel;
   pop.hidden = false;
@@ -15883,6 +15897,7 @@ let conversationLoadSeq = 0;
 async function open(rel, scroll, routeHash = null, { fromList = false, classic = false } = {}) {
   if (typeof rel === 'string' && rel.startsWith('v2:')) {
     activeRel = rel;
+    openAgentConversation(rel);
     markAgentRead(rel);
     const navSession = sessions.find(s => s.key === rel);
     if (navSession) {
@@ -15899,6 +15914,7 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
     const frogKey = window._frogKey || null;
     if (!frogKey || rel !== frogKey) {
       activeRel = rel;
+      openAgentConversation(rel);
       markAgentRead(rel);
       const navSession = sessions.find(s => s.key === rel);
       if (navSession) {
@@ -19016,6 +19032,61 @@ function unmountV2Chat() {
     window._v2ChatHandle = null;
   }
 }
+
+function migrateV1SidebarMarks(v1Key, v2Key) {
+  if (!v1Key || !v2Key || v1Key === v2Key) return;
+  const body = {};
+  let touched = false;
+  if (agentReadState.opened && agentReadState.opened[v1Key] && !agentReadState.opened[v2Key]) {
+    agentReadState.opened[v2Key] = agentReadState.opened[v1Key];
+    body.open = [v2Key];
+    touched = true;
+  }
+  if (agentReadState.pinned && agentReadState.pinned[v1Key] && !agentReadState.pinned[v2Key]) {
+    agentReadState.pinned[v2Key] = agentReadState.pinned[v1Key];
+    delete agentReadState.pinned[v1Key];
+    body.pin = { [v2Key]: true, [v1Key]: false };
+    touched = true;
+  }
+  if (agentReadState.member && agentReadState.member[v1Key] && !agentReadState.member[v2Key]) {
+    agentReadState.member[v2Key] = agentReadState.member[v1Key];
+    delete agentReadState.member[v1Key];
+    body.member = { [v2Key]: agentReadState.member[v2Key], [v1Key]: '' };
+    touched = true;
+  }
+  if (touched) {
+    agentMarksChanged();
+    postAgentMarks(body);
+  }
+}
+
+function activateV2SidebarKey(id, fromV1Key = null) {
+  if (!id) {
+    activeRel = null;
+    if (typeof renderRightFiles === 'function') renderRightFiles();
+    if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
+    return;
+  }
+  const key = 'v2:' + id;
+  if (fromV1Key) migrateV1SidebarMarks(fromV1Key, key);
+  activeRel = key;
+  openAgentConversation(key);
+  markAgentRead(key);
+  const navSession = sessions.find(s => s.key === key) || (fromV1Key ? sessions.find(s => s.key === fromV1Key) : null);
+  if (navSession) {
+    const navProject = projectOf(navSession);
+    if (navProject && navProject !== '?') {
+      lastNavProject = navProject;
+      lastNavConversation.set(navProject, key);
+    }
+  }
+  if (window.Made && typeof Made.onConversation === 'function') {
+    Made.onConversation({ key });
+  }
+  if (typeof renderRightFiles === 'function') renderRightFiles();
+  if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
+}
+
 async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftProjectId = '' } = {}) {
   markSettingsClosed();
   if (progressStream) { progressStream.close(); progressStream = null; }
@@ -19086,12 +19157,11 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
         liveTerminal: window.LiveTerminal || null,
         toast: msg => toast(msg),
       },
-      onConvChanged: id => {
+      onConvChanged: (id, fromV1Key = null) => {
         if (viewKind !== 'v2') return;
-        if (id) activeRel = 'v2:' + id;
+        activateV2SidebarKey(id, fromV1Key || v1Key || null);
         currentHash = id ? 'v2=' + encodeURIComponent(id) : 'v2';
         history.replaceState(null, '', '#' + currentHash);
-        if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
       },
     });
   } catch (e) {
@@ -20380,6 +20450,7 @@ document.addEventListener('keydown', e => {
     case 'P':
       if (viewKind === 'home') { e.preventDefault(); openNewProjectForm(); }
       else if (viewKind === 'conversation' && current) { e.preventDefault(); openProjectPicker(current.key); }
+      else if (viewKind === 'v2' && activeRel && activeRel.startsWith('v2:')) { e.preventDefault(); openProjectPicker(activeRel); }
       break;
     case 'r': {
       const msg = lastReadableMsg();
@@ -20812,6 +20883,13 @@ live.onmessage = ev => {
   relatedCache.delete(d.key);
   ctxMeterCache.delete(d.key);
   if (d.key === activeRel) livePending.ctx = true;
+  // Deduplicate superseded v1 row immediately when its unified v2 mirror arrives
+  if (d.v1Key && typeof d.key === 'string' && d.key.startsWith('v2:')) {
+    migrateV1SidebarMarks(d.v1Key, d.key);
+    const oldIdx = sessions.findIndex(s => s.key === d.v1Key);
+    if (oldIdx >= 0) sessions.splice(oldIdx, 1);
+    if (activeRel === d.v1Key) activeRel = d.key;
+  }
   const i = sessions.findIndex(s => s.key === d.key);
   const kind = updateKind(i >= 0 ? sessions[i] : null, d, i < 0);
   if (i >= 0) {
@@ -20820,7 +20898,8 @@ live.onmessage = ev => {
     sessions[i] = next;
   }
   else sessions.unshift({ ...d });
-  if (d.key === activeRel && viewKind === 'conversation' && !document.hidden) markAgentRead(d.key, d.activityAt || d.mtimeMs, { live: true });
+  if (d.key === activeRel && (viewKind === 'conversation' || viewKind === 'v2') && !document.hidden) markAgentRead(d.key, d.activityAt || d.mtimeMs, { live: true });
+  if (d.key === activeRel && viewKind === 'v2' && window.Made && typeof Made.onConversation === 'function') Made.onConversation(d);
   livePending.ticker = { key: d.key, title: d.title, kind };
   liveRepaintSoon({ list: true });
   // The open conversation may have grown. The app never navigates by itself:

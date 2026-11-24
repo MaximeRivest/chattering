@@ -221,7 +221,15 @@ if (process.argv.includes('/usage')) { console.log('{}'); process.exit(0); }
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const msg = JSON.parse(line);
   assert.equal(msg.event, 'user');
+  const txt = JSON.stringify(msg);
   console.log(JSON.stringify({event:'init',conversation_id:'fixture-agy-env'}));
+  if (txt.includes('SLOW_SIDEBAR_RUN')) {
+    setTimeout(() => {
+      console.log(JSON.stringify({event:'step_update',step_update:{step_index:1,text_delta:'Slow run finished',state:'DONE'}}));
+      console.log(JSON.stringify({event:'result',result:{conversation_id:'fixture-agy-env',status:'SUCCESS'}}));
+    }, 600);
+    return;
+  }
   console.log(JSON.stringify({event:'step_update',step_update:{step_index:1,text_delta:'Antigravity environment OK',state:'DONE'}}));
   console.log(JSON.stringify({event:'result',result:{conversation_id:'fixture-agy-env',status:'SUCCESS'}}));
 });
@@ -560,9 +568,54 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   })()`);
   assert.equal(ctxBridgeOk, true, 'Context Finder bridge attaches chips to v2 composer');
 
-  // Verify returning Home unmounts v2 cleanly!
-  await evalJs(`goHome()`);
+  // Verify /api/made works cleanly for v2 conversations without crashing!
+  const madeRes = await get(`/api/made?key=${encodeURIComponent('v2:' + ownerConv.id)}`);
+  assert.equal(madeRes.status, 200, '/api/made succeeds for v2 conversation');
+
+  // Verify Left Side Panel & Gantt Chart full integration with v2!
+  await evalJs(`open(${JSON.stringify('v2:' + ownerConv.id)})`);
+  await until(() => evalJs(`(() => {
+    const row = document.querySelector('#agentsUnread .ag-row[data-key=${JSON.stringify('v2:' + ownerConv.id)}]');
+    return Boolean(row && row.classList.contains('current') && !row.classList.contains('unread'));
+  })()`), 8000, 'v2 conversation listed & highlighted .current in Left Side Panel without bogus unread dot');
+
+  // Trigger a live v2 run and verify Left Side Panel shows live .working typing dots!
+  await evalJs(`(() => {
+    const h = window.__chatteringV2;
+    h.store.selectedTargets = [{ agentId: 'agy', accountId: 'default', modelId: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon' }];
+    h.mainComposer.sync();
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.value = 'SLOW_SIDEBAR_RUN';
+    ta.dispatchEvent(new Event('input'));
+    document.querySelector('.v2-chat-root [data-send-btn]').click();
+  })()`);
+  await until(() => evalJs(`(() => {
+    const row = document.querySelector('#agentsUnread .ag-row[data-key=${JSON.stringify('v2:' + ownerConv.id)}]');
+    return Boolean(row && row.classList.contains('working') && row.querySelector('.ag-typing'));
+  })()`), 8000, 'Left Side Panel shows live .working typing indicator during active v2 run');
+
+  // Wait for slow run to settle, then verify Gantt Chart renders v2 mark & source filter 'agy' matches it!
+  await until(() => evalJs(`(() => {
+    const row = document.querySelector('#agentsUnread .ag-row[data-key=${JSON.stringify('v2:' + ownerConv.id)}]');
+    return Boolean(row && !row.classList.contains('working'));
+  })()`), 8000, 'Left Side Panel clears .working once v2 run finishes');
+
+  // Verify returning Home unmounts v2 cleanly and renders the v2 conversation on the Gantt Chart!
+  await evalJs(`if (window.Welcome) localStorage.setItem('chattering.welcomed', '1'); goHome();`);
   await until(() => evalJs(`!document.body.classList.contains('v2-view') && !document.querySelector('.v2-chat-root')`), 5000, 'return home unmounts v2 cleanly');
+  await until(() => evalJs(`(() => {
+    const s = sessions.find(x => x.key === ${JSON.stringify('v2:' + ownerConv.id)});
+    return Boolean(s && s.v2Agent === 'agy' && document.querySelector('#list .tmark'));
+  })()`), 8000, 'Gantt Chart renders v2 conversation with v2Agent metadata');
+  const ganttFilterMatchesAgy = await evalJs(`(() => {
+    document.getElementById('src').value = 'agy';
+    applyFilter();
+    const matched = shown.some(x => x.key === ${JSON.stringify('v2:' + ownerConv.id)});
+    document.getElementById('src').value = '';
+    applyFilter();
+    return matched;
+  })()`);
+  assert.equal(ganttFilterMatchesAgy, true, 'Gantt source filter matches v2 conversation by real AI agent');
 
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();

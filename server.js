@@ -552,7 +552,17 @@ async function reviewInput(key, requested, { all = false, family = null, toolsOn
 // review (design/79). Agents are listed parent first, each followed by its
 // own sub-agents in the order they started.
 async function conversationFamily(key) {
+  if (typeof key === 'string' && key.startsWith('v2:') && index[key] && index[key].v2NativeKey && index[index[key].v2NativeKey]) {
+    return conversationFamily(index[key].v2NativeKey);
+  }
   const { sessionPath, entry } = sessionPathsFor(key);
+  if (!sessionPath) {
+    return {
+      agents: [{ key, session: null, cwd: entry.cwd, title: entry.title || 'This conversation', depth: 0, parent: null }],
+      warnings: [],
+      project: projectNameOf(entry.cwd, key),
+    };
+  }
   const tasks = await delegationRecords(accountOfSource(entry.source)).list({ all: true });
   const byId = new Map(tasks.map(t => [t.id, t])), children = new Map();
   for (const t of tasks) {
@@ -609,6 +619,21 @@ function madeSummaries() {
 // from their file history and their disk; this server hands over the
 // agents and each one's steps.
 async function madeSummaryOf(key) {
+  if (typeof key === 'string' && key.startsWith('v2:') && index[key]) {
+    const nativeKey = index[key].v2NativeKey;
+    if (nativeKey && index[nativeKey]) return madeSummaryOf(nativeKey);
+    return {
+      key,
+      project: projectNameOf(index[key].cwd, key),
+      etag: 'v2-empty-' + (index[key].mtimeMs || 0),
+      files: [],
+      otherFiles: [],
+      commits: [],
+      outputs: [],
+      agents: [],
+      warnings: [],
+    };
+  }
   const store = reviewStoreForKey(key);
   if (!store.mine) return madeSummaries().summary(key);
   const family = await conversationFamily(key);
@@ -866,7 +891,7 @@ async function saveConversationProjects() {
 // A stable project name from a cwd, after an explicit assignment and fold
 // resolution. Worktrees and manual merges collapse into one name.
 function projectNameOf(cwd, key = '') {
-  const assigned = key && conversationProjects[key];
+  const assigned = key && (conversationProjects[key] || (index && index[key] && index[key].v2Project));
   return canonicalProjectName(assigned || foldsLib.rawProjectOf(cwd));
 }
 
@@ -29160,19 +29185,60 @@ function v2SnapshotToMessages(snapshot) {
   }
   const out = [];
   for (const n of chain) {
-    if (!n || (n.kind !== 'user' && n.kind !== 'assistant' && n.kind !== 'merge' && n.kind !== 'summary')) continue;
+    if (!n || (n.kind !== 'user' && n.kind !== 'assistant' && n.kind !== 'merge' && n.kind !== 'compact' && n.kind !== 'summary')) continue;
     const role = n.kind === 'user' ? 'user' : 'assistant';
     const text = String(n.text || '').trim();
-    if (!text && (!Array.isArray(n.blocks) || !n.blocks.length)) continue;
-    out.push({
-      id: n.id,
-      eid: n.id,
-      role,
-      text,
-      ts: n.createdAt || conv.updatedAt || new Date().toISOString(),
-      model: n.modelLabel || n.modelId || n.agentId || undefined,
-      agentId: n.agentId || undefined,
-    });
+    const blocks = Array.isArray(n.blocks) ? n.blocks : [];
+    if (!text && !blocks.length) continue;
+
+    if (role === 'user') {
+      out.push({
+        id: n.id,
+        eid: n.id,
+        role: 'user',
+        text,
+        ts: n.createdAt || conv.createdAt || conv.updatedAt || new Date().toISOString(),
+      });
+      continue;
+    }
+
+    const startMs = Date.parse(n.createdAt || conv.updatedAt) || Date.now();
+    const endMs = Math.max(startMs, Date.parse(n.updatedAt || n.createdAt || conv.updatedAt) || startMs);
+    const stepBlocks = blocks.filter(b => b && (b.kind === 'thinking' || b.kind === 'tool'));
+    for (let idx = 0; idx < stepBlocks.length; idx++) {
+      const b = stepBlocks[idx];
+      const frac = stepBlocks.length > 1 ? (idx / stepBlocks.length) : 0.3;
+      const stepIso = new Date(Math.round(startMs + (endMs - startMs) * frac)).toISOString();
+      if (b.kind === 'thinking' && String(b.text || '').trim()) {
+        out.push({
+          id: `${n.id}:think:${idx}`,
+          role: 'thinking',
+          text: String(b.text),
+          ts: stepIso,
+        });
+      } else if (b.kind === 'tool') {
+        out.push({
+          id: b.callId || `${n.id}:tool:${idx}`,
+          role: 'tool',
+          name: b.name || 'tool',
+          summary: b.summary || '',
+          text: String(b.output || b.summary || ''),
+          ts: stepIso,
+        });
+      }
+    }
+
+    if (text || !stepBlocks.length) {
+      out.push({
+        id: n.id,
+        eid: n.id,
+        role: 'assistant',
+        text,
+        ts: new Date(endMs).toISOString(),
+        model: n.modelLabel || n.modelId || n.agentId || undefined,
+        agentId: n.agentId || undefined,
+      });
+    }
   }
   return out;
 }
@@ -29183,32 +29249,72 @@ function syncV2ConversationToIndex(convId, snapshot) {
   const key = 'v2:' + conv.id;
   const messages = v2SnapshotToMessages(snapshot);
   const firstTs = (messages[0] && messages[0].ts) || conv.createdAt || new Date().toISOString();
-  const lastTs = (messages[messages.length - 1] && messages[messages.length - 1].ts) || conv.updatedAt || firstTs;
-  const mtimeMs = Date.parse(conv.updatedAt || lastTs) || Date.now();
+  const lastMsgTs = messages.length ? messages[messages.length - 1].ts : null;
+  const lastTs = (lastMsgTs && conv.updatedAt && conv.updatedAt > lastMsgTs) ? conv.updatedAt : (lastMsgTs || conv.updatedAt || firstTs);
+  const mtimeMs = Math.max(Date.parse(conv.updatedAt || lastTs) || 0, Date.parse(lastTs) || 0) || Date.now();
   const ownerRec = usersLib.ownerOf(roster);
   const createdBy = (conv.ownerId && conv.ownerId !== 'owner') ? conv.ownerId : (ownerRec && ownerRec.id) || null;
-  const models = [...new Set(messages.filter(m => m.role === 'assistant' && m.model).map(m => m.model))];
+  const asstMsgs = messages.filter(m => m.role === 'assistant');
+  const models = [...new Set(asstMsgs.map(m => m.model).filter(Boolean))];
+  const v2Agent = [...asstMsgs].reverse().map(m => m.agentId).find(Boolean) || undefined;
   const userMsgs = messages.filter(m => m.role === 'user');
+  const v1Key = (conv.meta && conv.meta.v1Key) || null;
+  const v1Entry = v1Key && index[v1Key] ? index[v1Key] : null;
+  const prevEntry = index[key] || null;
+
+  // Inherit explicit project assignment from an imported v1 conversation so
+  // moving or filtering on the Gantt chart stays seamless.
+  if (v1Key && conversationProjects[v1Key] && !conversationProjects[key]) {
+    conversationProjects[key] = conversationProjects[v1Key];
+    saveConversationProjectsSoon();
+  }
+
+  let v2NativeKey = (prevEntry && prevEntry.v2NativeKey) || null;
+  if (Array.isArray(snapshot.nativePaths)) {
+    for (let i = snapshot.nativePaths.length - 1; i >= 0; i--) {
+      const k = keyForSessionPath(snapshot.nativePaths[i]);
+      if (k && index[k]) { v2NativeKey = k; break; }
+    }
+  }
+  if (!v2NativeKey && v1Key && index[v1Key]) v2NativeKey = v1Key;
+
+  const pendingApr = Array.isArray(snapshot.approvals)
+    ? snapshot.approvals.find(a => a && a.state === 'pending')
+    : null;
+  const lastSummary = pendingApr
+    ? { role: 'assistant', text: pendingApr.subject || 'Waiting for your OK', asks: true }
+    : lastMessageSummary(messages);
+
+  const v2Project = (conv.projectId && conv.projectId !== '?' && conv.projectId !== LOOSE_PROJECT)
+    ? conv.projectId
+    : undefined;
+
   const entry = {
     source: 'v2',
+    v2Agent,
+    v2Project,
+    v2NativeKey: v2NativeKey || undefined,
     v2Id: conv.id,
     sessionId: String(conv.id || '').replace(/^conv_/, ''),
-    cwd: conv.cwd || '',
+    cwd: conv.cwd || (v1Entry && v1Entry.cwd) || '',
     title: conv.title || 'New conversation',
     timelineTitle: conv.title || 'New conversation',
     firstTs,
     lastTs,
     lastUserTs: userMsgs.length ? userMsgs[userMsgs.length - 1].ts : null,
     mtimeMs,
+    activityAt: mtimeMs,
     size: messages.reduce((acc, m) => acc + String(m.text || '').length, 0),
     userCount: userMsgs.length,
     realUserCount: userMsgs.length,
-    assistantCount: messages.filter(m => m.role === 'assistant').length,
+    assistantCount: asstMsgs.length,
     totalMessages: messages.length,
-    last: lastMessageSummary(messages),
+    last: lastSummary,
     models,
     createdBy,
-    v1Key: (conv.meta && conv.meta.v1Key) || null,
+    v1Key,
+    notePath: (prevEntry && prevEntry.notePath) || (v1Entry && v1Entry.notePath) || undefined,
+    notedAt: (prevEntry && prevEntry.notedAt) || (v1Entry && v1Entry.notedAt) || undefined,
     v2Empty: messages.length === 0,
     densityChat: densityProfile(messages, firstTs, lastTs, false),
     densityAll: densityProfile(messages, firstTs, lastTs, true),
@@ -29228,6 +29334,91 @@ function syncV2ConversationToIndex(convId, snapshot) {
   if (!entry.v2Empty) {
     broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
   }
+}
+
+function handleV2RunStateChange(identity, info) {
+  if (!info || !info.runId || !info.conversationId) return;
+  const jobId = 'v2run:' + info.runId;
+  const headlessKey = 'v2:' + info.runId;
+  const key = 'v2:' + info.conversationId;
+  const entry = index[key] || null;
+  const title = info.title || (entry && entry.title) || 'Conversation';
+  const askedBy = (identity && identity.user && identity.user.id)
+    || (usersLib.ownerOf(roster) && usersLib.ownerOf(roster).id)
+    || null;
+
+  if (info.final) {
+    headlessRuns.delete(headlessKey);
+    const job = agentRunJobs.get(jobId);
+    if (job) {
+      job.status = info.status === 'failed' ? 'error' : 'done';
+      job.statusText = info.status === 'cancelled'
+        ? 'stopped'
+        : info.status === 'failed'
+          ? (info.errorText || 'failed')
+          : 'done';
+      if (info.errorText && info.status === 'failed') job.error = info.errorText;
+      job.finished = true;
+      job.finishedAt = Date.now();
+      jobChanged(job);
+      broadcast({
+        type: 'run-event',
+        jobId,
+        key,
+        final: true,
+        status: job.status,
+        statusText: job.statusText,
+        finishedAt: job.finishedAt,
+      });
+      setTimeout(() => {
+        if (agentRunJobs.get(jobId) === job) agentRunJobs.delete(jobId);
+      }, 60 * 60 * 1000).unref?.();
+    }
+    return;
+  }
+
+  let job = agentRunJobs.get(jobId);
+  if (!job) {
+    const startedAt = Date.now();
+    job = {
+      id: jobId,
+      type: 'agent-run',
+      key,
+      title,
+      project: entry ? projectNameOf(entry.cwd, key) : null,
+      status: 'running',
+      statusText: info.statusText || 'working',
+      startedAt,
+      model: info.modelLabel || info.agentId || null,
+      askedBy,
+      events: [],
+      listeners: new Set(),
+      finished: false,
+    };
+    agentRunJobs.set(jobId, job);
+    if (typeof info.abort === 'function') {
+      headlessRuns.set(headlessKey, {
+        jobId,
+        key,
+        startedAt,
+        model: job.model,
+        yielded: null,
+        handle: { abort: () => info.abort() },
+      });
+    }
+  } else {
+    if (info.statusText) job.statusText = info.statusText;
+    if (entry && entry.title) job.title = entry.title;
+  }
+  jobChanged(job);
+  broadcast({
+    type: 'run-event',
+    jobId,
+    key,
+    status: 'running',
+    statusText: job.statusText,
+    startedAt: job.startedAt,
+  });
 }
 
 function removeV2ConversationFromIndex(convId) {
@@ -29422,6 +29613,7 @@ function getV2Bridge() {
     },
     onConversationSynced: (convId, snap) => syncV2ConversationToIndex(convId, snap),
     onConversationDeleted: convId => removeV2ConversationFromIndex(convId),
+    onRunStateChange: (identity, info) => handleV2RunStateChange(identity, info),
     log: msg => console.error(msg),
   });
   return v2BridgeInstance;

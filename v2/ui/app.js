@@ -744,15 +744,17 @@ export function mountV2Chat(rootEl, {
     workspacePanel,
     async openConversation(id) {
       closeEmbeddedLiveTerminal();
-      await store.openConversation(id);
+      const snap = await store.openConversation(id);
       mainComposer.clearBranchMode();
       mainComposer.setProjectMemory(null);
+      if (typeof onConvChanged === 'function') onConvChanged(id, (snap && snap.conversation && snap.conversation.meta && snap.conversation.meta.v1Key) || null);
+      return snap;
     },
     async openV1Key(key) {
       closeEmbeddedLiveTerminal();
       const snap = await store.openV1Key(key);
       if (snap && snap.conversation && typeof onConvChanged === 'function') {
-        onConvChanged(snap.conversation.id);
+        onConvChanged(snap.conversation.id, key);
       }
       return snap;
     },
@@ -760,6 +762,7 @@ export function mountV2Chat(rootEl, {
       closeEmbeddedLiveTerminal();
       store.startBlankDraft({ cwd, projectId });
       mainComposer.clearBranchMode();
+      if (typeof onConvChanged === 'function') onConvChanged(null, null);
       await clipProjectMemoryForCwd(cwd, projectId);
       mainComposer.focus();
     },

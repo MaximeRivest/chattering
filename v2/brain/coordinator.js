@@ -28,13 +28,14 @@ function autoTitleFromText(text) {
 }
 
 class AgentCoordinator {
-  constructor({ notebook, hands, resolveMode = null, resolvePiSessionDir = null, onUsage = null, onConversationSynced = null }) {
+  constructor({ notebook, hands, resolveMode = null, resolvePiSessionDir = null, onUsage = null, onConversationSynced = null, onRunStateChange = null }) {
     this.notebook = notebook;
     this.hands = hands;
     this.resolveMode = resolveMode;
     this.resolvePiSessionDir = resolvePiSessionDir;
     this.onUsage = onUsage;
     this.onConversationSynced = onConversationSynced;
+    this.onRunStateChange = onRunStateChange;
     this.activeRuns = new Map();       // runId -> runState
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
@@ -43,6 +44,12 @@ class AgentCoordinator {
   _notifySynced(conversationId) {
     if (typeof this.onConversationSynced === 'function') {
       try { this.onConversationSynced(conversationId); } catch {}
+    }
+  }
+
+  _notifyRunState(info) {
+    if (typeof this.onRunStateChange === 'function') {
+      try { this.onRunStateChange(info); } catch {}
     }
   }
 
@@ -319,6 +326,18 @@ class AgentCoordinator {
       aborted: false,
     };
     this._trackRun(conv.id, runState);
+    this._notifySynced(conv.id);
+    this._notifyRunState({
+      runId,
+      conversationId: conv.id,
+      title: conv.title || 'Conversation',
+      nodeId: node.id,
+      agentId: target.agentId,
+      modelLabel: node.modelLabel || node.modelId || target.agentId,
+      status: 'running',
+      statusText: 'working',
+      abort: () => this.abortRunById(runId),
+    });
 
     const onEvent = ev => {
       if (!ev || typeof ev !== 'object') return;
@@ -358,6 +377,12 @@ class AgentCoordinator {
         blocks.push(block);
         dirty = true;
         flush('node_updated');
+        this._notifyRunState({
+          runId,
+          conversationId: conv.id,
+          status: 'running',
+          statusText: ev.name ? 'running ' + ev.name : 'working',
+        });
         return;
       }
       if (ev.kind === 'tool_update') {
@@ -406,6 +431,13 @@ class AgentCoordinator {
           detail: ev.detail || {},
           choices: ev.choices || [],
         });
+        this._notifyRunState({
+          runId,
+          conversationId: conv.id,
+          status: 'waiting_approval',
+          statusText: 'waiting for your OK',
+        });
+        this._notifySynced(conv.id);
         return;
       }
       if (ev.kind === 'usage' && ev.usage) {
@@ -461,6 +493,12 @@ class AgentCoordinator {
       }
 
       this._notifySynced(conv.id);
+      this._notifyRunState({
+        runId,
+        conversationId: conv.id,
+        status: finalStatus,
+        final: true,
+      });
 
       if (finalStatus === 'cancelled') {
         this.notebook.holdQueue(conv.id);
@@ -474,14 +512,22 @@ class AgentCoordinator {
       this._untrackRun(runState);
       this.notebook.cancelPendingApprovalsForRun(runId);
 
+      const errMsg = runState.aborted ? 'Stopped by you.' : String((err && err.message) || err || 'Run failed');
       this.notebook.updateNode(node.id, {
         status: runState.aborted ? 'cancelled' : 'failed',
         text: fullText.replace(/\n+$/, ''),
         blocks,
-        errorText: runState.aborted ? 'Stopped by you.' : String((err && err.message) || err || 'Run failed'),
+        errorText: errMsg,
       }, { eventType: 'node_status' });
 
       this._notifySynced(conv.id);
+      this._notifyRunState({
+        runId,
+        conversationId: conv.id,
+        status: runState.aborted ? 'cancelled' : 'failed',
+        errorText: errMsg,
+        final: true,
+      });
 
       // Hold queued follow-ups on failure so we never blindly fire after an error.
       this.notebook.holdQueue(conv.id);
@@ -543,12 +589,27 @@ class AgentCoordinator {
     if (node && node.status === 'waiting_approval') {
       this.notebook.updateNode(node.id, { status: 'running' }, { eventType: 'node_status' });
     }
+    this._notifyRunState({
+      runId: approval.runId,
+      conversationId: approval.conversationId,
+      status: 'running',
+      statusText: 'working',
+    });
 
     const res = await this.hands.respondApproval(approval.runId, approval.nativeRequestId, choiceId, extra);
     if (!res || !res.ok) {
       throw Object.assign(new Error('The agent run is no longer waiting for this approval.'), { status: 409 });
     }
     return resolved;
+  }
+
+  async abortRunById(runId) {
+    const r = this.activeRuns.get(runId);
+    if (!r) return false;
+    r.aborted = true;
+    await this.hands.abortRun(runId);
+    this.notebook.holdQueue(r.conversationId);
+    return true;
   }
 
   async stopConversation(conversationId, nodeId = null) {
@@ -572,7 +633,9 @@ class AgentCoordinator {
     if (!node || node.conversationId !== conversationId) {
       throw Object.assign(new Error('Node not found in this conversation.'), { status: 404 });
     }
-    return this.notebook.updateConversation(conversationId, { headNodeId: nodeId });
+    const updated = this.notebook.updateConversation(conversationId, { headNodeId: nodeId });
+    this._notifySynced(conversationId);
+    return updated;
   }
 
   // Synthesize a single merged answer from sibling multi-model replies to `userNodeId`.
