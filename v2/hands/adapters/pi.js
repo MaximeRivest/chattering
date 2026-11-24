@@ -29,6 +29,7 @@ const {
 } = require('./base.js');
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const PI_DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
 const MODEL_CACHE_MS = 5 * 60 * 1000;
 let cachedCatalog = null;
 
@@ -479,6 +480,11 @@ function runTurn(req, emit) {
         return;
       }
       if (rec.type === 'extension_ui_request') {
+        // Only select/confirm/input/editor wait for an answer. The rest
+        // (notify, setStatus, setWidget, setTitle, set_editor_text) are
+        // fire-and-forget status updates from extensions: Pi never reads a
+        // reply, so they must not become cards or pause the run.
+        if (!PI_DIALOG_METHODS.has(rec.method)) return;
         const reqId = String(rec.id || crypto.randomUUID());
         pendingDialogs.set(reqId, rec);
         const rawOpts = Array.isArray(rec.options) ? rec.options : null;

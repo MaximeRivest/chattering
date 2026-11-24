@@ -171,6 +171,10 @@ test('All 5 Adapters: subprocess protocol tests (Pi, Agy, Claude approvals, Code
     rl.on('line', line => {
       const m = JSON.parse(line);
       if (m.type === 'prompt') {
+        // Extensions' fire-and-forget status updates: never cards.
+        for (const method of ['setStatus', 'setWidget', 'notify', 'setTitle', 'set_editor_text']) {
+          console.log(JSON.stringify({ type: 'extension_ui_request', id: 'ui-' + method, method, statusKey: 'k', statusText: 'x' }));
+        }
         console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Hello from Pi RPC' } }));
         console.log(JSON.stringify({ type: 'agent_settled' }));
         process.exit(0);
@@ -261,8 +265,10 @@ test('All 5 Adapters: subprocess protocol tests (Pi, Agy, Claude approvals, Code
   assert.equal(codexOut.nativeSessionId, 'codex-thr-1');
 
   // Run Pi RPC
-  const piOut = await pi.runTurn({ cwd: tmp, promptText: 'hi pi', accessMode: 'full', env: baseEnv }, () => {}).done;
+  const piEvents = [];
+  const piOut = await pi.runTurn({ cwd: tmp, promptText: 'hi pi', accessMode: 'full', env: baseEnv }, ev => piEvents.push(ev)).done;
   assert.equal(piOut.text, 'Hello from Pi RPC');
+  assert.equal(piEvents.filter(e => e.kind === 'approval_request').length, 0, 'status updates must not become cards');
 
   // Run Muse MSP (streaming + thinking + subagent + nativeTurnId)
   const museEvents = [];
