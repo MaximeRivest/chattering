@@ -1097,6 +1097,7 @@ test('Chattering v2 on her own Linux account: Hands worker, shared projects, hub
   ].join('\n') + '\n';
   assert.equal(asTest(`mkdir -p ${herSessDir} && cat > ${herSessFile} <<'EOF'\n${seedLines}EOF`).status, 0);
 
+  const model = await fakeOpenAI({ reply: 'Hello from the fixture, as asked.' });
   const port = await freePort(), tlsPort = await freePort();
   registerConsole(port, 'install-tok');
   let log = '';
@@ -1131,8 +1132,9 @@ test('Chattering v2 on her own Linux account: Hands worker, shared projects, hub
   const probeFile = `bwrap-probe-${tag}.txt`;
   t.after(async () => {
     await require('./helpers/cleanup.js').stopAndRemove(child, home);
+    await model.close();
     fs.rmSync(shared, { recursive: true, force: true });
-    asTest(`rm -rf ${proj} ${herSessFile} ${path.join(sessionsRoot, probeFile)}; rmdir ${herSessDir} 2>/dev/null || true; rmdir /home/${ACCOUNT}/Projects 2>/dev/null || true`);
+    asTest(`rm -rf ${proj} ${herSessDir} ${path.join(sessionsRoot, probeFile)}; rmdir /home/${ACCOUNT}/Projects 2>/dev/null || true`);
   });
 
   const local = 'http://127.0.0.1:' + port, remote = 'http://' + lanIp() + ':' + port;
@@ -1143,6 +1145,7 @@ test('Chattering v2 on her own Linux account: Hands worker, shared projects, hub
 
   await until(async () => { try { return (await get(local + '/api/v2/health')).ok; } catch { return false; } }, 30000, 'the server');
 
+  const ai = await okJson('add ai server', post(local + '/api/ai/server', { baseUrl: model.baseUrl }));
   const added = await okJson('add Tess', post(local + '/api/users/add', { name: 'Tess' }));
   const tessIn = await fetch(remote + '/?token=' + encodeURIComponent(new URL(added.inviteLink).searchParams.get('token')), { redirect: 'manual' });
   const tess = (tessIn.headers.get('set-cookie') || '').split(';')[0];
@@ -1246,4 +1249,22 @@ test('Chattering v2 on her own Linux account: Hands worker, shared projects, hub
     assert.match(lookRes.stdout, /BLOCKED_PROJ/, 'Just look blocks project writes as real account');
     assert.equal(asTest(`cat ${path.join(sessionsRoot, probeFile)}`).stdout.trim(), 'ok', 'Just look writes through her real ~/.pi/agent/sessions symlink');
   }
+
+  // 7. Sending a live v2 Pi message as Tess (`chattering-test`) succeeds without false "Pi is not installed for Tess" popup!
+  const tessV2CreateResp = await post(remote + '/api/v2/conversations', { title: 'Tess v2 Pi ' + tag, cwd: proj, projectId: tag }, tess);
+  assert.equal(tessV2CreateResp.status, 201, fail('tess create v2 conv failed: ' + await tessV2CreateResp.clone().text()));
+  const tessV2Conv = (await tessV2CreateResp.json()).conversation;
+  const tessV2Send = await post(remote + '/api/v2/conversations/' + encodeURIComponent(tessV2Conv.id) + '/send', {
+    clientMsgId: 'msg-' + tag,
+    text: 'hello from v2 ' + tag,
+    accessMode: 'full',
+    targets: [{ agentId: 'pi', accountId: 'default', modelId: ai.name + '/fixture-chat', modelLabel: 'fixture-chat' }],
+  }, tess);
+  assert.equal(tessV2Send.status, 200, fail('tess v2 pi send failed: ' + await tessV2Send.clone().text()));
+  const tessV2Done = await until(async () => {
+    const snap = await okJson('tess v2 snap', get(remote + '/api/v2/conversations/' + encodeURIComponent(tessV2Conv.id), tess));
+    const reply = (snap.nodes || []).find(n => n.kind === 'assistant' && n.status === 'completed');
+    return reply && snap;
+  }, 60000, 'tess v2 pi reply');
+  assert.ok(tessV2Done.nodes.some(n => n.kind === 'assistant' && /Hello from the fixture, as asked/.test(n.text || '')), 'Tess v2 Pi reply completed as her account');
 });

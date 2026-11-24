@@ -179,6 +179,7 @@ function createAccountManager(deps) {
     const walls = accountsLib.createAccountWalls({ person: user, account, sudo, mediator, env, sessionsRoot, agentDir: setup.agentDir, maps: pub.maps, scope, models,
       agentRoots, programs: setup.programs || {}, tokenFile: setup.tokenFile || null });
     walls.agentProblem = harness => {
+      if (harness === 'pi') return null; // Pi is set up via sessionsRoot + published runtime, not AGENT_PROGRAMS (design/105)
       const st = (setup.agents || {})[harness];
       const name = AGENT_NAMES[harness] || harness;
       if (!(setup.programs || {})[harness]) return `${name} is not installed for ${user.name} (${name}\u2019s program is not on ${account.name}\u2019s PATH).`;

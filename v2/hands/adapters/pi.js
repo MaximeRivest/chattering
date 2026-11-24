@@ -25,14 +25,27 @@ const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 const MODEL_CACHE_MS = 5 * 60 * 1000;
 let cachedCatalog = null;
 
-function findPi(env = process.env) {
+function resolvePiCommand(env = process.env) {
   const override = env.CHATTERING_PI || process.env.CHATTERING_PI;
-  if (override && fs.existsSync(override)) return override;
-  return findBin('pi', env, [
+  if (override && fs.existsSync(override)) return { file: override, prefixArgs: [] };
+  const bin = findBin('pi', env, [
     path.join(homeDir(env), '.nix-profile', 'bin', 'pi'),
     '/run/current-system/sw/bin/pi',
     '/usr/local/bin/pi',
   ]);
+  if (bin) return { file: bin, prefixArgs: [] };
+  const pkgDir = env.CHATTERING_PI_PACKAGE_DIR;
+  if (pkgDir) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+      const relBin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin && pkg.bin.pi;
+      if (relBin) {
+        const cli = path.resolve(pkgDir, relBin);
+        if (fs.existsSync(cli)) return { file: process.execPath, prefixArgs: [cli] };
+      }
+    } catch {}
+  }
+  return null;
 }
 
 function parsePiListModels(stdout) {
@@ -77,8 +90,8 @@ function execPi(bin, args, env, timeout = 12000) {
 }
 
 async function discover({ env = process.env, refresh = false } = {}) {
-  const bin = findPi(env);
-  if (!bin) {
+  const cmd = resolvePiCommand(env);
+  if (!cmd) {
     return [makeAdapterDescriptor({
       id: 'pi',
       name: 'Pi',
@@ -92,8 +105,8 @@ async function discover({ env = process.env, refresh = false } = {}) {
   if (!cachedCatalog || refresh || now - cachedCatalog.at > MODEL_CACHE_MS) {
     try {
       const [verOut, listOut] = await Promise.all([
-        execPi(bin, ['--version'], env, 8000).catch(() => ''),
-        execPi(bin, ['--list-models'], env, 15000).catch(() => ''),
+        execPi(cmd.file, [...cmd.prefixArgs, '--version'], env, 8000).catch(() => ''),
+        execPi(cmd.file, [...cmd.prefixArgs, '--list-models'], env, 15000).catch(() => ''),
       ]);
       const version = String(verOut).trim().split('\n')[0] || null;
       const models = parsePiListModels(listOut);
@@ -135,8 +148,8 @@ function sessionsStoreDir(env = process.env) {
 
 function runTurn(req, emit) {
   const env = req.env || process.env;
-  const bin = findPi(env);
-  if (!bin) {
+  const cmd = resolvePiCommand(env);
+  if (!cmd) {
     return {
       abort: () => {},
       respondApproval: () => false,
@@ -174,7 +187,7 @@ function runTurn(req, emit) {
   const canonicalSessionPath = resolvedPath.sessionPath || sessionPath;
   const altPaths = resolvedPath.altPaths;
 
-  const args = ['--mode', 'rpc', '--session', canonicalSessionPath, ...chatteringPiExtensionArgs(env)];
+  const args = [...cmd.prefixArgs, '--mode', 'rpc', '--session', canonicalSessionPath, ...chatteringPiExtensionArgs(env)];
   if (req.modelId) {
     const slash = req.modelId.indexOf('/');
     if (slash > 0) {
@@ -189,9 +202,9 @@ function runTurn(req, emit) {
     args.push('--tools', 'read,grep,find,ls');
   }
 
-  let launch = { file: bin, args };
+  let launch = { file: cmd.file, args };
   if (req.accessMode === 'look' && findBwrap(env)) {
-    launch = wrapCommand(bin, args, {
+    launch = wrapCommand(cmd.file, args, {
       agentId: 'pi',
       cwd,
       access: 'look',

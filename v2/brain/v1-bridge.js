@@ -340,7 +340,7 @@ function createV2Bridge({
       if (pool.isGuest && t.agentId !== 'pi') {
         throw Object.assign(new Error('Guests can only run Pi inside their shared project.'), { status: 403 });
       }
-      if (pool.walls && typeof pool.walls.agentProblem === 'function') {
+      if (t.agentId !== 'pi' && pool.walls && typeof pool.walls.agentProblem === 'function') {
         const prob = pool.walls.agentProblem(t.agentId);
         if (prob) throw Object.assign(new Error(prob), { status: 409, code: 'AGENT_FOLDER_UNLINKED' });
       }
