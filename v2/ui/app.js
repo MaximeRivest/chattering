@@ -750,6 +750,15 @@ export function mountV2Chat(rootEl, {
       },
       onResumeNode: async node => {
         if (!store.activeConvId || !node) return;
+        const convId = store.activeConvId;
+        if (node.status === 'failed' && node.parentId) {
+          await api(`/api/v2/conversations/${encodeURIComponent(convId)}/ask-again`, {
+            method: 'POST',
+            body: { nodeId: node.id },
+          });
+          return;
+        }
+        const fallbackTarget = store.selectedTargets[0] || null;
         const target = node.agentId
           ? {
               agentId: node.agentId,
@@ -758,18 +767,21 @@ export function mountV2Chat(rootEl, {
               modelLabel: node.modelLabel || node.modelId || node.agentId,
               effort: node.effort || 'normal',
             }
-          : (store.selectedTargets[0] || null);
-        if (node.status === 'failed' && node.parentId) {
-          await store.askAgain(node.id);
-          return;
-        }
+          : fallbackTarget;
         const prompt = (v1Bridge && typeof v1Bridge.resumePrompt === 'function' && v1Bridge.resumePrompt())
           || 'Sorry, you were interrupted — please continue where you left off.';
-        await store.sendMessage({
-          text: prompt,
-          targets: target ? [target] : undefined,
-          accessMode: (node.meta && node.meta.accessMode) || store.accessMode || 'full',
-          modeKey: (store.conversation && store.conversation.modeKey) || store.modeKey || '',
+        await api(`/api/v2/conversations/${encodeURIComponent(convId)}/send`, {
+          method: 'POST',
+          body: {
+            idempotencyKey: 'resume_' + node.id + '_' + Date.now().toString(36),
+            text: prompt,
+            targets: target ? [target] : [],
+            accessMode: (node.meta && node.meta.accessMode) || store.accessMode || 'full',
+            modeKey: (store.conversation && store.conversation.modeKey) || store.selectedModeKey || '',
+          },
+        });
+        requestAnimationFrame(() => {
+          els.timelineScroll.scrollTop = els.timelineScroll.scrollHeight;
         });
       },
       onEditTurn: node => {

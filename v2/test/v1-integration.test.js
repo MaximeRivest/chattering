@@ -671,6 +671,21 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   })()`);
   assert.equal(noShadowDup.ok, true, 'Shadowed v1 SSE update & recovery entry must never pop a duplicate sidebar row: ' + JSON.stringify(noShadowDup));
 
+  // Verify inline Resume button on an incomplete node calls /api/v2/conversations/:id/send cleanly with zero errors!
+  await evalJs(`open(${JSON.stringify('v2:' + ownerConv.id)})`);
+  await until(() => evalJs(`window.__chatteringV2 && window.__chatteringV2.store.activeConvId === ${JSON.stringify(ownerConv.id)} && window.__chatteringV2.store.nodes.size > 0`), 5000, 'ownerConv reopened in v2');
+  const prevNodeCount = await evalJs(`window.__chatteringV2.store.nodes.size`);
+  await evalJs(`(() => {
+    const st = window.__chatteringV2.store;
+    const lastAsst = [...st.nodes.values()].reverse().find(n => n.kind === 'assistant');
+    lastAsst.status = 'incomplete';
+    lastAsst.errorText = 'Server restarted while this reply was in progress.';
+    st.emit('node_updated');
+  })()`);
+  await until(() => evalJs(`!!document.querySelector('.v2-chat-root .v2-resume-btn')`), 5000, 'inline Resume button rendered inside .error-banner');
+  await evalJs(`document.querySelector('.v2-chat-root .v2-resume-btn').click()`);
+  await until(() => evalJs(`window.__chatteringV2.store.nodes.size > ${prevNodeCount}`), 8000, 'clicking inline Resume sends a continuation turn');
+
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();
 });
