@@ -377,10 +377,24 @@ class AgentCoordinator {
     const onEvent = ev => {
       if (!ev || typeof ev !== 'object') return;
       if (ev.kind === 'native_session') {
+        const discovered = [];
         if (ev.sessionId) nativeSessionId = ev.sessionId;
-        if (ev.sessionPath) nativeSessionPath = ev.sessionPath;
+        if (ev.sessionPath) {
+          nativeSessionPath = ev.sessionPath;
+          discovered.push(ev.sessionPath);
+        }
         if (Array.isArray(ev.altPaths)) {
-          for (const p of ev.altPaths) if (p && !nativeAltPaths.includes(p)) nativeAltPaths.push(p);
+          for (const p of ev.altPaths) {
+            if (p && !nativeAltPaths.includes(p)) nativeAltPaths.push(p);
+            if (p) discovered.push(p);
+          }
+        }
+        // Claim ownership of newly-created native files immediately so the v1
+        // file watcher suppresses duplicate sidebar/search rows during Turn 1.
+        if (discovered.length && typeof this.notebook.recordOwnedNativePaths === 'function') {
+          if (this.notebook.recordOwnedNativePaths(conv.id, discovered)) {
+            this._notifySynced(conv.id);
+          }
         }
         return;
       }

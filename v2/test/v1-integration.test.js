@@ -648,6 +648,29 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const askTargetRes = await (await get('/api/files/ask-target?path=' + encodeURIComponent(path.join(sharedProjDir, 'AGENTS.md')))).json();
   assert.equal(askTargetRes.error, undefined, '/api/files/ask-target succeeds');
 
+  // Verify shadowed native SSE updates & interrupted recovery entries never pop a duplicate row into the Left Side Panel!
+  const noShadowDup = await evalJs(`(() => {
+    const v2Key = ${JSON.stringify('v2:' + ownerConv.id)};
+    const v2Row = sessions.find(s => s.key === v2Key);
+    if (!v2Row) return { ok: false, reason: 'missing v2Row' };
+    const fakeShadowKey = 'agy:fixture-shadow-test.db';
+    v2Row.v2NativeKey = fakeShadowKey;
+    agentReadState.opened[fakeShadowKey] = Date.now() - 60000;
+    // Simulate a late v1 file-watcher SSE update arriving for the shadowed native key
+    live.onmessage({ data: JSON.stringify({ type: 'update', key: fakeShadowKey, title: v2Row.title, mtimeMs: Date.now(), lastTs: new Date().toISOString() }) });
+    const shadowInserted = sessions.some(s => s.key === fakeShadowKey);
+    // Simulate an interrupted recovery entry keyed by the shadowed v1 key
+    const prevInt = agentsRecovery.interrupted;
+    agentsRecovery.interrupted = [{ id: 'rec-shadow-1', key: fakeShadowKey, title: v2Row.title, kind: 'stopped', createdAt: Date.now() }];
+    renderAgentsPop(false);
+    const dupRow = document.querySelector('#agentsUnread .ag-row[data-key="' + fakeShadowKey + '"]');
+    const mappedOnV2 = document.querySelector('#agentsUnread .ag-row[data-key="' + v2Key + '"].stopped');
+    agentsRecovery.interrupted = prevInt;
+    renderAgentsPop(false);
+    return { ok: !shadowInserted && !dupRow && Boolean(mappedOnV2), shadowInserted, hasDupRow: Boolean(dupRow), mappedOnV2: Boolean(mappedOnV2) };
+  })()`);
+  assert.equal(noShadowDup.ok, true, 'Shadowed v1 SSE update & recovery entry must never pop a duplicate sidebar row: ' + JSON.stringify(noShadowDup));
+
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();
 });

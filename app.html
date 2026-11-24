@@ -4995,8 +4995,17 @@ async function renderAgentsPop(refetch) {
   };
   // Interrupted runs (connection lost, stopped) are a row state, not a block
   // of their own: the row says why and offers Resume.
+  const v2OwnerByShadow = new Map();
+  for (const s of sessions) {
+    if (!s || !String(s.key || '').startsWith('v2:')) continue;
+    if (s.v1Key) v2OwnerByShadow.set(s.v1Key, s.key);
+    if (s.v2NativeKey) v2OwnerByShadow.set(s.v2NativeKey, s.key);
+  }
   const interruptedBy = new Map();
-  for (const r of agentsRecovery.interrupted) if (!interruptedBy.has(r.key)) interruptedBy.set(r.key, r);
+  for (const r of agentsRecovery.interrupted) {
+    const mappedKey = v2OwnerByShadow.get(r.key) || r.key;
+    if (!interruptedBy.has(mappedKey)) interruptedBy.set(mappedKey, mappedKey === r.key ? r : { ...r, key: mappedKey });
+  }
   const stoppedLine = r => {
     const kind = r.kind === 'network' ? 'connection lost' : r.kind === 'stopped' ? 'stopped' : 'needs attention';
     const note = r.note || (r.waiting ? 'waiting for a stable connection · attempt ' + (r.attempts + 1) + '/3' : '');
@@ -5060,7 +5069,7 @@ async function renderAgentsPop(refetch) {
   const born = s => Date.parse(s.firstTs || '') || Number(s.mtimeMs) || 0;
   const pinAt = key => Number(agentReadState.pinned[key]) || 0;
   const listedKeys = new Set(listedSessions().map(s => s.key));
-  for (const r of agentsRecovery.interrupted) listedKeys.add(r.key);
+  for (const mappedKey of interruptedBy.keys()) listedKeys.add(mappedKey);
   const listed = [...listedKeys].map(key => ({ key, s: byKey(key) }))
     .filter(item => item.s || interruptedBy.has(item.key))
     .sort((a, b) => (pinAt(b.key) - pinAt(a.key))
@@ -19092,9 +19101,12 @@ function migrateV1SidebarMarks(v1Key, v2Key) {
   if (!v1Key || !v2Key || v1Key === v2Key) return;
   const body = {};
   let touched = false;
-  if (agentReadState.opened && agentReadState.opened[v1Key] && !agentReadState.opened[v2Key]) {
-    agentReadState.opened[v2Key] = agentReadState.opened[v1Key];
-    body.open = [v2Key];
+  if (agentReadState.opened && agentReadState.opened[v1Key]) {
+    if (!agentReadState.opened[v2Key]) {
+      agentReadState.opened[v2Key] = agentReadState.opened[v1Key];
+      body.open = [v2Key];
+    }
+    delete agentReadState.opened[v1Key];
     touched = true;
   }
   if (agentReadState.pinned && agentReadState.pinned[v1Key] && !agentReadState.pinned[v2Key]) {
@@ -21121,12 +21133,18 @@ live.onmessage = ev => {
   relatedCache.delete(d.key);
   ctxMeterCache.delete(d.key);
   if (d.key === activeRel) livePending.ctx = true;
-  // Deduplicate superseded v1 row immediately when its unified v2 mirror arrives
-  if (d.v1Key && typeof d.key === 'string' && d.key.startsWith('v2:')) {
-    migrateV1SidebarMarks(d.v1Key, d.key);
-    const oldIdx = sessions.findIndex(s => s.key === d.v1Key);
-    if (oldIdx >= 0) sessions.splice(oldIdx, 1);
-    if (activeRel === d.v1Key) activeRel = d.key;
+  // Deduplicate superseded v1 / native backing rows immediately when their unified v2 mirror arrives,
+  // and drop late v1 watcher updates for raw files already owned by a v2 conversation.
+  if (typeof d.key === 'string' && d.key.startsWith('v2:')) {
+    for (const oldKey of [d.v1Key, d.v2NativeKey]) {
+      if (!oldKey || oldKey === d.key) continue;
+      migrateV1SidebarMarks(oldKey, d.key);
+      const oldIdx = sessions.findIndex(s => s.key === oldKey);
+      if (oldIdx >= 0) sessions.splice(oldIdx, 1);
+      if (activeRel === oldKey) activeRel = d.key;
+    }
+  } else if (typeof d.key === 'string' && sessions.some(s => String(s.key || '').startsWith('v2:') && (s.v1Key === d.key || s.v2NativeKey === d.key))) {
+    return;
   }
   const i = sessions.findIndex(s => s.key === d.key);
   const kind = updateKind(i >= 0 ? sessions[i] : null, d, i < 0);

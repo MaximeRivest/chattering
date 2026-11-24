@@ -670,7 +670,31 @@ class MasterNotebook {
       }
     }
     if (conv && conv.meta && conv.meta.sourcePath) out.add(conv.meta.sourcePath);
+    if (conv && conv.meta && Array.isArray(conv.meta.ownedNativePaths)) {
+      for (const p of conv.meta.ownedNativePaths) if (p) out.add(p);
+    }
     return [...out];
+  }
+
+  recordOwnedNativePaths(conversationId, paths) {
+    const clean = (Array.isArray(paths) ? paths : [paths]).filter(p => typeof p === 'string' && p);
+    if (!conversationId || !clean.length) return false;
+    const conv = this.getConversation(conversationId);
+    if (!conv) return false;
+    const meta = (conv.meta && typeof conv.meta === 'object') ? { ...conv.meta } : {};
+    const cur = Array.isArray(meta.ownedNativePaths) ? [...meta.ownedNativePaths] : [];
+    let changed = false;
+    for (const p of clean) {
+      if (!cur.includes(p)) {
+        cur.push(p);
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    meta.ownedNativePaths = cur;
+    this.db.prepare('UPDATE conversations SET meta_json = ? WHERE id = ?')
+      .run(JSON.stringify(meta), conversationId);
+    return true;
   }
 
   getOwnedNativePathMap() {
@@ -689,6 +713,9 @@ class MasterNotebook {
       const meta = safeParse(c.meta_json, {});
       if (meta && meta.sourcePath) byPath.set(meta.sourcePath, c.id);
       if (meta && meta.v1Key) byV1Key.set(meta.v1Key, c.id);
+      if (meta && Array.isArray(meta.ownedNativePaths)) {
+        for (const p of meta.ownedNativePaths) if (p) byPath.set(p, c.id);
+      }
     }
     const bindRows = this.db.prepare(`
       SELECT conversation_id, native_session_path, meta_json FROM native_bindings

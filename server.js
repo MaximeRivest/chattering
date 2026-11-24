@@ -2394,11 +2394,13 @@ async function indexFile(source, relPath, stat) {
       } catch {}
     }
     scheduleProjectFoldRefresh(meta.cwd);
+    const v2OwnerKey = v2OwnerKeyFor(key, entry);
+    const shadowedByV2 = Boolean(v2OwnerKey || entry.v2Empty);
     // Local transcript tools have explicit paths and completion results.
     // Remote-only paths must never be offered as local files.
     if (isPiSource(source) || harnessOfSource(source) === 'claude' || harnessOfSource(source) === 'codex' || harnessOfSource(source) === 'agy' || harnessOfSource(source) === 'muse') {
       const activity = recentFilesLib.fromMessages(messages, {
-        project: projectOfEntry(entry, key), key,
+        project: projectOfEntry(entry, key), key: v2OwnerKey || key,
         resolvePath: p => {
           // A scheme (https:, file:) is not a local file; a Windows drive (C:\ or C:/) is.
           if (typeof p !== 'string' || !p || p.includes('\0') || p.startsWith('//')) return null;
@@ -2411,18 +2413,22 @@ async function indexFile(source, relPath, stat) {
       if (recentFilesLib.merge(recentFileState, activity)) recentFilesChanged();
     }
     saveIndexSoon();
-    if (!blankAgentRun(entry)) broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
+    if (!blankAgentRun(entry) && !shadowedByV2) broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
     if (entry.agy && entry.agy.helper && entry.agy.parentId) broadcast({ type: 'delegation-update', revision: Date.now(), account: accountOfSource(source) || undefined });
-    markLeafDirty(key, prev, entry, stat.mtimeMs);
+    if (!shadowedByV2) markLeafDirty(key, prev, entry, stat.mtimeMs);
     if (harnessOfSource(entry.source) === 'codex' ? entry.codex && entry.codex.imported : true) scheduleCodexImportLinks();
-    if (searchIdx && !entry.importCopyOf) {
-      try {
-        searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
-        scheduleSemanticSync(10000); // batch live edits before pushing
-      } catch (e) { console.error('search index', key, e.message); }
+    if (searchIdx) {
+      if (entry.importCopyOf || shadowedByV2) {
+        try { searchIdx.removeConversation(key); } catch {}
+      } else {
+        try {
+          searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
+          scheduleSemanticSync(10000); // batch live edits before pushing
+        } catch (e) { console.error('search index', key, e.message); }
+      }
     }
     pruneLiveRunTail(key);
-    maybeAutoRetitle(key, prev, entry);
+    if (!shadowedByV2) maybeAutoRetitle(key, prev, entry);
     scheduleTimelineTitles();
     scheduleLedgerConversation(key);
   } catch (e) {
@@ -2453,10 +2459,10 @@ function linkCodexImports() {
       e.importCopyOf = of;
       if (of) { if (searchIdx) try { searchIdx.removeConversation(key); } catch {} }
       else { e.mtimeMs = 0; scheduleIndex(key); } // unlinked: back into search on the next pass
-      broadcast({ type: 'update', key, ...e, project: projectNameOf(e.cwd, key) });
+      if (!isShadowedByV2(key, e)) broadcast({ type: 'update', key, ...e, project: projectNameOf(e.cwd, key) });
     }
     const had = (e.codexCopies || []).join('\n'), want = (copies || []).sort().join('\n');
-    if (had !== want) { changed = true; e.codexCopies = copies ? copies.sort() : undefined; broadcast({ type: 'update', key, ...e, project: projectNameOf(e.cwd, key) }); }
+    if (had !== want) { changed = true; e.codexCopies = copies ? copies.sort() : undefined; if (!isShadowedByV2(key, e)) broadcast({ type: 'update', key, ...e, project: projectNameOf(e.cwd, key) }); }
   }
   if (changed) { indexRevision++; saveIndexSoon(); }
 }
@@ -8457,7 +8463,25 @@ function recoveryFor(identity) {
   const me = agentReadPerson(identity || null);
   const can = receiverFor(identity || identityOfUserId(me));
   const mine = r => (r.user ? usersLib.resolveId(roster, r.user) === me : conversationPeople(r.key).includes(me)) && can.key(r.key);
-  return { ...snap, interrupted: snap.interrupted.filter(mine) };
+  const out = [];
+  const seenKeys = new Set();
+  for (const r of snap.interrupted) {
+    if (!mine(r)) continue;
+    const ownerKey = v2OwnerKeyFor(r.key, index[r.key]);
+    if (ownerKey) {
+      const ownerEntry = index[ownerKey];
+      // If the unified v2 conversation already moved past the old v1 interruption, drop the stale card.
+      if (ownerEntry && (ownerEntry.mtimeMs || 0) > (r.createdAt || 0) + 5000) continue;
+      if (seenKeys.has(ownerKey)) continue;
+      seenKeys.add(ownerKey);
+      out.push({ ...r, key: ownerKey });
+      continue;
+    }
+    if (seenKeys.has(r.key)) continue;
+    seenKeys.add(r.key);
+    out.push(r);
+  }
+  return { ...snap, interrupted: out };
 }
 function broadcastRecovery() {
   const people = new Set([...sseByConn.values()].map(c => c.identity && c.identity.user ? usersLib.resolveId(roster, c.identity.user.id) : null).filter(Boolean));
@@ -10098,20 +10122,28 @@ function usageRange(searchParams) {
   return { fromMs: now - days * 86400000, toMs: now, days };
 }
 
+function v2OwnerKeyFor(key, entry) {
+  if (!key || (typeof key === 'string' && key.startsWith('v2:'))) return null;
+  try {
+    const b = getV2Bridge();
+    const byKey = b.v2IdForV1Key(key);
+    if (byKey) return 'v2:' + byKey;
+    const src = entry && entry.source;
+    const base = src ? SOURCES[src] : null;
+    if (base) {
+      const abs = path.resolve(base, key.slice(src.length + 1));
+      const byPath = b.isNativePathOwnedByV2(abs);
+      if (byPath) return 'v2:' + byPath;
+    }
+  } catch {}
+  return null;
+}
+
 function isShadowedByV2(key, entry) {
   if (!entry) return true;
   if (entry.v2Empty) return true;
   if (typeof key === 'string' && key.startsWith('v2:')) return false;
-  try {
-    const b = getV2Bridge();
-    if (b.v2IdForV1Key(key)) return true;
-    const base = SOURCES[entry.source];
-    if (base) {
-      const abs = path.resolve(base, key.slice(entry.source.length + 1));
-      if (b.isNativePathOwnedByV2(abs)) return true;
-    }
-  } catch {}
-  return false;
+  return Boolean(v2OwnerKeyFor(key, entry));
 }
 
 function usageIndexEntries() {
@@ -29631,9 +29663,20 @@ function syncV2ConversationToIndex(convId, snapshot) {
   if (searchIdx && messages.length > 0) {
     try {
       searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
+      if (v1Key) searchIdx.removeConversation(v1Key);
+      if (v2NativeKey && v2NativeKey !== v1Key) searchIdx.removeConversation(v2NativeKey);
     } catch (e) { console.error('[v2] search index:', key, e.message); }
   }
   if (!entry.v2Empty) {
+    // Clear any stale pre-v2 recovery card on the shadowed native key once v2 moves forward.
+    const shadowedKeys = [v1Key, v2NativeKey].filter(Boolean);
+    if (shadowedKeys.length && agentRecovery && agentRecovery.records) {
+      for (const r of [...agentRecovery.records.values()]) {
+        if (shadowedKeys.includes(r.key) && mtimeMs > (r.createdAt || 0) + 5000) {
+          try { agentRecovery.dismiss(r.id); } catch {}
+        }
+      }
+    }
     broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
   }
 }
