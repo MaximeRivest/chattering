@@ -289,13 +289,20 @@ export class Store {
 
     const p = evt.payload || {};
     if (evt.type === 'conversation_created' || evt.type === 'conversation_updated') {
+      let headChanged = false;
+      let projectChanged = false;
       if (p.conversation) {
         if (this.conversation && this.conversation.id === p.conversation.id) {
+          headChanged = !!(this.conversation.headNodeId && p.conversation.headNodeId && this.conversation.headNodeId !== p.conversation.headNodeId);
+          projectChanged = String(this.conversation.projectId || '') !== String(p.conversation.projectId || '')
+            || String(this.conversation.cwd || '') !== String(p.conversation.cwd || '');
           this.conversation = p.conversation;
         }
         this.loadConversations().catch(() => {});
       }
       this.emit('timeline');
+      if (headChanged) this.emit('head_changed');
+      if (projectChanged) this.emit('project_changed');
       return;
     }
     if (evt.type === 'conversation_deleted') {

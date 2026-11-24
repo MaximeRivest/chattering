@@ -308,6 +308,7 @@ class AgentCoordinator {
         images: envelope.images || [],
         accessMode: envelope.accessMode,
         binding,
+        canNativeContinue,
         handoffTurns,
         authorUser: envelope.authorUser || null,
         modeStep,
@@ -321,7 +322,7 @@ class AgentCoordinator {
     };
   }
 
-  async _launchRun({ conv, node, target, accountId, promptText, images, accessMode, binding, handoffTurns, authorUser = null, modeStep = null }) {
+  async _launchRun({ conv, node, target, accountId, promptText, images, accessMode, binding, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null }) {
     const runId = makeId('run');
     const blocks = [];
     const toolIndexById = new Map();
@@ -332,6 +333,27 @@ class AgentCoordinator {
     let nativeSessionPath = binding ? binding.nativeSessionPath : null;
     let nativeAltPaths = Array.isArray(binding && binding.meta && binding.meta.altPaths) ? [...binding.meta.altPaths] : [];
     let latestUsage = null;
+
+    const persistBindingNow = () => {
+      if (!canNativeContinue || node.kind === 'compact' || !nativeSessionId) return;
+      this.notebook.setNativeBinding({
+        conversationId: conv.id,
+        agentId: target.agentId,
+        accountId,
+        osAccount: this.osAccount,
+        syncedNodeId: node.id,
+        nativeSessionId,
+        nativeSessionPath,
+        meta: nativeAltPaths.length ? { altPaths: nativeAltPaths } : {},
+      });
+    };
+
+    // Claim the inherited native session immediately for `node.id` so:
+    //  1. If this run is stopped or interrupted by a server restart, Resume keeps
+    //     the warm native session instead of spawning a duplicate.
+    //  2. If multiple models on the same harness run side-by-side in parallel,
+    //     only the first claims the existing session while siblings cleanly fork.
+    persistBindingNow();
 
     const flush = (forceType = 'node_updated') => {
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
@@ -389,6 +411,7 @@ class AgentCoordinator {
             if (p) discovered.push(p);
           }
         }
+        persistBindingNow();
         // Claim ownership of newly-created native files immediately so the v1
         // file watcher suppresses duplicate sidebar/search rows during Turn 1.
         if (discovered.length && typeof this.notebook.recordOwnedNativePaths === 'function') {
@@ -523,17 +546,8 @@ class AgentCoordinator {
         nativeBookmark: nativeSessionId ? { sessionId: nativeSessionId, sessionPath: nativeSessionPath } : null,
       }, { eventType: 'node_status' });
 
-      if (finalStatus === 'completed' && nativeSessionId) {
-        this.notebook.setNativeBinding({
-          conversationId: conv.id,
-          agentId: target.agentId,
-          accountId,
-          osAccount: this.osAccount,
-          syncedNodeId: node.id,
-          nativeSessionId,
-          nativeSessionPath,
-          meta: nativeAltPaths.length ? { altPaths: nativeAltPaths } : {},
-        });
+      if ((finalStatus === 'completed' || finalStatus === 'cancelled' || finalStatus === 'incomplete') && nativeSessionId) {
+        persistBindingNow();
       }
 
       if (finalStatus === 'completed' && latestUsage && typeof this.onUsage === 'function') {

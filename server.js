@@ -29513,7 +29513,13 @@ function v2SnapshotToMessages(snapshot) {
         const callId = b.callId || `${n.id}:tool:${idx}`;
         const rawName = String(b.name || 'tool');
         const cleanName = rawName.replace(/^mcp__chattering__/, '');
-        const args = b.args && typeof b.args === 'object' ? b.args : {};
+        let args = b.args && typeof b.args === 'object' ? b.args : {};
+        if (!Object.keys(args).length && typeof b.summary === 'string' && b.summary.trim().startsWith('{')) {
+          try {
+            const parsedSummary = JSON.parse(b.summary);
+            if (parsedSummary && typeof parsedSummary === 'object' && !Array.isArray(parsedSummary)) args = parsedSummary;
+          } catch {}
+        }
         const agyMcp = cleanName === 'call_mcp_tool' && args.ServerName === 'chattering'
           ? { tool: String(args.ToolName || ''), args: args.Arguments || {} }
           : null;

@@ -588,11 +588,42 @@ class MasterNotebook {
 
   getNativeBinding(conversationId, agentId, accountId = 'default', syncedNodeId, { osAccount = null, onlyIfTip = false } = {}) {
     if (!syncedNodeId) return null;
+    const acct = accountId || 'default';
     const row = this.db.prepare(`
       SELECT * FROM native_bindings
       WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND synced_node_id = ?
-    `).get(conversationId, agentId, accountId || 'default', syncedNodeId);
-    if (!row) return null;
+    `).get(conversationId, agentId, acct, syncedNodeId);
+    if (!row) {
+      // Fallback for an interrupted/cancelled node that recorded a nativeBookmark
+      // before `setNativeBinding` completed (e.g. pre-existing incomplete turns).
+      const n = this.getNode(syncedNodeId);
+      if (!n || n.conversationId !== conversationId || n.agentId !== agentId || (n.accountId || 'default') !== acct) return null;
+      if (!n.nativeBookmark || !n.nativeBookmark.sessionId) return null;
+      const conv = this.getConversation(conversationId);
+      if (osAccount !== null && String((conv && conv.ownerAccount) || '') !== String(osAccount || '')) return null;
+      if (onlyIfTip) {
+        const latest = this.db.prepare(`
+          SELECT synced_node_id, updated_at FROM native_bindings
+          WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND native_session_id = ?
+          ORDER BY updated_at DESC, rowid DESC
+          LIMIT 1
+        `).get(conversationId, agentId, acct, n.nativeBookmark.sessionId);
+        if (latest && latest.synced_node_id !== syncedNodeId && String(latest.updated_at || '') > String(n.updatedAt || '')) {
+          return null;
+        }
+      }
+      return {
+        conversationId,
+        agentId,
+        accountId: acct,
+        osAccount: String((conv && conv.ownerAccount) || osAccount || ''),
+        syncedNodeId,
+        nativeSessionId: n.nativeBookmark.sessionId,
+        nativeSessionPath: n.nativeBookmark.sessionPath || null,
+        meta: {},
+        updatedAt: n.updatedAt,
+      };
+    }
     if (osAccount !== null && String(row.os_account || '') !== String(osAccount || '')) {
       // Never drive another OS account's native session file (design/108).
       return null;
@@ -603,7 +634,7 @@ class MasterNotebook {
         WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND native_session_id = ?
         ORDER BY updated_at DESC, rowid DESC
         LIMIT 1
-      `).get(conversationId, agentId, accountId || 'default', row.native_session_id);
+      `).get(conversationId, agentId, acct, row.native_session_id);
       if (latest && latest.synced_node_id !== syncedNodeId) {
         // Native session already advanced on another branch/turn; branching from
         // an earlier node must start a fresh session via handoffTurns rather than

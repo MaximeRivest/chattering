@@ -820,7 +820,15 @@ export function mountV2Chat(rootEl, {
     }
   }
 
-  store.subscribe(reason => renderAll(reason));
+  store.subscribe(reason => {
+    if (reason === 'head_changed' && v1Bridge && typeof v1Bridge.onHeadChange === 'function') {
+      try { v1Bridge.onHeadChange(); } catch {}
+    }
+    if (reason === 'project_changed' && store.activeConvId && typeof onConvChanged === 'function') {
+      try { onConvChanged(store.activeConvId, (store.conversation && store.conversation.meta && store.conversation.meta.v1Key) || null); } catch {}
+    }
+    renderAll(reason);
+  });
 
   // Lightweight 1s tick ONLY while waiting for first word so elapsed time & "Ask again" update smoothly.
   const waitTimer = setInterval(() => {
@@ -1195,7 +1203,7 @@ export function mountV2Chat(rootEl, {
 
   window.__chatteringV2 = handle;
 
-  store.bootstrap().then(async () => {
+  const ready = store.bootstrap().then(async () => {
     if (destroyed) return;
     if (v1Key) {
       await handle.openV1Key(v1Key, { scroll: scrollTarget, query: highlightQuery }).catch(err => toast(err.message));
@@ -1215,6 +1223,7 @@ export function mountV2Chat(rootEl, {
       mainComposer.focus();
     }
   });
+  handle.ready = ready;
 
   return handle;
 }

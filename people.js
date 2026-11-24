@@ -399,7 +399,7 @@ async function peopleGoTo(p, { byFollow = false } = {}) {
   try {
     if (route.startsWith('conversation:')) {
       const key = route.slice(13);
-      const here = typeof viewKind !== 'undefined' && viewKind === 'conversation' && typeof activeRel !== 'undefined' && activeRel === key;
+      const here = typeof viewKind !== 'undefined' && (viewKind === 'conversation' || viewKind === 'v2') && typeof activeRel !== 'undefined' && activeRel === key;
       if (here) { if (pos.entry) peopleScrollToEntry(pos.entry); return true; }
       if (typeof open !== 'function') return false;
       await open(key, pos.entry ? 'entry:' + pos.entry : undefined);

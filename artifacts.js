@@ -1016,7 +1016,10 @@
   }
   // The head moved (a card, an arrow, the tree): the version follows.
   function onHeadChange() {
-    if (state && state.kind === 'files' && typeof current !== 'undefined' && current && current.key === state.key) { state.version = null; render(false); }
+    const activeKey = (typeof viewKind !== 'undefined' && viewKind === 'v2' && typeof activeRel !== 'undefined')
+      ? activeRel
+      : (typeof current !== 'undefined' && current ? current.key : '');
+    if (state && state.kind === 'files' && activeKey && activeKey === state.key) { state.version = null; render(false); }
   }
   // Nothing beside here (Beside put away, or no tab follows this place):
   // the panel goes; Beside keeps its tabs. opts.keepEditor: the file editor
