@@ -41,7 +41,7 @@ test('the model menu offers the other agents; one message is answered by a Pi mo
     },
   });
   const key = 'pi:fixture/media.jsonl';
-  await b.evaluate(`location.hash = ${JSON.stringify('#' + encodeURIComponent(key))}`);
+  await b.evaluate(`localStorage.setItem('chattering.chatV2', '0'); location.hash = ${JSON.stringify('#' + encodeURIComponent(key))}`);
   await b.until(`!!document.querySelector('#agentRun') && !!document.querySelector('#modelPick')`, 'composer');
 
   // The menu: each agent under its own name, with what it may do here.

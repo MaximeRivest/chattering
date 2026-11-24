@@ -143,6 +143,10 @@
   // A new conversation, its box focused, with an example already written.
   function startWith(text) {
     W.finish();
+    if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
+      showV2Chat({ draftText: text || '' });
+      return;
+    }
     if (typeof startNewConversation === 'function') startNewConversation({ fresh: true });
     const put = (tries = 0) => {
       const ta = document.getElementById('agentText');

@@ -29,6 +29,16 @@ async function fbJSON(url) {
   return d;
 }
 function fbConversationFiles() {
+  if (typeof viewKind !== 'undefined' && viewKind === 'v2') {
+    const key = typeof activeRel !== 'undefined' ? activeRel : '';
+    const v2Proj = window.__chatteringV2?.store?.conversation?.projectId || window.__chatteringV2?.store?.selectedProjectId || '';
+    const s = key && typeof sessions !== 'undefined' ? sessions.find(x => x.key === key) : null;
+    const project = v2Proj || (s && typeof projectOf === 'function' ? projectOf(s) : '');
+    if (!project || project === '?' || project === LOOSE_PROJECT) return errToast('Assign this conversation to a project first.');
+    const saved = filesBrowserPlaces.get(project + '\0' + key);
+    if (saved?.file) return openLiveFile(saved.file, { project, root: saved.context?.root || '', browserContext: saved.context });
+    return showFilesBrowser(project, { ...saved, conv: key });
+  }
   if (!current) return;
   const project = projectOf(current);
   if (!project || project === '?' || project === LOOSE_PROJECT) return errToast('Assign this conversation to a project first.');
@@ -57,7 +67,12 @@ function fbOpenFile(s, file, line, { other = false } = {}) {
 // prefix). Such a hash as ws.back means the file was opened from that
 // conversation's text: a markdown link, a quoted path, a context chip.
 function fbConversationHash(hash) {
-  return typeof hash === 'string' && /^(?:pi|pi-remote|claude):/.test(hash) ? hash : null;
+  if (typeof hash !== 'string' || !hash) return null;
+  if (hash.startsWith('v2=')) {
+    const cid = decodeURIComponent(hash.slice(3));
+    return cid ? 'v2:' + cid : null;
+  }
+  return /^(?:pi|pi-remote|claude|codex|agy|muse|v2):/.test(hash) ? hash : null;
 }
 // Return to the place a file was opened from. A conversation return lands
 // on the link that opened the file when that was recorded, and otherwise

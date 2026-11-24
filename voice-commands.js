@@ -492,6 +492,15 @@ function voiceOpenLists() {
 // Where the text for dictation goes: the ask box, else the composer.
 function voiceTextTarget() {
   if (voiceAskOpen()) return { ta: askBox.ta, label: 'the ask box', grow: askBubbleGrow, send: () => askBubbleSend() };
+  const v2Ta = document.querySelector('.v2-chat-root [data-input]');
+  if (v2Ta && voiceVisible(v2Ta) && window.__chatteringV2 && window.__chatteringV2.mainComposer) {
+    return {
+      ta: v2Ta,
+      label: 'the message box',
+      grow: () => window.__chatteringV2.mainComposer._autoGrow(),
+      send: () => window.__chatteringV2.mainComposer.submit(),
+    };
+  }
   const ta = $('agentText');
   if (ta && voiceVisible(ta)) return { ta, label: 'the message box', grow: autoGrowCompose, send: () => { const run = $('agentRun'); if (!run) throw new Error('this conversation sends from the terminal'); return headlessSendFromComposer(run); } };
   // A file: written at the cursor (over the selection), as typing would.
@@ -530,6 +539,10 @@ function voiceScroller() {
     const inner = ed.view.scrollDOM;
     return inner.scrollHeight > inner.clientHeight + 1 ? inner : host || inner;
   }
+  if (typeof viewKind !== 'undefined' && viewKind === 'v2') {
+    const v2Sc = document.querySelector('.v2-chat-root [data-v2="timelineScroll"]');
+    if (v2Sc) return v2Sc;
+  }
   return $('view');
 }
 const voiceLast = sel => [...document.querySelectorAll(sel)].filter(voiceVisible).pop() || null;
@@ -541,13 +554,16 @@ const voiceLast = sel => [...document.querySelectorAll(sel)].filter(voiceVisible
 // transcript) by what names it: the entry id, the step group's key.
 
 const VOICE_POINT = {
-  message: { sel: '.msg.user, .msg.assistant', noun: 'message' },
-  answer: { sel: '.msg.assistant', noun: 'answer' },
-  mine: { sel: '.msg.user', noun: 'message of yours' },
+  message: { sel: '.msg.user, .msg.assistant, .turn-user, .answer-card', noun: 'message' },
+  answer: { sel: '.msg.assistant, .answer-card', noun: 'answer' },
+  mine: { sel: '.msg.user, .turn-user', noun: 'message of yours' },
   steps: { sel: '.toolgroup', noun: 'group of steps' },
-  thinking: { sel: '.msg.thinking', noun: 'thinking block' },
+  thinking: { sel: '.msg.thinking, .v2-step-think', noun: 'thinking block' },
 };
-const voiceTranscript = () => (viewKind === 'conversation' ? $('conversationTranscript') : null);
+const voiceTranscript = () => {
+  if (viewKind === 'v2') return document.querySelector('.v2-chat-root [data-v2="timelineList"]');
+  return viewKind === 'conversation' ? $('conversationTranscript') : null;
+};
 const voiceFolded = el => { for (let d = el.parentElement && el.parentElement.closest('details'); d; d = d.parentElement && d.parentElement.closest('details')) if (!d.open) return true; return false; };
 
 function voicePointItems(thing) {
@@ -1642,8 +1658,8 @@ function frogBargeQuiet() {
   ScreenSound.resume();
 }
 async function frogKnowKey() {
-  if (frogTalk.key) return frogTalk.key;
-  try { const d = await (await fetch('/api/frog/home')).json(); frogTalk.key = d && d.key || null; } catch {}
+  if (frogTalk.key) { window._frogKey = frogTalk.key; return frogTalk.key; }
+  try { const d = await (await fetch('/api/frog/home')).json(); frogTalk.key = d && d.key || null; window._frogKey = frogTalk.key; } catch {}
   return frogTalk.key;
 }
 function frogOnScreen() {
@@ -2138,6 +2154,10 @@ function voiceScreen() {
 }
 function voiceMiddle() {
   if (viewKind === 'file' && typeof fileWs !== 'undefined' && fileWs && fileWs.placement !== 'beside') return 'a file open in the editor: ' + fileWs.path.split(/[\\/]/).pop() + (voiceAskOpen() ? ', with the ask box open' : '');
+  if (viewKind === 'v2') {
+    const t = window.__chatteringV2?.store?.conversation?.title || 'new conversation';
+    return 'a conversation: ' + t + ', with its message box';
+  }
   if (viewKind === 'conversation' && current) return 'a conversation: ' + (current.title || 'untitled') + ', with its message box';
   return viewKind === 'home' ? 'the home page (the timeline of conversations)' : viewKind || 'the app';
 }
@@ -2406,7 +2426,7 @@ function voiceDock() {
   }
   return dock;
 }
-const VOICE_BOTTOM_BARS = '#composerDock, #agentCompose, .ls-row, #runCards:not(:empty), .doc-run-strip, .doc-run-setup, .doc-run-fix, #phoneBar';
+const VOICE_BOTTOM_BARS = '#composerDock, #agentCompose, .v2-chat-root .composer-dock, .ls-row, #runCards:not(:empty), .doc-run-strip, .doc-run-setup, .doc-run-fix, #phoneBar';
 function voicePlaceDock() {
   const dock = $('voiceDock');
   if (!dock) return;
@@ -2461,7 +2481,7 @@ function voicePaintOffButton() {
   const foot = $('sideFootSlot');
   const unfold = $('sideUnfold');
   const corner = !voiceVisible(foot) && unfold && getComputedStyle(unfold).display !== 'none' ? unfold.getBoundingClientRect() : null;
-  const row = document.querySelector('#agentCompose .compose-left');
+  const row = document.querySelector('#agentCompose .compose-left, .v2-chat-root .compose-left');
   const home = voiceVisible(foot) ? foot : corner ? document.body : row && voiceVisible(row) ? row : voiceDock();
   b.classList.toggle('inline', home === row);
   b.classList.toggle('side', home === foot);

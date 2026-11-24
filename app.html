@@ -749,7 +749,7 @@ body:not(.home) #left, body:not(.home) #ganttResize { display: none !important; 
 /* Whose conversations the timeline shows: mine, one person's, everyone's. */
 #ganttWho { display: flex; align-items: center; gap: 2px; padding: 0 6px; border-right: 1px solid var(--border); }
 #ganttWho[hidden] { display: none; }
-#ganttWho button { border: 0; background: none; color: var(--text-dim); font: 11px var(--font); padding: 2px 7px; border-radius: 10px; min-height: 22px; cursor: pointer; }
+#ganttWho button { border: 0; background: none; color: var(--text-dim); font: 11px var(--font); padding: 2px 7px; border-radius: var(--r-pill); min-height: 22px; cursor: pointer; }
 #ganttWho button[aria-pressed="true"] { background: var(--surface-3, var(--border)); color: var(--text); }
 #ganttBar button { flex: 0 0 auto; height: 24px; min-width: 26px; padding: 0 6px; border: 0; border-right: 1px solid var(--border); border-radius: 0; background: transparent; color: var(--text-dim); font: 12px var(--font); }
 #ganttBar button:hover { color: var(--text); background: var(--surface-2); }
@@ -758,7 +758,7 @@ body:not(.home) #left, body:not(.home) #ganttResize { display: none !important; 
 #ganttGroup.compact { background: transparent; color: var(--text-dim); }
 #ganttProject:focus, #ganttGroup:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
 /* A project's folder that belongs to someone else, or is shared (design/105). */
-.share-badge { display: inline-block; margin-left: 6px; padding: 0 5px; border: 1px solid var(--border); border-radius: 8px; font-size: 10px; line-height: 15px; color: var(--text-dim); font-weight: normal; vertical-align: middle; white-space: nowrap; }
+.share-badge { display: inline-block; margin-left: 6px; padding: 0 5px; border: 1px solid var(--border); border-radius: var(--r-pill); font-size: 10px; line-height: 15px; color: var(--text-dim); font-weight: normal; vertical-align: middle; white-space: nowrap; }
 .pshare { margin-top: 4px; }
 .pshare-actions button { margin-left: 4px; }
 #ganttResize { height: 7px; flex: 0 0 7px; cursor: row-resize; background: var(--surface-2); border-bottom: 1px solid var(--border); position: relative; touch-action: none; }
@@ -1431,7 +1431,7 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 #claudeAccountsHost .ca-code { width: min(340px, 100%); }
 #claudeAccountsHost .ca-add { display: flex; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
 .ca-pop { position: fixed; z-index: 80; display: flex; flex-direction: column; gap: 2px; min-width: 160px; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--r-menu); background: var(--surface-1); box-shadow: 0 4px 16px var(--shadow-soft); }
-.ca-pop button { text-align: left; min-height: 32px; padding: 4px 10px; background: none; border: 0; color: var(--text); border-radius: 6px; }
+.ca-pop button { text-align: left; min-height: 32px; padding: 4px 10px; background: none; border: 0; color: var(--text); border-radius: var(--r); }
 .ca-pop button.on { font-weight: 600; }
 .ca-pop button:hover, .ca-pop button:focus-visible { background: var(--surface-2); }
 .draft-setup .ds-account button { margin-left: 2px; }
@@ -1957,7 +1957,7 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .agent-ctx-chip.over { border-color: var(--danger); }
 .agent-ctx-chip.over .ctx-tok { color: var(--danger); font-weight: 600; }
 .agent-ctx-budget { display: flex; align-items: center; gap: 10px; margin-top: 4px; font-size: var(--fs-micro); color: var(--text-dim); cursor: pointer; }
-.agent-ctx-budget .ctx-bar { flex: 0 0 120px; height: 5px; background: var(--surface-3); position: relative; overflow: hidden; border-radius: 3px; }
+.agent-ctx-budget .ctx-bar { flex: 0 0 120px; height: 5px; background: var(--surface-3); position: relative; overflow: hidden; border-radius: var(--r-sm); }
 .agent-ctx-budget .ctx-bar i { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
 .agent-ctx-budget .ctx-bar b { position: absolute; top: 0; bottom: 0; left: 66.6%; width: 2px; background: var(--border-strong); }
 .agent-ctx-budget.warn { color: var(--warn); } .agent-ctx-budget.warn .ctx-bar i { background: var(--warn); }
@@ -2913,7 +2913,12 @@ function describeRoute(h) {
   const base = p => String(p || '').split('/').filter(Boolean).pop() || p;
   const json = s => { try { return JSON.parse(s.startsWith('{') ? s : dec(s)); } catch { return null; } };
   if (!h) return { kind: 'home', title: 'Gantt' };
-  if (h === 'v2' || h.startsWith('v2=')) return { kind: 'v2', title: 'unified chat' };
+  if (h === 'v2') return { kind: 'v2', title: 'new conversation' };
+  if (h.startsWith('v2=')) {
+    const arg = dec(h.slice(3));
+    const lookupKey = arg.startsWith('v1:') ? arg.slice(3) : ('v2:' + arg);
+    return { kind: 'v2', title: convTitle(lookupKey) || 'conversation' };
+  }
   if (h === 'settings' || h.startsWith('settings=') || h.startsWith('hotkeys-connect=')) return { kind: 'settings', title: 'settings' };
   if (h === 'usage') return { kind: 'usage', title: 'usage' };
   if (h === 'programs' || h === 'program-new' || h.startsWith('program=')) return window.Programs ? Programs.describe(h) : { kind: 'programs', title: 'AI programs' };
@@ -2995,6 +3000,17 @@ function dispatchHash(h, { restore = false } = {}) {
   if (h === 'new' || h.startsWith('new=')) {
     const arg = h.startsWith('new=') ? decodeURIComponent(h.slice(4)) : '';
     if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+      const saved = arg && typeof loadDraft === 'function' ? loadDraft(arg) : null;
+      if (saved) {
+        if (saved.continues) return showDraft(arg);
+        return showV2Chat({
+          draftCwd: saved.folder || '',
+          draftText: saved.text || '',
+          draftImages: Array.isArray(saved.images) ? saved.images : [],
+          draftGroup: saved.group || '',
+          createdSetup: saved.created || null,
+        });
+      }
       return showV2Chat({ draftProjectId: arg || '', draftCwd: arg ? projectCwdFor(arg) : '' });
     }
     return showDraft(arg || null);
@@ -5256,11 +5272,42 @@ function openAgentRowMenu(key, x, y, anchor) {
   const group = ListGroups.groupOf(key);
   const anchorRow = () => [...$('agentsPop').querySelectorAll('.ag-row[data-key]')].find(r => r.dataset.key === key);
   const items = [
+    ['Rename…', async () => {
+      const cur = (s.title || s.timelineTitle) || '';
+      const next = window.prompt('Conversation title:', cur);
+      if (!next || !next.trim() || next.trim() === cur) return;
+      const out = await postJson('/api/conversation/title', { id: key, title: next.trim() });
+      if (out.error) return errToast('rename failed: ' + out.error);
+      applyTitleUpdate(out.key || key, out.title || next.trim(), out.timelineTitle);
+      if (window._v2ChatHandle && activeRel === key && key.startsWith('v2:')) {
+        try { window._v2ChatHandle.openConversation(key.slice(3)); } catch {}
+      }
+      toast('title saved');
+    }],
+    ['Move to another project…', () => openProjectPicker(key)],
+    ...(typeof window.openShareForKey === 'function' ? [['Share…', () => window.openShareForKey(key)]] : []),
     [group ? 'Move to another group…' : 'Move to a group…', () => ListGroups.picker([key], anchorRow()), 'Group it with others you name; fold a group to set it aside (g)'],
     ...(group ? [['Take out of “' + group.name + '”', () => ListGroups.move([key], null)]] : []),
     [pinned ? 'Unpin' : 'Pin to the top', () => setAgentPinned(key, !pinned)],
     [unread ? 'Mark as read' : 'Mark as unread', () => unread ? markAgentRead(key) : markAgentUnread(key)],
     ['Close', () => dismissAgentConversation(key), 'Leaves the list; it comes back if the assistant replies again. Nothing is deleted.'],
+    ...(key.startsWith('v2:') ? [['Delete conversation', async () => {
+      if (!window.confirm('Archive and hide this conversation?')) return;
+      try {
+        const res = await fetch('/api/v2/conversations/' + encodeURIComponent(key.slice(3)), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ archived: true }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const idx = sessions.findIndex(item => item.key === key);
+        if (idx >= 0) sessions.splice(idx, 1);
+        if (activeRel === key) { activeRel = null; goHome(); }
+        renderAgentsPopSoon();
+        if (tab === 'conv' && viewKind === 'home') render();
+        toast('conversation archived');
+      } catch (err) { errToast('delete failed: ' + err.message); }
+    }]] : []),
     ['Open', () => { toggleAgents(false); open(key, unread ? 'reply' : undefined); }],
   ];
   const menu = document.createElement('div');
@@ -9157,17 +9204,13 @@ function mgShowPop(el, key, items) {
 // unreviewed path lives on the transcript's + button (startSiblingConversation).
 async function startReviewedConversation(project, opts = {}) {
   if (!project || project === '?') return errToast('no project to start in');
-  if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
-    const baseCwd = projectCwdFor(project);
-    const cwd = (baseCwd && opts.area) ? (baseCwd.replace(/\/+$/, '') + '/' + String(opts.area).replace(/^\/+/, '')) : baseCwd;
-    return showV2Chat({ draftProjectId: project, draftCwd: cwd });
-  }
   // A project with no conversations has no memory to review: its first
   // conversation starts on the ordinary new-conversation page in its folder,
   // where the agent, model and purpose chip are all choices until sending.
   if (!opts.epicId && !opts.area && !sessions.some(s => projectOf(s) === project)) {
     const rec = (projectFolds.created || []).find(c => c.name === project);
-    if (rec && rec.cwd) return startDraftIn(rec.cwd);
+    const cwd = (rec && rec.cwd) || projectCwdFor(project);
+    if (cwd) return startDraftIn(cwd);
   }
   document.querySelectorAll('.ctx-confirm').forEach(el => el.remove());
   const include = { map: true, epics: opts.epicId ? [opts.epicId] : [], notes: false, evidenceKeys: [], epicMemory: opts.epicId || null };
@@ -9226,6 +9269,16 @@ async function startReviewedConversation(project, opts = {}) {
   ov.addEventListener('click', e => { if (e.target === ov) ov.remove(); });
   ov.querySelector('.cc-go').onclick = async () => {
     ov.remove();
+    const sub = where || subRel || '';
+    if (typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+      const baseCwd = projectCwdFor(project);
+      const cwd = (baseCwd && sub) ? (baseCwd.replace(/\/+$/, '') + '/' + String(sub).replace(/^\/+/, '')) : baseCwd;
+      const ctxText = ta.value.trim();
+      const draftParts = ctxText
+        ? [{ type: 'context', title: opts.epicId ? 'project + epic memory' : (where ? `project + ${where} memory` : 'project memory'), text: ctxText }]
+        : [];
+      return showV2Chat({ draftProjectId: project, draftCwd: cwd, draftParts });
+    }
     toast('starting conversation · ' + project + (where ? '/' + where : subRel ? '/' + subRel : ''));
     const out = await postJson('/api/project/start', {
       project, agent: 'pi', name: '', surface: 'rpc', mode: null, models: [],
@@ -10271,7 +10324,7 @@ function toolTextHtml(text, paths, hl) {
 // floating over the page, picture in picture.
 function openMediaLightbox(src, title = 'image') {
   document.querySelectorAll('.media-lightbox').forEach(el => el.remove());
-  const key = viewKind === 'conversation' ? activeRel || '' : '';
+  const key = (viewKind === 'conversation' || viewKind === 'v2') ? activeRel || '' : '';
   const box = document.createElement('div');
   box.className = 'media-lightbox';
   const moves = window.Artifacts
@@ -10314,7 +10367,7 @@ function closeFileActionMenu() {
 function viewFileChange(ctx) {
   if (!ctx.change) return;
   // Beside the conversation it came from (design/83), unless asked full page.
-  if (!ctx.page && window.Pair && viewKind === 'conversation' && ctx.key === activeRel) return Pair.openChange(ctx);
+  if (!ctx.page && window.Pair && (viewKind === 'conversation' || viewKind === 'v2') && ctx.key === activeRel) return Pair.openChange(ctx);
   rememberConversationFileReturn(ctx.button);
   openToolCallFile(ctx.key, ctx.path, ctx.ts, ctx.anchor, ctx.call);
 }
@@ -10343,7 +10396,7 @@ async function openPathInApp(ctx, quiet = false) {
   const s = sessions.find(x => x.key === ctx.key);
   // Only a link inside the open conversation carries a return point.
   // ctx.key is the last active conversation even on project pages.
-  const fromConversation = viewKind === 'conversation' && ctx.key === activeRel ? ctx.key : null;
+  const fromConversation = (viewKind === 'conversation' || viewKind === 'v2') && ctx.key === activeRel ? ctx.key : null;
   const line = Number((String(ctx.path).match(/:(\d+)(?::\d+)?$/) || [])[1]) || null;
   const project = s ? projectOf(s) : currentProjectName();
   // From the conversation on screen, a file opens beside it (design/83):
@@ -10380,7 +10433,7 @@ function openFolderInApp(info, { quiet = false, key = '', page = false, newTab =
     if (!quiet) errToast('this folder is outside every project — use Show in folder' + (info.hostActions ? '' : ' on the server'));
     return false;
   }
-  const conv = viewKind === 'conversation' && key === activeRel ? key : '';
+  const conv = (viewKind === 'conversation' || viewKind === 'v2') && key === activeRel ? key : '';
   // From the conversation on screen (or inside Beside), the folder opens
   // beside (design/104); Shift+click and the menu: in the middle.
   if ((conv || inBeside) && !page && typeof Beside !== 'undefined') { Beside.openFolder(at.project, { conv, root: at.root, dir: at.dir, origin: inBeside ? 'beside' : 'middle', newTab }); return true; }
@@ -10420,7 +10473,7 @@ async function primaryFileAction(ctx) {
 document.addEventListener('auxclick', e => {
   if (e.button !== 1 || !window.Beside) return;
   const button = e.target.closest?.('[data-transcript-path], [data-file-diff]');
-  if (!button || !(viewKind === 'conversation' || besideOrigin({ button }))) return;
+  if (!button || !(viewKind === 'conversation' || viewKind === 'v2' || besideOrigin({ button }))) return;
   e.preventDefault(); e.stopPropagation();
   const ctx = fileControlContext(button);
   if (ctx.change && !FILE_PREVIEW_PATH.test(ctx.path)) return;
@@ -10447,7 +10500,7 @@ function openFileActionMenu(ctx, x, y) {
   const image = FILE_IMAGE_PATH.test(ctx.path), preview = FILE_PREVIEW_PATH.test(ctx.path);
   const items = [];
   // From the conversation on screen, things open beside it; full page is one item away.
-  const beside = !!window.Pair && ((viewKind === 'conversation' && ctx.key === activeRel) || besideOrigin(ctx));
+  const beside = !!window.Pair && (((viewKind === 'conversation' || viewKind === 'v2') && ctx.key === activeRel) || besideOrigin(ctx));
   const change = () => {
     items.push([beside ? 'View this change beside' : 'View this change', () => viewFileChange(ctx)]);
     if (beside) items.push(['View this change full page', () => viewFileChange({ ...ctx, page: true })]);
@@ -15895,7 +15948,9 @@ let progressStream = null;
 let conversationLoadSeq = 0;
 
 async function open(rel, scroll, routeHash = null, { fromList = false, classic = false } = {}) {
-  if (typeof rel === 'string' && rel.startsWith('v2:')) {
+  const isSharedView = rel === 'shared' || rel === 'shared:conversation' || typeof window.SHARE_MODE !== 'undefined';
+  const v2Query = typeof scroll === 'string' && scroll.startsWith('hit:') ? (transcriptQuery || '') : '';
+  if (!isSharedView && typeof rel === 'string' && rel.startsWith('v2:')) {
     activeRel = rel;
     openAgentConversation(rel);
     markAgentRead(rel);
@@ -15908,10 +15963,10 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
       }
     }
     if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
-    return showV2Chat({ convId: rel.slice(3) });
+    return showV2Chat({ convId: rel.slice(3), scrollTarget: scroll || null, highlightQuery: v2Query });
   }
-  if (!classic && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
-    const frogKey = window._frogKey || null;
+  if (!classic && !isSharedView && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
+    const frogKey = window._frogKey || (typeof frogTalk !== 'undefined' && frogTalk ? frogTalk.key : null) || null;
     if (!frogKey || rel !== frogKey) {
       activeRel = rel;
       openAgentConversation(rel);
@@ -15925,7 +15980,7 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
         }
       }
       if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
-      return showV2Chat({ v1Key: rel });
+      return showV2Chat({ v1Key: rel, scrollTarget: scroll || null, highlightQuery: v2Query });
     }
   }
   if (scroll == null && viewKind === 'file' && current?.key === rel) scroll = 'restore';
@@ -19002,7 +19057,7 @@ function openPanelConversation(key, scroll) {
 const navButtons = Navigation.mount(nav, {
   back: [$('navBack'), $('sideBack')], forward: [$('navFwd'), $('sideFwd')],
   label: e => describeRoute(e.hash).title || e.title || 'home',
-  glyph: e => ({ home: '⌂', project: '▣', conversation: '☷', file: '□', 'files-browser': '▤', epic: '▸', note: '≡', settings: '⚙', evidence: '◇', tree: '⑂', draft: '+' })[describeRoute(e.hash).kind || e.kind] || '·',
+  glyph: e => ({ home: '⌂', project: '▣', conversation: '☷', v2: '☷', file: '□', 'files-browser': '▤', epic: '▸', note: '≡', settings: '⚙', evidence: '◇', tree: '⑂', draft: '+' })[describeRoute(e.hash).kind || e.kind] || '·',
 });
 // "+ new" starts where you are: in a project's conversation it is a sibling
 // there; elsewhere a loose one. ▾ offers the other, in the same words.
@@ -19087,7 +19142,108 @@ function activateV2SidebarKey(id, fromV1Key = null) {
   if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
 }
 
-async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftProjectId = '' } = {}) {
+function v2BlocksForArtifacts(blocks) {
+  const out = [];
+  for (const b of (blocks || [])) {
+    if (!b || b.type !== 'tool') continue;
+    let name = b.name || '';
+    let args = b.args && typeof b.args === 'object' ? b.args : null;
+    if (name === 'call_mcp_tool' && args && args.ServerName === 'chattering' && args.ToolName) {
+      name = String(args.ToolName);
+      args = (args.Arguments && typeof args.Arguments === 'object') ? args.Arguments : {};
+    } else if ((name === 'write_file' || name === 'edit_file') && args) {
+      name = name === 'write_file' ? 'write' : 'edit';
+      args = { ...args, path: args.path || args.Path || '' };
+    }
+    out.push({
+      kind: 'tool',
+      callId: b.callId || b.id || '',
+      name,
+      phase: b.done ? 'done' : 'running',
+      error: !!b.isError,
+      rawArgs: args ? JSON.stringify(args) : '',
+    });
+  }
+  return out;
+}
+
+async function readAloudV2Node(btn, node, convId) {
+  if (!node || !node.text) return;
+  const msg = btn.closest('.answer-card') || btn.closest('.msg');
+  let player = msg && msg.querySelector(':scope > .tts-player');
+  if (player && ttsActiveBtn === btn && ttsAudio.src) {
+    if (ttsAudio.paused) ttsAudio.play();
+    else ttsAudio.pause();
+    return;
+  }
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'reading…';
+  try {
+    const key = convId ? 'v2:' + convId : (typeof activeRel === 'string' ? activeRel : undefined);
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: node.text, rewrite: true, key }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || 'TTS failed');
+    if (!player && msg) {
+      player = document.createElement('div');
+      player.className = 'tts-player';
+      player.innerHTML = '<button type="button" class="tts-toggle">pause</button>' +
+        '<button type="button" class="tts-stop" title="Stop and return to the start">stop</button>' +
+        '<button type="button" class="tts-replay" title="Play again from the start">replay</button>' +
+        '<input type="range" class="tts-scrub" min="0" max="1000" value="0" aria-label="Audio position">' +
+        '<span class="tts-time">0:00</span>' +
+        '<button type="button" class="tts-rate" title="Playback speed" aria-haspopup="menu">1×</button>' +
+        '<div class="tts-rate-menu" role="menu" hidden>' +
+        '<button type="button" data-rate="0.5">0.5×</button><button type="button" data-rate="0.75">0.75×</button>' +
+        '<button type="button" class="on" data-rate="1">1×</button><button type="button" data-rate="1.25">1.25×</button>' +
+        '<button type="button" data-rate="1.5">1.5×</button><button type="button" data-rate="2">2×</button></div>';
+      msg.appendChild(player);
+      let saved = 1;
+      try { saved = Number(localStorage.getItem('chattering.tts.rate')) || 1; } catch {}
+      const pick = player.querySelector('.tts-rate-menu [data-rate="' + saved + '"]');
+      if (pick) {
+        player.querySelectorAll('.tts-rate-menu button').forEach(b => b.classList.toggle('on', b === pick));
+        player.querySelector('.tts-rate').textContent = saved + '×';
+      }
+    }
+    if (player) bindTtsPlayer(player);
+    ttsActiveBtn = btn;
+    window._ttsDuration = (data.durationMs || 0) / 1000;
+    const audioRes = await fetch(data.url);
+    if (!audioRes.ok) throw new Error('Could not load audio.');
+    const blob = await audioRes.blob();
+    if (ttsAudio._blobUrl) URL.revokeObjectURL(ttsAudio._blobUrl);
+    ttsAudio._blobUrl = URL.createObjectURL(blob);
+    ttsAudio.pause();
+    ttsAudio.src = ttsAudio._blobUrl;
+    const selectedRate = player && player.querySelector('.tts-rate-menu .on');
+    ttsAudio.playbackRate = Number(selectedRate && selectedRate.dataset.rate) || 1;
+    await ttsAudio.play();
+    btn.textContent = data.cached ? 'replay' : 'read';
+  } catch (e) {
+    errToast(e.message);
+    btn.textContent = old || 'read';
+  }
+  btn.disabled = false;
+}
+
+async function showV2Chat({
+  convId = null,
+  v1Key = null,
+  draftCwd = '',
+  draftProjectId = '',
+  draftText = '',
+  draftParts = [],
+  draftImages = [],
+  draftGroup = '',
+  createdSetup = null,
+  scrollTarget = null,
+  highlightQuery = '',
+} = {}) {
   markSettingsClosed();
   if (progressStream) { progressStream.close(); progressStream = null; }
   const resolvedCwd = draftCwd || (draftProjectId ? projectCwdFor(draftProjectId) : '');
@@ -19098,11 +19254,18 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
       : 'v2';
   const alreadyMounted = viewKind === 'v2' && window._v2ChatHandle;
   if (alreadyMounted) {
-    currentHash = hash;
-    history.replaceState(null, '', '#' + hash);
-    if (v1Key) return window._v2ChatHandle.openV1Key(v1Key);
-    if (convId) return window._v2ChatHandle.openConversation(convId);
-    return window._v2ChatHandle.startDraft({ cwd: resolvedCwd, projectId: draftProjectId });
+    if (hash !== currentHash) setRoute('v2', hash);
+    if (v1Key) return window._v2ChatHandle.openV1Key(v1Key, { scroll: scrollTarget, query: highlightQuery });
+    if (convId) return window._v2ChatHandle.openConversation(convId, { scroll: scrollTarget, query: highlightQuery });
+    return window._v2ChatHandle.startDraft({
+      cwd: resolvedCwd,
+      projectId: draftProjectId,
+      text: draftText,
+      parts: draftParts,
+      images: draftImages,
+      group: draftGroup,
+      createdSetup,
+    });
   }
   unmountV2Chat();
   setRoute('v2', hash);
@@ -19120,38 +19283,67 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
       v1Key,
       draftCwd: resolvedCwd,
       draftProjectId,
+      draftText,
+      draftParts,
+      draftImages,
+      draftGroup,
+      createdSetup,
+      scrollTarget,
+      highlightQuery,
       v1Bridge: {
         renderMarkdown: src => typeof mdRender === 'function' ? mdRender(src) : src,
         wireSpeech: typeof wireAgentSpeech === 'function' ? wireAgentSpeech : null,
         openContext: typeof window.openContextPanel === 'function' ? opts => window.openContextPanel(opts) : null,
-        onNodeRendered: (el, cwd) => {
+        readAloud: (btn, node, cid) => readAloudV2Node(btn, node, cid),
+        openShare: key => typeof window.openShareForKey === 'function' ? window.openShareForKey(key) : null,
+        moveProject: key => openProjectPicker(key),
+        openProject: proj => showProjectOverview(proj),
+        openMade: () => window.Made && typeof Made.open === 'function' ? Made.open() : null,
+        openArtifacts: () => typeof Beside !== 'undefined' && typeof Beside.showLists === 'function' ? Beside.showLists('artifacts') : null,
+        joinGroup: (key, gid) => typeof ListGroups !== 'undefined' && typeof ListGroups.move === 'function' ? ListGroups.move([key], gid) : null,
+        undoProjectSetup: async made => {
+          if (!made || !made.project) return;
+          const out = await postJson('/api/project/undo-setup', { project: made.project });
+          if (!out || out.error) throw new Error((out && out.error) || 'could not undo');
+          const what = made.adopted
+            ? 'Removed from the project list. Nothing in the folder changed.'
+            : out.folderRemoved
+              ? 'Project removed, and its empty folder deleted.'
+              : `Project removed from the list. Its folder was kept because ${out.folderKept || 'it is not empty'}.`;
+          await load().catch(() => {});
+          toast(what);
+        },
+        onNodeRendered: (el, cwd, nodes, cid) => {
+          const convKey = cid ? 'v2:' + cid : (activeRel || '');
+          if (window.Artifacts && typeof Artifacts.liveStrip === 'function' && Array.isArray(nodes) && convKey) {
+            for (const n of nodes) {
+              const slot = n && n.id ? el.querySelector(`[data-v2-art-node="${CSS.escape(n.id)}"]`) : null;
+              if (!slot) continue;
+              const prev = slot.querySelector('[data-live-arts]');
+              const strip = Artifacts.liveStrip(prev, convKey, v2BlocksForArtifacts(n.blocks));
+              if (strip && strip !== prev) slot.replaceChildren(strip);
+              else if (!strip && prev) prev.remove();
+            }
+          }
           if (window.Artifacts && typeof Artifacts.wire === 'function') {
             try { Artifacts.wire(el); } catch {}
           }
-          for (const btn of el.querySelectorAll('[data-transcript-path]')) {
+          for (const btn of el.querySelectorAll('[data-transcript-path], [data-file-diff]')) {
             if (!btn._v2PathWired) {
               btn._v2PathWired = true;
               btn.addEventListener('click', e => {
                 if (typeof handleFileControlClick === 'function') handleFileControlClick(e, btn);
               });
+              btn.addEventListener('contextmenu', e => {
+                if (typeof openFileActionMenu !== 'function') return;
+                e.preventDefault();
+                e.stopPropagation();
+                openFileActionMenu(fileControlContext(btn), e.clientX, e.clientY);
+              });
             }
           }
-          if (cwd) {
-            const cands = [...el.querySelectorAll('[data-path-candidate]')];
-            if (cands.length) {
-              const base = String(cwd).replace(/\/+$/, '');
-              for (const c of cands) {
-                const rel = c.dataset.pathCandidate;
-                if (!rel) continue;
-                c.removeAttribute('data-path-candidate');
-                c.dataset.transcriptPath = rel.startsWith('/') ? rel : (base + '/' + rel.replace(/^\.\//, ''));
-                c.setAttribute('role', 'button');
-                c.tabIndex = 0;
-                c.addEventListener('click', e => {
-                  if (typeof handleFileControlClick === 'function') handleFileControlClick(e, c);
-                });
-              }
-            }
+          if (convKey && typeof wireTranscriptPathCandidates === 'function') {
+            wireTranscriptPathCandidates(el, convKey).catch(() => {});
           }
         },
         liveTerminal: window.LiveTerminal || null,
@@ -19159,9 +19351,24 @@ async function showV2Chat({ convId = null, v1Key = null, draftCwd = '', draftPro
       },
       onConvChanged: (id, fromV1Key = null) => {
         if (viewKind !== 'v2') return;
+        const wasDraft = !activeRel;
         activateV2SidebarKey(id, fromV1Key || v1Key || null);
-        currentHash = id ? 'v2=' + encodeURIComponent(id) : 'v2';
-        history.replaceState(null, '', '#' + currentHash);
+        if (id && wasDraft && window.Pair && typeof Pair.intoDraft === 'function' && Pair.intoDraft()) {
+          try { Pair.carryInto('v2:' + id, { path: typeof fileWs !== 'undefined' && fileWs ? fileWs.path : null }); } catch {}
+        }
+        const nextHash = id ? 'v2=' + encodeURIComponent(id) : 'v2';
+        if (nextHash !== currentHash) {
+          if (wasDraft && currentHash === 'v2') {
+            currentHash = nextHash;
+            history.replaceState(null, '', '#' + nextHash);
+            if (typeof nav !== 'undefined' && nav.current && nav.current()) {
+              nav.current().hash = nextHash;
+              if (typeof nav.refresh === 'function') nav.refresh();
+            }
+          } else {
+            setRoute('v2', nextHash);
+          }
+        }
       },
     });
   } catch (e) {
@@ -19294,6 +19501,7 @@ async function openFrog() {
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d.key) throw new Error(d.error || 'HTTP ' + r.status);
     if (!sessions.some(x => x.key === d.key)) await load();
+    window._frogKey = d.key;
     if (typeof frogTalk !== 'undefined') frogTalk.key = d.key;
     open(d.key);
   } catch (e) { toast('The frog could not open: ' + e.message, null, 'error'); }
@@ -19358,7 +19566,7 @@ function paintPhoneBar() {
   set('agents', agentsOpen);
   set('files', filesOpen);
   set('gantt', !agentsOpen && !filesOpen && document.body.classList.contains('home'));
-  set('new', !agentsOpen && !filesOpen && viewKind === 'draft');
+  set('new', !agentsOpen && !filesOpen && (viewKind === 'draft' || (viewKind === 'v2' && !activeRel)));
   set('reading', !agentsOpen && !filesOpen && viewKind === 'reading');
   const agents = bar.querySelector('[data-phone-tab="agents"]');
   const unread = finishedUnreadSessions().length, interrupted = agentsRecovery.interrupted.length;
@@ -19788,6 +19996,12 @@ document.addEventListener('touchend', e => {
 function readOverlayOpen() { return $('readOverlay') && !$('readOverlay').hidden; }
 
 function lastReadableMsg() {
+  if (viewKind === 'v2') {
+    const v2Root = document.querySelector('.v2-chat-root');
+    if (!v2Root) return null;
+    const msgs = [...v2Root.querySelectorAll('.answer-card, .turn-user')].filter(el => el.getClientRects().length);
+    return msgs.length ? msgs[msgs.length - 1] : null;
+  }
   const t = $('conversationTranscript');
   if (!t) return null;
   const msgs = [...t.querySelectorAll('.msg.assistant, .msg.user')].filter(el => el.getClientRects().length);
@@ -19798,10 +20012,12 @@ function openReadingView(msg) {
   msg = msg || lastReadableMsg();
   if (!msg) return;
   // Truncated messages keep the full render in a hidden .full span.
-  const md = msg.querySelector('.full .md') || msg.querySelector('.md');
+  const md = msg.querySelector('.full .md') || msg.querySelector('.md') || msg.querySelector('.markdown-body') || msg.querySelector('.turn-user-body');
   if (!md) return;
-  const who = msg.classList.contains('assistant') ? 'assistant' : 'user';
-  $('readTitle').textContent = (current && current.title ? current.title + ' · ' : '') + who;
+  const who = (msg.classList.contains('assistant') || msg.classList.contains('answer-card')) ? 'assistant' : 'user';
+  const s = activeRel ? sessions.find(x => x.key === activeRel) : null;
+  const title = (current && current.key === activeRel && current.title) || (s && (s.title || s.timelineTitle)) || '';
+  $('readTitle').textContent = (title ? title + ' · ' : '') + who;
   $('readBody').innerHTML = `<div class="md">${md.innerHTML}</div>`;
   $('readOverlay').hidden = false;
   $('readBody').scrollTop = 0;
@@ -20058,6 +20274,19 @@ function helpNow() {
     ] });
     return sections;
   }
+  if (viewKind === 'v2') {
+    const keys = [
+      ['i', 'focus the composer'],
+      ['/', 'search conversations'],
+      ['F', 'conversations ⇄ files mode'],
+      ['r', 'read the last message full screen'],
+      ['n / shift+n', 'next / previous search match'],
+      ['p', 'project overview'],
+      ['P', 'move to another project'],
+      ['z', 'zen — hide everything but the words'],
+    ];
+    sections.push({ label: 'conversation', keys });
+  }
   if (current && viewKind === 'conversation') {
     if (filePick >= 0) {
       sections.push({ label: 'file pick', keys: [
@@ -20309,7 +20538,6 @@ document.addEventListener('keydown', e => {
   if (agentsTrayOpen()) { agentsPopKeydown(e); return; }
   // Native task buttons and disclosures own Tab, Space, and Enter.
   if (e.target.closest('.dg-card, .dg-origin')) return;
-  if (viewKind === 'v2' && e.target.closest('.v2-chat-root')) return;
   // Composer controls stay one chord away, including while the user types.
   // Use code, not key, so keyboard layout and Alt characters do not matter.
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat) {
@@ -20391,14 +20619,16 @@ document.addEventListener('keydown', e => {
   if (filePickKeydown(e)) return;
   if (treeKeydown(e)) return;
   // F: Conversation ⇄ Files inside a conversation.
-  if (e.key === 'F' && !e.ctrlKey && !e.metaKey && !e.altKey && viewKind === 'conversation') { e.preventDefault(); fbConversationFiles(); return; }
+  if (e.key === 'F' && !e.ctrlKey && !e.metaKey && !e.altKey && (viewKind === 'conversation' || viewKind === 'v2')) { e.preventDefault(); fbConversationFiles(); return; }
   // Brackets and PageUp/PageDown move the transcript by nearly one screen.
-  if ($('conversationTranscript') && (e.key === '[' || e.key === ']' || e.key === 'PageUp' || e.key === 'PageDown')) {
-    e.preventDefault();
-    const v = $('view');
-    const dir = (e.key === ']' || e.key === 'PageDown') ? 1 : -1;
-    v.scrollBy({ top: dir * Math.max(120, v.clientHeight * 0.9), behavior: isEink() ? 'auto' : 'smooth' });
-    return;
+  if (($('conversationTranscript') || viewKind === 'v2') && (e.key === '[' || e.key === ']' || e.key === 'PageUp' || e.key === 'PageDown')) {
+    const v = viewKind === 'v2' ? document.querySelector('.v2-chat-root .timeline-scroll') : $('view');
+    if (v) {
+      e.preventDefault();
+      const dir = (e.key === ']' || e.key === 'PageDown') ? 1 : -1;
+      v.scrollBy({ top: dir * Math.max(120, v.clientHeight * 0.9), behavior: isEink() ? 'auto' : 'smooth' });
+      return;
+    }
   }
   if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(e.key) && ['home', 'project', 'conversation'].includes(viewKind)) {
     e.preventDefault();
@@ -20424,11 +20654,13 @@ document.addEventListener('keydown', e => {
     case 'f': e.preventDefault(); toggleHomeFilters(); break;
     case 'n':
       // In a transcript with search marks, n walks the matches (vim style).
+      if (viewKind === 'v2' && window._v2ChatHandle?.stepSearchHit?.(1)) { e.preventDefault(); break; }
       if (viewKind === 'conversation' && gotoMatch(1)) { e.preventDefault(); break; }
       break;
     case 'N':
       // In a transcript with search marks, shift+n walks them back; anywhere
       // else it starts a note (design/103), like C starts a conversation.
+      if (viewKind === 'v2' && window._v2ChatHandle?.stepSearchHit?.(-1)) { e.preventDefault(); break; }
       if (viewKind === 'conversation' && gotoMatch(-1)) { e.preventDefault(); break; }
       if (typeof Notes !== 'undefined') { e.preventDefault(); Notes.create(sideNewProject()); }
       break;
@@ -20458,6 +20690,11 @@ document.addEventListener('keydown', e => {
       break;
     }
     case 'i': {
+      if (viewKind === 'v2' && window._v2ChatHandle?.mainComposer) {
+        e.preventDefault();
+        window._v2ChatHandle.mainComposer.focus();
+        break;
+      }
       const ta = $('agentText');
       if (ta) {
         e.preventDefault();
@@ -20472,7 +20709,7 @@ document.addEventListener('keydown', e => {
       break;
     }
     case 'm': {
-      const mic = $('agentMic');
+      const mic = viewKind === 'v2' ? document.querySelector('.v2-chat-root [data-mic]') : $('agentMic');
       if (mic && !mic.hidden && !mic.disabled) { e.preventDefault(); mic.click(); }
       break;
     }
@@ -20764,6 +21001,7 @@ live.onmessage = ev => {
   // The frog's conversation went on in a new segment (design/102, memory):
   // a screen on the old one follows, and the walkie-talkie knows the new key.
   if (d.type === 'frog-home') {
+    window._frogKey = d.key;
     try { if (typeof frogTalk !== 'undefined' && frogTalk) frogTalk.key = d.key; } catch {}
     if (current && current.key === d.from && viewKind === 'conversation') open(d.key, 'bottom').catch(() => {});
     return;

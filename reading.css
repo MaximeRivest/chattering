@@ -100,7 +100,7 @@ body.side-layout .rl-item-page .rl-item-head, body.side-layout .rl-list-head, bo
 .rl-article-end { margin: 40px 0 0; text-align: center; }
 
 /* Marks: highlighter colours on the words; on e-ink, an underline and grey. */
-mark.rl-mark { color: inherit; border-radius: 2px; cursor: pointer; padding: 0 1px; }
+mark.rl-mark { color: inherit; border-radius: var(--r-sm); cursor: pointer; padding: 0 1px; }
 .rl-c-yellow { background: color-mix(in srgb, #ffd84a 55%, transparent); }
 .rl-c-green { background: color-mix(in srgb, #7fd88b 50%, transparent); }
 .rl-c-pink { background: color-mix(in srgb, #ff8fc4 45%, transparent); }
@@ -121,7 +121,7 @@ mark.rl-flash { outline: 2px solid var(--accent); }
 .rl-marks-list { list-style: none; margin: 0; padding: 0; }
 .rl-marks-list li { padding: 8px 4px; border-bottom: 1px solid var(--border); cursor: pointer; }
 .rl-marks-list li:hover, .rl-marks-list li:focus-visible { background: var(--surface-2); }
-.rl-marks-list q { display: block; quotes: none; padding: 0 3px; border-radius: 2px; }
+.rl-marks-list q { display: block; quotes: none; padding: 0 3px; border-radius: var(--r-sm); }
 .rl-marks-list p { margin: 4px 0 0; color: var(--text-dim); }
 .rl-marks-foot { margin-top: 10px; }
 @media (max-width: 900px) {

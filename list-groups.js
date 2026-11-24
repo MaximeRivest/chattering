@@ -576,6 +576,9 @@ const ListGroups = (() => {
     if (g.folded) setFolded(id, false);
     if (sideLayoutOn()) setAgentsKbd(false); else toggleAgents(false);
     if (typeof closePhoneSheets === 'function') closePhoneSheets();
+    if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
+      return showV2Chat({ draftCwd: folder || '', draftProjectId: project || '', draftGroup: id });
+    }
     // A fresh draft that carries the group (conversation-draft.js).
     const d = { ...newDraft(), folder, group: id };
     saveDraft(d);

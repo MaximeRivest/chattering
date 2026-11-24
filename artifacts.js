@@ -919,8 +919,7 @@
     paintNote();
   }
   function askAbout() {
-    const box = document.getElementById('agentText');
-    if (!box || !state) return;
+    if (!state) return;
     const r = state.resolved;
     const where = !r ? '' : (state.version || r.show) === 'live' ? ' (as it is on disk now)' : ` (version ${r.versions.findIndex(v => v.id === (state.version || r.show)) + 1} of ${r.versions.length})`;
     const ref = state.kind === 'document' ? `About the file ${state.path}: `
@@ -928,6 +927,13 @@
       : state.kind === 'files' ? `About the artifact ${r ? r.relPath : state.path}${where}: `
       : state.kind === 'media' ? `About the image ${state.title}: `
       : `About the ${state.source === 'code' ? 'code preview' : 'widget'} "${state.title}": `;
+    if (window.__chatteringV2 && window.__chatteringV2.mainComposer && typeof viewKind !== 'undefined' && viewKind === 'v2') {
+      window.__chatteringV2.mainComposer.setText(ref, { append: true });
+      window.__chatteringV2.mainComposer.focus();
+      return;
+    }
+    const box = document.getElementById('agentText');
+    if (!box) return;
     box.value = box.value ? box.value.replace(/\s*$/, '') + '\n\n' + ref : ref;
     box.dispatchEvent(new Event('input', { bubbles: true }));
     box.focus();
@@ -952,7 +958,11 @@
       const proceed = card.querySelector('.art-proceed');
       if (proceed) proceed.onclick = () => {
         const msg = 'Proceed with the implementation plan.';
-        if (window.LiveTerminal && document.querySelector(`[data-live-terminal="1"][data-conversation-key="${CSS.escape(card.dataset.artKey)}"]`)) {
+        if (window.__chatteringV2 && window.__chatteringV2.mainComposer && typeof viewKind !== 'undefined' && viewKind === 'v2') {
+          proceed.disabled = true;
+          window.__chatteringV2.mainComposer.setText(msg);
+          window.__chatteringV2.mainComposer.submit().finally(() => { proceed.disabled = false; });
+        } else if (window.LiveTerminal && document.querySelector(`[data-live-terminal="1"][data-conversation-key="${CSS.escape(card.dataset.artKey)}"]`)) {
           proceed.disabled = true;
           LiveTerminal.sendTo(card.dataset.artKey, msg).finally(() => { proceed.disabled = false; });
         } else if (typeof headlessSendFromComposer === 'function') {
@@ -992,8 +1002,11 @@
   // opens, under the rules above, and each is known from then on (the saved
   // conversation does not open it a second time).
   function noticeLive(key, calls) {
-    if (typeof current === 'undefined' || !current || current.key !== key) return;
-    const known = seenArtifacts.get(key);
+    const inV1 = typeof current !== 'undefined' && current && current.key === key;
+    const inV2 = typeof viewKind !== 'undefined' && viewKind === 'v2' && typeof activeRel !== 'undefined' && activeRel === key;
+    if (!inV1 && !inV2) return;
+    let known = seenArtifacts.get(key);
+    if (!known && inV2) { known = new Set(); seenArtifacts.set(key, known); }
     if (!known) return; // not followed yet: onConversation decides
     const fresh = calls.filter(m => m.artifact.kind === 'files' && !known.has(m.id));
     if (!fresh.length) return;
@@ -1131,10 +1144,14 @@
     if (!it) return;
     // Land on the card (or widget) in the answer that made it. If that answer
     // is on another branch, reading moves there first.
-    const sel = () => it.widget ? `.art-widget[data-art-call="${CSS.escape(it.call || '')}"]` : `.art-card[data-art-node="${CSS.escape(it.eid || '')}"]`;
+    const sel = () => it.widget
+      ? `.art-widget[data-art-call="${CSS.escape(it.call || '')}"]`
+      : `.art-card[data-art-node="${CSS.escape(it.eid || '')}"], .art-card[data-art-call="${CSS.escape(it.call || '')}"]`;
     if (typeof open === 'function') await open(it.key, 'bottom');
-    if (typeof current === 'undefined' || !current || current.key !== it.key) return;
-    if (!document.querySelector(sel()) && it.eid && typeof moveReading === 'function') await moveReading(it.key, it.eid, { anchor: null });
+    const inV2 = typeof viewKind !== 'undefined' && viewKind === 'v2';
+    const inV1 = typeof current !== 'undefined' && current && current.key === it.key;
+    if (!inV2 && !inV1) return;
+    if (!inV2 && !document.querySelector(sel()) && it.eid && typeof moveReading === 'function') await moveReading(it.key, it.eid, { anchor: null });
     const mark = document.querySelector(sel());
     if (mark) { mark.scrollIntoView({ block: 'center' }); mark.classList.add('art-found'); setTimeout(() => mark.classList.remove('art-found'), 1600); }
     if (it.widget) {

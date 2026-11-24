@@ -19,7 +19,7 @@ function buildEmbeddedHtml() {
         <main class="main-col" data-v2="mainCol">
           <header class="conv-header v2-quiet-head" data-v2="convHeader">
             <div class="hdr-left">
-              <span class="folder-badge" data-v2="folderBadge" title="Workspace folder"></span>
+              <button type="button" class="folder-badge folder-picker-btn" data-v2="folderBadge" title="Choose workspace folder or project"></button>
               <input type="text" class="conv-title-input" data-v2="convTitleInput" value="new conversation" aria-label="Conversation title" />
             </div>
             <div class="hdr-right">
@@ -27,9 +27,16 @@ function buildEmbeddedHtml() {
               <div class="menu-wrap">
                 <button type="button" class="icon-btn" data-v2="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false" title="Conversation options">⋯</button>
                 <div class="popover-menu" data-v2="moreMenu" hidden>
+                  <button type="button" data-action="pick-folder">Change folder / project…</button>
                   <button type="button" data-action="open-tree">Conversation tree (Shift+T)</button>
                   <button type="button" data-action="open-files">Workspace files (Ctrl+B)</button>
                   <button type="button" data-action="git-diff">Inspect git changes</button>
+                  <button type="button" data-action="v1-made" data-v1-only>What this conversation made</button>
+                  <button type="button" data-action="v1-artifacts" data-v1-only>Artifacts</button>
+                  <button type="button" data-action="v1-share" data-v1-only>Share / Who can see this…</button>
+                  <button type="button" data-action="v1-move-project" data-v1-only>Move to another project…</button>
+                  <button type="button" data-action="v1-open-project" data-v1-only>Open project</button>
+                  <hr />
                   <button type="button" data-action="compact-conv">Compact conversation (/compact)</button>
                   <button type="button" data-action="export-md">Copy conversation as Markdown</button>
                   <button type="button" data-action="refresh-agents">Refresh AI models &amp; quotas</button>
@@ -42,12 +49,16 @@ function buildEmbeddedHtml() {
             </div>
           </header>
 
+          <div class="v2-setup-banner" data-v2="setupBanner" hidden></div>
           <div class="v2-live-term-dock" data-v2="liveTermDock" hidden></div>
 
           <section class="timeline-scroll" data-v2="timelineScroll" aria-label="Conversation timeline">
             <div class="timeline-inner" data-v2="timelineInner">
               <div class="empty-welcome v2-draft-empty" data-v2="emptyWelcome">
                 <div class="v2-draft-title" data-v2="draftTitle">new conversation</div>
+                <div class="v2-draft-folder-row">
+                  <button type="button" class="v2-draft-folder-btn" data-v2="draftFolderBtn" title="Pick a project or browse any folder on disk">Choose folder…</button>
+                </div>
                 <p class="v2-draft-sub" data-v2="draftSub">Pick one model below, or check several to compare side by side. Everything stays changeable until you send.</p>
               </div>
               <div class="timeline-list" data-v2="timelineList"></div>
@@ -84,6 +95,13 @@ export function mountV2Chat(rootEl, {
   v1Key = null,
   draftCwd = '',
   draftProjectId = '',
+  draftText = '',
+  draftParts = [],
+  draftImages = [],
+  draftGroup = '',
+  createdSetup = null,
+  scrollTarget = null,
+  highlightQuery = '',
   v1Bridge = null,
   onBackToClassic = null,
   onConvChanged = null,
@@ -121,10 +139,12 @@ export function mountV2Chat(rootEl, {
     toggleFilesBtn: q('toggleFilesBtn'),
     moreMenuBtn: q('moreMenuBtn'),
     moreMenu: q('moreMenu'),
+    setupBanner: q('setupBanner'),
     liveTermDock: q('liveTermDock'),
     timelineScroll: q('timelineScroll'),
     emptyWelcome: q('emptyWelcome'),
     draftTitle: q('draftTitle'),
+    draftFolderBtn: q('draftFolderBtn'),
     draftSub: q('draftSub'),
     timelineList: q('timelineList'),
     queueArea: q('queueArea'),
@@ -147,7 +167,16 @@ export function mountV2Chat(rootEl, {
   let searchResults = null;
   let modalCleanup = null;
   let activeLiveTermKey = null;
+  let pendingGroupId = draftGroup || '';
+  let activeSetupBanner = createdSetup || null;
+  let pendingScrollTarget = scrollTarget || null;
+  let activeHighlightQuery = String(highlightQuery || '').trim();
+  let activeHitIdx = 0;
   let destroyed = false;
+
+  if (!embedded && els.moreMenu) {
+    for (const el of els.moreMenu.querySelectorAll('[data-v1-only]')) el.hidden = true;
+  }
 
   function toast(msg) {
     if (v1Bridge && typeof v1Bridge.toast === 'function') {
@@ -237,17 +266,155 @@ export function mountV2Chat(rootEl, {
     }
   }
 
-  function closeEmbeddedLiveTerminal() {
-    if (activeLiveTermKey && v1Bridge && v1Bridge.liveTerminal) {
-      try {
-        api('/api/live-terminal/stop', { method: 'POST', body: { id: activeLiveTermKey, back: true } }).catch(() => {});
-      } catch {}
-    }
+  async function closeEmbeddedLiveTerminal() {
+    const hadTerm = !!activeLiveTermKey;
+    const stopKey = activeLiveTermKey;
     activeLiveTermKey = null;
     if (els.liveTermDock) {
       els.liveTermDock.hidden = true;
       els.liveTermDock.innerHTML = '';
     }
+    if (hadTerm && v1Bridge && v1Bridge.liveTerminal) {
+      try {
+        await api('/api/live-terminal/stop', { method: 'POST', body: { id: stopKey, back: true } }).catch(() => {});
+      } catch {}
+      if (store.activeConvId && !destroyed) {
+        try {
+          await api(`/api/v2/conversations/${encodeURIComponent(store.activeConvId)}/sync-native`, { method: 'POST', body: {} });
+          await store.openConversation(store.activeConvId);
+        } catch {}
+      }
+    }
+  }
+
+  async function applyWorkspaceChoice(cwd, projectId = '') {
+    const cleanCwd = String(cwd || '').trim();
+    const cleanProj = String(projectId || (cleanCwd ? cleanCwd.split('/').filter(Boolean).pop() : '') || '');
+    if (store.activeConvId) {
+      try {
+        const res = await api(`/api/v2/conversations/${encodeURIComponent(store.activeConvId)}`, {
+          method: 'PATCH',
+          body: { cwd: cleanCwd, projectId: cleanProj },
+        });
+        if (res && res.conversation) store.conversation = res.conversation;
+        renderHeader();
+        toast(cleanCwd ? `Workspace set to ${cleanCwd}` : 'Set to loose conversation');
+      } catch (e) {
+        toast(e.message || 'Could not change workspace folder.');
+      }
+    } else {
+      store.draftCwd = cleanCwd;
+      store.selectedProjectId = cleanProj || null;
+      renderHeader();
+      await clipProjectMemoryForCwd(cleanCwd, cleanProj);
+    }
+  }
+
+  async function openFolderPickerModal() {
+    if (!store.projects.length) {
+      await store.refreshProjects().catch(() => {});
+    }
+    const curCwd = (store.conversation && store.conversation.cwd) || store.draftCwd || '';
+    openModal(`
+      <div class="modal-hdr">
+        <h2>Choose folder or project</h2>
+        <button type="button" class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <input type="search" class="v2-fp-search" data-fp-filter placeholder="Filter projects or paste a folder path…" autocomplete="off" />
+      <div class="v2-fp-section">
+        <button type="button" class="v2-fp-row ${!curCwd ? 'active' : ''}" data-fp-loose>
+          <span class="v2-fp-name">No folder (loose conversation)</span>
+          <span class="v2-fp-path">Isolated scratch folder</span>
+        </button>
+      </div>
+      <div class="v2-fp-hdr">Projects</div>
+      <div class="v2-fp-list" data-fp-projects></div>
+      <div class="v2-fp-hdr">Browse folders on disk</div>
+      <div class="v2-fp-browser" data-fp-browser>Loading folders…</div>
+    `, card => {
+      const filterEl = card.querySelector('[data-fp-filter]');
+      const projListEl = card.querySelector('[data-fp-projects]');
+      const browserEl = card.querySelector('[data-fp-browser]');
+      let browseDir = curCwd || '';
+
+      const renderProjRows = () => {
+        const q = filterEl.value.trim().toLowerCase();
+        const filtered = (store.projects || []).filter(p =>
+          !q || String(p.name || '').toLowerCase().includes(q) || String(p.path || '').toLowerCase().includes(q)
+        );
+        projListEl.innerHTML = filtered.slice(0, 50).map(p => {
+          const shortP = String(p.path || '').replace(/^\/home\/[^/]+/, '~');
+          const on = curCwd && p.path === curCwd;
+          return `
+            <button type="button" class="v2-fp-row ${on ? 'active' : ''}" data-fp-pick-path="${esc(p.path)}" data-fp-pick-id="${esc(p.id || p.name || '')}">
+              <span class="v2-fp-name">${esc(p.title || p.name || p.id)}${p.hasMemory ? ' · ◈' : ''}</span>
+              <span class="v2-fp-path">${esc(shortP)}</span>
+            </button>
+          `;
+        }).join('') || `<div class="v2-fp-empty">No matching projects — browse folders below.</div>`;
+      };
+
+      const loadBrowser = async dir => {
+        try {
+          const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+          const data = await api(`/api/v2/folders${qs}`);
+          browseDir = data.current || '';
+          const shortCur = browseDir.replace(/^\/home\/[^/]+/, '~');
+          browserEl.innerHTML = `
+            <div class="v2-fp-curbar">
+              ${data.parent ? `<button type="button" class="ghost-btn" data-fp-cd="${esc(data.parent)}">↑ Up</button>` : ''}
+              <code class="v2-fp-curpath" title="${esc(browseDir)}">${esc(shortCur)}</code>
+              <button type="button" class="btn-primary v2-fp-use-btn" data-fp-pick-path="${esc(browseDir)}" data-fp-pick-id="${esc(browseDir.split('/').filter(Boolean).pop() || '')}">Use this folder</button>
+            </div>
+            <div class="v2-fp-subdirs">
+              ${(data.dirs || []).map(d => `
+                <div class="v2-fp-subrow">
+                  <button type="button" class="v2-fp-cd-btn" data-fp-cd="${esc(d.path)}">▸ ${esc(d.name)}${d.isGit ? ' <span class="v2-fp-git">git</span>' : ''}</button>
+                  <button type="button" class="text-btn" data-fp-pick-path="${esc(d.path)}" data-fp-pick-id="${esc(d.name)}">Select</button>
+                </div>
+              `).join('') || '<div class="v2-fp-empty">No subfolders inside this directory.</div>'}
+            </div>
+          `;
+        } catch (e) {
+          browserEl.innerHTML = `<div class="v2-fp-empty">${esc(e.message || 'Cannot browse folders here.')}</div>`;
+        }
+      };
+
+      filterEl.addEventListener('input', renderProjRows);
+      filterEl.addEventListener('keydown', async e => {
+        if (e.key === 'Enter') {
+          const raw = filterEl.value.trim();
+          if (raw.startsWith('/') || raw.startsWith('~/')) {
+            e.preventDefault();
+            await loadBrowser(raw);
+          }
+        }
+      });
+
+      card.addEventListener('click', async e => {
+        if (e.target.closest('[data-fp-loose]')) {
+          closeModal();
+          await applyWorkspaceChoice('', '');
+          return;
+        }
+        const pick = e.target.closest('[data-fp-pick-path]');
+        if (pick) {
+          const chosenPath = pick.dataset.fpPickPath;
+          const chosenId = pick.dataset.fpPickId || '';
+          closeModal();
+          await applyWorkspaceChoice(chosenPath, chosenId);
+          return;
+        }
+        const cd = e.target.closest('[data-fp-cd]');
+        if (cd) {
+          await loadBrowser(cd.dataset.fpCd);
+        }
+      });
+
+      renderProjRows();
+      loadBrowser(browseDir);
+      requestAnimationFrame(() => filterEl.focus());
+    });
   }
 
   const mainComposer = new ComposerController(els.mainComposerHost, store, {
@@ -279,6 +446,12 @@ export function mountV2Chat(rootEl, {
       `);
     },
     onSubmitted: (_res, id) => {
+      if (id && pendingGroupId && v1Bridge && typeof v1Bridge.joinGroup === 'function') {
+        try { v1Bridge.joinGroup('v2:' + id, pendingGroupId); } catch {}
+        pendingGroupId = '';
+      }
+      activeSetupBanner = null;
+      renderSetupBanner();
       if (typeof onConvChanged === 'function' && id) onConvChanged(id);
       requestAnimationFrame(() => {
         els.timelineScroll.scrollTop = els.timelineScroll.scrollHeight;
@@ -364,22 +537,66 @@ export function mountV2Chat(rootEl, {
     }
   }
 
+  function renderSetupBanner() {
+    if (!els.setupBanner) return;
+    if (!activeSetupBanner || store.activeConvId) {
+      els.setupBanner.hidden = true;
+      els.setupBanner.innerHTML = '';
+      return;
+    }
+    const label = activeSetupBanner.project || activeSetupBanner.name || 'Project';
+    els.setupBanner.hidden = false;
+    els.setupBanner.innerHTML = `
+      <span>Set up project <strong>${esc(label)}</strong>${activeSetupBanner.cwd ? ' · ' + esc(String(activeSetupBanner.cwd).replace(/^\/home\/[^/]+/, '~')) : ''}</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" class="text-btn" data-undo-project-setup>Undo setup</button>
+        <button type="button" class="icon-btn" data-dismiss-setup-banner title="Dismiss">✕</button>
+      </div>
+    `;
+    const undoBtn = els.setupBanner.querySelector('[data-undo-project-setup]');
+    if (undoBtn) {
+      undoBtn.onclick = async () => {
+        if (v1Bridge && typeof v1Bridge.undoProjectSetup === 'function') {
+          await v1Bridge.undoProjectSetup(activeSetupBanner);
+        }
+        activeSetupBanner = null;
+        renderSetupBanner();
+      };
+    }
+    const disBtn = els.setupBanner.querySelector('[data-dismiss-setup-banner]');
+    if (disBtn) {
+      disBtn.onclick = () => {
+        activeSetupBanner = null;
+        renderSetupBanner();
+      };
+    }
+  }
+
   function renderHeader() {
     const conv = store.conversation;
     els.convTitleInput.value = conv ? conv.title : (embedded ? 'new conversation' : 'New conversation');
     els.convTitleInput.disabled = !conv;
     const cwd = (conv && conv.cwd) || store.draftCwd || '';
     const shortCwd = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
-    els.folderBadge.textContent = shortCwd;
+    if (els.folderBadge) {
+      els.folderBadge.textContent = shortCwd || (conv ? 'loose' : '+ folder');
+      els.folderBadge.title = shortCwd
+        ? `Folder: ${cwd} (click to change)`
+        : 'Choose workspace folder or project';
+    }
     if (els.draftTitle) {
       const proj = (conv && conv.projectId) || store.selectedProjectId || '';
       els.draftTitle.textContent = proj ? `new conversation · ${proj}` : 'new conversation';
     }
+    if (els.draftFolderBtn) {
+      els.draftFolderBtn.textContent = shortCwd ? `▦ ${shortCwd} ▾` : '▦ Choose folder or project…';
+    }
     if (els.draftSub) {
       els.draftSub.textContent = shortCwd
-        ? `Folder ${shortCwd} · pick one model below, or check several to compare side by side.`
-        : 'Pick one model below, or check several to compare side by side. Everything stays changeable until you send.';
+        ? 'Pick one model below, or check several to compare side by side. Everything stays changeable until you send.'
+        : 'Pick a folder above (or leave loose), choose one model below, or check several to compare side by side.';
     }
+    renderSetupBanner();
   }
 
   function renderConnStatus() {
@@ -419,6 +636,93 @@ export function mountV2Chat(rootEl, {
     if (els.toggleFilesBtn) els.toggleFilesBtn.classList.remove('active');
   }
 
+  function highlightTimelineQuery(query) {
+    for (const m of els.timelineList.querySelectorAll('mark.v2-search-hit')) {
+      const parent = m.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(m.textContent || ''), m);
+        parent.normalize();
+      }
+    }
+    const q = String(query || '').trim();
+    if (!q || q.length < 2) return [];
+    const words = q.replace(/"/g, '').split(/\s+/).filter(w => w.length >= 2 && !w.includes(':'));
+    if (!words.length) return [];
+    const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(${words.map(escRe).join('|')})`, 'gi');
+    const marks = [];
+    for (const root of els.timelineList.querySelectorAll('.turn-user-text, .md-body')) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const textNodes = [];
+      let n;
+      while ((n = walker.nextNode())) {
+        if (n.parentElement && n.parentElement.closest('mark, script, style')) continue;
+        if (re.test(n.nodeValue || '')) textNodes.push(n);
+        re.lastIndex = 0;
+      }
+      for (const tn of textNodes) {
+        const val = tn.nodeValue || '';
+        const frag = document.createDocumentFragment();
+        let last = 0;
+        let m;
+        re.lastIndex = 0;
+        while ((m = re.exec(val)) !== null) {
+          if (m.index > last) frag.appendChild(document.createTextNode(val.slice(last, m.index)));
+          const mk = document.createElement('mark');
+          mk.className = 'v2-search-hit search-hit';
+          mk.textContent = m[0];
+          frag.appendChild(mk);
+          marks.push(mk);
+          last = m.index + m[0].length;
+        }
+        if (last < val.length) frag.appendChild(document.createTextNode(val.slice(last)));
+        if (tn.parentNode) tn.parentNode.replaceChild(frag, tn);
+      }
+    }
+    return marks;
+  }
+
+  function applyPendingNavigation() {
+    const marks = activeHighlightQuery ? highlightTimelineQuery(activeHighlightQuery) : [];
+    const target = pendingScrollTarget;
+    pendingScrollTarget = null;
+    if (target && typeof target === 'string') {
+      if (target.startsWith('entry:')) {
+        const eid = target.slice(6);
+        const nodeEl = els.timelineList.querySelector(`[data-node-id="${CSS.escape(eid)}"]`);
+        if (nodeEl) {
+          nodeEl.scrollIntoView({ block: 'center' });
+          return true;
+        }
+      }
+      if (target.startsWith('hit:')) {
+        const idx = Math.max(0, Number(target.slice(4)) || 0);
+        if (marks.length) {
+          activeHitIdx = Math.min(idx, marks.length - 1);
+          marks.forEach((m, i) => m.classList.toggle('current', i === activeHitIdx));
+          marks[activeHitIdx].scrollIntoView({ block: 'center' });
+          return true;
+        }
+      }
+    }
+    if (marks.length) {
+      activeHitIdx = Math.min(activeHitIdx, marks.length - 1);
+      marks.forEach((m, i) => m.classList.toggle('current', i === activeHitIdx));
+      marks[activeHitIdx].scrollIntoView({ block: 'center' });
+      return true;
+    }
+    return false;
+  }
+
+  function stepSearchHit(delta = 1) {
+    const marks = [...els.timelineList.querySelectorAll('mark.v2-search-hit')];
+    if (!marks.length) return false;
+    activeHitIdx = (activeHitIdx + delta + marks.length) % marks.length;
+    marks.forEach((m, i) => m.classList.toggle('current', i === activeHitIdx));
+    marks[activeHitIdx].scrollIntoView({ block: 'center' });
+    return true;
+  }
+
   function renderAll(reason) {
     if (destroyed) return;
     renderConnStatus();
@@ -434,9 +738,14 @@ export function mountV2Chat(rootEl, {
       queueEl: els.queueArea,
       welcomeEl: els.emptyWelcome,
       onToast: toast,
-      onNodeRendered: (el, cwd) => {
+      onNodeRendered: (el, cwd, nodes) => {
         if (v1Bridge && typeof v1Bridge.onNodeRendered === 'function') {
-          v1Bridge.onNodeRendered(el, cwd);
+          v1Bridge.onNodeRendered(el, cwd, nodes, store.activeConvId);
+        }
+      },
+      onReadAloud: (btn, node) => {
+        if (v1Bridge && typeof v1Bridge.readAloud === 'function') {
+          v1Bridge.readAloud(btn, node, store.activeConvId);
         }
       },
       onEditTurn: node => {
@@ -466,7 +775,11 @@ export function mountV2Chat(rootEl, {
       renderTreePanel(els.rpBody, store, { onToast: toast });
     }
 
-    if (nearBottom || reason === 'conversation_opened') {
+    if (reason === 'conversation_opened' && (pendingScrollTarget || activeHighlightQuery)) {
+      requestAnimationFrame(() => {
+        if (!applyPendingNavigation()) sc.scrollTop = sc.scrollHeight;
+      });
+    } else if (nearBottom || reason === 'conversation_opened') {
       requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
     }
   }
@@ -605,6 +918,13 @@ export function mountV2Chat(rootEl, {
     });
   }
 
+  if (els.folderBadge) {
+    els.folderBadge.addEventListener('click', () => openFolderPickerModal());
+  }
+  if (els.draftFolderBtn) {
+    els.draftFolderBtn.addEventListener('click', () => openFolderPickerModal());
+  }
+
   els.convTitleInput.addEventListener('change', async () => {
     if (!store.activeConvId) return;
     const title = els.convTitleInput.value.trim();
@@ -656,12 +976,32 @@ export function mountV2Chat(rootEl, {
     els.moreMenu.hidden = true;
     const action = btn.dataset.action;
 
-    if (action === 'open-tree') {
+    if (action === 'pick-folder') {
+      await openFolderPickerModal();
+    } else if (action === 'open-tree') {
       openRightPanel('tree');
     } else if (action === 'open-files') {
       openRightPanel('files');
     } else if (action === 'git-diff') {
       openRightPanel('diff');
+    } else if (action === 'v1-made') {
+      if (!store.activeConvId) return toast('Open a conversation first.');
+      if (v1Bridge && typeof v1Bridge.openMade === 'function') v1Bridge.openMade('v2:' + store.activeConvId);
+    } else if (action === 'v1-artifacts') {
+      if (v1Bridge && typeof v1Bridge.openArtifacts === 'function') v1Bridge.openArtifacts(store.activeConvId ? 'v2:' + store.activeConvId : '');
+    } else if (action === 'v1-share') {
+      if (!store.activeConvId) return toast('Start or open a conversation first.');
+      if (v1Bridge && typeof v1Bridge.openShare === 'function') v1Bridge.openShare('v2:' + store.activeConvId);
+    } else if (action === 'v1-move-project') {
+      if (!store.activeConvId) return toast('Start or open a conversation first.');
+      if (v1Bridge && typeof v1Bridge.moveProject === 'function') {
+        await v1Bridge.moveProject('v2:' + store.activeConvId, store.conversation);
+        await store.openConversation(store.activeConvId);
+      }
+    } else if (action === 'v1-open-project') {
+      const proj = (store.conversation && store.conversation.projectId) || store.selectedProjectId || '';
+      if (!proj) return toast('This conversation is not in a project yet.');
+      if (v1Bridge && typeof v1Bridge.openProject === 'function') v1Bridge.openProject(proj);
     } else if (action === 'compact-conv') {
       if (!store.activeConvId) return toast('Open a conversation first.');
       try {
@@ -741,29 +1081,58 @@ export function mountV2Chat(rootEl, {
     store,
     mainComposer,
     openRightPanel,
+    openFolderPickerModal,
+    stepSearchHit,
     workspacePanel,
-    async openConversation(id) {
-      closeEmbeddedLiveTerminal();
+    setNavigationTarget({ scroll = null, query = '' } = {}) {
+      pendingScrollTarget = scroll || null;
+      activeHighlightQuery = String(query || '').trim();
+      activeHitIdx = 0;
+      if (store.activeConvId) {
+        applyPendingNavigation();
+      }
+    },
+    async openConversation(id, { scroll = null, query = '' } = {}) {
+      await closeEmbeddedLiveTerminal();
+      pendingScrollTarget = scroll || null;
+      activeHighlightQuery = String(query || '').trim();
+      activeHitIdx = 0;
       const snap = await store.openConversation(id);
       mainComposer.clearBranchMode();
       mainComposer.setProjectMemory(null);
       if (typeof onConvChanged === 'function') onConvChanged(id, (snap && snap.conversation && snap.conversation.meta && snap.conversation.meta.v1Key) || null);
       return snap;
     },
-    async openV1Key(key) {
-      closeEmbeddedLiveTerminal();
+    async openV1Key(key, { scroll = null, query = '' } = {}) {
+      await closeEmbeddedLiveTerminal();
+      pendingScrollTarget = scroll || null;
+      activeHighlightQuery = String(query || '').trim();
+      activeHitIdx = 0;
       const snap = await store.openV1Key(key);
       if (snap && snap.conversation && typeof onConvChanged === 'function') {
         onConvChanged(snap.conversation.id, key);
       }
       return snap;
     },
-    async startDraft({ cwd = '', projectId = '' } = {}) {
-      closeEmbeddedLiveTerminal();
+    async startDraft({ cwd = '', projectId = '', text = '', parts = [], images = [], group = '', createdSetup: setupInfo = null } = {}) {
+      await closeEmbeddedLiveTerminal();
+      pendingScrollTarget = null;
+      activeHighlightQuery = '';
+      pendingGroupId = group || '';
+      activeSetupBanner = setupInfo || null;
       store.startBlankDraft({ cwd, projectId });
       mainComposer.clearBranchMode();
+      mainComposer.clearAttachments();
       if (typeof onConvChanged === 'function') onConvChanged(null, null);
       await clipProjectMemoryForCwd(cwd, projectId);
+      if (Array.isArray(parts)) {
+        for (const p of parts) mainComposer.addPart(p);
+      }
+      if (Array.isArray(images)) {
+        for (const img of images) mainComposer.addImageData(img);
+      }
+      mainComposer.setText(text || '');
+      renderHeader();
       mainComposer.focus();
     },
     destroy() {
@@ -793,11 +1162,19 @@ export function mountV2Chat(rootEl, {
   store.bootstrap().then(async () => {
     if (destroyed) return;
     if (v1Key) {
-      await handle.openV1Key(v1Key).catch(err => toast(err.message));
+      await handle.openV1Key(v1Key, { scroll: scrollTarget, query: highlightQuery }).catch(err => toast(err.message));
     } else if (convId) {
-      await handle.openConversation(convId).catch(err => toast(err.message));
-    } else if (draftCwd || draftProjectId) {
-      await handle.startDraft({ cwd: draftCwd, projectId: draftProjectId });
+      await handle.openConversation(convId, { scroll: scrollTarget, query: highlightQuery }).catch(err => toast(err.message));
+    } else if (draftCwd || draftProjectId || draftText || (draftParts && draftParts.length) || (draftImages && draftImages.length) || draftGroup || createdSetup) {
+      await handle.startDraft({
+        cwd: draftCwd,
+        projectId: draftProjectId,
+        text: draftText,
+        parts: draftParts,
+        images: draftImages,
+        group: draftGroup,
+        createdSetup,
+      });
     } else {
       mainComposer.focus();
     }

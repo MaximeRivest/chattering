@@ -144,7 +144,8 @@
   function placeNow() {
     const vk = typeof viewKind !== 'undefined' ? viewKind : 'home';
     const rel = typeof activeRel !== 'undefined' ? activeRel : null;
-    if ((vk === 'conversation' || vk === 'draft') && rel) return rel;
+    if ((vk === 'conversation' || vk === 'draft' || vk === 'v2') && rel) return rel;
+    if (vk === 'v2') return 'v2:draft';
     if (vk === 'project' || vk === 'files-browser') return 'project:' + (typeof projectOverviewName !== 'undefined' && projectOverviewName || '');
     if (vk === 'file' && typeof fileWs !== 'undefined' && fileWs && fileWs.placement !== 'beside') return 'file:' + fileWs.path;
     // An item of the reading list (design/111): a note about it follows it.
@@ -527,7 +528,7 @@
   function newTabMenu(anchor) {
     const r = anchor.getBoundingClientRect();
     const project = currentProject();
-    const conv = typeof viewKind !== 'undefined' && viewKind === 'conversation' && typeof activeRel !== 'undefined' ? activeRel : '';
+    const conv = typeof viewKind !== 'undefined' && (viewKind === 'conversation' || viewKind === 'v2') && typeof activeRel !== 'undefined' ? activeRel : '';
     const items = [];
     if (project) items.push({ label: '▦ The folder of ' + project, run: () => openFolder(project, { conv }) });
     if (conv) items.push({ label: '☰ What this conversation made', run: () => showLists('made') });
@@ -540,6 +541,17 @@
   function currentProject() {
     const vk = typeof viewKind !== 'undefined' ? viewKind : '';
     if ((vk === 'project' || vk === 'files-browser') && typeof projectOverviewName !== 'undefined' && projectOverviewName) return projectOverviewName;
+    if (vk === 'v2') {
+      const v2p = window.__chatteringV2 && window.__chatteringV2.store
+        ? ((window.__chatteringV2.store.conversation && window.__chatteringV2.store.conversation.projectId) || window.__chatteringV2.store.selectedProjectId || '')
+        : '';
+      if (v2p && v2p !== '?' && (typeof LOOSE_PROJECT === 'undefined' || v2p !== LOOSE_PROJECT)) return v2p;
+      if (typeof activeRel !== 'undefined' && activeRel && typeof sessions !== 'undefined' && typeof projectOf === 'function') {
+        const s = sessions.find(x => x.key === activeRel);
+        const p = s ? projectOf(s) : null;
+        if (p && p !== '?' && (typeof LOOSE_PROJECT === 'undefined' || p !== LOOSE_PROJECT)) return p;
+      }
+    }
     if (vk === 'conversation' && typeof current !== 'undefined' && current && typeof projectOf === 'function') {
       const s = typeof sessions !== 'undefined' ? sessions.find(x => x.key === current.key) : null;
       const p = s ? projectOf(s) : null;
@@ -654,7 +666,7 @@
     // (its ask box sends there; the pair's ☷ names it), or with none.
     if (a && a.spec.kind === 'document' && typeof fileWs !== 'undefined' && fileWs && fileWs.placement === 'beside' && fileWs.path === a.spec.path) {
       const vk = typeof viewKind !== 'undefined' ? viewKind : '';
-      const conv = (vk === 'conversation' || vk === 'draft') && typeof activeRel !== 'undefined' ? activeRel : null;
+      const conv = (vk === 'conversation' || vk === 'draft' || vk === 'v2') && typeof activeRel !== 'undefined' ? activeRel : null;
       fileWs.besideKey = conv;
       a.spec = { ...a.spec, key: conv };
       if (window.Pair && Pair.repaint) Pair.repaint();

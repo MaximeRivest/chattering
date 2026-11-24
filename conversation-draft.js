@@ -218,7 +218,10 @@ function draftToResume() {
 // drafts, not brought back by "+ new" until it is written in again) and a
 // fresh page opens. fresh: a blank page whatever is unsent (the welcome's
 // examples write into it).
-function startNewConversation({ fresh = false } = {}) {
+function startNewConversation({ fresh = false, text = '' } = {}) {
+  if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
+    return showV2Chat({ draftText: text || '' });
+  }
   if (isDraftOpen()) {
     const d = draftState.d, text = ($('agentText') || {}).value || '';
     if (!draftHasContent({ ...d, text })) {
@@ -238,6 +241,18 @@ function startNewConversation({ fresh = false } = {}) {
 // the page can say so and offer Undo). An untouched draft already on that
 // folder is reused instead of stacking a second one.
 function startDraftIn(folder, extra = {}) {
+  if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
+    const proj = extra.project || (extra.created && extra.created.project) || (folder && typeof projectCwdName === 'function' ? projectCwdName(folder) : '') || (folder ? String(folder).split(/[\\/]/).filter(Boolean).pop() : '') || '';
+    return showV2Chat({
+      draftCwd: folder || '',
+      draftProjectId: proj,
+      draftText: extra.text || '',
+      draftParts: Array.isArray(extra.parts) ? extra.parts : [],
+      draftImages: Array.isArray(extra.images) ? extra.images : [],
+      draftGroup: extra.group || '',
+      createdSetup: extra.created || null,
+    });
+  }
   if (!extra.created && isDraftOpen() && draftState.d.folder === folder && !draftState.d.created
       && !draftHasContent({ ...draftState.d, folder: '', text: ($('agentText') || {}).value || '' })) {
     const ta = $('agentText');

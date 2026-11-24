@@ -352,6 +352,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.equal(lillyList.conversations.some(c => c.id === ownerConv.id), false, 'Lilly must not see owner private v2 chats');
   const lillyPeek = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
   assert.equal(lillyPeek.status, 403, 'Lilly direct fetch of owner private v2 chat must return 403');
+  const lillyRecords = await (await get('/api/records/search?q=Antigravity', lillyCookie)).json();
+  assert.equal((lillyRecords.hits || []).some(h => h.key === 'v2:' + ownerConv.id), false, 'Lilly /api/records/search must not leak owner private v2 chat');
+  const lillyMoveDenied = await put('/api/conversation/project', { id: 'v2:' + ownerConv.id, project: 'shared-lab' }, lillyCookie);
+  assert.equal(lillyMoveDenied.status, 403, 'Lilly PUT /api/conversation/project must be 403 on owner private v2 chat');
 
   // Explicit sharing via /api/access: Owner grants Lilly read-only ('see'), then read-write ('act')!
   const grantSee = await put('/api/access', {
@@ -616,6 +620,33 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     return matched;
   })()`);
   assert.equal(ganttFilterMatchesAgy, true, 'Gantt source filter matches v2 conversation by real AI agent');
+
+  // Verify audit cross-surfaces: search hit <mark>, Reading View (r), helpNow(), Back/Forward nav, and Folder Picker modal!
+  await evalJs(`transcriptQuery = 'Slow run'; open(${JSON.stringify('v2:' + ownerConv.id)}, 'hit:0')`);
+  await until(() => evalJs(`document.querySelectorAll('.v2-chat-root mark.v2-search-hit').length > 0`), 8000, 'Search hit <mark> highlighted inside v2');
+  const crossSurfaceCheck = await evalJs(`(() => {
+    const titleDesc = describeRoute('v2=' + encodeURIComponent(${JSON.stringify(ownerConv.id)}));
+    const helpSections = helpNow().map(s => s.label);
+    openReadingView();
+    const readOpen = !document.getElementById('readOverlay').hidden && /Slow run finished/.test(document.getElementById('readBody').textContent);
+    closeReadingView();
+    return { titleDesc, helpSections, readOpen };
+  })()`);
+  assert.equal(crossSurfaceCheck.titleDesc.kind, 'v2');
+  assert.match(crossSurfaceCheck.titleDesc.title, /Shared roadmap \(edited\)/);
+  assert.ok(crossSurfaceCheck.helpSections.includes('conversation'), 'helpNow() includes conversation shortcuts on v2');
+  assert.equal(crossSurfaceCheck.readOpen, true, 'openReadingView() opens last v2 reply');
+
+  await evalJs(`showV2Chat({})`);
+  await until(() => evalJs(`!activeRel && viewKind === 'v2' && !!document.querySelector('[data-v2="folderBadge"]')`), 5000, 'v2 blank draft opened');
+  await evalJs(`document.querySelector('[data-v2="folderBadge"]').click()`);
+  await until(() => evalJs(`!document.querySelector('[data-v2="modalBackdrop"]').hidden && !!document.querySelector('[data-fp-filter]')`), 5000, 'v2 folder picker modal opens on badge click');
+  await until(() => evalJs(`document.querySelectorAll('[data-fp-pick-path]').length > 0`), 5000, 'v2 folder picker lists projects');
+  await evalJs(`document.querySelector('[data-fp-pick-path]').click()`);
+  await until(() => evalJs(`document.querySelector('[data-v2="modalBackdrop"]').hidden && Boolean(window.__chatteringV2.store.draftCwd)`), 5000, 'picking a project updates v2 draftCwd');
+
+  const askTargetRes = await (await get('/api/files/ask-target?path=' + encodeURIComponent(path.join(sharedProjDir, 'AGENTS.md')))).json();
+  assert.equal(askTargetRes.error, undefined, '/api/files/ask-target succeeds');
 
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();

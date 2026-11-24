@@ -49,6 +49,7 @@ test('Antigravity in Chattering: native composer, dual-stream live turn with zer
   };
 
   await until(`sessions.length && nav.current() && window.LiveTerminal && LiveTerminal.conf`, 'app booted');
+  await ev(`localStorage.setItem('chattering.chatV2', '0')`);
 
   // 1. Open + new draft in b.work, pick Antigravity: defaults to Chattering's native box!
   await ev(`showDraft(null)`);

@@ -33,7 +33,7 @@
   .cr-comment-form form, .fp-list, .ps-browser, .ps-choice,
   .draft-setup .ds-browser, .flow-comparison, .flow-merge-dialog fieldset,
   .fh-readonly, .doc-run-fix, .agent-thumb, #helpMini, #matchHud, #voicePill,
-  .toast, .reader-destination, #einkFlash) {
+  #soundTapToHear, .rr-mini, .toast, .reader-destination, #einkFlash) {
   border-radius: var(--r);
 }
 .ui-control, :where(button, input:not([type="radio"]):not([type="range"]),

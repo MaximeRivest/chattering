@@ -96,6 +96,26 @@ function summarizeStepGroup(items, nodeStatus) {
   return { countLabel, detail, anyErr, anyRunning };
 }
 
+function extractToolPath(b) {
+  const args = (b && b.args && typeof b.args === 'object') ? b.args : {};
+  const p = args.file_path || args.notebook_path || args.path || args.Path || args.TargetFile || '';
+  return typeof p === 'string' && p.trim() ? p.trim() : '';
+}
+
+function synthesizeEditDiff(b) {
+  if (!b || b.diff) return b ? b.diff : '';
+  const nm = String(b.name || '').toLowerCase();
+  if (!nm.includes('edit') && nm !== 'replace') return '';
+  const a = (b.args && typeof b.args === 'object') ? b.args : {};
+  const oldStr = a.old_string ?? a.oldText ?? a.Target ?? null;
+  const newStr = a.new_string ?? a.newText ?? a.Replacement ?? null;
+  if (typeof oldStr !== 'string' || typeof newStr !== 'string' || oldStr === newStr) return '';
+  const p = extractToolPath(b) || 'file';
+  const oldLines = oldStr.split('\n').slice(0, 80).map(l => '-' + l);
+  const newLines = newStr.split('\n').slice(0, 80).map(l => '+' + l);
+  return [`--- a/${p}`, `+++ b/${p}`, '@@ @@', ...oldLines, ...newLines].join('\n');
+}
+
 function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
   const groupKey = `${node.id}:steps:${groupIdx}`;
   const summary = summarizeStepGroup(items, node.status);
@@ -118,8 +138,15 @@ function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
     const toolOpen = hasToolPref ? openDetailsSet.get(toolKey) : (!b.done || !!b.isError);
     const stateCls = b.isError ? 'tool-state err' : b.done ? 'tool-state ok' : 'tool-state';
     const stateText = b.done ? (b.isError ? '✗ error' : '✓') : 'running…';
-    const outHtml = b.diff
-      ? `<div class="tool-output">${renderDiffHtml(b.diff)}</div>`
+    const toolPath = extractToolPath(b);
+    const shortPath = toolPath ? toolPath.replace(/^\/home\/[^/]+/, '~') : '';
+    const summaryRest = toolPath && b.summary === toolPath ? '' : (b.summary || '');
+    const pathChipHtml = toolPath
+      ? `<button type="button" class="transcript-path v2-tool-path" data-transcript-path="${esc(toolPath)}">${esc(shortPath)}</button>`
+      : '';
+    const diffText = synthesizeEditDiff(b);
+    const outHtml = diffText
+      ? `<div class="tool-output">${renderDiffHtml(diffText)}</div>`
       : b.output
         ? `<pre class="tool-output">${esc(b.output)}</pre>`
         : '';
@@ -127,8 +154,9 @@ function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
       <details class="v2-tool-row" data-block-key="${esc(toolKey)}" ${toolOpen ? 'open' : ''}>
         <summary>
           <span class="v2-tool-glyph" aria-hidden="true">⚙</span>
-          <span class="tool-name">${esc(b.name || 'tool')}</span>
-          <span class="tool-summary">${esc(b.summary || '')}</span>
+          <span class="tool-name">${esc(String(b.name || 'tool').replace(/^mcp__chattering__/, ''))}</span>
+          ${pathChipHtml}
+          ${summaryRest ? `<span class="tool-summary">${esc(summaryRest)}</span>` : ''}
           <span class="${stateCls}">${stateText}</span>
         </summary>
         ${outHtml}
@@ -275,7 +303,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
           ` : '';
 
           return `
-            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}" data-node-id="${esc(node.id)}" data-node-kind="user" tabindex="0">
+            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}" data-node-id="${esc(node.id)}" data-node-kind="user">
               ${partsHtml ? `<div class="turn-user-parts">${partsHtml}</div>` : ''}
               <div class="turn-user-text">${esc(node.text)}</div>
               <div class="turn-actions">
@@ -317,6 +345,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
           key: `answers:${node.id}`,
           sig: groupSig,
           isAssistantGroup: true,
+          nodes: answers,
           render: () => {
             const cardsHtml = answers.map(ans => {
               const isSelected = ans.id === nextOnPath.id;
@@ -351,15 +380,17 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
               ` : (showLiveStatus ? `<div class="answer-live-status ${esc(ans.status)}">${esc(stText)}</div>` : '');
 
               return `
-                <article class="${cardCls}" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}" tabindex="0">
+                <article class="${cardCls} msg assistant" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}">
                   ${receipt}
                   ${hdrHtml}
                   ${renderBlocksHtml(ans, openDetailsSet)}
+                  <div class="v2-art-slot" data-v2-art-node="${esc(ans.id)}"></div>
                   ${aprs.map(renderApprovalHtml).join('')}
                   ${ans.errorText ? `<div class="error-banner">${esc(ans.errorText)}</div>` : ''}
                   <div class="turn-actions">
                     ${usageStr ? `<span class="turn-usage">${esc(usageStr)}</span>` : ''}
                     ${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}
+                    ${ans.text ? `<button type="button" class="turn-action-btn msg-read v2-msg-read" data-read-node="${esc(ans.id)}" title="Read aloud">read</button>` : ''}
                     ${isMulti ? `
                       <button type="button" class="turn-action-btn" data-select-head="${esc(ans.id)}">
                         ${isSelected ? '✓ continuing here' : 'continue here'}
@@ -427,11 +458,13 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
         key: `solo:${node.id}`,
         sig,
         isAssistantGroup: true,
+        nodes: [node],
         render: () => `
           <div class="turn-answers-wrap">
             ${showModelBar ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>` : ''}
-            <article class="answer-card single-prose" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}" tabindex="0">
+            <article class="answer-card single-prose msg assistant" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}">
               ${renderBlocksHtml(node, openDetailsSet)}
+              <div class="v2-art-slot" data-v2-art-node="${esc(node.id)}"></div>
               ${aprs.map(renderApprovalHtml).join('')}
             </article>
           </div>
@@ -451,6 +484,7 @@ export function renderTimeline({
   onBranchFrom,
   onIncludeAll,
   onNodeRendered = null,
+  onReadAloud = null,
   onToast,
 }) {
   const path = store.getActivePath();
@@ -485,6 +519,9 @@ export function renderTimeline({
   const wantedKeys = new Set(rows.map(r => r.key));
   for (const [k, el] of existingByKey) {
     if (!wantedKeys.has(k)) {
+      if (typeof window !== 'undefined' && window.Artifacts && typeof window.Artifacts.salvage === 'function') {
+        try { window.Artifacts.salvage(el); } catch {}
+      }
       el.remove();
       existingByKey.delete(k);
     }
@@ -509,17 +546,20 @@ export function renderTimeline({
         cursor = cursor.nextElementSibling;
       }
       if (wrap.dataset.rowSig !== row.sig) {
-        // Capture any open/closed <details> states inside this row before patching.
+        // Capture any open/closed <details> states and salvage live widget frames before patching.
         for (const det of wrap.querySelectorAll('details[data-block-key]')) {
           openDetailsSet.set(det.dataset.blockKey, det.open);
+        }
+        if (typeof window !== 'undefined' && window.Artifacts && typeof window.Artifacts.salvage === 'function') {
+          try { window.Artifacts.salvage(wrap); } catch {}
         }
         wrap.dataset.rowSig = row.sig;
         wrap.innerHTML = row.render();
         mutated = true;
       }
     }
-    if (mutated && row.isAssistantGroup && typeof onNodeRendered === 'function') {
-      try { onNodeRendered(wrap, cwd); } catch {}
+    if (mutated && typeof onNodeRendered === 'function') {
+      try { onNodeRendered(wrap, cwd, row.nodes || []); } catch {}
     }
   }
 
@@ -553,7 +593,7 @@ export function renderTimeline({
     }
   }
 
-  listEl._handlers = { onEditTurn, onBranchFrom, onIncludeAll, onToast, store };
+  listEl._handlers = { onEditTurn, onBranchFrom, onIncludeAll, onReadAloud, onToast, store };
   queueEl._handlers = { onToast, store };
 }
 
@@ -579,6 +619,15 @@ export function bindTimelineEvents(listEl, queueEl) {
         navigator.clipboard?.writeText(code.textContent || '').catch(() => {});
         copyCodeBtn.textContent = 'Copied';
         setTimeout(() => { copyCodeBtn.textContent = 'Copy'; }, 1200);
+      }
+      return;
+    }
+
+    const readBtn = e.target.closest('[data-read-node]');
+    if (readBtn) {
+      const node = store.nodes.get(readBtn.dataset.readNode);
+      if (node && node.text && h.onReadAloud) {
+        h.onReadAloud(readBtn, node);
       }
       return;
     }

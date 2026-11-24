@@ -282,7 +282,17 @@
   }
   // The project of the conversation on screen: a paper saved from it is for that project.
   function projectHere() {
-    try { return typeof viewKind !== 'undefined' && viewKind === 'conversation' && typeof current !== 'undefined' && current && typeof projectOf === 'function' ? projectOf(current) || '' : ''; } catch { return ''; }
+    try {
+      if (typeof viewKind !== 'undefined' && viewKind === 'v2') {
+        const p = window.__chatteringV2?.store?.conversation?.projectId || window.__chatteringV2?.store?.selectedProjectId || '';
+        if (p && p !== '?') return p;
+        if (typeof activeRel !== 'undefined' && activeRel && typeof sessions !== 'undefined' && typeof projectOf === 'function') {
+          const s = sessions.find(x => x.key === activeRel);
+          if (s) return projectOf(s) || '';
+        }
+      }
+      return typeof viewKind !== 'undefined' && viewKind === 'conversation' && typeof current !== 'undefined' && current && typeof projectOf === 'function' ? projectOf(current) || '' : '';
+    } catch { return ''; }
   }
   async function readingAct(btn) {
     const box = btn.closest('.cite-acts'), id = box.dataset.id, rec = store.get(id) || {};

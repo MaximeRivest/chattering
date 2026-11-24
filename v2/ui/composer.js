@@ -566,6 +566,37 @@ export class ComposerController {
     return this.el && this.el.input ? this.el.input.value : '';
   }
 
+  setText(text, { append = false } = {}) {
+    if (!this.el || !this.el.input) return;
+    const next = String(text || '');
+    if (append && this.el.input.value.trim()) {
+      this.el.input.value = this.el.input.value.replace(/\s*$/, '\n\n') + next;
+    } else {
+      this.el.input.value = next;
+    }
+    this._autoGrow();
+    this.sync();
+  }
+
+  addImageData(img) {
+    if (!img || !img.data) return;
+    const mimeType = img.mimeType || img.mime || 'image/png';
+    this.images.push({
+      id: img.id || ('img_' + Math.random().toString(36).slice(2, 9)),
+      label: img.label || img.name || 'Attached image',
+      mimeType,
+      data: img.data,
+      preview: img.preview || `data:${mimeType};base64,${img.data}`,
+    });
+    this._renderChips();
+  }
+
+  clearAttachments() {
+    this.parts = [];
+    this.images = [];
+    this._renderChips();
+  }
+
   setBranchMode(parentId, bannerText, prefillText = '') {
     this.branchParentId = parentId;
     this.branchBannerText = bannerText;

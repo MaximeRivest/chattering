@@ -48,7 +48,7 @@
 .tv td.tv-empty::after { content: "–"; color: var(--text-faint); }
 .tv td.tv-empty .tv-cell { display: none; }
 .tv td.tv-extra { color: var(--warn); font-style: italic; }
-.tv mark { background: color-mix(in srgb, var(--warn) 40%, transparent); color: inherit; border-radius: 2px; }
+.tv mark { background: color-mix(in srgb, var(--warn) 40%, transparent); color: inherit; border-radius: var(--r-sm); }
 .tv-more-row td, .tv-none td { padding: 0; border-right: 0; position: sticky; left: 0; }
 .tv-more { display: block; width: auto; height: auto; min-height: 30px; padding: 4px 14px; border: 0; border-radius: 0; background: transparent; color: var(--accent); font-size: var(--fs-micro); text-align: left; cursor: pointer; }
 .tv-more:hover { background: var(--surface-2); }

@@ -95,7 +95,8 @@ function peopleLiveEvent(d) {
 /* ---- presence: where I am ---- */
 function peopleCurrentRoute() {
   const kind = typeof viewKind !== 'undefined' ? viewKind : 'home';
-  if (kind === 'conversation' && typeof activeRel !== 'undefined' && activeRel) return 'conversation:' + activeRel;
+  if ((kind === 'conversation' || kind === 'v2') && typeof activeRel !== 'undefined' && activeRel && activeRel !== 'v2:draft') return 'conversation:' + activeRel;
+  if (kind === 'v2') return 'draft:v2';
   if (kind === 'draft' && typeof draftState !== 'undefined' && draftState) return 'draft:' + draftState.d.id;
   if ((kind === 'file' || kind === 'files-project') && typeof fileWs !== 'undefined' && fileWs && fileWs.path) return 'file:' + fileWs.path;
   if (kind === 'project') { const m = /project=([^&]+)/.exec(typeof currentHash !== 'undefined' ? currentHash : ''); if (m) return 'project:' + decodeURIComponent(m[1]); }
@@ -718,7 +719,7 @@ async function refreshShareControl() {
   if (!btn) return;
   // Nothing to ask before the live stream said who we are.
   if (!peopleState.me) { btn.hidden = true; return; }
-  const key = typeof activeRel !== 'undefined' && viewKind === 'conversation' ? activeRel : null;
+  const key = typeof activeRel !== 'undefined' && (viewKind === 'conversation' || viewKind === 'v2') && activeRel !== 'v2:draft' ? activeRel : null;
   const m = viewKind === 'project' ? /project=([^&]+)/.exec(currentHash || '') : null;
   const project = m ? decodeURIComponent(m[1]) : null;
   if (!key && !project) { btn.hidden = true; return; }
@@ -732,6 +733,18 @@ async function refreshShareControl() {
     btn.classList.toggle('restricted', !!d.object);
   } catch { btn.hidden = true; }
 }
+async function openShareForKey(key) {
+  if (!key) return;
+  try {
+    const d = await (await fetch('/api/access?id=' + encodeURIComponent(key))).json();
+    if (d.error) { if (typeof errToast === 'function') errToast(d.error); return; }
+    shareState = { ...d, key, project: null };
+    openShareDialog();
+  } catch (e) {
+    if (typeof errToast === 'function') errToast(e.message || 'Could not load sharing settings.');
+  }
+}
+window.openShareForKey = openShareForKey;
 function openShareDialog() {
   if (!shareState) return;
   const d = shareState;

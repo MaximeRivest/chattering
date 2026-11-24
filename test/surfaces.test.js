@@ -184,6 +184,8 @@ test('real app surfaces follow the theme together, including nested painted edge
   await evaluate(`hideMarkPop();searchModalOpen()`);
   assert.equal(await evaluate(`getComputedStyle(document.querySelector('#searchOverlay .dialog')).borderTopLeftRadius`), '14px');
   await evaluate(`searchModalClose();open(${JSON.stringify(key)})`);
+  await until(`!!document.querySelector('.v2-chat-root [data-input]')`);
+  await evaluate(`open(${JSON.stringify(key)}, null, null, { classic: true })`);
   await until(`!!$('agentText')`);
   await evaluate(`openConversationMerge(current.key,'p')`);
   await until(`!!document.querySelector('dialog[open]')`);

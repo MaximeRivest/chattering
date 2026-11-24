@@ -2131,6 +2131,16 @@
     const img = selImage(v);
     const text = `About this part of my handwritten note (${noteLabel(v)}, page ${S.page + 1}): `;
     const ws = v.ws;
+    if (ws.placement === 'beside' && ws.besideKey && window.__chatteringV2 && window.__chatteringV2.mainComposer) {
+      const comp = window.__chatteringV2.mainComposer;
+      if ((comp.images || []).length >= 8) return toastSafe('Up to 8 images per message.');
+      comp.addImageData(img);
+      if (!comp.getDraftText().trim()) comp.setText(text);
+      clearSel(v);
+      if (typeof Pair !== 'undefined') Pair.focusConversation();
+      comp.focus();
+      return;
+    }
     if (ws.placement === 'beside' && ws.besideKey && typeof renderAgentThumbs === 'function' && $('agentText')) {
       window._agentImages = window._agentImages || [];
       if (window._agentImages.length >= 8) return toastSafe('Up to 8 images per message.');

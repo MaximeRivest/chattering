@@ -87,7 +87,7 @@
     if (overlay()) {
       // What is in the middle: a conversation, or another page (design/104).
       const vk = typeof viewKind !== 'undefined' ? viewKind : '';
-      const middle = vk === 'conversation' || vk === 'draft' ? 'conversation' : 'page';
+      const middle = vk === 'conversation' || vk === 'draft' || vk === 'v2' ? 'conversation' : 'page';
       b.textContent = '☷ ' + middle;
       b.title = 'Back to the ' + middle + '; this stays one tap away (Alt+\\)';
       b.setAttribute('aria-pressed', 'false');
@@ -181,7 +181,7 @@
   /** The conversation beside the file on screen is `key`. */
   function showsConversation(key) {
     return typeof fileWs !== 'undefined' && !!fileWs && fileWs.placement === 'beside' && (key == null || fileWs.besideKey === key)
-      && typeof viewKind !== 'undefined' && viewKind === 'conversation' && typeof activeRel !== 'undefined' && activeRel === fileWs.besideKey;
+      && typeof viewKind !== 'undefined' && (viewKind === 'conversation' || viewKind === 'v2') && typeof activeRel !== 'undefined' && activeRel === fileWs.besideKey;
   }
 
   /** The conversation that goes with a file: where it was opened from, its last ask, or the one that last worked on it. */
@@ -227,6 +227,11 @@
   /** The conversation beside the file: on a narrow screen, bring it to the front; wide, show its end. */
   function focusConversation() {
     if (overlay()) setTilt('talk');
+    const v2Sc = document.querySelector('.v2-chat-root [data-v2="timelineScroll"]');
+    if (v2Sc && typeof viewKind !== 'undefined' && viewKind === 'v2') {
+      v2Sc.scrollTop = v2Sc.scrollHeight;
+      return;
+    }
     const view = document.getElementById('view');
     if (view) view.scrollTop = view.scrollHeight;
   }
@@ -239,7 +244,7 @@
     // The file is beside the conversation on screen, if one is (design/104:
     // a pinned file stays beside other pages too, with none).
     const vk = typeof viewKind !== 'undefined' ? viewKind : '';
-    const key = (vk === 'conversation' || vk === 'draft') && typeof activeRel !== 'undefined' ? activeRel : null;
+    const key = (vk === 'conversation' || vk === 'draft' || vk === 'v2') && typeof activeRel !== 'undefined' ? activeRel : null;
     st = { ...st, key };
     if (ws && ws.path === st.path && ws.frame && (ws.placement === 'beside' || !ws.frame.isConnected)) {
       ws.placement = 'beside';
@@ -354,7 +359,25 @@
   const intoDraft = () => draftCarry;
   function newConversation() {
     const ws = besideFile();
-    if (!ws || typeof newDraft !== 'function' || typeof showDraft !== 'function') return false;
+    if (!ws) return false;
+    if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
+      draftCarry = true;
+      try {
+        showV2Chat({
+          draftCwd: folderFor(ws) || '',
+          draftProjectId: ws.project || '',
+          draftParts: [{ id: 'beside_file', kind: 'file', label: ws.path.split(/[\\/]/).pop() || ws.path, path: ws.path, text: `File open beside conversation: ${ws.path}` }],
+        });
+      } finally {
+        draftCarry = false;
+      }
+      ws.besideKey = typeof activeRel !== 'undefined' && activeRel ? activeRel : 'v2:draft';
+      Artifacts.rekey(ws.besideKey);
+      liveFilePlaced(ws);
+      paintPairButton();
+      return true;
+    }
+    if (typeof newDraft !== 'function' || typeof showDraft !== 'function') return false;
     const d = { ...newDraft(), folder: folderFor(ws), context: [{ type: 'file', path: ws.path }], beside: { path: ws.path, project: ws.project || null } };
     saveDraft(d);
     // showDraft sets the route before its first wait: the flag covers exactly that.
