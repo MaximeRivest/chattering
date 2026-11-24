@@ -824,9 +824,25 @@ html:has(> body.v2-standalone), body.v2-standalone {
 }
 
 .error-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger);
   border-radius: var(--radius-sm); padding: 8px 11px; font-size: 13px;
 }
+.error-banner-text { flex: 1 1 200px; min-width: 0; }
+.v2-resume-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--danger);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.v2-resume-btn:hover { background: var(--surface-2); }
+.v2-resume-btn:disabled { opacity: 0.6; cursor: default; }
 
 .waiting-first-word { display: flex; align-items: center; gap: 10px; padding: 2px 0; }
 .v2-wait-text { color: var(--text-faint); font-size: 13px; }

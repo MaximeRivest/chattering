@@ -386,7 +386,14 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
                   ${renderBlocksHtml(ans, openDetailsSet)}
                   <div class="v2-art-slot" data-v2-art-node="${esc(ans.id)}"></div>
                   ${aprs.map(renderApprovalHtml).join('')}
-                  ${ans.errorText ? `<div class="error-banner">${esc(ans.errorText)}</div>` : ''}
+                  ${ans.errorText ? `
+                    <div class="error-banner">
+                      <span class="error-banner-text">${esc(ans.errorText)}</span>
+                      ${ans.status === 'incomplete' || ans.status === 'failed'
+                        ? `<button type="button" class="v2-resume-btn" data-resume-node="${esc(ans.id)}" title="${ans.status === 'incomplete' ? 'Continue this interrupted reply with the same model' : 'Retry this reply with the same model'}">${ans.status === 'incomplete' ? 'Resume' : 'Retry'}</button>`
+                        : ''}
+                    </div>
+                  ` : ''}
                   <div class="turn-actions">
                     ${usageStr ? `<span class="turn-usage">${esc(usageStr)}</span>` : ''}
                     ${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}
@@ -485,6 +492,7 @@ export function renderTimeline({
   onIncludeAll,
   onNodeRendered = null,
   onReadAloud = null,
+  onResumeNode = null,
   onToast,
 }) {
   const path = store.getActivePath();
@@ -593,7 +601,7 @@ export function renderTimeline({
     }
   }
 
-  listEl._handlers = { onEditTurn, onBranchFrom, onIncludeAll, onReadAloud, onToast, store };
+  listEl._handlers = { onEditTurn, onBranchFrom, onIncludeAll, onReadAloud, onResumeNode, onToast, store };
   queueEl._handlers = { onToast, store };
 }
 
@@ -628,6 +636,23 @@ export function bindTimelineEvents(listEl, queueEl) {
       const node = store.nodes.get(readBtn.dataset.readNode);
       if (node && node.text && h.onReadAloud) {
         h.onReadAloud(readBtn, node);
+      }
+      return;
+    }
+
+    const resumeBtn = e.target.closest('[data-resume-node]');
+    if (resumeBtn) {
+      const node = store.nodes.get(resumeBtn.dataset.resumeNode);
+      if (node && h.onResumeNode) {
+        resumeBtn.disabled = true;
+        resumeBtn.textContent = node.status === 'incomplete' ? 'Resuming…' : 'Retrying…';
+        try {
+          await h.onResumeNode(node);
+        } catch (err) {
+          resumeBtn.disabled = false;
+          resumeBtn.textContent = node.status === 'incomplete' ? 'Resume' : 'Retry';
+          onToast(err && err.message ? err.message : 'Could not resume.');
+        }
       }
       return;
     }

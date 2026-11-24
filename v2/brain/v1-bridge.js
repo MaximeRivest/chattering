@@ -1084,6 +1084,29 @@ function createV2Bridge({
     return { ok: true, stopped };
   }
 
+  function getRecoveryInfo(convId) {
+    const conv = notebook.getConversation(convId);
+    if (!conv) return null;
+    const nodes = notebook.getConversationNodes(convId);
+    const headNode = conv.headNodeId ? nodes.find(n => n.id === conv.headNodeId) : null;
+    const lastAssistant = [...nodes].reverse().find(n => n.kind === 'assistant');
+    const source = (headNode && headNode.kind === 'assistant') ? headNode : lastAssistant;
+    return {
+      headNodeId: conv.headNodeId || '',
+      nodeCount: nodes.length,
+      version: `${conv.headNodeId || ''}:${nodes.length}`,
+      modeKey: conv.modeKey || '',
+      target: source && source.agentId ? {
+        agentId: source.agentId,
+        accountId: source.accountId || 'default',
+        modelId: source.modelId || null,
+        modelLabel: source.modelLabel || source.modelId || source.agentId,
+        effort: source.effort || 'normal',
+      } : null,
+      accessMode: (source && source.meta && source.meta.accessMode) || 'full',
+    };
+  }
+
   function getWidgetHtml(convId, callId) {
     const nodes = notebook.getConversationNodes(convId);
     for (const n of nodes) {
@@ -1132,6 +1155,7 @@ function createV2Bridge({
     syncNativeForConversation,
     sendProgrammatic,
     stopProgrammatic,
+    getRecoveryInfo,
     getWidgetHtml,
     isNativePathOwnedByV2,
     v2IdForV1Key,

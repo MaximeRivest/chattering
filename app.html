@@ -19307,6 +19307,7 @@ async function showV2Chat({
         wireSpeech: typeof wireAgentSpeech === 'function' ? wireAgentSpeech : null,
         openContext: typeof window.openContextPanel === 'function' ? opts => window.openContextPanel(opts) : null,
         readAloud: (btn, node, cid) => readAloudV2Node(btn, node, cid),
+        resumePrompt: () => (typeof appSettingsData !== 'undefined' && appSettingsData && appSettingsData.resumePrompt) || '',
         openShare: key => typeof window.openShareForKey === 'function' ? window.openShareForKey(key) : null,
         moveProject: key => openProjectPicker(key),
         openProject: proj => showProjectOverview(proj),

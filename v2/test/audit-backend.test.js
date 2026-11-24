@@ -217,3 +217,47 @@ test('Audit #1 & #7 & #17: repairEmptyOwnerAccounts, external delta sync, and Us
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('v2 restart recovery: structural version stays stable across recoverInterruptedRuns and preserves exact target', async () => {
+  const { createV2Bridge } = require('../brain/v1-bridge.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-recov-'));
+  try {
+    const dbPath = path.join(tmp, 'v2.db');
+    const bridge = createV2Bridge({ dbPath });
+    try {
+      const conv = bridge.notebook.createConversation({ title: 'Interrupted chat', cwd: tmp, ownerId: 'owner', modeKey: 'coding' });
+      const u1 = bridge.notebook.createNode({ conversationId: conv.id, kind: 'user', text: 'Run long task' });
+      const a1 = bridge.notebook.createNode({
+        conversationId: conv.id,
+        parentId: u1.id,
+        kind: 'assistant',
+        status: 'running',
+        agentId: 'agy',
+        accountId: 'default',
+        modelId: 'gemini-4-neon-xhigh',
+        modelLabel: 'Gemini 4 Neon',
+        effort: 'max',
+        meta: { accessMode: 'full' },
+      });
+      const before = bridge.getRecoveryInfo(conv.id);
+      assert.equal(before.target.modelId, 'gemini-4-neon-xhigh');
+      assert.equal(before.target.effort, 'max');
+      assert.equal(before.modeKey, 'coding');
+
+      // Simulate server restart: recoverInterruptedRuns flips a1 -> 'incomplete' (bumping updated_at)
+      bridge.notebook.recoverInterruptedRuns();
+      const afterBoot = bridge.getRecoveryInfo(conv.id);
+      assert.equal(afterBoot.version, before.version, 'boot recovery must not invalidate structural recovery version');
+      assert.equal(bridge.notebook.getNode(a1.id).status, 'incomplete');
+
+      // Simulate user sending a brand-new message: structural version MUST change
+      bridge.notebook.createNode({ conversationId: conv.id, parentId: a1.id, kind: 'user', text: 'New message' });
+      const afterNewTurn = bridge.getRecoveryInfo(conv.id);
+      assert.notEqual(afterNewTurn.version, before.version, 'adding a new turn must change structural recovery version');
+    } finally {
+      bridge.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -748,6 +748,30 @@ export function mountV2Chat(rootEl, {
           v1Bridge.readAloud(btn, node, store.activeConvId);
         }
       },
+      onResumeNode: async node => {
+        if (!store.activeConvId || !node) return;
+        const target = node.agentId
+          ? {
+              agentId: node.agentId,
+              accountId: node.accountId || 'default',
+              modelId: node.modelId || null,
+              modelLabel: node.modelLabel || node.modelId || node.agentId,
+              effort: node.effort || 'normal',
+            }
+          : (store.selectedTargets[0] || null);
+        if (node.status === 'failed' && node.parentId) {
+          await store.askAgain(node.id);
+          return;
+        }
+        const prompt = (v1Bridge && typeof v1Bridge.resumePrompt === 'function' && v1Bridge.resumePrompt())
+          || 'Sorry, you were interrupted — please continue where you left off.';
+        await store.sendMessage({
+          text: prompt,
+          targets: target ? [target] : undefined,
+          accessMode: (node.meta && node.meta.accessMode) || store.accessMode || 'full',
+          modeKey: (store.conversation && store.conversation.modeKey) || store.modeKey || '',
+        });
+      },
       onEditTurn: node => {
         mainComposer.setBranchMode(node.parentId || '', 'Editing earlier message (original stays saved in Tree)', node.text);
       },

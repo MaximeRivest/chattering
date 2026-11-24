@@ -8401,8 +8401,20 @@ const agentRecovery = new recoveryLib.AgentRecovery({
     if (!index[r.key]) return 'Conversation unavailable. Open it to check its saved history.';
     if (String(r.key || '').startsWith('v2:')) {
       if ([...headlessRuns.values()].some(h => h.key === r.key)) return 'This conversation is already running.';
-      const curVer = `${index[r.key].mtimeMs || 0}:${index[r.key].totalMessages || 0}`;
-      if (r.version && curVer !== r.version) return 'The conversation changed since it stopped. Open it before continuing.';
+      const recInfo = getV2Bridge().getRecoveryInfo(r.key.slice(3));
+      if (!recInfo) return 'Conversation unavailable. Open it to check its saved history.';
+      if (r.version) {
+        if (/^\d+:\d+$/.test(r.version)) {
+          // Legacy mtimeMs:totalMessages records from before structural versioning:
+          // accept as long as no new messages were added after the interruption.
+          const expectedMsgs = Number(r.version.split(':')[1]);
+          if ((index[r.key].totalMessages || 0) !== expectedMsgs) {
+            return 'The conversation changed since it stopped. Open it before continuing.';
+          }
+        } else if (recInfo.version !== r.version) {
+          return 'The conversation changed since it stopped. Open it before continuing.';
+        }
+      }
       return null;
     }
     const file = absPathForKey(r.key);
@@ -8423,15 +8435,35 @@ const agentRecovery = new recoveryLib.AgentRecovery({
   },
   launch: async (r, attempts) => {
     if (String(r.key || '').startsWith('v2:')) {
+      const convId = r.key.slice(3);
       const who = (r.user && identityOfUserId(r.user)) || ownerIdentity();
-      const targets = r.v2Agent
-        ? [{ agentId: r.v2Agent, accountId: 'default', modelId: r.model || null, effort: 'normal' }]
-        : null;
-      return getV2Bridge().sendProgrammatic(who, {
-        convId: r.key.slice(3),
+      const recInfo = getV2Bridge().getRecoveryInfo(convId);
+      const targets = recInfo && recInfo.target
+        ? [recInfo.target]
+        : (r.v2Agent ? [{ agentId: r.v2Agent, accountId: 'default', modelId: null, effort: 'normal' }] : null);
+      const sent = await getV2Bridge().sendProgrammatic(who, {
+        convId,
         text: appSettings.resumePrompt || settingsLib.DEFAULT_RESUME_PROMPT,
         targets,
+        accessMode: (recInfo && recInfo.accessMode) || 'full',
+        modeKey: (recInfo && recInfo.modeKey) || '',
       });
+      const firstRunId = sent && Array.isArray(sent.runs) && sent.runs[0] && sent.runs[0].runId;
+      const jobId = firstRunId ? 'v2run:' + firstRunId : ('v2run:resume_' + Date.now());
+      return agentRunJobs.get(jobId) || {
+        id: jobId,
+        type: 'agent-run',
+        key: r.key,
+        title: r.title || (index[r.key] && index[r.key].title) || 'Conversation',
+        status: 'running',
+        statusText: 'resuming',
+        startedAt: Date.now(),
+        model: (recInfo && recInfo.target && (recInfo.target.modelLabel || recInfo.target.modelId)) || r.model || null,
+        v2Agent: (recInfo && recInfo.target && recInfo.target.agentId) || r.v2Agent || null,
+        recoveryEligible: true,
+        recoveryPromptSaved: true,
+        recoveryAttempts: attempts,
+      };
     }
     const slash = String(r.model || '').indexOf('/');
     return startAgentRun(r.key, {
@@ -8493,8 +8525,9 @@ function captureInterruptedRun(job, key, historical = false) {
   const interrupted = job.status === 'error' || /^stopped\b/.test(job.statusText || '');
   if (!interrupted) return;
   try {
+    const v2RecInfo = key.startsWith('v2:') ? getV2Bridge().getRecoveryInfo(key.slice(3)) : null;
     const version = key.startsWith('v2:')
-      ? `${index[key].mtimeMs || 0}:${index[key].totalMessages || 0}`
+      ? (v2RecInfo ? v2RecInfo.version : `${index[key].mtimeMs || 0}:${index[key].totalMessages || 0}`)
       : recoveryLib.fileVersion(absPathForKey(key));
     agentRecovery.observe({ id: job.id, key, title: index[key].title || job.title, model: job.model,
       v2Agent: job.v2Agent || index[key].v2Agent || undefined,
@@ -29668,13 +29701,26 @@ function syncV2ConversationToIndex(convId, snapshot) {
     } catch (e) { console.error('[v2] search index:', key, e.message); }
   }
   if (!entry.v2Empty) {
-    // Clear any stale pre-v2 recovery card on the shadowed native key once v2 moves forward.
+    // Clear any stale pre-v2 recovery card on the shadowed native key once v2 moves forward,
+    // and supersede pending recovery records on this v2 key once a newer turn lands.
     const shadowedKeys = [v1Key, v2NativeKey].filter(Boolean);
-    if (shadowedKeys.length && agentRecovery && agentRecovery.records) {
-      for (const r of [...agentRecovery.records.values()]) {
-        if (shadowedKeys.includes(r.key) && mtimeMs > (r.createdAt || 0) + 5000) {
-          try { agentRecovery.dismiss(r.id); } catch {}
+    const curRecInfo = getV2Bridge().getRecoveryInfo(conv.id);
+    if (agentRecovery && agentRecovery.records) {
+      for (const sk of shadowedKeys) {
+        try { agentRecovery.advance(sk, mtimeMs - 5000); } catch {}
+      }
+      if (curRecInfo) {
+        let changed = false;
+        for (const r of agentRecovery.records.values()) {
+          if (r.key !== key || r.state !== 'pending') continue;
+          const staleLegacy = r.version && /^\d+:\d+$/.test(r.version) && Number(r.version.split(':')[1]) !== (entry.totalMessages || 0);
+          const staleStruct = r.version && !/^\d+:\d+$/.test(r.version) && curRecInfo.version !== r.version;
+          if (staleLegacy || staleStruct) {
+            r.state = 'superseded';
+            changed = true;
+          }
         }
+        if (changed) agentRecovery.save();
       }
     }
     broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
@@ -29730,6 +29776,14 @@ function handleV2RunStateChange(identity, info) {
 
   let job = agentRunJobs.get(jobId);
   if (!job) {
+    // A new v2 turn started on this conversation: supersede any pending recovery banner for it
+    // (leaving an active 'resuming' record untouched so agentRecovery.resume() finishes transitioning it).
+    if (agentRecovery) {
+      try { agentRecovery.advance(key); } catch {}
+      for (const sk of [entry && entry.v1Key, entry && entry.v2NativeKey].filter(Boolean)) {
+        try { agentRecovery.advance(sk); } catch {}
+      }
+    }
     const startedAt = Date.now();
     job = {
       id: jobId,

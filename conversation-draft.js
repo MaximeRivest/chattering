@@ -810,9 +810,24 @@ function draftListHtml() {
   </div>`).join('')}</div></div>`;
 }
 function wireDraftList(root) {
+  const openSavedDraft = id => {
+    if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
+      const saved = loadDraft(id);
+      if (saved && !saved.continues) {
+        return showV2Chat({
+          draftCwd: saved.folder || '',
+          draftText: saved.text || '',
+          draftImages: Array.isArray(saved.images) ? saved.images : [],
+          draftGroup: saved.group || '',
+          createdSetup: saved.created || null,
+        });
+      }
+    }
+    return showDraft(id);
+  };
   root.querySelectorAll('[data-draft-row]').forEach(row => {
-    row.onclick = e => { if (!e.target.closest('[data-draft-discard]')) showDraft(row.dataset.draftRow); };
-    row.onkeydown = e => { if (e.key === 'Enter') showDraft(row.dataset.draftRow); };
+    row.onclick = e => { if (!e.target.closest('[data-draft-discard]')) openSavedDraft(row.dataset.draftRow); };
+    row.onkeydown = e => { if (e.key === 'Enter') openSavedDraft(row.dataset.draftRow); };
   });
   root.querySelectorAll('[data-draft-discard]').forEach(b => b.onclick = e => {
     e.stopPropagation();
