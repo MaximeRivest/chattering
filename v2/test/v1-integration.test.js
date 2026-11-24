@@ -686,6 +686,44 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   await evalJs(`document.querySelector('.v2-chat-root .v2-resume-btn').click()`);
   await until(() => evalJs(`window.__chatteringV2.store.nodes.size > ${prevNodeCount}`), 8000, 'clicking inline Resume sends a continuation turn');
 
+  // Verify Project Picker (#sideProject) & Beside follow v2 conversation focus AND Artifacts render & open Beside!
+  const secondProjDir = path.join(home, 'Projects', 'second-proj');
+  fs.mkdirSync(secondProjDir, { recursive: true });
+  const demoArtifactPath = path.join(secondProjDir, 'report.md');
+  fs.writeFileSync(demoArtifactPath, '# Demo Artifact\n\nRendered beside v2!\n');
+  const secondConv = (await (await post('/api/v2/conversations', {
+    title: 'Second project chat',
+    cwd: secondProjDir,
+    projectId: 'second-proj',
+  })).json()).conversation;
+  await post(`/api/v2/conversations/${secondConv.id}/send`, {
+    text: 'Hello second project',
+    accessMode: 'full',
+    targets: [{ agentId: 'agy', modelId: 'gemini-4-neon', effort: 'normal' }],
+  });
+  await until(async () => {
+    const snap = await (await get(`/api/v2/conversations/${secondConv.id}`)).json();
+    return snap.nodes.some(n => n.kind === 'assistant' && n.status === 'completed');
+  }, 6000, 'secondConv settled');
+
+  await evalJs(`load().then(() => openPanelConversation(${JSON.stringify('v2:' + secondConv.id)}))`);
+  await until(() => evalJs(`workspaceScope() === 'second-proj' && document.getElementById('sideProject')?.textContent.includes('second-proj') && window.Beside?.place() === ${JSON.stringify('v2:' + secondConv.id)}`), 8000, '#sideProject and Beside.place() follow v2 conversation focus');
+
+  // Inject a completed v2 `artifact` tool block (`b.kind === 'tool'`) and verify .art-card renders & opens #artifactPane Beside!
+  await evalJs(`(() => {
+    const st = window.__chatteringV2.store;
+    const lastAsst = [...st.nodes.values()].reverse().find(n => n.kind === 'assistant');
+    lastAsst.blocks = [
+      { kind: 'tool', callId: 'call_art_1', name: 'artifact', args: { path: ${JSON.stringify(demoArtifactPath)}, title: 'Demo Report', type: 'markdown' }, done: true },
+      ...(lastAsst.blocks || []),
+    ];
+    lastAsst.updatedAt = new Date().toISOString();
+    st.emit('node_updated');
+  })()`);
+  await until(() => evalJs(`!!document.querySelector('.v2-chat-root .art-card .art-open')`), 6000, 'v2 assistant turn renders inline .art-card');
+  await evalJs(`document.querySelector('.v2-chat-root .art-card .art-open').click()`);
+  await until(() => evalJs(`document.body.classList.contains('artifact-open') && !!document.getElementById('artifactPane')`), 8000, 'clicking .art-open opens #artifactPane Beside v2 conversation');
+
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();
 });

@@ -1968,7 +1968,13 @@ function artifactPlaceFor(key, value, home = os.homedir()) {
 // conversation made are read from there, whoever reads the conversation
 // (seeing the conversation is what lets someone see what it showed).
 function keeperOf(key) {
-  const name = index[key] ? accountOfSource(index[key].source) : null;
+  let name = index[key] ? accountOfSource(index[key].source) : null;
+  if (!name && typeof key === 'string' && key.startsWith('v2:')) {
+    try {
+      const conv = getV2Bridge().notebook.getConversation(key.slice(3));
+      if (conv && conv.ownerAccount) name = conv.ownerAccount;
+    } catch {}
+  }
   const person = name ? personWithAccount(name) : null;
   const mine = person ? filesOfPerson(person) : null;
   return mine ? actorOfMine(mine) : localActor;
@@ -2099,8 +2105,14 @@ async function artifactWidget(identity, params) {
   if (!callId) throw Object.assign(new Error('Which widget?'), { status: 400 });
   if (key.startsWith('v2:')) {
     const w = getV2Bridge().getWidgetHtml(key.slice(3), callId);
-    if (!w || typeof w.html !== 'string') throw Object.assign(new Error('That widget is not in this conversation.'), { status: 404 });
-    return { html: w.html.slice(0, WIDGET_MAX), title: String(w.title || '').slice(0, 120), truncated: w.html.length > WIDGET_MAX };
+    if (w && typeof w.html === 'string') {
+      return { html: w.html.slice(0, WIDGET_MAX), title: String(w.title || '').slice(0, 120), truncated: w.html.length > WIDGET_MAX };
+    }
+    const backingKey = (index[key] && (index[key].v1Key || index[key].v2NativeKey)) || '';
+    if (backingKey && index[backingKey] && !backingKey.startsWith('v2:')) {
+      return artifactWidget(identity, { ...params, id: backingKey, entry: '' });
+    }
+    throw Object.assign(new Error('That widget is not in this conversation.'), { status: 404 });
   }
   // Antigravity's: its database, read as the account that keeps it; the
   // show tool of Chattering's MCP server (harness/agy-transcript.js).
@@ -29508,11 +29520,27 @@ function v2SnapshotToMessages(snapshot) {
         const effectiveTool = agyMcp ? agyMcp.tool : cleanName;
         const effectiveArgs = agyMcp ? agyMcp.args : args;
         const toolPath = effectiveArgs.file_path || effectiveArgs.notebook_path || effectiveArgs.path || effectiveArgs.Path || effectiveArgs.TargetFile || null;
-        let artifact = undefined;
-        if (effectiveTool === 'show' && typeof effectiveArgs.html === 'string') {
-          artifact = { kind: 'widget', title: String(effectiveArgs.title || '').slice(0, 120), bytes: effectiveArgs.html.length };
-        } else if (effectiveTool === 'artifact' && typeof effectiveArgs.path === 'string') {
-          artifact = { kind: 'files', path: effectiveArgs.path, title: String(effectiveArgs.title || '').slice(0, 120), type: typeof effectiveArgs.type === 'string' ? effectiveArgs.type : 'auto' };
+        let artifact = (b.artifact && typeof b.artifact === 'object') ? b.artifact : undefined;
+        if (!artifact) {
+          if (effectiveTool === 'show' && (typeof effectiveArgs.html === 'string' || effectiveArgs.title)) {
+            artifact = { kind: 'widget', title: String(effectiveArgs.title || '').slice(0, 120), bytes: typeof effectiveArgs.html === 'string' ? effectiveArgs.html.length : 0 };
+          } else if (effectiveTool === 'artifact' && typeof effectiveArgs.path === 'string') {
+            artifact = { kind: 'files', path: effectiveArgs.path, title: String(effectiveArgs.title || '').slice(0, 120), type: typeof effectiveArgs.type === 'string' ? effectiveArgs.type : 'auto' };
+          } else if ((effectiveTool === 'write' || effectiveTool === 'edit' || effectiveTool === 'write_file' || effectiveTool === 'edit_file') && typeof toolPath === 'string') {
+            const meta = effectiveArgs.ArtifactMetadata && typeof effectiveArgs.ArtifactMetadata === 'object' ? effectiveArgs.ArtifactMetadata : null;
+            const inBrain = /\/brain\/[0-9a-f-]{36}\/(?!\.system_generated\/|scratch\/)/i.test(toolPath);
+            if ((meta || inBrain) && !(meta && meta.UserFacing === false)) {
+              const base = toolPath.split(/[\\/]/).filter(Boolean).pop() || 'Artifact';
+              const summary = meta && typeof meta.Summary === 'string' ? meta.Summary.trim() : '';
+              artifact = {
+                kind: 'files',
+                path: toolPath,
+                title: (summary ? summary.split('\n')[0].trim().slice(0, 120) : '') || base,
+                type: /\.(md|markdown)$/i.test(base) ? 'markdown' : 'auto',
+                ...(meta && meta.RequestFeedback === true ? { requestFeedback: true } : {}),
+              };
+            }
+          }
         }
         out.push({
           id: callId,
@@ -29644,7 +29672,10 @@ function syncV2ConversationToIndex(convId, snapshot) {
   }
 
   const memoryHash = messages.length ? memoryFingerprint.fingerprint(messages) : null;
-  const artifacts = artifactsOfMessages(messages, cwd);
+  let artifacts = artifactsOfMessages(messages, cwd);
+  if ((!artifacts || !artifacts.length) && v1Entry && Array.isArray(v1Entry.artifacts) && v1Entry.artifacts.length) {
+    artifacts = v1Entry.artifacts;
+  }
 
   const entry = {
     source: 'v2',

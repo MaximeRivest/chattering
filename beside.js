@@ -186,7 +186,10 @@
     if (key.startsWith('project:')) return key.slice(8);
     if (key.startsWith('file:')) return typeof fileWs !== 'undefined' && fileWs && fileWs.placement !== 'beside' ? fileWs.project || '' : '';
     const s = typeof sessions !== 'undefined' && Array.isArray(sessions) ? sessions.find(x => x && x.key === key) : null;
-    const p = s && typeof projectOf === 'function' ? projectOf(s) : '';
+    let p = s && typeof projectOf === 'function' ? projectOf(s) : '';
+    if ((!p || p === '?') && key.startsWith('v2:') && window._v2ChatHandle?.store?.conversation?.id === key.slice(3)) {
+      p = window._v2ChatHandle.store.conversation.projectId || '';
+    }
     return p && p !== '?' && (typeof LOOSE_PROJECT === 'undefined' || p !== LOOSE_PROJECT) ? p : '';
   }
   /** The tab is on the desk here: pinned, or following this place (or its project). */
@@ -682,13 +685,33 @@
   }
   // A conversation's one thing beside it, remembered before Beside had tabs.
   function adoptLegacy(key) {
-    if (!key || key.includes(':') && !/^(pi|pi-remote|claude|codex)[:]/.test(key)) return;
+    if (!key || key.includes(':') && !/^(pi|pi-remote|claude|codex|agy|muse|v2)(?:@[a-z0-9_-]+)?[:]/.test(key)) return;
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem(LEGACY + key) || 'null'); localStorage.removeItem(LEGACY + key); } catch {}
     if (!saved || !saved.path || tabs.some(t => t.owner === key)) return;
     const spec = normalize(saved.kind === 'document' ? { kind: 'document', key, path: saved.path, title: saved.title, project: saved.project || null }
       : { kind: 'files', key, path: saved.path, title: saved.title, type: saved.type || 'auto' });
     if (spec) { const t = add(spec, { owner: key }); t.at = 0; save(); }
+  }
+  /** Migrate any unpinned Beside tabs remembered for an older v1 key onto its unified v2 key. */
+  function migrateOwner(oldKey, newKey) {
+    if (!oldKey || !newKey || oldKey === newKey) return;
+    adoptLegacy(oldKey);
+    let touched = false;
+    for (const t of tabs) {
+      if (t.owner === oldKey) {
+        t.owner = newKey;
+        if (t.spec && (t.spec.kind === 'document' || t.spec.kind === 'files') && t.spec.key === oldKey) {
+          t.spec = { ...t.spec, key: newKey };
+        }
+        touched = true;
+      }
+    }
+    if (touched) {
+      save();
+      if (placeNow() === newKey) { place = null; placeChanged(); }
+      else paintStrip();
+    }
   }
   window.addEventListener('chattering:route', () => queueMicrotask(placeChanged));
 
@@ -783,7 +806,7 @@
   window.Beside = {
     open, close, back, activate, setPinned, update, toggle, step, render,
     openFolder, showLists, hideLists, adoptLists, listsShowing, syncLists, toMiddle, fromMiddle,
-    remember, rekey, displaced, placeChanged, editHere, sendFromMiddle,
+    remember, rekey, migrateOwner, displaced, placeChanged, editHere, sendFromMiddle,
     active, visible, shown, tabs: () => tabs.slice(), place: () => place, label, ident, normalize, isFile, canMiddle,
     hidden: () => hidden,
     onLists(fn) { onListsShown = fn; },

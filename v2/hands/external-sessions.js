@@ -436,7 +436,32 @@ function collapseFlatMessages(flatMessages, harness) {
       if (m.text) curAssistant.blocks.push({ kind: 'thinking', text: String(m.text) });
     } else if (m.role === 'tool') {
       curAssistant ||= { role: 'assistant', text: '', blocks: [], modelId: m.model || null };
-      const b = { kind: 'tool', callId: m.id || '', name: m.name || 'tool', args: {}, summary: String(m.summary || m.text || '').slice(0, 200), output: '', done: true };
+      let synthArgs = {};
+      let synthName = m.name || 'tool';
+      if (m.artifact && m.artifact.kind === 'files' && m.artifact.path) {
+        synthName = 'artifact';
+        synthArgs = {
+          path: m.artifact.path,
+          title: m.artifact.title || '',
+          type: m.artifact.type || 'auto',
+          ...(m.artifact.requestFeedback ? { requestFeedback: true } : {}),
+        };
+      } else if (m.artifact && m.artifact.kind === 'widget') {
+        synthName = 'show';
+        synthArgs = { title: m.artifact.title || '' };
+      } else if (m.path) {
+        synthArgs = { path: m.path };
+      }
+      const b = {
+        kind: 'tool',
+        callId: m.id || '',
+        name: synthName,
+        args: synthArgs,
+        ...(m.artifact ? { artifact: m.artifact } : {}),
+        summary: String(m.summary || m.text || '').slice(0, 200),
+        output: '',
+        done: true,
+      };
       curAssistant.blocks.push(b);
       if (m.id) toolById.set(m.id, b);
     } else if (m.role === 'toolresult') {

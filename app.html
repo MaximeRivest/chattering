@@ -4745,7 +4745,7 @@ function setWorkspaceScope(project, { stamp = true } = {}) {
       window._v2ChatHandle.startDraft({ projectId: proj, cwd: proj ? projectCwdFor(proj) : '' });
     }
   }
-  renderSideNew(); renderAgentsPopSoon(); updateActiveBtn();
+  renderSideNew(); renderRightFiles(); renderAgentsPopSoon(); updateActiveBtn();
 }
 function adoptWorkspaceProject(project, { select = false, stamp = false } = {}) {
   setWorkspaceScope(ProjectScope.afterNavigation(workspaceScope(), project, { select, folds: projectFolds.map }), { stamp });
@@ -13364,6 +13364,9 @@ function currentProjectName() {
     const name = projectOf(s);
     if (name && name !== '?') return name;
   }
+  if (viewKind === 'v2' && window._v2ChatHandle?.store?.conversation?.projectId) {
+    return window._v2ChatHandle.store.conversation.projectId;
+  }
   return '';
 }
 
@@ -15964,15 +15967,19 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
     openAgentConversation(rel);
     markAgentRead(rel);
     const navSession = sessions.find(s => s.key === rel);
-    if (navSession) {
-      const navProject = projectOf(navSession);
-      if (navProject && navProject !== '?') {
-        lastNavProject = navProject;
-        lastNavConversation.set(navProject, rel);
-      }
+    const navProject = navSession ? projectOf(navSession) : undefined;
+    if (navProject && navProject !== '?') {
+      lastNavProject = navProject;
+      lastNavConversation.set(navProject, rel);
     }
     if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
-    return showV2Chat({ convId: rel.slice(3), scrollTarget: scroll || null, highlightQuery: v2Query });
+    return showV2Chat({
+      convId: rel.slice(3),
+      scrollTarget: scroll || null,
+      highlightQuery: v2Query,
+      project: navProject,
+      selectScope: fromList,
+    });
   }
   if (!classic && !isSharedView && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
     const frogKey = window._frogKey || (typeof frogTalk !== 'undefined' && frogTalk ? frogTalk.key : null) || null;
@@ -15981,15 +15988,19 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
       openAgentConversation(rel);
       markAgentRead(rel);
       const navSession = sessions.find(s => s.key === rel);
-      if (navSession) {
-        const navProject = projectOf(navSession);
-        if (navProject && navProject !== '?') {
-          lastNavProject = navProject;
-          lastNavConversation.set(navProject, rel);
-        }
+      const navProject = navSession ? projectOf(navSession) : undefined;
+      if (navProject && navProject !== '?') {
+        lastNavProject = navProject;
+        lastNavConversation.set(navProject, rel);
       }
       if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
-      return showV2Chat({ v1Key: rel, scrollTarget: scroll || null, highlightQuery: v2Query });
+      return showV2Chat({
+        v1Key: rel,
+        scrollTarget: scroll || null,
+        highlightQuery: v2Query,
+        project: navProject,
+        selectScope: fromList,
+      });
     }
   }
   if (scroll == null && viewKind === 'file' && current?.key === rel) scroll = 'restore';
@@ -19125,27 +19136,55 @@ function migrateV1SidebarMarks(v1Key, v2Key) {
     agentMarksChanged();
     postAgentMarks(body);
   }
+  if (window.Beside && typeof Beside.migrateOwner === 'function') {
+    try { Beside.migrateOwner(v1Key, v2Key); } catch {}
+  }
 }
 
-function activateV2SidebarKey(id, fromV1Key = null) {
+let _v2PendingSelectScope = false;
+
+function activateV2SidebarKey(id, fromV1Key = null, { selectScope = false } = {}) {
+  const prevRel = activeRel;
   if (!id) {
     activeRel = null;
+    if (prevRel !== activeRel) window.dispatchEvent(new Event('chattering:route'));
     if (typeof renderRightFiles === 'function') renderRightFiles();
     if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
     return;
   }
   const key = 'v2:' + id;
   if (fromV1Key) migrateV1SidebarMarks(fromV1Key, key);
+  const v2StoreConv = window._v2ChatHandle?.store?.conversation;
+  const v1FallbackKey = fromV1Key || (v2StoreConv && v2StoreConv.meta && v2StoreConv.meta.v1Key) || null;
+  if (v1FallbackKey && v1FallbackKey !== fromV1Key) migrateV1SidebarMarks(v1FallbackKey, key);
   activeRel = key;
   openAgentConversation(key);
   markAgentRead(key);
-  const navSession = sessions.find(s => s.key === key) || (fromV1Key ? sessions.find(s => s.key === fromV1Key) : null);
-  if (navSession) {
-    const navProject = projectOf(navSession);
-    if (navProject && navProject !== '?') {
-      lastNavProject = navProject;
-      lastNavConversation.set(navProject, key);
+  const navSession = sessions.find(s => s.key === key) || (v1FallbackKey ? sessions.find(s => s.key === v1FallbackKey) : null);
+  let navProject = navSession ? projectOf(navSession) : '';
+  if ((!navProject || navProject === '?') && v2StoreConv && v2StoreConv.id === id) {
+    navProject = v2StoreConv.projectId || (v2StoreConv.cwd ? v2StoreConv.cwd.split('/').filter(Boolean).pop() : '') || '';
+  }
+  if (navProject && navProject !== '?') {
+    lastNavProject = navProject;
+    lastNavConversation.set(navProject, key);
+    if (restoringScopeEntry !== nav.current()?.id) {
+      adoptWorkspaceProject(navProject, { select: selectScope, stamp: true });
     }
+  }
+  if (prevRel !== activeRel) {
+    window.dispatchEvent(new Event('chattering:route'));
+  }
+  if (window.Artifacts && typeof Artifacts.onConversation === 'function') {
+    const artSession = sessions.find(s => s.key === key) || navSession;
+    const synthMessages = Array.isArray(artSession && artSession.artifacts)
+      ? artSession.artifacts.filter(a => a && !a.widget && a.path).map((a, idx) => ({
+          role: 'tool',
+          id: a.call || a.eid || ('art_' + idx),
+          artifact: { kind: 'files', path: a.path, title: a.title || '', type: a.type || 'auto' },
+        }))
+      : [];
+    try { Artifacts.onConversation({ key, messages: synthMessages }); } catch {}
   }
   if (window.Made && typeof Made.onConversation === 'function') {
     Made.onConversation({ key });
@@ -19154,26 +19193,47 @@ function activateV2SidebarKey(id, fromV1Key = null) {
   if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
 }
 
-function v2BlocksForArtifacts(blocks) {
+function v2BlocksForArtifacts(blocks, nodeId = '') {
   const out = [];
-  for (const b of (blocks || [])) {
-    if (!b || b.type !== 'tool') continue;
+  const list = blocks || [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const b = list[idx];
+    if (!b || (b.kind !== 'tool' && b.type !== 'tool')) continue;
     let name = b.name || '';
-    let args = b.args && typeof b.args === 'object' ? b.args : null;
-    if (name === 'call_mcp_tool' && args && args.ServerName === 'chattering' && args.ToolName) {
+    let args = b.args && typeof b.args === 'object' ? { ...b.args } : null;
+    let argsTruncated = false;
+    if (b.artifact && typeof b.artifact === 'object') {
+      if (b.artifact.kind === 'widget') {
+        name = 'show';
+        args = { ...(args || {}), title: b.artifact.title || (args && args.title) || '' };
+        if (!args.html) argsTruncated = true;
+      } else if (b.artifact.kind === 'files' && b.artifact.path) {
+        name = 'artifact';
+        args = {
+          ...(args || {}),
+          path: b.artifact.path,
+          title: b.artifact.title || '',
+          type: b.artifact.type || 'auto',
+        };
+      }
+    } else if (name === 'call_mcp_tool' && args && args.ServerName === 'chattering' && args.ToolName) {
       name = String(args.ToolName);
-      args = (args.Arguments && typeof args.Arguments === 'object') ? args.Arguments : {};
+      args = (args.Arguments && typeof args.Arguments === 'object') ? { ...args.Arguments } : {};
+      if (name === 'show' && !args.html) argsTruncated = true;
     } else if ((name === 'write_file' || name === 'edit_file') && args) {
       name = name === 'write_file' ? 'write' : 'edit';
       args = { ...args, path: args.path || args.Path || '' };
+    } else if ((name === 'show' || name === 'mcp__chattering__show') && (!args || !args.html)) {
+      argsTruncated = true;
     }
     out.push({
       kind: 'tool',
-      callId: b.callId || b.id || '',
+      callId: b.callId || b.id || (nodeId ? `${nodeId}:tool:${idx}` : `tool_${idx}`),
       name,
       phase: b.done ? 'done' : 'running',
       error: !!b.isError,
       rawArgs: args ? JSON.stringify(args) : '',
+      ...(argsTruncated ? { argsTruncated: true } : {}),
     });
   }
   return out;
@@ -19255,10 +19315,14 @@ async function showV2Chat({
   createdSetup = null,
   scrollTarget = null,
   highlightQuery = '',
+  project = undefined,
+  selectScope = false,
 } = {}) {
   markSettingsClosed();
   if (progressStream) { progressStream.close(); progressStream = null; }
+  _v2PendingSelectScope = !!selectScope;
   const resolvedCwd = draftCwd || (draftProjectId ? projectCwdFor(draftProjectId) : '');
+  const routeProject = project !== undefined ? project : (draftProjectId || undefined);
   const hash = v1Key
     ? 'v2=' + encodeURIComponent('v1:' + v1Key)
     : convId
@@ -19266,7 +19330,10 @@ async function showV2Chat({
       : 'v2';
   const alreadyMounted = viewKind === 'v2' && window._v2ChatHandle;
   if (alreadyMounted) {
-    if (hash !== currentHash) setRoute('v2', hash);
+    if (hash !== currentHash) setRoute('v2', hash, { project: routeProject, selectScope });
+    else if (routeProject !== undefined && restoringScopeEntry !== nav.current()?.id) {
+      adoptWorkspaceProject(routeProject, { select: selectScope, stamp: true });
+    }
     if (v1Key) return window._v2ChatHandle.openV1Key(v1Key, { scroll: scrollTarget, query: highlightQuery });
     if (convId) return window._v2ChatHandle.openConversation(convId, { scroll: scrollTarget, query: highlightQuery });
     return window._v2ChatHandle.startDraft({
@@ -19280,7 +19347,7 @@ async function showV2Chat({
     });
   }
   unmountV2Chat();
-  setRoute('v2', hash);
+  setRoute('v2', hash, { project: routeProject, selectScope });
   const viewEl = $('view');
   if (!viewEl) return;
   viewEl.innerHTML = '<div style="padding:24px;color:var(--text-dim)">Loading chat…</div>';
@@ -19333,7 +19400,7 @@ async function showV2Chat({
               const slot = n && n.id ? el.querySelector(`[data-v2-art-node="${CSS.escape(n.id)}"]`) : null;
               if (!slot) continue;
               const prev = slot.querySelector('[data-live-arts]');
-              const strip = Artifacts.liveStrip(prev, convKey, v2BlocksForArtifacts(n.blocks));
+              const strip = Artifacts.liveStrip(prev, convKey, v2BlocksForArtifacts(n.blocks, n.id));
               if (strip && strip !== prev) slot.replaceChildren(strip);
               else if (!strip && prev) prev.remove();
             }
@@ -19365,7 +19432,9 @@ async function showV2Chat({
       onConvChanged: (id, fromV1Key = null) => {
         if (viewKind !== 'v2') return;
         const wasDraft = !activeRel;
-        activateV2SidebarKey(id, fromV1Key || v1Key || null);
+        const selScope = _v2PendingSelectScope;
+        _v2PendingSelectScope = false;
+        activateV2SidebarKey(id, fromV1Key || v1Key || null, { selectScope: selScope });
         if (id && wasDraft && window.Pair && typeof Pair.intoDraft === 'function' && Pair.intoDraft()) {
           try { Pair.carryInto('v2:' + id, { path: typeof fileWs !== 'undefined' && fileWs ? fileWs.path : null }); } catch {}
         }

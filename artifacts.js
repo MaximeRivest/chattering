@@ -254,13 +254,14 @@
   // (server.js reads the same arguments); null when the step made none.
   // Each run event repeats every step, a widget's page included: a finished
   // call is read once.
-  const liveRead = new Map(); // call id → its artifact, or null
-  function liveArtifact(b) {
+  const liveRead = new Map(); // (key + '|' + callId) → its artifact, or null
+  function liveArtifact(key, b) {
     if (!b || b.kind !== 'tool' || !b.callId || b.phase !== 'done' || b.error) return null;
-    if (liveRead.has(b.callId)) return liveRead.get(b.callId);
+    const cacheKey = (key || '') + '|' + b.callId;
+    if (liveRead.has(cacheKey)) return liveRead.get(cacheKey);
     const a = readLiveArtifact(b);
-    liveRead.set(b.callId, a);
-    if (liveRead.size > 500) liveRead.delete(liveRead.keys().next().value);
+    liveRead.set(cacheKey, a);
+    if (liveRead.size > 1500) liveRead.delete(liveRead.keys().next().value);
     return a;
   }
   function readLiveArtifact(b) {
@@ -299,7 +300,7 @@
   // saved conversation already shows is not drawn twice.
   function liveStrip(prev, key, blocks) {
     const calls = [];
-    for (const b of blocks) { const a = liveArtifact(b); if (a) calls.push({ role: 'tool', id: b.callId, eid: '', artifact: a }); }
+    for (const b of blocks) { const a = liveArtifact(key, b); if (a) calls.push({ role: 'tool', id: b.callId, eid: '', artifact: a }); }
     const transcript = document.getElementById('conversationTranscript');
     const shown = id => transcript && transcript.querySelector(`[data-art-key="${CSS.escape(key)}"][data-art-call="${CSS.escape(id)}"]`);
     const want = calls.filter(m => !shown(m.id));

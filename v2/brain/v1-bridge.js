@@ -1110,8 +1110,12 @@ function createV2Bridge({
   function getWidgetHtml(convId, callId) {
     const nodes = notebook.getConversationNodes(convId);
     for (const n of nodes) {
-      for (const b of n.blocks || []) {
-        if (!b || b.kind !== 'tool' || b.callId !== callId) continue;
+      const list = n.blocks || [];
+      for (let idx = 0; idx < list.length; idx++) {
+        const b = list[idx];
+        if (!b || b.kind !== 'tool') continue;
+        const bid = b.callId || b.id || `${n.id}:tool:${idx}`;
+        if (bid !== callId) continue;
         const toolName = String(b.name || '').replace(/^mcp__chattering__/, '');
         const args = b.args || {};
         const mcpShow = toolName === 'call_mcp_tool' && args.ServerName === 'chattering' && args.ToolName === 'show'
