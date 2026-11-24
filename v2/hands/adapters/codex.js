@@ -1,14 +1,16 @@
 'use strict';
 // Codex Translator Plug (`codex app-server`, JSON-RPC 2.0 over stdio).
 //
-// Highlights:
-//   - Discovers real models & rate limits via lock-free `codex app-server`
-//   - Full streaming: thinking summaries, answer text, live command output, diffs
+// Full parity support in Chattering v2:
+//   - Discovers real models, rate limits, and alternate accounts (`~/.codex-accounts/*`)
+//   - Full streaming: thinking summaries, answer text, live command output, diffs,
+//     and inline subagent / collab items (`subagent_event`)
 //   - FULL clickable interactive approval cards (`ask` mode: command execution,
-//     file change, and tool user-input prompts) right inside Chattering's timeline!
-//   - Seamless cross-agent catch-up via native `thread/inject_items`
+//     file change, and `requestUserInput` multiple-choice + write-in prompts)
+//   - Turn-exact native branching via `thread/fork` (`lastTurnId`), seamless
+//     cross-agent catch-up via `thread/inject_items`, and kernel `bwrap` `Just look`
 //   - Releases the app-server process immediately after turn settlement so
-//     Codex's single-writer thread lock never locks out desktop Codex!
+//     Codex's single-writer thread lock never locks out desktop Codex
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -18,8 +20,22 @@ const {
   capabilitySupported,
   mapEffortToNative,
 } = require('../../protocol/schema.js');
-const { findBin, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { resolveRealAndAlt, chatteringMcpScript, chatteringToolNote } = require('./base.js');
+const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
+const {
+  resolveRealAndAlt,
+  chatteringMcpScript,
+  chatteringToolNote,
+  listNamedAccountDirs,
+} = require('./base.js');
+
+function accountEnv(account, env = process.env) {
+  if (!account || account === 'default') return {};
+  const dir = path.join(homeDir(env), '.codex-accounts', account);
+  if (!fs.existsSync(dir)) {
+    throw Object.assign(new Error(`Codex account "${account}" not found.`), { status: 404 });
+  }
+  return { CODEX_HOME: dir };
+}
 
 function findCodexRolloutFile(env, threadId) {
   if (!threadId) return null;
@@ -47,7 +63,7 @@ const APPROVAL_METHODS = new Set([
   'item/fileChange/requestApproval',
   'item/tool/requestUserInput',
 ]);
-let cachedCatalog = null;
+const catalogCache = new Map();
 
 function findCodex(env = process.env) {
   const override = env.CHATTERING_CODEX || process.env.CHATTERING_CODEX;
@@ -59,8 +75,8 @@ function findCodex(env = process.env) {
   ]);
 }
 
-function startRpcClient(bin, env, cwd, extraArgs = [], extraEnv = {}) {
-  const child = spawn(bin, [...extraArgs, 'app-server'], {
+function startRpcClient(launchFile, launchArgs, env, cwd, extraEnv = {}) {
+  const child = spawn(launchFile, launchArgs, {
     cwd: cwd || homeDir(env),
     env: cleanChildEnv(env, extraEnv),
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -167,70 +183,84 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
     })];
   }
 
-  const now = Date.now();
-  if (!cachedCatalog || refresh || now - cachedCatalog.at > MODEL_CACHE_MS) {
-    const version = await new Promise(res => execFile(bin, ['--version'], { env: cleanChildEnv(env), timeout: 5000 }, (e, so) => res(e ? null : String(so || '').trim().split('\n')[0]))).catch(() => null);
-    let models = [];
-    let quota = null;
-    let error = null;
-    const rpc = startRpcClient(bin, env, cwd);
-    try {
-      await rpc.request('initialize', { clientInfo: { name: 'chattering-v2', title: 'Chattering v2', version: '2' } }, 10000);
-      rpc.notify('initialized');
-      const mRes = await rpc.request('model/list', {}, 12000).catch(() => null);
-      const rawList = mRes && (Array.isArray(mRes.data) ? mRes.data : Array.isArray(mRes.models) ? mRes.models : []);
-      models = rawList.filter(m => m && (m.id || m.model)).map(m => {
-        const id = m.id || m.model;
-        const efforts = Array.isArray(m.supportedReasoningEfforts) && m.supportedReasoningEfforts.length
-          ? m.supportedReasoningEfforts.map(e => typeof e === 'string' ? e : (e && e.reasoningEffort) || '').filter(Boolean)
-          : EFFORTS;
-        return {
-          id,
-          label: m.displayName || m.name || id,
-          group: 'Codex',
-          efforts,
-          supportsImages: true,
-        };
-      });
-      const rRes = await rpc.request('account/rateLimits/read', {}, 6000).catch(() => null);
-      const rl = rRes && (rRes.rateLimits || rRes);
-      if (rl && rl.primary && typeof rl.primary.usedPercent === 'number') {
-        const bits = [`${Math.round(rl.primary.usedPercent)}% of primary`];
-        if (rl.secondary && typeof rl.secondary.usedPercent === 'number') bits.push(`${Math.round(rl.secondary.usedPercent)}% of weekly`);
-        quota = { label: bits.join(' · ') };
+  const accounts = listNamedAccountDirs('.codex-accounts', env);
+  const hasBwrap = !!findBwrap(env);
+  const out = [];
+
+  for (const account of accounts) {
+    const slot = `${homeDir(env)}:${account}`;
+    const now = Date.now();
+    let hit = catalogCache.get(slot);
+    if (!hit || refresh || now - hit.at > MODEL_CACHE_MS) {
+      const mergedEnv = { ...env, ...accountEnv(account, env) };
+      const version = await new Promise(res => execFile(bin, ['--version'], { env: cleanChildEnv(mergedEnv), timeout: 5000 }, (e, so) => res(e ? null : String(so || '').trim().split('\n')[0]))).catch(() => null);
+      let models = [];
+      let quota = null;
+      let error = null;
+      const rpc = startRpcClient(bin, ['app-server'], mergedEnv, cwd);
+      try {
+        await rpc.request('initialize', { clientInfo: { name: 'chattering-v2', title: 'Chattering v2', version: '2' } }, 10000);
+        rpc.notify('initialized');
+        const mRes = await rpc.request('model/list', {}, 12000).catch(() => null);
+        const rawList = mRes && (Array.isArray(mRes.data) ? mRes.data : Array.isArray(mRes.models) ? mRes.models : []);
+        models = rawList.filter(m => m && (m.id || m.model)).map(m => {
+          const id = m.id || m.model;
+          const efforts = Array.isArray(m.supportedReasoningEfforts) && m.supportedReasoningEfforts.length
+            ? m.supportedReasoningEfforts.map(e => typeof e === 'string' ? e : (e && e.reasoningEffort) || '').filter(Boolean)
+            : EFFORTS;
+          return {
+            id,
+            label: m.displayName || m.name || id,
+            group: 'Codex',
+            efforts,
+            supportsImages: true,
+          };
+        });
+        const rRes = await rpc.request('account/rateLimits/read', {}, 6000).catch(() => null);
+        const rl = rRes && (rRes.rateLimits || rRes);
+        if (rl && rl.primary && typeof rl.primary.usedPercent === 'number') {
+          const bits = [`${Math.round(rl.primary.usedPercent)}% of primary`];
+          if (rl.secondary && typeof rl.secondary.usedPercent === 'number') bits.push(`${Math.round(rl.secondary.usedPercent)}% of weekly`);
+          quota = { label: bits.join(' · ') };
+        }
+      } catch (e) {
+        error = e.message;
+      } finally {
+        rpc.kill();
       }
-    } catch (e) {
-      error = e.message;
-    } finally {
-      rpc.kill();
+      if (!models.length && !error) {
+        models = [{ id: 'gpt-5.4', label: 'GPT-5.4', group: 'Codex', efforts: EFFORTS, supportsImages: true }];
+      }
+      hit = { at: now, version, models, quota, error };
+      catalogCache.set(slot, hit);
     }
-    if (!models.length && !error) {
-      models = [{ id: 'gpt-5.4', label: 'GPT-5.4', group: 'Codex', efforts: EFFORTS, supportsImages: true }];
-    }
-    cachedCatalog = { at: now, version, models, quota, error };
+
+    out.push(makeAdapterDescriptor({
+      id: 'codex',
+      name: 'Codex',
+      maker: 'OpenAI',
+      account,
+      accountLabel: account === 'default' ? 'Codex' : `Codex (${account})`,
+      available: hit.models.length > 0 && !hit.error,
+      unavailableReason: hit.error,
+      version: hit.version,
+      models: hit.models,
+      defaultModelId: hit.models[0] ? hit.models[0].id : null,
+      quota: hit.quota,
+      capabilities: {
+        streaming: capabilitySupported('codex-app-server'),
+        images: capabilitySupported('codex-app-server'),
+        thinking: capabilitySupported('codex-app-server'),
+        look: hasBwrap ? capabilitySupported('bwrap+codex-ro') : capabilitySupported('codex-read-only-sandbox'),
+        ask: capabilitySupported('codex-jsonrpc-approvals'),
+        full: capabilitySupported('codex-full-access'),
+        nativeContinue: capabilitySupported('codex-thread-resume'),
+        nativeFork: capabilitySupported('codex-thread-fork'),
+      },
+    }));
   }
 
-  return [makeAdapterDescriptor({
-    id: 'codex',
-    name: 'Codex',
-    maker: 'OpenAI',
-    available: cachedCatalog.models.length > 0 && !cachedCatalog.error,
-    unavailableReason: cachedCatalog.error,
-    version: cachedCatalog.version,
-    models: cachedCatalog.models,
-    defaultModelId: cachedCatalog.models[0] ? cachedCatalog.models[0].id : null,
-    quota: cachedCatalog.quota,
-    capabilities: {
-      streaming: capabilitySupported('codex-app-server'),
-      images: capabilitySupported('codex-app-server'),
-      thinking: capabilitySupported('codex-app-server'),
-      look: capabilitySupported('codex-read-only-sandbox'),
-      ask: capabilitySupported('codex-jsonrpc-approvals'),
-      full: capabilitySupported('codex-full-access'),
-      nativeContinue: capabilitySupported('codex-thread-resume'),
-      nativeFork: capabilitySupported('codex-thread-fork'),
-    },
-  })];
+  return out;
 }
 
 function approvalFromCodexRequest(rpcMsg) {
@@ -262,14 +292,13 @@ function approvalFromCodexRequest(rpcMsg) {
       ],
     };
   }
-  // item/tool/requestUserInput
   const questions = Array.isArray(p.questions) ? p.questions : [];
   const firstQ = questions[0] || {};
   const opts = Array.isArray(firstQ.options) ? firstQ.options : [];
   return {
     approvalKind: 'question',
     subject: firstQ.question || p.prompt || 'Codex asks for your input',
-    detail: { questions },
+    detail: { questions, allowFreeText: true },
     choices: opts.length
       ? opts.map(o => ({ id: String(o.label || o.id || o), label: String(o.label || o), effect: 'other', scope: 'once' }))
       : [
@@ -291,7 +320,16 @@ function runTurn(req, emit) {
   }
 
   const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : homeDir(env);
-  const mcpScript = env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE)
+  const account = req.accountId || 'default';
+  let acctEnv;
+  try {
+    acctEnv = accountEnv(account, env);
+  } catch (e) {
+    return { abort: () => {}, respondApproval: () => false, done: Promise.reject(e) };
+  }
+  const mergedEnv = { ...env, ...acctEnv };
+
+  const mcpScript = mergedEnv && (mergedEnv.CHATTERING_PORT || mergedEnv.CHATTERING_TOKEN || mergedEnv.CHATTERING_TOKEN_FILE)
     ? chatteringMcpScript()
     : null;
   const codexExtraArgs = [];
@@ -303,7 +341,22 @@ function runTurn(req, emit) {
       '-c', `mcp_servers.chattering.args=[${JSON.stringify(mcpScript)}]`
     );
   }
-  const rpc = startRpcClient(bin, env, cwd, codexExtraArgs, codexExtraEnv);
+
+  const appServerArgs = [...codexExtraArgs, 'app-server'];
+  let launch = { file: bin, args: appServerArgs };
+  if (req.accessMode === 'look' && findBwrap(mergedEnv)) {
+    const codexStateDir = mergedEnv.CODEX_HOME || path.join(homeDir(mergedEnv), '.codex');
+    fs.mkdirSync(codexStateDir, { recursive: true, mode: 0o700 });
+    launch = wrapCommand(bin, appServerArgs, {
+      agentId: 'codex',
+      cwd,
+      access: 'look',
+      extraWritable: [codexStateDir],
+      env: mergedEnv,
+    });
+  }
+
+  const rpc = startRpcClient(launch.file, launch.args, mergedEnv, cwd, codexExtraEnv);
   const pendingApprovals = new Map(); // nativeRequestId -> rpcMsg
   let threadId = req.nativeSessionId || null;
   let threadPath = req.nativeSessionPath || null;
@@ -329,8 +382,20 @@ function runTurn(req, emit) {
     rpc.setHandlers({
       onClose(why) {
         if (!settled) {
-          if (aborted) finish({ status: 'cancelled', nativeSessionId: threadId, text: finalText.trimEnd(), usage });
-          else finish(null, why);
+          const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(mergedEnv, threadId));
+          if (aborted) {
+            finish({
+              status: 'cancelled',
+              nativeSessionId: threadId,
+              nativeSessionPath: rp.sessionPath,
+              nativeTurnId: turnId,
+              altPaths: rp.altPaths,
+              text: finalText.trimEnd(),
+              usage,
+            });
+          } else {
+            finish(null, why);
+          }
         }
       },
       onServerRequest(msg) {
@@ -354,7 +419,7 @@ function runTurn(req, emit) {
             if (p.thread && p.thread.id) {
               threadId = p.thread.id;
               if (p.thread.path || p.thread.rolloutPath) threadPath = p.thread.path || p.thread.rolloutPath;
-              const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(env, threadId));
+              const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(mergedEnv, threadId));
               if (rp.sessionPath) threadPath = rp.sessionPath;
               emit({ kind: 'native_session', sessionId: threadId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
             }
@@ -387,6 +452,19 @@ function runTurn(req, emit) {
             } else if (item.type === 'fileChange') {
               const files = (item.changes || []).map(c => c.path).filter(Boolean).join(', ');
               emit({ kind: 'tool_start', callId: item.id, name: 'apply_patch', args: { changes: item.changes || [] }, summary: files.slice(0, 160) });
+            } else if (item.type === 'collabAgentToolCall' || item.type === 'subagent') {
+              const title = String(item.agentRole || item.tool || 'Subagent').slice(0, 120);
+              emit({ kind: 'tool_start', callId: item.id, name: 'subagent', args: { prompt: item.prompt || '' }, summary: title });
+              emit({
+                kind: 'subagent_event',
+                subagentId: item.id,
+                parentCallId: item.id,
+                title,
+                role: String(item.agentRole || 'subagent'),
+                status: 'running',
+                summary: String(item.prompt || '').slice(0, 300),
+                sessionId: item.receiverThreadId || null,
+              });
             } else if (item.type === 'mcpToolCall' || item.type === 'webSearch' || item.type === 'dynamicToolCall') {
               emit({ kind: 'tool_start', callId: item.id, name: item.tool || item.type, args: item.arguments || { query: item.query || '' }, summary: String(item.query || item.tool || '').slice(0, 160) });
             }
@@ -394,7 +472,21 @@ function runTurn(req, emit) {
           }
           case 'item/completed': {
             const item = p.item || {};
-            if (item.type === 'commandExecution' || item.type === 'fileChange' || item.type === 'mcpToolCall' || item.type === 'webSearch' || item.type === 'dynamicToolCall') {
+            if (item.type === 'collabAgentToolCall' || item.type === 'subagent') {
+              const out = String(item.result || item.message || '');
+              const isError = item.status === 'failed' || !!item.error;
+              emit({
+                kind: 'subagent_event',
+                subagentId: item.id,
+                parentCallId: item.id,
+                title: String(item.agentRole || item.tool || 'Subagent').slice(0, 120),
+                role: String(item.agentRole || 'subagent'),
+                status: isError ? 'failed' : 'completed',
+                summary: out.slice(0, 1000),
+                sessionId: item.receiverThreadId || null,
+              });
+              emit({ kind: 'tool_end', callId: item.id, name: 'subagent', output: out, isError });
+            } else if (item.type === 'commandExecution' || item.type === 'fileChange' || item.type === 'mcpToolCall' || item.type === 'webSearch' || item.type === 'dynamicToolCall') {
               const out = item.type === 'commandExecution'
                 ? String(item.aggregatedOutput || toolOut.get(item.id) || '')
                 : item.type === 'fileChange'
@@ -419,14 +511,31 @@ function runTurn(req, emit) {
             break;
           case 'turn/completed': {
             const turn = p.turn || {};
-            const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(env, threadId));
+            if (turn.id) turnId = turn.id;
+            const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(mergedEnv, threadId));
             if (turn.status === 'interrupted' || aborted) {
-              finish({ status: 'cancelled', nativeSessionId: threadId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd(), usage });
+              finish({
+                status: 'cancelled',
+                nativeSessionId: threadId,
+                nativeSessionPath: rp.sessionPath,
+                nativeTurnId: turnId,
+                altPaths: rp.altPaths,
+                text: finalText.trimEnd(),
+                usage,
+              });
             } else if (turn.status === 'failed' || turn.error) {
               const errMsg = String((turn.error && (turn.error.message || turn.error)) || 'Codex turn failed');
               finish(null, new Error(errMsg));
             } else {
-              finish({ status: 'completed', nativeSessionId: threadId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd(), usage });
+              finish({
+                status: 'completed',
+                nativeSessionId: threadId,
+                nativeSessionPath: rp.sessionPath,
+                nativeTurnId: turnId,
+                altPaths: rp.altPaths,
+                text: finalText.trimEnd(),
+                usage,
+              });
             }
             break;
           }
@@ -446,11 +555,34 @@ function runTurn(req, emit) {
           ...(req.modelId ? { model: req.modelId } : {}),
         };
 
-        if (threadId) {
+        let usedNativeThread = false;
+        if (req.forkFrom && req.forkFrom.nativeSessionId) {
+          try {
+            const r = await rpc.request('thread/fork', {
+              threadId: req.forkFrom.nativeSessionId,
+              ...(req.forkFrom.nativeTurnId ? { lastTurnId: req.forkFrom.nativeTurnId } : {}),
+              excludeTurns: true,
+              ...baseOpts,
+            }, 20000);
+            threadId = (r && r.thread && r.thread.id) || threadId;
+            if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
+            if (threadId) {
+              usedNativeThread = true;
+              const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(mergedEnv, threadId));
+              if (rp.sessionPath) threadPath = rp.sessionPath;
+              emit({ kind: 'native_session', sessionId: threadId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+            }
+          } catch {
+            threadId = null;
+          }
+        } else if (threadId) {
           const r = await rpc.request('thread/resume', { threadId, excludeTurns: true, ...baseOpts }, 20000);
           threadId = (r && r.thread && r.thread.id) || threadId;
           if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
-        } else {
+          usedNativeThread = true;
+        }
+
+        if (!usedNativeThread) {
           const r = await rpc.request('thread/start', {
             ...baseOpts,
             ...(mcpScript ? { developerInstructions: chatteringToolNote('chattering:') } : {}),
@@ -458,12 +590,11 @@ function runTurn(req, emit) {
           threadId = (r && r.thread && r.thread.id) || threadId;
           if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
           if (threadId) {
-            const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(env, threadId));
+            const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(mergedEnv, threadId));
             if (rp.sessionPath) threadPath = rp.sessionPath;
             emit({ kind: 'native_session', sessionId: threadId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
           }
 
-          // Native handoff catch-up via `thread/inject_items` when switching into Codex!
           if (Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
             const items = req.handoffTurns.map(t => ({
               type: 'message',
@@ -502,14 +633,16 @@ function runTurn(req, emit) {
       }
       setTimeout(() => rpc.kill(), 800).unref();
     },
-    respondApproval(nativeRequestId, choiceId) {
+    respondApproval(nativeRequestId, choiceId, extra = {}) {
       const msg = pendingApprovals.get(String(nativeRequestId));
       if (!msg) return false;
       pendingApprovals.delete(String(nativeRequestId));
       if (msg.method === 'item/tool/requestUserInput') {
         const questions = (msg.params && msg.params.questions) || [];
+        const freeText = typeof extra.freeText === 'string' && extra.freeText.trim() ? extra.freeText.trim() : null;
+        const answerVal = freeText || String(choiceId);
         const answers = {};
-        if (questions[0] && questions[0].id) answers[questions[0].id] = { answers: [String(choiceId)] };
+        if (questions[0] && questions[0].id) answers[questions[0].id] = { answers: [answerVal] };
         return rpc.respond(msg.id, { answers });
       }
       const decision = choiceId === 'acceptForSession' ? 'acceptForSession' : choiceId === 'accept' ? 'accept' : 'decline';

@@ -1,11 +1,14 @@
 'use strict';
 // Pi Translator Plug (`pi --mode rpc`).
 //
-// Discovers all models configured in the person's Pi (Anthropic, OpenAI,
-// Google, local llama.cpp, etc.) via `pi --list-models`, runs turns over
-// Pi's structured JSONL RPC protocol, preserves native session continuity,
-// supports images, reasoning effort, interactive extension dialogs, and
-// real kernel read-only sandboxing in `Just look` mode.
+// Full parity support in Chattering v2:
+//   - Discovers all models configured in the person's Pi (Anthropic, OpenAI,
+//     Google, local llama.cpp, etc.) via `pi --list-models`
+//   - Runs turns over Pi's structured JSONL RPC protocol with live streaming,
+//     thinking, partial tool output, and extension UI dialogs
+//   - Clickable `Ask me first` permission cards via `extensions/ask-mode.ts`
+//   - Turn-exact native JSONL branching (`forkPiSessionFile` by line count or entryId)
+//   - Inline `delegate` subagent events + kernel `bwrap` read-only `Just look` mode
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -14,12 +17,16 @@ const { spawn, execFile } = require('node:child_process');
 const {
   makeAdapterDescriptor,
   capabilitySupported,
-  capabilityUnsupported,
   mapEffortToNative,
 } = require('../../protocol/schema.js');
 const { buildPiImportLines } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { summarizeArgs, resolveRealAndAlt, chatteringPiExtensionArgs } = require('./base.js');
+const {
+  summarizeArgs,
+  resolveRealAndAlt,
+  chatteringPiExtensionArgs,
+  chatteringAskPiExtensionPath,
+} = require('./base.js');
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MODEL_CACHE_MS = 5 * 60 * 1000;
@@ -54,7 +61,6 @@ function parsePiListModels(stdout) {
   for (const rawLine of String(stdout || '').split('\n')) {
     const line = rawLine.trim();
     if (!line || /^provider\s+model\b/i.test(line) || /^[-=]+/.test(line)) continue;
-    // Columns: provider  model  context  max-out  thinking  images
     const parts = line.split(/\s{2,}|\t+/).map(s => s.trim()).filter(Boolean);
     if (parts.length < 2) continue;
     const provider = parts[0];
@@ -131,10 +137,10 @@ async function discover({ env = process.env, refresh = false } = {}) {
       images: capabilitySupported('pi-rpc'),
       thinking: capabilitySupported('pi-rpc'),
       look: hasBwrap ? capabilitySupported('bwrap+tools') : capabilitySupported('read-only-tools'),
-      ask: capabilityUnsupported('Pi executes its built-in tools directly without per-command approval prompts. Use Just look or Full access.'),
+      ask: capabilitySupported('pi-ask-extension'),
       full: capabilitySupported('pi-rpc'),
       nativeContinue: capabilitySupported('pi-jsonl'),
-      nativeFork: capabilitySupported('pi-jsonl'),
+      nativeFork: capabilitySupported('pi-jsonl-fork'),
     },
   })];
 }
@@ -144,6 +150,103 @@ function sessionsStoreDir(env = process.env) {
   const dir = path.join(base, 'pi-sessions');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
+}
+
+function readPiFilePosition(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return { nativeLineCount: null, nativeEntryId: null };
+    const lines = fs.readFileSync(filePath, 'utf8').split('\n').filter(l => l.trim());
+    let lastEntryId = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const rec = JSON.parse(lines[i]);
+        if (rec && rec.id && rec.type !== 'session') {
+          lastEntryId = rec.id;
+          break;
+        }
+      } catch {}
+    }
+    return { nativeLineCount: lines.length, nativeEntryId: lastEntryId };
+  } catch {
+    return { nativeLineCount: null, nativeEntryId: null };
+  }
+}
+
+// Copy an exact prefix/branch of an existing Pi JSONL file into a fresh session file
+// without mutating the source session or leaking later turns.
+function forkPiSessionFile(forkFrom, targetPath, newSessionId, cwd, writeOpts) {
+  if (!forkFrom || !forkFrom.nativeSessionPath || !fs.existsSync(forkFrom.nativeSessionPath)) {
+    return false;
+  }
+  try {
+    const rawLines = fs.readFileSync(forkFrom.nativeSessionPath, 'utf8').split('\n').filter(l => l.trim());
+    if (!rawLines.length) return false;
+    const parsed = [];
+    for (const l of rawLines) {
+      try { parsed.push(JSON.parse(l)); } catch {}
+    }
+    if (!parsed.length) return false;
+
+    let keptRecords = null;
+    if (Number.isInteger(forkFrom.nativeLineCount) && forkFrom.nativeLineCount > 0) {
+      keptRecords = parsed.slice(0, forkFrom.nativeLineCount);
+    } else if (forkFrom.nativeEntryId) {
+      // Walk tree ancestry up to `nativeEntryId` plus any toolResults directly parented to it.
+      const byId = new Map();
+      let prevId = null;
+      for (const r of parsed) {
+        if (r.type === 'session') continue;
+        if (r.id) {
+          const pid = Object.prototype.hasOwnProperty.call(r, 'parentId') ? r.parentId : prevId;
+          byId.set(r.id, { r, parentId: pid });
+          prevId = r.id;
+        }
+      }
+      if (byId.has(forkFrom.nativeEntryId)) {
+        const chainIds = new Set();
+        let cur = forkFrom.nativeEntryId;
+        while (cur && byId.has(cur) && !chainIds.has(cur)) {
+          chainIds.add(cur);
+          cur = byId.get(cur).parentId;
+        }
+        // Also include trailing toolResult entries directly attached to `nativeEntryId`
+        for (const [id, info] of byId) {
+          if (info.parentId && chainIds.has(info.parentId) && info.r.message && info.r.message.role === 'toolResult') {
+            chainIds.add(id);
+          }
+        }
+        keptRecords = parsed.filter(r => r.type === 'session' || (r.id && chainIds.has(r.id)));
+      }
+    } else if (forkFrom.isTip) {
+      keptRecords = parsed;
+    }
+
+    if (!keptRecords || !keptRecords.length) return false;
+    const nowIso = new Date().toISOString();
+    const outLines = [];
+    let wroteHeader = false;
+    for (const r of keptRecords) {
+      if (r.type === 'session') {
+        outLines.push(JSON.stringify({
+          ...r,
+          id: newSessionId,
+          cwd: r.cwd || cwd,
+          timestamp: nowIso,
+          forkedFrom: forkFrom.nativeSessionId || r.id || undefined,
+        }));
+        wroteHeader = true;
+      } else {
+        outLines.push(JSON.stringify(r));
+      }
+    }
+    if (!wroteHeader) {
+      outLines.unshift(JSON.stringify({ type: 'session', version: 3, id: newSessionId, timestamp: nowIso, cwd }));
+    }
+    fs.writeFileSync(targetPath, outLines.join('\n') + '\n', writeOpts);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function runTurn(req, emit) {
@@ -169,17 +272,18 @@ function runTurn(req, emit) {
   let sessionPath = req.nativeSessionPath || null;
   let sessionId = req.nativeSessionId || crypto.randomUUID();
 
-  // If no existing native session, create one in the person's real Pi session folder
-  // (using standard Pi naming so CLI `pi --resume` and v1 tooling recognize it too).
   if (!sessionPath || !fs.existsSync(sessionPath)) {
     const tsPrefix = new Date().toISOString().replace(/[:.]/g, '-');
     sessionPath = req.piSessionDir
       ? path.join(storeDir, `${tsPrefix}_${sessionId}.jsonl`)
       : path.join(storeDir, `${sessionId}.jsonl`);
-    if (Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
+    const writeOpts = req.piSessionDir ? undefined : { mode: 0o600 };
+    const forkedOk = req.forkFrom
+      ? forkPiSessionFile(req.forkFrom, sessionPath, sessionId, cwd, writeOpts)
+      : false;
+    if (!forkedOk && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
       const lines = buildPiImportLines({ sessionId, cwd, turns: req.handoffTurns, targetAgentName: 'Pi' });
-      const opts = req.piSessionDir ? undefined : { mode: 0o600 };
-      fs.writeFileSync(sessionPath, lines.map(l => JSON.stringify(l)).join('\n') + '\n', opts);
+      fs.writeFileSync(sessionPath, lines.map(l => JSON.stringify(l)).join('\n') + '\n', writeOpts);
     }
   }
 
@@ -187,7 +291,13 @@ function runTurn(req, emit) {
   const canonicalSessionPath = resolvedPath.sessionPath || sessionPath;
   const altPaths = resolvedPath.altPaths;
 
-  const args = [...cmd.prefixArgs, '--mode', 'rpc', '--session', canonicalSessionPath, ...chatteringPiExtensionArgs(env)];
+  const extArgs = [...chatteringPiExtensionArgs(env)];
+  if (req.accessMode === 'ask') {
+    const askExt = chatteringAskPiExtensionPath();
+    if (askExt) extArgs.push('-e', askExt);
+  }
+
+  const args = [...cmd.prefixArgs, '--mode', 'rpc', '--session', canonicalSessionPath, ...extArgs];
   if (req.modelId) {
     const slash = req.modelId.indexOf('/');
     if (slash > 0) {
@@ -215,7 +325,7 @@ function runTurn(req, emit) {
 
   let child = null;
   let aborted = false;
-  const pendingDialogs = new Map(); // nativeRequestId -> { id, method }
+  const pendingDialogs = new Map(); // nativeRequestId -> rec
 
   const done = new Promise((resolve, reject) => {
     try {
@@ -223,6 +333,7 @@ function runTurn(req, emit) {
         cwd,
         env: cleanChildEnv(env, {
           CHATTERING_SESSION: req.chatteringKey || canonicalSessionPath,
+          ...(req.accessMode === 'ask' ? { CHATTERING_PI_ASK: '1' } : {}),
         }),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -245,6 +356,20 @@ function runTurn(req, emit) {
       try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
     };
 
+    const buildOutcome = status => {
+      const pos = readPiFilePosition(canonicalSessionPath);
+      return {
+        status,
+        nativeSessionId: sessionId,
+        nativeSessionPath: canonicalSessionPath,
+        nativeLineCount: pos.nativeLineCount,
+        nativeEntryId: pos.nativeEntryId,
+        altPaths,
+        text: finalText.trimEnd(),
+        usage,
+      };
+    };
+
     const finish = (outcome, err) => {
       if (settled) return;
       settled = true;
@@ -257,8 +382,8 @@ function runTurn(req, emit) {
     child.on('error', err => finish(null, err));
     child.on('exit', code => {
       if (!settled) {
-        if (aborted) finish({ status: 'cancelled', nativeSessionId: sessionId, nativeSessionPath: sessionPath, text: finalText, usage });
-        else if (code === 0) finish({ status: 'completed', nativeSessionId: sessionId, nativeSessionPath: sessionPath, text: finalText, usage });
+        if (aborted) finish(buildOutcome('cancelled'));
+        else if (code === 0) finish(buildOutcome('completed'));
         else finish(null, new Error(`Pi exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
       }
     });
@@ -293,14 +418,27 @@ function runTurn(req, emit) {
       }
       if (rec.type === 'tool_execution_start') {
         const callId = rec.toolCallId || crypto.randomUUID();
-        openTools.set(callId, rec.toolName || 'tool');
+        const tName = rec.toolName || 'tool';
+        const args = rec.args || {};
+        openTools.set(callId, { name: tName, args });
         emit({
           kind: 'tool_start',
           callId,
-          name: rec.toolName || 'tool',
-          args: rec.args || {},
-          summary: summarizeArgs(rec.toolName, rec.args),
+          name: tName,
+          args,
+          summary: summarizeArgs(tName, args),
         });
+        if (tName === 'delegate') {
+          emit({
+            kind: 'subagent_event',
+            subagentId: callId,
+            parentCallId: callId,
+            title: String(args.title || args.role || 'Delegated worker').slice(0, 120),
+            role: String(args.role || 'delegate').slice(0, 80),
+            status: 'running',
+            summary: String(args.prompt || '').slice(0, 300),
+          });
+        }
         return;
       }
       if (rec.type === 'tool_execution_update') {
@@ -310,13 +448,32 @@ function runTurn(req, emit) {
       }
       if (rec.type === 'tool_execution_end') {
         const callId = rec.toolCallId;
-        const name = rec.toolName || openTools.get(callId) || 'tool';
+        const prev = openTools.get(callId) || { name: 'tool', args: {} };
+        const name = rec.toolName || prev.name;
         openTools.delete(callId);
+        const outText = extractToolText(rec.result);
+        if (name === 'delegate') {
+          let taskId = null;
+          try {
+            const parsed = JSON.parse(outText);
+            taskId = parsed && parsed.id ? String(parsed.id) : null;
+          } catch {}
+          emit({
+            kind: 'subagent_event',
+            subagentId: callId,
+            parentCallId: callId,
+            title: String((prev.args && (prev.args.title || prev.args.role)) || 'Delegated worker').slice(0, 120),
+            role: String((prev.args && prev.args.role) || 'delegate').slice(0, 80),
+            status: rec.isError ? 'failed' : 'completed',
+            summary: outText.slice(0, 600),
+            sessionId: taskId,
+          });
+        }
         emit({
           kind: 'tool_end',
           callId,
           name,
-          output: extractToolText(rec.result),
+          output: outText,
           isError: !!rec.isError,
         });
         return;
@@ -324,23 +481,34 @@ function runTurn(req, emit) {
       if (rec.type === 'extension_ui_request') {
         const reqId = String(rec.id || crypto.randomUUID());
         pendingDialogs.set(reqId, rec);
-        const choices = Array.isArray(rec.options)
-          ? rec.options.map((o, i) => ({
-              id: typeof o === 'string' ? o : String(o.value ?? o.label ?? i),
-              label: typeof o === 'string' ? o : String(o.label ?? o.value ?? `Option ${i + 1}`),
-              effect: 'other',
-              scope: 'once',
-            }))
+        const rawOpts = Array.isArray(rec.options) ? rec.options : null;
+        const isAskGate = rawOpts && rawOpts.some(o => {
+          const lbl = typeof o === 'string' ? o : String((o && (o.label || o.value)) || '');
+          return lbl === 'Allow once' || lbl === 'Deny';
+        });
+        const choices = rawOpts
+          ? rawOpts.map((o, i) => {
+              const id = typeof o === 'string' ? o : String(o.value ?? o.label ?? i);
+              const label = typeof o === 'string' ? o : String(o.label ?? o.value ?? `Option ${i + 1}`);
+              const effect = /^allow\b/i.test(label) ? 'allow' : /^deny\b/i.test(label) ? 'deny' : 'other';
+              const scope = /this session/i.test(label) ? 'session' : 'once';
+              return { id, label, effect, scope };
+            })
           : [
               { id: 'confirm', label: 'Confirm', effect: 'allow', scope: 'once' },
               { id: 'cancel', label: 'Cancel', effect: 'deny', scope: 'once' },
             ];
+        const kind = (rec.method === 'confirm' || isAskGate) ? 'permission' : 'question';
         emit({
           kind: 'approval_request',
           nativeRequestId: reqId,
-          approvalKind: rec.method === 'confirm' ? 'permission' : 'question',
+          approvalKind: kind,
           subject: rec.title || rec.message || 'Pi needs your input',
-          detail: { message: rec.message || '', method: rec.method },
+          detail: {
+            message: rec.message || '',
+            method: rec.method,
+            ...(kind === 'question' ? { allowFreeText: true } : {}),
+          },
           choices,
         });
         return;
@@ -349,14 +517,7 @@ function runTurn(req, emit) {
         if (sawAssistantError) {
           finish(null, new Error(sawAssistantError));
         } else {
-          finish({
-            status: aborted ? 'cancelled' : 'completed',
-            nativeSessionId: sessionId,
-            nativeSessionPath: canonicalSessionPath,
-            altPaths,
-            text: finalText.trimEnd(),
-            usage,
-          });
+          finish(buildOutcome(aborted ? 'cancelled' : 'completed'));
         }
       }
     };
@@ -373,7 +534,6 @@ function runTurn(req, emit) {
       }
     });
 
-    // Send the user prompt immediately over RPC stdin.
     const rpcPrompt = {
       type: 'prompt',
       id: 'p-' + crypto.randomBytes(4).toString('hex'),
@@ -402,7 +562,9 @@ function runTurn(req, emit) {
       if (!dialog || !child || child.killed) return false;
       pendingDialogs.delete(nativeRequestId);
       const resp = { type: 'extension_ui_response', id: dialog.id };
-      if (choiceId === 'cancel' || extra.cancelled) resp.cancelled = true;
+      const freeText = typeof extra.freeText === 'string' && extra.freeText.trim() ? extra.freeText.trim() : null;
+      if (freeText) resp.value = freeText;
+      else if (choiceId === 'cancel' || extra.cancelled) resp.cancelled = true;
       else if (dialog.method === 'confirm') resp.confirmed = choiceId === 'confirm';
       else resp.value = extra.value !== undefined ? extra.value : choiceId;
       try { child.stdin.write(JSON.stringify(resp) + '\n'); return true; } catch { return false; }
@@ -425,4 +587,5 @@ module.exports = {
   discover,
   runTurn,
   parsePiListModels,
+  forkPiSessionFile,
 };

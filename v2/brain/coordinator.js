@@ -248,37 +248,44 @@ class AgentCoordinator {
     const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, envelope.parts);
     const assistantNodes = [];
 
+    // Snapshot which (agentId, accountId) had `parentId` as tip BEFORE any sibling in a
+    // parallel fan-out claims the tip session, so 2nd+ siblings on the same harness know
+    // `parentId` is still the clean tip (`isTip: true`) and can fork without leaking later turns.
+    const wasTipAtDispatch = new Set();
+    if (parentId) {
+      for (const t of envelope.targets) {
+        const acct = t.accountId || 'default';
+        const key = `${t.agentId}:${acct}`;
+        if (wasTipAtDispatch.has(key)) continue;
+        const tipCheck = this.notebook.getNativeBinding(conv.id, t.agentId, acct, parentId, {
+          osAccount: this.osAccount,
+          onlyIfTip: true,
+        });
+        if (tipCheck) wasTipAtDispatch.add(key);
+      }
+    }
+
     for (let i = 0; i < envelope.targets.length; i++) {
       const target = envelope.targets[i];
       const accountId = target.accountId || 'default';
       const conn = this._connectionFor(target.agentId, accountId);
       const agentLabel = (conn && conn.accountLabel) || target.agentId;
-      const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
-        ? true
-        : conn.capabilities.nativeContinue.state === 'supported';
-
-      // Reuse a warm native session binding ONLY when:
-      //  1. The adapter actually supports native session continuation (`canNativeContinue`),
-      //  2. The binding belongs to the same OS account (`osAccount`), and
-      //  3. `parentId` is still the latest tip of that native session (`onlyIfTip: true`,
-      //     so branching/editing an earlier turn never mutates or leaks later turns!).
-      const binding = (parentId && canNativeContinue)
-        ? this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId, {
-            osAccount: this.osAccount,
-            onlyIfTip: true,
-          })
-        : null;
-
-      let handoffTurns = null;
-      let handoffReceipt = null;
-      if (!binding && pathBeforeUser.length > 0) {
-        const h = buildHandoffContext(pathBeforeUser, {
-          targetAgentName: agentLabel,
-          targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
-        });
-        handoffTurns = h.turns;
-        handoffReceipt = h.receipt;
-      }
+      const {
+        canNativeContinue,
+        binding,
+        forkFrom,
+        handoffTurns,
+        handoffReceipt,
+      } = this._resolveTurnContinuity({
+        conv,
+        parentId,
+        pathBeforeUser,
+        target,
+        accountId,
+        conn,
+        agentLabel,
+        wasTip: wasTipAtDispatch.has(`${target.agentId}:${accountId}`),
+      });
 
       const assistantNode = this.notebook.createNode({
         conversationId: conv.id,
@@ -308,6 +315,7 @@ class AgentCoordinator {
         images: envelope.images || [],
         accessMode: envelope.accessMode,
         binding,
+        forkFrom,
         canNativeContinue,
         handoffTurns,
         authorUser: envelope.authorUser || null,
@@ -322,7 +330,62 @@ class AgentCoordinator {
     };
   }
 
-  async _launchRun({ conv, node, target, accountId, promptText, images, accessMode, binding, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null }) {
+  _resolveTurnContinuity({ conv, parentId, pathBeforeUser, target, accountId, conn, agentLabel, wasTip = false }) {
+    const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
+      ? true
+      : conn.capabilities.nativeContinue.state === 'supported';
+    const canNativeFork = !!(conn && conn.capabilities && conn.capabilities.nativeFork && conn.capabilities.nativeFork.state === 'supported');
+
+    const binding = (parentId && canNativeContinue)
+      ? this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId, {
+          osAccount: this.osAccount,
+          onlyIfTip: true,
+        })
+      : null;
+
+    let forkFrom = null;
+    if (!binding && parentId && canNativeFork) {
+      const sourceBind = this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId, {
+        osAccount: this.osAccount,
+        onlyIfTip: false,
+      });
+      if (sourceBind && sourceBind.nativeSessionId) {
+        const m = sourceBind.meta || {};
+        const hasExactBoundary = Boolean(m.nativeTurnId || Number.isInteger(m.nativeLineCount) || m.nativeEntryId);
+        if (wasTip || hasExactBoundary) {
+          forkFrom = {
+            nativeSessionId: sourceBind.nativeSessionId,
+            nativeSessionPath: sourceBind.nativeSessionPath || null,
+            nativeTurnId: m.nativeTurnId || null,
+            nativeLineCount: Number.isInteger(m.nativeLineCount) ? m.nativeLineCount : null,
+            nativeEntryId: m.nativeEntryId || null,
+            isTip: !!wasTip,
+          };
+        }
+      }
+    }
+
+    let handoffTurns = null;
+    let handoffReceipt = null;
+    if (!binding && pathBeforeUser.length > 0) {
+      const h = buildHandoffContext(pathBeforeUser, {
+        targetAgentName: agentLabel,
+        targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
+      });
+      handoffTurns = h.turns;
+      handoffReceipt = forkFrom
+        ? {
+            summary: `Forked native ${agentLabel} session`,
+            nativeFork: true,
+            forkedFromSessionId: forkFrom.nativeSessionId,
+          }
+        : h.receipt;
+    }
+
+    return { canNativeContinue, binding, forkFrom, handoffTurns, handoffReceipt };
+  }
+
+  async _launchRun({ conv, node, target, accountId, promptText, images, accessMode, binding, forkFrom = null, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null }) {
     const runId = makeId('run');
     const blocks = [];
     const toolIndexById = new Map();
@@ -331,8 +394,26 @@ class AgentCoordinator {
     let flushTimer = null;
     let nativeSessionId = binding ? binding.nativeSessionId : null;
     let nativeSessionPath = binding ? binding.nativeSessionPath : null;
+    let nativeTurnId = null;
+    let nativeLineCount = null;
+    let nativeEntryId = null;
     let nativeAltPaths = Array.isArray(binding && binding.meta && binding.meta.altPaths) ? [...binding.meta.altPaths] : [];
     let latestUsage = null;
+
+    const buildBindingMeta = () => ({
+      ...(nativeAltPaths.length ? { altPaths: nativeAltPaths } : {}),
+      ...(nativeTurnId ? { nativeTurnId } : {}),
+      ...(Number.isInteger(nativeLineCount) ? { nativeLineCount } : {}),
+      ...(nativeEntryId ? { nativeEntryId } : {}),
+    });
+
+    const buildBookmark = () => (nativeSessionId ? {
+      sessionId: nativeSessionId,
+      sessionPath: nativeSessionPath,
+      ...(nativeTurnId ? { turnId: nativeTurnId } : {}),
+      ...(Number.isInteger(nativeLineCount) ? { lineCount: nativeLineCount } : {}),
+      ...(nativeEntryId ? { entryId: nativeEntryId } : {}),
+    } : null);
 
     const persistBindingNow = () => {
       if (!canNativeContinue || node.kind === 'compact' || !nativeSessionId) return;
@@ -344,15 +425,10 @@ class AgentCoordinator {
         syncedNodeId: node.id,
         nativeSessionId,
         nativeSessionPath,
-        meta: nativeAltPaths.length ? { altPaths: nativeAltPaths } : {},
+        meta: buildBindingMeta(),
       });
     };
 
-    // Claim the inherited native session immediately for `node.id` so:
-    //  1. If this run is stopped or interrupted by a server restart, Resume keeps
-    //     the warm native session instead of spawning a duplicate.
-    //  2. If multiple models on the same harness run side-by-side in parallel,
-    //     only the first claims the existing session while siblings cleanly fork.
     persistBindingNow();
 
     const flush = (forceType = 'node_updated') => {
@@ -363,7 +439,7 @@ class AgentCoordinator {
         text: fullText,
         blocks: [...blocks],
         usage: latestUsage,
-        nativeBookmark: nativeSessionId ? { sessionId: nativeSessionId, sessionPath: nativeSessionPath } : null,
+        nativeBookmark: buildBookmark(),
       }, { eventType: forceType });
     };
 
@@ -492,6 +568,61 @@ class AgentCoordinator {
         flush('node_updated');
         return;
       }
+      if (ev.kind === 'subagent_event') {
+        const subId = String(ev.subagentId || ev.parentCallId || makeId('sub'));
+        let hostBlock = null;
+        if (ev.parentCallId && toolIndexById.has(ev.parentCallId)) {
+          hostBlock = blocks[toolIndexById.get(ev.parentCallId)];
+        }
+        if (!hostBlock) {
+          hostBlock = blocks.find(b => b.kind === 'tool' && Array.isArray(b.subagents) && b.subagents.some(s => s.id === subId));
+          if (!hostBlock) {
+            hostBlock = {
+              kind: 'tool',
+              callId: ev.parentCallId || subId,
+              name: 'subagent',
+              args: {},
+              summary: ev.title || ev.role || 'Subagent',
+              output: '',
+              isError: ev.status === 'failed',
+              diff: null,
+              done: ev.status === 'completed' || ev.status === 'failed',
+              subagents: [],
+            };
+            toolIndexById.set(hostBlock.callId, blocks.length);
+            blocks.push(hostBlock);
+          }
+        }
+        if (!Array.isArray(hostBlock.subagents)) hostBlock.subagents = [];
+        let sub = hostBlock.subagents.find(s => s.id === subId);
+        if (!sub) {
+          sub = {
+            id: subId,
+            title: ev.title || ev.role || 'Subagent',
+            role: ev.role || '',
+            status: ev.status || 'running',
+            thinking: '',
+            text: '',
+            steps: [],
+            summary: '',
+            sessionId: ev.sessionId || null,
+          };
+          hostBlock.subagents.push(sub);
+        }
+        if (ev.title) sub.title = ev.title;
+        if (ev.role) sub.role = ev.role;
+        if (ev.status) sub.status = ev.status;
+        if (ev.sessionId) sub.sessionId = ev.sessionId;
+        if (ev.thinkingDelta) sub.thinking = (sub.thinking + ev.thinkingDelta).slice(-6000);
+        if (ev.textDelta) sub.text = (sub.text + ev.textDelta).slice(-8000);
+        if (ev.toolSummary && (!sub.steps.length || sub.steps[sub.steps.length - 1] !== ev.toolSummary)) {
+          sub.steps.push(String(ev.toolSummary).slice(0, 180));
+          if (sub.steps.length > 24) sub.steps = sub.steps.slice(-24);
+        }
+        if (ev.summary) sub.summary = String(ev.summary).slice(0, 2000);
+        scheduleFlush();
+        return;
+      }
       if (ev.kind === 'approval_request') {
         flush('node_updated');
         this.notebook.updateNode(node.id, { status: 'waiting_approval' }, { eventType: 'node_status' });
@@ -527,6 +658,9 @@ class AgentCoordinator {
 
       if (outcome && outcome.nativeSessionId) nativeSessionId = outcome.nativeSessionId;
       if (outcome && outcome.nativeSessionPath) nativeSessionPath = outcome.nativeSessionPath;
+      if (outcome && outcome.nativeTurnId) nativeTurnId = outcome.nativeTurnId;
+      if (outcome && Number.isInteger(outcome.nativeLineCount)) nativeLineCount = outcome.nativeLineCount;
+      if (outcome && outcome.nativeEntryId) nativeEntryId = outcome.nativeEntryId;
       if (outcome && Array.isArray(outcome.altPaths)) {
         for (const p of outcome.altPaths) if (p && !nativeAltPaths.includes(p)) nativeAltPaths.push(p);
       }
@@ -543,7 +677,7 @@ class AgentCoordinator {
         text: finalCleanText,
         blocks,
         usage: latestUsage,
-        nativeBookmark: nativeSessionId ? { sessionId: nativeSessionId, sessionPath: nativeSessionPath } : null,
+        nativeBookmark: buildBookmark(),
       }, { eventType: 'node_status' });
 
       if ((finalStatus === 'completed' || finalStatus === 'cancelled' || finalStatus === 'incomplete') && nativeSessionId) {
@@ -625,6 +759,7 @@ class AgentCoordinator {
         images,
         nativeSessionId,
         nativeSessionPath,
+        forkFrom,
         piSessionDir,
         handoffTurns,
         authorUser,
@@ -651,7 +786,13 @@ class AgentCoordinator {
     if (approval.state !== 'pending') {
       throw Object.assign(new Error(`This approval is already ${approval.state}.`), { status: 409 });
     }
-    const choice = (approval.choices || []).find(c => c.id === choiceId);
+    const freeText = extra && typeof extra.freeText === 'string' && extra.freeText.trim()
+      ? extra.freeText.trim()
+      : null;
+    const allowsCustom = approval.kind === 'question' || (approval.detail && approval.detail.allowFreeText);
+    const choice = (choiceId === '__custom__' && allowsCustom && freeText)
+      ? { id: '__custom__', label: freeText.slice(0, 240), effect: 'other', scope: 'once' }
+      : (approval.choices || []).find(c => c.id === choiceId);
     if (!choice) throw Object.assign(new Error('Unknown approval choice.'), { status: 400 });
 
     // Atomically mark resolved BEFORE forwarding to Hands so fast run completion
@@ -810,26 +951,29 @@ class AgentCoordinator {
     const agentLabel = (conn && conn.accountLabel) || chosen.agentId;
 
     const pathBeforeUser = userNode.parentId ? this.notebook.getPathToNode(conv.id, userNode.parentId) : [];
-    const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
-      ? true
-      : conn.capabilities.nativeContinue.state === 'supported';
-    const binding = (userNode.parentId && canNativeContinue)
-      ? this.notebook.getNativeBinding(conv.id, chosen.agentId, accountId, userNode.parentId, {
-          osAccount: this.osAccount,
-          onlyIfTip: true,
-        })
-      : null;
-
-    let handoffTurns = null;
-    let handoffReceipt = null;
-    if (!binding && pathBeforeUser.length > 0) {
-      const h = buildHandoffContext(pathBeforeUser, {
-        targetAgentName: agentLabel,
-        targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
-      });
-      handoffTurns = h.turns;
-      handoffReceipt = h.receipt;
-    }
+    const wasTip = Boolean(
+      userNode.parentId &&
+      this.notebook.getNativeBinding(conv.id, chosen.agentId, accountId, userNode.parentId, {
+        osAccount: this.osAccount,
+        onlyIfTip: true,
+      })
+    );
+    const {
+      canNativeContinue,
+      binding,
+      forkFrom,
+      handoffTurns,
+      handoffReceipt,
+    } = this._resolveTurnContinuity({
+      conv,
+      parentId: userNode.parentId,
+      pathBeforeUser,
+      target: chosen,
+      accountId,
+      conn,
+      agentLabel,
+      wasTip,
+    });
 
     const assistantNode = this.notebook.createNode({
       conversationId: conv.id,
@@ -859,6 +1003,8 @@ class AgentCoordinator {
       images: [],
       accessMode: effectiveAccess,
       binding,
+      forkFrom,
+      canNativeContinue,
       handoffTurns,
     });
 

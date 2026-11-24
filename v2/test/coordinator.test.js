@@ -224,3 +224,126 @@ test('Coordinator: clickable approval card lifecycle, parallel multi-model fan-o
 
   nb.close();
 });
+
+test('Coordinator: turn-exact nativeFork, inline subagent_event blocks, and question custom write-in', async () => {
+  const nb = new MasterNotebook(':memory:');
+  const specs = [];
+  const runs = new Map();
+  let turnCounter = 0;
+
+  const hands = {
+    async call(op) {
+      if (op === 'discover') {
+        return [
+          makeAdapterDescriptor({
+            id: 'codex', name: 'Codex', maker: 'OpenAI', available: true,
+            models: [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['low', 'medium', 'high'] }],
+            capabilities: {
+              look: capabilitySupported(),
+              ask: capabilitySupported(),
+              full: capabilitySupported(),
+              nativeContinue: capabilitySupported(),
+              nativeFork: capabilitySupported(),
+            },
+          }),
+        ];
+      }
+      return null;
+    },
+    async startRun(spec, handlers) {
+      specs.push(spec);
+      const n = ++turnCounter;
+      runs.set(spec.runId, { spec, handlers });
+      if (spec.promptText.includes('Ask DB')) {
+        handlers.onEvent({
+          kind: 'approval_request',
+          nativeRequestId: 'q_db',
+          approvalKind: 'question',
+          subject: 'Which engine should we use?',
+          detail: { allowFreeText: true },
+          choices: [{ id: 'sqlite', label: 'SQLite', effect: 'other', scope: 'once' }],
+        });
+      } else {
+        setTimeout(() => {
+          handlers.onEvent({ kind: 'tool_start', callId: `tc_${n}`, name: 'Task', args: { description: 'Inspect repo' }, summary: 'Inspect repo' });
+          handlers.onEvent({ kind: 'subagent_event', subagentId: `tc_${n}`, parentCallId: `tc_${n}`, title: 'Codebase Scout', role: 'research', status: 'running', thinkingDelta: 'Scanning files…', toolSummary: 'read: server.js' });
+          handlers.onEvent({ kind: 'subagent_event', subagentId: `tc_${n}`, parentCallId: `tc_${n}`, status: 'completed', textDelta: 'Found 4 adapters', summary: 'All adapters located' });
+          handlers.onEvent({ kind: 'tool_end', callId: `tc_${n}`, name: 'Task', output: 'All adapters located', isError: false });
+          const sid = spec.forkFrom ? `forked_from_${spec.forkFrom.nativeTurnId}` : (spec.nativeSessionId || 'thr_main');
+          handlers.onEvent({ kind: 'text_delta', delta: `Reply ${n} on ${sid}` });
+          handlers.onDone({
+            status: 'completed',
+            nativeSessionId: sid,
+            nativeTurnId: `turn_${n}`,
+            text: `Reply ${n} on ${sid}`,
+          });
+        }, 10);
+      }
+      return { started: true, runId: spec.runId };
+    },
+    async abortRun() { return { ok: true }; },
+    async respondApproval(runId, _reqId, _choiceId, extra = {}) {
+      const r = runs.get(runId);
+      if (!r) return { ok: false };
+      const ans = extra.freeText || 'default';
+      r.handlers.onEvent({ kind: 'text_delta', delta: `Chose: ${ans}` });
+      r.handlers.onDone({ status: 'completed', nativeSessionId: 'thr_q', nativeTurnId: 'turn_q', text: `Chose: ${ans}` });
+      return { ok: true };
+    },
+  };
+
+  const coord = new AgentCoordinator({ notebook: nb, hands });
+  const conv = nb.createConversation({ title: 'Native fork & subagents', cwd: '/tmp' });
+
+  // Turn 1 -> creates `thr_main` at `turn_1` with nested subagent block
+  const r1 = await coord.sendMessage(conv.id, {
+    text: 'Turn 1',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  const a1 = nb.getNode(r1.assistantNodes[0].id);
+  assert.equal(a1.blocks[0].subagents.length, 1);
+  assert.equal(a1.blocks[0].subagents[0].title, 'Codebase Scout');
+  assert.equal(a1.blocks[0].subagents[0].status, 'completed');
+  assert.deepEqual(a1.blocks[0].subagents[0].steps, ['read: server.js']);
+
+  // Turn 2 on tip -> warm continuation on `thr_main` (`turn_2`)
+  await coord.sendMessage(conv.id, {
+    text: 'Turn 2 linear',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  assert.equal(specs[1].nativeSessionId, 'thr_main');
+  assert.equal(specs[1].forkFrom, null);
+
+  // Branch from earlier node `a1` -> receives `forkFrom` cut at `turn_1` (NOT `turn_2`!)
+  const rBranch = await coord.sendMessage(conv.id, {
+    text: 'Branch from Turn 1',
+    parentId: a1.id,
+    intent: 'branch',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  assert.equal(specs[2].nativeSessionId, null);
+  assert.ok(specs[2].forkFrom, 'branching on nativeFork-capable adapter receives forkFrom');
+  assert.equal(specs[2].forkFrom.nativeSessionId, 'thr_main');
+  assert.equal(specs[2].forkFrom.nativeTurnId, 'turn_1', 'cuts cleanly at a1 turn_1');
+  assert.equal(specs[2].forkFrom.isTip, false);
+  const branchedNode = nb.getNode(rBranch.assistantNodes[0].id);
+  assert.equal(branchedNode.text, 'Reply 3 on forked_from_turn_1');
+  assert.equal(branchedNode.handoffReceipt.nativeFork, true);
+
+  // Custom write-in answer on `question` card
+  const rQ = await coord.sendMessage(conv.id, {
+    text: 'Ask DB',
+    accessMode: 'ask',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  const pending = nb.listApprovals(conv.id, { pendingOnly: true });
+  assert.equal(pending.length, 1);
+  const resCustom = await coord.respondApproval(pending[0].id, '__custom__', { freeText: 'DuckDB + Parquet' });
+  assert.equal(resCustom.resolution.label, 'DuckDB + Parquet');
+  assert.equal(nb.getNode(rQ.assistantNodes[0].id).text, 'Chose: DuckDB + Parquet');
+
+  nb.close();
+});

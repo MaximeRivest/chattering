@@ -185,30 +185,40 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
     }
   }
 
-  // 3. Codex sessions
-  const codexDir = path.join(env.CODEX_HOME || path.join(h, '.codex'), 'sessions');
-  const codexFiles = await collectFiles(codexDir, (full, name) => /^rollout-.*\.(jsonl|json)$/.test(name), { maxDepth: 4, limit: perAgentLimit });
-  for (const f of codexFiles) {
-    const sourceKey = `codex:${f.full}`;
-    if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
-    try {
-      const parsed = await codexTranscript.parseCodexRollout(f.full, { mtimeMs: f.mtimeMs });
-      const firstUser = (parsed.messages || []).find(m => m.role === 'user' && m.text);
-      const cwd = (parsed.meta && parsed.meta.cwd) || '';
-      entries.push({
-        sourceKey,
-        harness: 'codex',
-        sourcePath: f.full,
-        title: cleanTitle(firstUser && firstUser.text, 'Codex conversation'),
-        cwd,
-        projectId: projectNameOf(cwd),
-        mtimeMs: f.mtimeMs,
-        sizeBytes: f.sizeBytes,
-        messageCount: (parsed.messages || []).length,
-        preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
-        updatedAt: new Date(f.mtimeMs).toISOString(),
-      });
-    } catch {}
+  // 3. Codex sessions — default + alternate ~/.codex-accounts/<acct>
+  const codexRoots = [{ accountId: 'default', dir: path.join(env.CODEX_HOME || path.join(h, '.codex'), 'sessions') }];
+  try {
+    for (const d of fs.readdirSync(path.join(h, '.codex-accounts'), { withFileTypes: true })) {
+      if (d.isDirectory() && !d.name.startsWith('.')) {
+        codexRoots.push({ accountId: d.name, dir: path.join(h, '.codex-accounts', d.name, 'sessions') });
+      }
+    }
+  } catch {}
+  for (const { accountId, dir: codexDir } of codexRoots) {
+    const codexFiles = await collectFiles(codexDir, (full, name) => /^rollout-.*\.(jsonl|json)$/.test(name), { maxDepth: 4, limit: perAgentLimit });
+    for (const f of codexFiles) {
+      const sourceKey = `codex:${f.full}`;
+      if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
+      try {
+        const parsed = await codexTranscript.parseCodexRollout(f.full, { mtimeMs: f.mtimeMs });
+        const firstUser = (parsed.messages || []).find(m => m.role === 'user' && m.text);
+        const cwd = (parsed.meta && parsed.meta.cwd) || '';
+        entries.push({
+          sourceKey,
+          harness: 'codex',
+          accountId,
+          sourcePath: f.full,
+          title: cleanTitle(firstUser && firstUser.text, 'Codex conversation'),
+          cwd,
+          projectId: projectNameOf(cwd),
+          mtimeMs: f.mtimeMs,
+          sizeBytes: f.sizeBytes,
+          messageCount: (parsed.messages || []).length,
+          preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
+          updatedAt: new Date(f.mtimeMs).toISOString(),
+        });
+      } catch {}
+    }
   }
 
   // 4. Claude Code sessions — default + alternate ~/.claude-accounts/<acct>
@@ -244,30 +254,41 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
     }
   }
 
-  // 5. Muse Code sessions
-  const museDir = museTranscript.museSessionsDir(env, h);
-  const museFiles = await collectFiles(museDir, (full, name) => name === 'session.jsonl' && !full.includes('/subagent/'), { maxDepth: 5, limit: perAgentLimit });
-  for (const f of museFiles) {
-    const sourceKey = `muse:${f.full}`;
-    if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
-    try {
-      const parsed = await museTranscript.parseMuseSession(f.full);
-      const firstUser = (parsed.messages || []).find(m => m.role === 'user' && m.text);
-      const cwd = (parsed.meta && parsed.meta.cwd) || '';
-      entries.push({
-        sourceKey,
-        harness: 'muse',
-        sourcePath: f.full,
-        title: cleanTitle(firstUser && firstUser.text, 'Muse conversation'),
-        cwd,
-        projectId: projectNameOf(cwd),
-        mtimeMs: f.mtimeMs,
-        sizeBytes: f.sizeBytes,
-        messageCount: (parsed.messages || []).length,
-        preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
-        updatedAt: new Date(f.mtimeMs).toISOString(),
-      });
-    } catch {}
+  // 5. Muse Code sessions — default + alternate ~/.muse-accounts/<acct>
+  const museRoots = [{ accountId: 'default', dir: museTranscript.museSessionsDir(env, h) }];
+  try {
+    for (const d of fs.readdirSync(path.join(h, '.muse-accounts'), { withFileTypes: true })) {
+      if (d.isDirectory() && !d.name.startsWith('.')) {
+        museRoots.push({ accountId: d.name, dir: path.join(h, '.muse-accounts', d.name, 'data', 'muse', 'sessions') });
+        museRoots.push({ accountId: d.name, dir: path.join(h, '.muse-accounts', d.name, 'sessions') });
+      }
+    }
+  } catch {}
+  for (const { accountId, dir: museDir } of museRoots) {
+    const museFiles = await collectFiles(museDir, (full, name) => name === 'session.jsonl' && !full.includes('/subagent/'), { maxDepth: 5, limit: perAgentLimit });
+    for (const f of museFiles) {
+      const sourceKey = `muse:${f.full}`;
+      if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
+      try {
+        const parsed = await museTranscript.parseMuseSession(f.full);
+        const firstUser = (parsed.messages || []).find(m => m.role === 'user' && m.text);
+        const cwd = (parsed.meta && parsed.meta.cwd) || '';
+        entries.push({
+          sourceKey,
+          harness: 'muse',
+          accountId,
+          sourcePath: f.full,
+          title: cleanTitle(firstUser && firstUser.text, 'Muse conversation'),
+          cwd,
+          projectId: projectNameOf(cwd),
+          mtimeMs: f.mtimeMs,
+          sizeBytes: f.sizeBytes,
+          messageCount: (parsed.messages || []).length,
+          preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
+          updatedAt: new Date(f.mtimeMs).toISOString(),
+        });
+      } catch {}
+    }
   }
 
   return { entries, scanned: entries.length + unchanged, changed: entries.length, unchanged };
@@ -458,6 +479,19 @@ function collapseFlatMessages(flatMessages, harness) {
         name: synthName,
         args: synthArgs,
         ...(m.artifact ? { artifact: m.artifact } : {}),
+        ...(m.subagent ? {
+          subagents: [{
+            id: m.subagent.id || m.id || 'sub',
+            title: m.subagent.role || m.subagent.type || 'Subagent',
+            role: m.subagent.type || '',
+            status: 'completed',
+            thinking: '',
+            text: '',
+            steps: [],
+            summary: String(m.subagent.prompt || '').slice(0, 600),
+            sessionId: m.subagent.id || null,
+          }],
+        } : {}),
         summary: String(m.summary || m.text || '').slice(0, 200),
         output: '',
         done: true,
@@ -485,8 +519,39 @@ function collapseFlatMessages(flatMessages, harness) {
 
 function inferAccountFromPath(sourcePath) {
   const s = String(sourcePath || '');
-  const m = /[\\/](?:\.gemini-accounts|\.claude-accounts)[\\/]([^\\/]+)[\\/]/.exec(s);
+  const m = /[\\/](?:\.gemini-accounts|\.claude-accounts|\.codex-accounts|\.muse-accounts)[\\/]([^\\/]+)[\\/]/.exec(s);
   return m ? m[1] : 'default';
+}
+
+function enrichAgyHookModels(raw, env = process.env) {
+  const sid = raw && raw.meta && raw.meta.sessionId;
+  if (!sid || !/^[0-9a-f-]{36}$/i.test(sid)) return raw;
+  const h = homeDir(env);
+  const stateRoot = (env && env.XDG_STATE_HOME && path.isAbsolute(env.XDG_STATE_HOME))
+    ? env.XDG_STATE_HOME
+    : path.join(h, '.local', 'state');
+  const candidates = [
+    path.join(stateRoot, 'chattering', 'agy-live', `${sid}.json`),
+    path.join(h, '.local', 'share', 'chattering', 'agy-live', `${sid}.json`),
+  ];
+  let hook = null;
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) {
+        hook = JSON.parse(fs.readFileSync(c, 'utf8'));
+        if (hook) break;
+      }
+    } catch {}
+  }
+  if (!hook) return raw;
+  const agyLive = require('../../harness/agy-live.js');
+  for (const m of raw.messages || []) {
+    if (m.role !== 'assistant' || m.model) continue;
+    const idx = /^s(\d+)$/.exec(String(m.eid || ''));
+    const model = idx ? agyLive.modelOfStep(hook, Number(idx[1])) : null;
+    if (model) m.model = model;
+  }
+  return raw;
 }
 
 async function statExternalFile(sourcePath) {
@@ -519,7 +584,7 @@ async function parseExternalSessionFile(harness, sourcePath, { mtimeMs = null } 
     return res;
   }
   if (harness === 'agy') {
-    const raw = agyTranscript.parseAgyConversation(sourcePath, { mtimeMs });
+    const raw = enrichAgyHookModels(agyTranscript.parseAgyConversation(sourcePath, { mtimeMs }), process.env);
     return {
       meta: { cwd: raw.meta && raw.meta.cwd, sessionId: path.basename(sourcePath, '.db'), title: raw.meta && raw.meta.title, accountId },
       isTree: false,

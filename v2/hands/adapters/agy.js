@@ -1,19 +1,22 @@
 'use strict';
 // Antigravity (`agy`) Translator Plug for Chattering v2.
 //
-// Highlights:
+// Full parity support in Chattering v2:
 //   - Discovers main account + alternate accounts (~/.gemini-accounts/*)
 //   - Groups flat `agy models` into clean model families (e.g. Gemini 4 Neon)
 //     with real effort tiers (low/medium/high/xhigh/max) and live 5h/weekly quota
 //   - Preserves native `--conversation <id>` continuity on same-branch turns
-//   - High-water-marked dual-stream (fast stream-json stdout + 120ms `.db-wal`
+//   - High-water-marked dual-stream (fast stream-json stdout + 150ms `.db-wal`
 //     thinking/command-output enricher): strictly prevents lagging WAL snapshots
-//     from re-emitting earlier steps out of order or closing parallel tools!
-//   - Honest capability reporting: `Just look` (kernel bubblewrap) & `Full access`
-//     supported natively; `Ask me first` honestly reported unsupported until
-//     Antigravity CLI adds headless approval RPC.
+//     from re-emitting earlier steps out of order or closing parallel tools
+//   - Clickable `Ask me first` permission cards + `ask_question` multiple-choice /
+//     write-in cards via a per-run `bwrap` config overlay and Unix domain socket
+//     (`harness/agy-ask-hook.js` — never touches shared `~/.gemini/config/hooks.json`!)
+//   - Per-OS-account `CHATTERING_AGY_LIVE` hook tracking + inline `invoke_subagent` events
 
 const fs = require('node:fs');
+const os = require('node:os');
+const net = require('node:net');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
@@ -25,13 +28,29 @@ const {
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { stageImages, summarizeArgs, resolveRealAndAlt } = require('./base.js');
+const {
+  stageImages,
+  summarizeArgs,
+  resolveRealAndAlt,
+  chatteringAppRoot,
+  chatteringMcpScript,
+} = require('./base.js');
 const agyTranscript = require('./agy-transcript.js');
 const agyInstructions = require('./agy-instructions.js');
+const agyLive = require('../../../harness/agy-live.js');
 
 const MODEL_CACHE_MS = 5 * 60 * 1000;
 const USAGE_CACHE_MS = 45 * 1000;
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const MUTATING_AGY_TOOLS = new Set([
+  'run_command',
+  'write_file',
+  'edit_file',
+  'create_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
 const modelCache = new Map();
 const usageCache = new Map();
 
@@ -47,6 +66,13 @@ function findAgy(env = process.env) {
 
 function agyHome(env = process.env) {
   return path.join(homeDir(env), '.gemini', 'antigravity-cli');
+}
+
+function agyLiveStateDir(env = process.env) {
+  const stateRoot = (env && env.XDG_STATE_HOME && path.isAbsolute(env.XDG_STATE_HOME))
+    ? env.XDG_STATE_HOME
+    : path.join(homeDir(env), '.local', 'state');
+  return path.join(stateRoot, 'chattering', 'agy-live');
 }
 
 function listAccounts(env = process.env) {
@@ -77,7 +103,6 @@ function parsePlainModels(text) {
   return out;
 }
 
-// Group flat `gemini-4-neon-high`, `gemini-4-neon-xhigh`, etc. into families.
 function groupAgyModels(rawModels) {
   const families = new Map();
   for (const row of rawModels || []) {
@@ -238,7 +263,9 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
         images: capabilitySupported('agy-staged-files'),
         thinking: capabilitySupported('agy-wal-live'),
         look: hasBwrap ? capabilitySupported('bwrap-ro') : capabilityUnsupported('Just look mode needs Linux bubblewrap (bwrap).'),
-        ask: capabilityUnsupported('Antigravity CLI headless mode does not support interactive approval prompts yet. Use Just look, Full access, or the raw terminal fallback.'),
+        ask: hasBwrap
+          ? capabilitySupported('agy-bwrap-pretool-hook')
+          : capabilityUnsupported('Ask me first for Antigravity requires Linux bubblewrap (bwrap) to isolate per-run hooks.'),
         full: capabilitySupported('agy-stream-json'),
         nativeContinue: capabilitySupported('agy-conversation-db'),
         nativeFork: capabilityUnsupported('Branching creates a fresh Antigravity session caught up from Chattering Master Notebook.'),
@@ -249,15 +276,18 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
   return out;
 }
 
+function extractSubagentIdFromText(text) {
+  const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f-]{27})"/i.exec(String(text || ''));
+  return m ? m[1] : null;
+}
+
 // High-water-marked dual-stream translator (pure, unit-testable!).
-// Prevents lagging `.db-wal` snapshots from re-emitting earlier steps out of order
-// and preserves parallel tool calls cleanly.
 function createAgyStreamMerger(emit) {
   let highWaterIdx = -1;
   const closedSteps = new Set();
   const stepTextSent = new Map();     // idx -> chars emitted from stream-json
   const stepThinkingSent = new Map(); // idx -> text emitted from WAL
-  const openTools = new Map();        // callId -> { idx, name, output }
+  const openTools = new Map();        // callId -> { idx, name, args, output }
 
   function markStep(idx) {
     if (typeof idx === 'number' && idx > highWaterIdx) highWaterIdx = idx;
@@ -268,8 +298,6 @@ function createAgyStreamMerger(emit) {
     if (!trimmed.startsWith('{')) return null;
     let rec;
     try { rec = JSON.parse(trimmed); } catch { return null; }
-    // The CLI nests payloads under step_update/result; the envelope only
-    // carries the event name. Keep flat records readable for older fixtures.
     const event = rec.event;
     if (event === 'step_update' && rec.step_update) rec = { ...rec.step_update, event };
     if (event === 'result' && rec.result) rec = { ...rec.result, event };
@@ -290,8 +318,6 @@ function createAgyStreamMerger(emit) {
       const streamDelta = rec.text_delta ?? rec.delta;
 
       if (typeof streamDelta === 'string' && streamDelta.length > 0) {
-        // Strip trailing synthetic newline on final DONE chunk cleanly at finalization,
-        // stream normal text immediately.
         const delta = done && streamDelta === '\n' ? '' : streamDelta;
         if (delta) {
           if (idx != null) stepTextSent.set(idx, (stepTextSent.get(idx) || 0) + delta.length);
@@ -315,15 +341,25 @@ function createAgyStreamMerger(emit) {
         }
       }
 
-      // Tool events
       const toolInfo = rec.tool_info || {};
       const toolName = rec.tool_name || toolInfo.name || rec.toolName || (rec.tool && rec.tool.name) || null;
       const callId = rec.call_id || rec.tool_call_id || (idx != null ? `agy_s${idx}` : null);
       if (toolName && callId) {
         if (!openTools.has(callId)) {
           const args = toolInfo.parameters || rec.tool_args || rec.args || (rec.tool && rec.tool.args) || {};
-          openTools.set(callId, { idx, name: toolName, output: '' });
+          openTools.set(callId, { idx, name: toolName, args, output: '' });
           emit({ kind: 'tool_start', callId, name: toolName, args, summary: summarizeArgs(toolName, args) });
+          if (toolName === 'invoke_subagent') {
+            emit({
+              kind: 'subagent_event',
+              subagentId: callId,
+              parentCallId: callId,
+              title: String(args.Role || args.TypeName || 'Subagent').slice(0, 120),
+              role: String(args.TypeName || 'subagent').slice(0, 80),
+              status: 'running',
+              summary: String(args.Prompt || '').slice(0, 300),
+            });
+          }
         }
         const toolError = toolInfo.error || rec.error;
         const out = toolInfo.output || rec.tool_output || rec.output || rec.stdout || (toolError && (toolError.message || String(toolError))) || '';
@@ -335,14 +371,29 @@ function createAgyStreamMerger(emit) {
           }
         }
         if (done) {
-          const cur = openTools.get(callId) || { name: toolName, output: '' };
+          const cur = openTools.get(callId) || { name: toolName, args: {}, output: '' };
           openTools.delete(callId);
+          const finalOut = String(out || cur.output || '');
+          const isError = status === 'ERROR' || status === 'FAILED' || !!toolError || !!rec.is_error;
+          if (cur.name === 'invoke_subagent') {
+            const childId = extractSubagentIdFromText(finalOut);
+            emit({
+              kind: 'subagent_event',
+              subagentId: callId,
+              parentCallId: callId,
+              title: String((cur.args && (cur.args.Role || cur.args.TypeName)) || 'Subagent').slice(0, 120),
+              role: String((cur.args && cur.args.TypeName) || 'subagent').slice(0, 80),
+              status: isError ? 'failed' : 'completed',
+              summary: finalOut.slice(0, 1000),
+              sessionId: childId,
+            });
+          }
           emit({
             kind: 'tool_end',
             callId,
             name: cur.name,
-            output: String(out || cur.output || ''),
-            isError: status === 'ERROR' || status === 'FAILED' || !!toolError || !!rec.is_error,
+            output: finalOut,
+            isError,
           });
         }
       }
@@ -356,12 +407,9 @@ function createAgyStreamMerger(emit) {
       const error = rec.is_error || rec.error || (rec.status && rec.status !== 'SUCCESS')
         ? String((rec.error && rec.error.message) || rec.error || rec.message || `Antigravity ended as ${rec.status}`)
         : denied.length ? `Antigravity needs approval for: ${denied.join(', ')}. Open its own program to continue.` : null;
-      // Some turns deliver only a final response. Never duplicate text that
-      // already arrived as deltas, and never discard a result-only answer.
       if (!stepTextSent.size && typeof rec.response === 'string' && rec.response.trim()) {
         emit({ kind: 'text_delta', delta: rec.response.replace(/\n+$/, '') });
       }
-      // Close any remaining open tools cleanly.
       for (const [callId, t] of openTools) {
         emit({ kind: 'tool_end', callId, name: t.name, output: t.output || '', isError: !!error });
       }
@@ -377,13 +425,11 @@ function createAgyStreamMerger(emit) {
     return null;
   }
 
-  // Enrich with `.db-wal` liveStep snapshot — ONLY for steps >= highWaterIdx and not already closed!
   function feedWalSnapshot(snap) {
     if (snap && Object.hasOwn(snap, 'step')) snap = snap.step;
     if (!snap || typeof snap !== 'object') return;
     const idx = typeof snap.idx === 'number' ? snap.idx : null;
     if (idx == null) return;
-    // STRICT HIGH-WATER-MARK GUARD: never let a lagging WAL snapshot emit an older step!
     if (idx < highWaterIdx || closedSteps.has(idx)) return;
     markStep(idx);
 
@@ -402,7 +448,7 @@ function createAgyStreamMerger(emit) {
       const callId = `agy_s${idx}`;
       if (!openTools.has(callId)) {
         const name = snap.rawName || snap.tool.name || snap.tool;
-        openTools.set(callId, { idx, name, output: '' });
+        openTools.set(callId, { idx, name, args: snap.rawArgs || {}, output: '' });
         emit({ kind: 'tool_start', callId, name, args: snap.rawArgs || {}, summary: snap.tool.summary || snap.summary || '' });
       }
       const cur = openTools.get(callId);
@@ -416,6 +462,93 @@ function createAgyStreamMerger(emit) {
   return { feedStreamLine, feedWalSnapshot };
 }
 
+// Build a private per-run copy of `~/.gemini/config` so Chattering's hooks
+// (`chattering-modes`, `chattering-live`, and optional `chattering-ask`) and
+// MCP server run for THIS process without ever mutating the user's real `~/.gemini/config/hooks.json`.
+function createPrivateGeminiConfigOverlay({ env, cacheRoot, enableAsk, enableAskQuestion }) {
+  const appRoot = chatteringAppRoot();
+  const modeHookScript = path.join(appRoot, 'harness', 'agy-mode-hook.js');
+  const liveHookScript = path.join(appRoot, 'harness', 'agy-live-hook.js');
+  const askHookScript = path.join(appRoot, 'harness', 'agy-ask-hook.js');
+  const mcpScript = chatteringMcpScript();
+
+  const overlayRoot = fs.mkdtempSync(path.join(cacheRoot, 'ch2-agy-cfg-'));
+  fs.chmodSync(overlayRoot, 0o700);
+  const realCfgDir = path.join(homeDir(env), '.gemini', 'config');
+
+  // Copy existing top-level JSON/config files (preserving user's own MCP servers, settings, etc.)
+  try {
+    if (fs.existsSync(realCfgDir)) {
+      for (const e of fs.readdirSync(realCfgDir, { withFileTypes: true })) {
+        if (e.isFile()) {
+          try { fs.copyFileSync(path.join(realCfgDir, e.name), path.join(overlayRoot, e.name)); } catch {}
+        }
+      }
+    }
+  } catch {}
+
+  // Merge hooks.json safely inside the private overlay
+  let hooksData = {};
+  try {
+    const p = path.join(overlayRoot, 'hooks.json');
+    if (fs.existsSync(p)) hooksData = JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+  } catch { hooksData = {}; }
+  if (!hooksData || typeof hooksData !== 'object' || Array.isArray(hooksData)) hooksData = {};
+
+  hooksData['chattering-modes'] = agyInstructions.modesHookGroup(process.execPath, modeHookScript);
+  hooksData['chattering-live'] = agyLive.hooksGroup(process.execPath, liveHookScript);
+
+  if (enableAsk || enableAskQuestion) {
+    const matcher = enableAsk
+      ? [...MUTATING_AGY_TOOLS, 'ask_question'].join('|')
+      : 'ask_question';
+    hooksData['chattering-ask'] = {
+      PreToolUse: [
+        {
+          matcher,
+          hooks: [
+            {
+              type: 'command',
+              command: `[ -z "$CHATTERING_AGY_ASK_SOCK" ] && echo '{"decision":"allow"}' || ${JSON.stringify(process.execPath)} ${JSON.stringify(askHookScript)}`,
+              timeout: 3600,
+            },
+          ],
+        },
+      ],
+    };
+  }
+  fs.writeFileSync(path.join(overlayRoot, 'hooks.json'), JSON.stringify(hooksData, null, 2) + '\n', { mode: 0o600 });
+
+  // Ensure Chattering MCP server is present in the overlay when Chattering port/token is active
+  if (mcpScript && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE)) {
+    let mcpData = {};
+    try {
+      const mp = path.join(overlayRoot, 'mcp_config.json');
+      if (fs.existsSync(mp)) mcpData = JSON.parse(fs.readFileSync(mp, 'utf8')) || {};
+    } catch { mcpData = {}; }
+    if (!mcpData || typeof mcpData !== 'object' || Array.isArray(mcpData)) mcpData = {};
+    mcpData.mcpServers = {
+      ...(mcpData.mcpServers && typeof mcpData.mcpServers === 'object' ? mcpData.mcpServers : {}),
+      chattering: {
+        command: process.execPath,
+        args: [mcpScript],
+        env: {
+          ...(env.CHATTERING_PORT ? { CHATTERING_PORT: String(env.CHATTERING_PORT) } : {}),
+          ...(env.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(env.CHATTERING_TOKEN) } : {}),
+          ...(env.CHATTERING_TOKEN_FILE ? { CHATTERING_TOKEN_FILE: String(env.CHATTERING_TOKEN_FILE) } : {}),
+        },
+      },
+    };
+    fs.writeFileSync(path.join(overlayRoot, 'mcp_config.json'), JSON.stringify(mcpData, null, 2) + '\n', { mode: 0o600 });
+  }
+
+  return {
+    overlayRoot,
+    targetDir: realCfgDir,
+    cleanup: () => { try { fs.rmSync(overlayRoot, { recursive: true, force: true }); } catch {} },
+  };
+}
+
 function runTurn(req, emit) {
   const env = req.env || process.env;
   const bin = findAgy(env);
@@ -426,12 +559,13 @@ function runTurn(req, emit) {
       done: Promise.reject(new Error('Antigravity CLI (`agy`) is not installed.')),
     };
   }
-  if (req.accessMode === 'ask') {
+  const hasBwrap = !!findBwrap(env);
+  if (req.accessMode === 'ask' && !hasBwrap) {
     return {
       abort: () => {},
       respondApproval: () => false,
       done: Promise.reject(Object.assign(
-        new Error('Antigravity CLI does not support interactive "Ask me first" approvals in headless mode yet. Switch to Just look, Full access, or use the raw terminal fallback.'),
+        new Error('Ask me first for Antigravity requires Linux bubblewrap (bwrap) to isolate per-run hooks.'),
         { status: 409, code: 'CAPABILITY_UNSUPPORTED' }
       )),
     };
@@ -448,6 +582,7 @@ function runTurn(req, emit) {
   if (staged.paths.length) {
     promptBody += '\n\nAttached images (inspect with read_file):\n' + staged.paths.map(p => `- ${p}`).join('\n');
   }
+
   if (!req.nativeSessionId && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
     promptBody = renderPromptWithHistory(req.handoffTurns, promptBody, 'Antigravity');
   }
@@ -457,14 +592,18 @@ function runTurn(req, emit) {
   if (modelArg) args.push('--model', modelArg);
   if (effortArg) args.push('--effort', effortArg);
 
-  // Wire `CHATTERING_MODE_FILE` so Antigravity's `PreInvocation` hook delivers
-  // Chattering's MCP tool note (`artifact`, `show`, `records_search`, `records_show`)
-  // once per conversation, plus any prompt mode switch (`agy-instructions.js`).
+  const cacheRoot = env.XDG_CACHE_HOME || path.join(homeDir(env), '.cache');
+  fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
+
+  // Live hook state folder (records exact model name & stop reason per OS account!)
+  const liveDir = agyLiveStateDir(env);
+  try { fs.mkdirSync(liveDir, { recursive: true, mode: 0o700 }); } catch {}
+
   let modeFile = null;
   let modeDir = null;
-  if (env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE || req.modeStep)) {
+  const hasChatteringEnv = Boolean(env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE || req.modeStep));
+  if (hasChatteringEnv) {
     try {
-      const cacheRoot = env.XDG_CACHE_HOME || path.join(homeDir(env), '.cache');
       modeDir = path.join(cacheRoot, 'chattering-v2-agy-modes');
       fs.mkdirSync(modeDir, { recursive: true, mode: 0o700 });
       const fileStem = String(req.conversationId || req.nativeSessionId || ('run-' + crypto.randomUUID())).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -479,14 +618,46 @@ function runTurn(req, emit) {
     }
   }
 
+  const enableAsk = req.accessMode === 'ask';
+  const enableAskQuestion = req.accessMode !== 'look' && hasBwrap && (enableAsk || hasChatteringEnv);
+  const useOverlay = hasBwrap && (enableAsk || hasChatteringEnv);
+
+  let cfgOverlay = null;
+  let sockServer = null;
+  let sockDir = null;
+  let sockPath = null;
+  const pendingApprovals = new Map(); // nativeRequestId -> { kind: 'permission'|'question', toolName, resolve }
+  const sessionAllowedTools = new Set();
+
+  if (useOverlay) {
+    cfgOverlay = createPrivateGeminiConfigOverlay({
+      env,
+      cacheRoot,
+      enableAsk,
+      enableAskQuestion,
+    });
+  }
+
   const binds = accountBinds(account, env);
+  if (cfgOverlay) {
+    binds.push([cfgOverlay.overlayRoot, cfgOverlay.targetDir]);
+  }
+
+  if (enableAsk || enableAskQuestion) {
+    // Keep Unix domain socket path strictly under 100 bytes (`UNIX_PATH_MAX` = 108 on Linux).
+    const shortBase = cacheRoot.length <= 62 ? cacheRoot : os.tmpdir();
+    sockDir = fs.mkdtempSync(path.join(shortBase, 'ch2a-'));
+    fs.chmodSync(sockDir, 0o700);
+    sockPath = path.join(sockDir, 'ask.sock');
+  }
+
   const launch = wrapCommand(bin, args, {
     agentId: 'agy',
     cwd,
     access: req.accessMode === 'look' ? 'look' : 'full',
     binds,
-    extraReadable: [staged.dir, modeDir].filter(Boolean),
-    extraWritable: modeDir ? [modeDir] : [],
+    extraReadable: [staged.dir, modeDir, sockDir, liveDir, cfgOverlay && cfgOverlay.overlayRoot].filter(Boolean),
+    extraWritable: [modeDir, sockDir, liveDir].filter(Boolean),
     env,
   });
 
@@ -495,141 +666,270 @@ function runTurn(req, emit) {
   let walTimer = null;
 
   const done = new Promise((resolve, reject) => {
-    try {
-      child = spawn(launch.file, launch.args, {
-        cwd,
-        env: cleanChildEnv(env, {
-          ...(modeFile ? { CHATTERING_MODE_FILE: modeFile } : {}),
-          ...(req.chatteringKey ? { CHATTERING_SESSION: req.chatteringKey } : {}),
-        }),
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-    } catch (e) {
-      staged.cleanup();
-      return reject(e);
-    }
-
-    let conversationId = req.nativeSessionId || null;
-    let buf = '';
-    let stderr = '';
-    let settled = false;
-    let finalText = '';
-    let resultError = null;
-    let usage = null;
-
-    // Poll `.db-wal` every 150ms for live thinking / command stdout.
-    const convDir = account === 'default'
-      ? path.join(agyHome(env), 'conversations')
-      : path.join(homeDir(env), '.gemini-accounts', account, 'conversations');
-
-    const resolveAgyPaths = cid => {
-      if (!cid) return { sessionPath: null, altPaths: [] };
-      return resolveRealAndAlt(path.join(convDir, `${cid}.db`));
-    };
-
-    const merger = createAgyStreamMerger(ev => {
-      if (ev.kind === 'text_delta') finalText += ev.delta;
-      if (ev.kind === 'native_session' && ev.sessionId) {
-        conversationId = ev.sessionId;
-        const rp = resolveAgyPaths(conversationId);
-        emit({ ...ev, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
-        return;
-      }
-      emit(ev);
-    });
-
-    walTimer = setInterval(() => {
-      if (!conversationId || settled) return;
-      const dbFile = path.join(convDir, `${conversationId}.db`);
-      if (!fs.existsSync(dbFile)) return;
-      try {
-        const snap = agyTranscript.liveStep(dbFile);
-        if (snap) merger.feedWalSnapshot(snap);
-      } catch {}
-    }, 150);
-    if (walTimer.unref) walTimer.unref();
-
-    const cleanup = () => {
+    const cleanupAll = () => {
       clearInterval(walTimer);
       staged.cleanup();
-    };
-
-    const finish = (outcome, err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (err) reject(err);
-      else resolve(outcome);
-    };
-
-    child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
-    child.on('error', err => finish(null, err));
-    child.stdin.on('error', err => finish(null, err));
-
-    const feedLine = line => {
-      const info = merger.feedStreamLine(line);
-      if (info && info.conversationId) conversationId = info.conversationId;
-      if (info && info.usage) {
-        usage = info.usage;
-        emit({ kind: 'usage', usage });
+      for (const [, p] of pendingApprovals) {
+        try { p.resolve({ decision: 'deny', reason: 'Turn ended.' }); } catch {}
       }
-      if (info && info.error) resultError = info.error;
+      pendingApprovals.clear();
+      if (sockServer) {
+        try { sockServer.close(); } catch {}
+        sockServer = null;
+      }
+      if (sockDir) {
+        try { fs.rmSync(sockDir, { recursive: true, force: true }); } catch {}
+        sockDir = null;
+      }
+      if (cfgOverlay) {
+        cfgOverlay.cleanup();
+        cfgOverlay = null;
+      }
     };
 
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      buf += chunk;
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).replace(/\r$/, '');
-        buf = buf.slice(nl + 1);
-        feedLine(line);
+    const startProcess = () => {
+      try {
+        child = spawn(launch.file, launch.args, {
+          cwd,
+          env: cleanChildEnv(env, {
+            ...(modeFile ? { CHATTERING_MODE_FILE: modeFile } : {}),
+            ...(liveDir ? { CHATTERING_AGY_LIVE: liveDir } : {}),
+            ...(sockPath ? { CHATTERING_AGY_ASK_SOCK: sockPath } : {}),
+            ...(req.chatteringKey ? { CHATTERING_SESSION: req.chatteringKey } : {}),
+          }),
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (e) {
+        cleanupAll();
+        return reject(e);
       }
-    });
 
-    // close follows stdout draining; exit can precede the final result bytes.
-    child.on('close', code => {
-      if (buf.trim()) feedLine(buf);
-      if (aborted) {
+      let conversationId = req.nativeSessionId || null;
+      let buf = '';
+      let stderr = '';
+      let settled = false;
+      let finalText = '';
+      let resultError = null;
+      let usage = null;
+
+      const convDir = account === 'default'
+        ? path.join(agyHome(env), 'conversations')
+        : path.join(homeDir(env), '.gemini-accounts', account, 'conversations');
+
+      const resolveAgyPaths = cid => {
+        if (!cid) return { sessionPath: null, altPaths: [] };
+        return resolveRealAndAlt(path.join(convDir, `${cid}.db`));
+      };
+
+      const merger = createAgyStreamMerger(ev => {
+        if (ev.kind === 'text_delta') finalText += ev.delta;
+        if (ev.kind === 'native_session' && ev.sessionId) {
+          conversationId = ev.sessionId;
+          const rp = resolveAgyPaths(conversationId);
+          emit({ ...ev, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+          return;
+        }
+        emit(ev);
+      });
+
+      walTimer = setInterval(() => {
+        if (!conversationId || settled) return;
+        const dbFile = path.join(convDir, `${conversationId}.db`);
+        if (!fs.existsSync(dbFile)) return;
+        try {
+          const snap = agyTranscript.liveStep(dbFile);
+          if (snap) merger.feedWalSnapshot(snap);
+        } catch {}
+      }, 150);
+      if (walTimer.unref) walTimer.unref();
+
+      const finish = (outcome, err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAll();
+        if (err) reject(err);
+        else resolve(outcome);
+      };
+
+      child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
+      child.on('error', err => finish(null, err));
+      child.stdin.on('error', err => finish(null, err));
+
+      const feedLine = line => {
+        const info = merger.feedStreamLine(line);
+        if (info && info.conversationId) conversationId = info.conversationId;
+        if (info && info.usage) {
+          usage = info.usage;
+          emit({ kind: 'usage', usage });
+        }
+        if (info && info.error) resultError = info.error;
+      };
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, '');
+          buf = buf.slice(nl + 1);
+          feedLine(line);
+        }
+      });
+
+      child.on('close', code => {
+        if (buf.trim()) feedLine(buf);
+        if (aborted) {
+          const rp = resolveAgyPaths(conversationId);
+          return finish({
+            status: 'cancelled',
+            nativeSessionId: conversationId,
+            nativeSessionPath: rp.sessionPath,
+            altPaths: rp.altPaths,
+            text: finalText.replace(/\n+$/, ''),
+            usage,
+          });
+        }
+        if (resultError) return finish(null, new Error(resultError));
+        if (code !== 0) {
+          return finish(null, new Error(`Antigravity exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
+        }
         const rp = resolveAgyPaths(conversationId);
-        return finish({
-          status: 'cancelled',
+        finish({
+          status: 'completed',
           nativeSessionId: conversationId,
           nativeSessionPath: rp.sessionPath,
           altPaths: rp.altPaths,
           text: finalText.replace(/\n+$/, ''),
           usage,
         });
-      }
-      if (resultError) return finish(null, new Error(resultError));
-      if (code !== 0) {
-        return finish(null, new Error(`Antigravity exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
-      }
-      const rp = resolveAgyPaths(conversationId);
-      finish({
-        status: 'completed',
-        nativeSessionId: conversationId,
-        nativeSessionPath: rp.sessionPath,
-        altPaths: rp.altPaths,
-        text: finalText.replace(/\n+$/, ''),
-        usage,
       });
+
+      const msg = JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text: promptBody }] } }) + '\n';
+      try { child.stdin.end(msg); } catch (e) { finish(null, e); }
+    };
+
+    if (!sockPath) {
+      startProcess();
+      return;
+    }
+
+    sockServer = net.createServer(conn => {
+      let sbuf = '';
+      conn.setEncoding('utf8');
+      const replyDecision = obj => {
+        try { conn.end(JSON.stringify(obj) + '\n'); } catch {}
+      };
+      conn.on('data', chunk => {
+        sbuf += chunk;
+        const nl = sbuf.indexOf('\n');
+        if (nl < 0) return;
+        const raw = sbuf.slice(0, nl);
+        sbuf = '';
+        let payload = {};
+        try { payload = JSON.parse(raw) || {}; } catch {}
+        const tc = payload.toolCall || {};
+        const toolName = String(tc.name || '');
+        const toolArgs = (tc.args && typeof tc.args === 'object') ? tc.args : {};
+
+        if (toolName === 'ask_question') {
+          const qs = Array.isArray(toolArgs.questions) ? toolArgs.questions : [];
+          const firstQ = qs[0] || {};
+          const opts = Array.isArray(firstQ.options) ? firstQ.options : [];
+          const reqId = 'agy-q-' + crypto.randomBytes(4).toString('hex');
+          const choices = opts.length
+            ? opts.map(o => ({ id: String(o), label: String(o), effect: 'other', scope: 'once' }))
+            : [
+                { id: 'Proceed', label: 'Proceed', effect: 'allow', scope: 'once' },
+                { id: 'Cancel', label: 'Cancel', effect: 'deny', scope: 'once' },
+              ];
+          pendingApprovals.set(reqId, { kind: 'question', toolName, resolve: replyDecision });
+          emit({
+            kind: 'approval_request',
+            nativeRequestId: reqId,
+            approvalKind: 'question',
+            subject: firstQ.question || 'Antigravity asks for your input',
+            detail: { questions: qs, allowFreeText: true },
+            choices,
+          });
+          return;
+        }
+
+        if (!enableAsk || !MUTATING_AGY_TOOLS.has(toolName) || sessionAllowedTools.has(toolName)) {
+          replyDecision({ decision: 'allow' });
+          return;
+        }
+
+        const reqId = 'agy-p-' + crypto.randomBytes(4).toString('hex');
+        const summary = summarizeArgs(toolName, toolArgs);
+        pendingApprovals.set(reqId, { kind: 'permission', toolName, resolve: replyDecision });
+        emit({
+          kind: 'approval_request',
+          nativeRequestId: reqId,
+          approvalKind: 'permission',
+          subject: summary ? `Allow Antigravity to run ${toolName}: ${summary}` : `Allow Antigravity to use ${toolName}`,
+          detail: {
+            toolName,
+            command: toolArgs.CommandLine || '',
+            input: toolArgs,
+          },
+          choices: [
+            { id: 'allow_once', label: 'Allow once', effect: 'allow', scope: 'once' },
+            { id: 'allow_session', label: `Allow ${toolName} this session`, effect: 'allow', scope: 'session' },
+            { id: 'deny', label: 'Deny', effect: 'deny', scope: 'once' },
+          ],
+        });
+      });
+      conn.on('error', () => {});
     });
 
-    // Write prompt JSON to stdin and close stdin cleanly.
-    const msg = JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text: promptBody }] } }) + '\n';
-    try { child.stdin.end(msg); } catch (e) { finish(null, e); }
+    sockServer.on('error', err => {
+      cleanupAll();
+      reject(err);
+    });
+    sockServer.listen(sockPath, () => {
+      try { fs.chmodSync(sockPath, 0o600); } catch {}
+      startProcess();
+    });
   });
 
   return {
     abort() {
       aborted = true;
+      for (const [, p] of pendingApprovals) {
+        try { p.resolve({ decision: 'deny', reason: 'Stopped by user.' }); } catch {}
+      }
+      pendingApprovals.clear();
       if (child && !child.killed) {
         try { child.kill('SIGINT'); } catch {}
         setTimeout(() => { try { if (child && !child.killed) child.kill('SIGTERM'); } catch {} }, 1000).unref();
       }
     },
-    respondApproval: () => false,
+    respondApproval(nativeRequestId, choiceId, extra = {}) {
+      const pending = pendingApprovals.get(String(nativeRequestId));
+      if (!pending) return false;
+      pendingApprovals.delete(String(nativeRequestId));
+
+      if (pending.kind === 'question') {
+        const freeText = typeof extra.freeText === 'string' && extra.freeText.trim() ? extra.freeText.trim() : null;
+        const answer = freeText || String(choiceId);
+        pending.resolve({
+          decision: 'deny',
+          reason: `The user answered your question in Chattering: "${answer}". Proceed directly using this answer without calling ask_question again.`,
+        });
+        return true;
+      }
+
+      const allow = choiceId === 'allow_once' || choiceId === 'allow_session';
+      if (choiceId === 'allow_session' && pending.toolName) {
+        sessionAllowedTools.add(pending.toolName);
+      }
+      pending.resolve(
+        allow
+          ? { decision: 'allow' }
+          : { decision: 'deny', reason: 'Denied by user in Chattering.' }
+      );
+      return true;
+    },
     done,
   };
 }
@@ -641,4 +941,5 @@ module.exports = {
   groupAgyModels,
   resolveConcreteModel,
   createAgyStreamMerger,
+  createPrivateGeminiConfigOverlay,
 };

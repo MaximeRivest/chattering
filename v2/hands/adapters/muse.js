@@ -1,26 +1,72 @@
 'use strict';
-// Muse Code Translator Plug (`muse exec --json`).
+// Muse Code Translator Plug (`muse serve` — Muse Session Protocol v1 over stdio).
 //
-// Discovers models from Muse's local model catalog JSON, streams JSONL events
-// (`run.output.delta`, `task.lifecycle.*`, `run.terminal.*`), supports images,
-// reasoning effort, kernel read-only `Just look` mode, and honest capability
-// reporting for `Ask me first`.
+// Full parity support in Chattering v2:
+//   - Discovers live models (`model/list` + local catalog fallback), live 5h/weekly
+//     subscription quota (`usage/read`), and alternate accounts (`~/.muse-accounts/*`)
+//   - Full streaming via MSP view events: `agentMessage` deltas, `reasoning` summary
+//     deltas, live `toolCall` output + `patchSummary` diffs, and `subagent` timelines
+//   - FULL clickable interactive approval cards (`approval/request` -> `approval/decide`,
+//     including subagent attribution) and structured multiple-choice / write-in questions
+//     (`userInput/request` -> `userInput/answer`) right inside Chattering's timeline
+//   - Wires Chattering's MCP server (`artifact`, `show`, `records_search`, `records_show`)
+//     via `sessionMcp` (`SessionConfig.mcpServers.chattering`)
+//   - Native multi-turn continuity (`session/resume`) and turn-exact native branching
+//     (`session/fork` with `cutPoint: { lastTurnId }`)
+//   - Kernel bubblewrap read-only sandbox in `Just look` mode
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const {
   makeAdapterDescriptor,
   capabilitySupported,
-  capabilityUnsupported,
   mapEffortToNative,
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { stageImages, resolveRealAndAlt } = require('./base.js');
+const {
+  uuidv7,
+  summarizeArgs,
+  resolveRealAndAlt,
+  chatteringMcpScript,
+  chatteringToolNote,
+  listNamedAccountDirs,
+} = require('./base.js');
 const museTranscript = require('./muse-transcript.js');
+
+const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const MODEL_CACHE_MS = 5 * 60 * 1000;
+const catalogCache = new Map();
+
+function findMuse(env = process.env) {
+  const override = env.CHATTERING_MUSE || process.env.CHATTERING_MUSE;
+  if (override && fs.existsSync(override)) return override;
+  return findBin('muse', env, [
+    '/run/current-system/sw/bin/muse',
+    path.join(homeDir(env), '.local', 'bin', 'muse'),
+    '/usr/local/bin/muse',
+  ]);
+}
+
+function accountEnv(account, env = process.env) {
+  if (!account || account === 'default') return {};
+  const root = path.join(homeDir(env), '.muse-accounts', account);
+  if (!fs.existsSync(root)) {
+    throw Object.assign(new Error(`Muse account "${account}" not found.`), { status: 404 });
+  }
+  const cfg = path.join(root, 'config');
+  const data = path.join(root, 'data');
+  const cache = path.join(root, 'cache');
+  const state = path.join(root, 'state');
+  for (const d of [cfg, data, cache, state]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  return {
+    XDG_CONFIG_HOME: cfg,
+    XDG_DATA_HOME: data,
+    XDG_CACHE_HOME: cache,
+    XDG_STATE_HOME: state,
+  };
+}
 
 function findMuseSessionFile(env, sessionId) {
   if (!sessionId) return null;
@@ -45,19 +91,6 @@ function findMuseSessionFile(env, sessionId) {
     }
   }
   return null;
-}
-
-const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-let cachedCatalog = null;
-
-function findMuse(env = process.env) {
-  const override = env.CHATTERING_MUSE || process.env.CHATTERING_MUSE;
-  if (override && fs.existsSync(override)) return override;
-  return findBin('muse', env, [
-    '/run/current-system/sw/bin/muse',
-    path.join(homeDir(env), '.local', 'bin', 'muse'),
-    '/usr/local/bin/muse',
-  ]);
 }
 
 function readMuseCatalog(env = process.env) {
@@ -92,7 +125,149 @@ function readMuseCatalog(env = process.env) {
   return [];
 }
 
-async function discover({ env = process.env, refresh = false } = {}) {
+function normalizeMspModels(listRes) {
+  const rows = Array.isArray(listRes && listRes.models) ? listRes.models : [];
+  if (!rows.length) return [];
+  const sorted = [...rows].sort((a, b) => (b.isDefault === true) - (a.isDefault === true));
+  return sorted.map(r => {
+    let efforts = ['low', 'medium', 'high', 'xhigh'];
+    if (Array.isArray(r.variants) && r.variants.length) {
+      efforts = r.variants.filter(v => typeof v === 'string' && v);
+    } else if (Array.isArray(r.reasoningEffortVariants) && r.reasoningEffortVariants.length) {
+      efforts = r.reasoningEffortVariants.map(v => v && (v.tier || v.effort)).filter(Boolean);
+    }
+    return {
+      id: r.modelId,
+      label: String(r.displayLabel || r.modelId),
+      group: 'Muse Code',
+      efforts,
+      supportsImages: true,
+    };
+  });
+}
+
+function parseMuseQuota(usageRes) {
+  const u = usageRes && usageRes.usage;
+  if (!u || typeof u !== 'object') return null;
+  const buckets = [];
+  if (u.window && typeof u.window.usedPercent === 'number') {
+    const mins = Number(u.window.windowDurationMins || 0);
+    const winLabel = mins > 0 && mins % 60 === 0 ? `${mins / 60}h` : (mins > 0 ? `${mins}m` : 'window');
+    buckets.push({ window: winLabel, usedPercent: Math.round(u.window.usedPercent) });
+  }
+  if (u.weekly && typeof u.weekly.usedPercent === 'number') {
+    buckets.push({ window: 'weekly', usedPercent: Math.round(u.weekly.usedPercent) });
+  }
+  if (!buckets.length) return null;
+  return {
+    label: buckets.map(b => `${b.usedPercent}% of ${b.window}`).join(' · '),
+    buckets,
+  };
+}
+
+function startMspClient(launchFile, launchArgs, env, cwd) {
+  const child = spawn(launchFile, launchArgs, {
+    cwd: cwd || homeDir(env),
+    env: cleanChildEnv(env),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let nextId = 1;
+  let buf = '';
+  let stderr = '';
+  let alive = true;
+  const pending = new Map();
+  let onNotification = () => {};
+  let onServerRequest = () => {};
+  let onClose = () => {};
+
+  const write = obj => {
+    if (!alive || !child.stdin.writable) return false;
+    try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
+  };
+
+  const cleanup = why => {
+    if (!alive) return;
+    alive = false;
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(why);
+    }
+    pending.clear();
+    onClose(why);
+  };
+
+  child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
+  child.on('error', e => cleanup(e));
+  child.on('exit', code => cleanup(new Error(`Muse exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`)));
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).replace(/\r$/, '');
+      buf = buf.slice(nl + 1);
+      if (!line.trim()) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id != null && !msg.method) {
+        const p = pending.get(msg.id);
+        if (!p) continue;
+        pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.error) p.reject(new Error(msg.error.message || p.method + ' failed'));
+        else p.resolve(msg.result);
+      } else if (msg.id != null && msg.method) {
+        onServerRequest(msg);
+      } else if (msg.method) {
+        onNotification(msg);
+      }
+    }
+  });
+
+  const request = (method, params, timeoutMs = 20000) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Muse timed out waiting for ${method}`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer, method });
+      const frame = { jsonrpc: '2.0', id, method };
+      if (params !== undefined) frame.params = params;
+      if (!write(frame)) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(new Error('Muse process is not running.'));
+      }
+    });
+  };
+
+  const notify = (method, params) => {
+    const frame = { jsonrpc: '2.0', method };
+    if (params !== undefined) frame.params = params;
+    return write(frame);
+  };
+  const respond = (id, result = {}) => write({ jsonrpc: '2.0', id, result });
+  const respondError = (id, message) => write({ jsonrpc: '2.0', id, error: { code: -32601, message } });
+  const kill = () => { try { if (!child.killed) child.kill('SIGTERM'); } catch {} };
+
+  return {
+    child,
+    request,
+    notify,
+    respond,
+    respondError,
+    kill,
+    setHandlers(h) {
+      if (h.onNotification) onNotification = h.onNotification;
+      if (h.onServerRequest) onServerRequest = h.onServerRequest;
+      if (h.onClose) onClose = h.onClose;
+    },
+  };
+}
+
+async function discover({ cwd = null, env = process.env, refresh = false } = {}) {
   const bin = findMuse(env);
   if (!bin) {
     return [makeAdapterDescriptor({
@@ -104,35 +279,98 @@ async function discover({ env = process.env, refresh = false } = {}) {
     })];
   }
 
-  if (!cachedCatalog || refresh || Date.now() - cachedCatalog.at > 5 * 60 * 1000) {
-    const version = await new Promise(res => execFile(bin, ['--version'], { env: cleanChildEnv(env), timeout: 6000 }, (e, so) => res(e ? null : String(so || '').trim().split('\n')[0]))).catch(() => null);
-    let models = readMuseCatalog(env);
-    if (!models.length) {
-      models = [{ id: 'default', label: 'Muse Default', group: 'Muse Code', efforts: ['low', 'medium', 'high', 'xhigh'], supportsImages: true }];
+  const accounts = listNamedAccountDirs('.muse-accounts', env);
+  const workDir = cwd && fs.existsSync(cwd) ? cwd : homeDir(env);
+  const hasBwrap = !!findBwrap(env);
+  const out = [];
+
+  for (const account of accounts) {
+    const slot = `${homeDir(env)}:${account}`;
+    const now = Date.now();
+    let hit = catalogCache.get(slot);
+    if (!hit || refresh || now - hit.at > MODEL_CACHE_MS) {
+      const mergedEnv = { ...env, ...accountEnv(account, env) };
+      const version = await new Promise(res =>
+        execFile(bin, ['--version'], { env: cleanChildEnv(mergedEnv), timeout: 6000 }, (e, so) =>
+          res(e ? null : String(so || '').trim().split('\n')[0])
+        )
+      ).catch(() => null);
+
+      let models = [];
+      let quota = null;
+      const rpc = startMspClient(bin, ['serve', '--no-session-log'], mergedEnv, workDir);
+      try {
+        await rpc.request('initialize', {
+          clientInfo: { name: 'chattering_v2', title: 'Chattering v2', version: '2.0' },
+          capabilities: { userInputDialogs: true },
+        }, 8000);
+        rpc.notify('initialized');
+        const [mRes, uRes] = await Promise.all([
+          rpc.request('model/list', {}, 8000).catch(() => null),
+          rpc.request('usage/read', {}, 5000).catch(() => null),
+        ]);
+        models = normalizeMspModels(mRes);
+        quota = parseMuseQuota(uRes);
+      } catch {
+        // Fallback cleanly to local disk catalog when `muse serve` discovery fails (e.g. minimal mock bin)
+      } finally {
+        rpc.kill();
+      }
+
+      if (!models.length) models = readMuseCatalog(mergedEnv);
+      if (!models.length) {
+        models = [{ id: 'default', label: 'Muse Default', group: 'Muse Code', efforts: ['low', 'medium', 'high', 'xhigh'], supportsImages: true }];
+      }
+      hit = { at: now, version, models, quota };
+      catalogCache.set(slot, hit);
     }
-    cachedCatalog = { at: Date.now(), version, models };
+
+    out.push(makeAdapterDescriptor({
+      id: 'muse',
+      name: 'Muse Code',
+      maker: 'Meta',
+      account,
+      accountLabel: account === 'default' ? 'Muse Code' : `Muse Code (${account})`,
+      available: true,
+      version: hit.version,
+      models: hit.models,
+      defaultModelId: hit.models[0].id,
+      quota: hit.quota || null,
+      capabilities: {
+        streaming: capabilitySupported('muse-msp'),
+        images: capabilitySupported('muse-msp-image'),
+        thinking: capabilitySupported('muse-msp-reasoning'),
+        look: hasBwrap ? capabilitySupported('bwrap-ro') : capabilitySupported('muse-sandbox-ro'),
+        ask: capabilitySupported('muse-msp-approvals'),
+        full: capabilitySupported('muse-msp-allowAll'),
+        nativeContinue: capabilitySupported('muse-session-resume'),
+        nativeFork: capabilitySupported('muse-session-fork'),
+      },
+    }));
   }
 
-  const hasBwrap = !!findBwrap(env);
-  return [makeAdapterDescriptor({
-    id: 'muse',
-    name: 'Muse Code',
-    maker: 'Meta',
-    available: true,
-    version: cachedCatalog.version,
-    models: cachedCatalog.models,
-    defaultModelId: cachedCatalog.models[0].id,
-    capabilities: {
-      streaming: capabilitySupported('muse-exec-json'),
-      images: capabilitySupported('muse-exec-image'),
-      thinking: capabilityUnsupported('Muse exec JSON does not stream intermediate thinking tokens.'),
-      look: hasBwrap ? capabilitySupported('bwrap-ro') : capabilityUnsupported('Just look mode needs Linux bubblewrap (bwrap).'),
-      ask: capabilityUnsupported('Interactive approval cards for Muse Code are not wired yet. Use Just look, Full access, or the raw terminal fallback.'),
-      full: capabilitySupported('muse-exec-yolo'),
-      nativeContinue: capabilityUnsupported('Each Muse exec turn carries forward Chattering Master Notebook history automatically.'),
-      nativeFork: capabilityUnsupported('Branching uses Chattering Master Notebook history.'),
-    },
-  })];
+  return out;
+}
+
+function formatPatchSummaryDiff(patchSummary) {
+  if (!patchSummary || typeof patchSummary !== 'object') return null;
+  if (typeof patchSummary.diff === 'string' && patchSummary.diff.trim()) return patchSummary.diff;
+  const files = Array.isArray(patchSummary.files) ? patchSummary.files : [];
+  if (!files.length) return null;
+  return files.map(f => f.diff || `${f.status || 'M'} ${f.path || ''}`).filter(Boolean).join('\n');
+}
+
+function describeApprovalSubject(params) {
+  const s = (params && params.subject) || {};
+  const prefix = params && params.subagentOrigin ? '[Subagent] ' : '';
+  if (s.command) return `${prefix}Allow Muse to run: ${String(s.command).slice(0, 180)}`;
+  if (s.path) return `${prefix}Allow Muse ${s.access || 'access'} on ${s.path}`;
+  if (s.host) return `${prefix}Allow Muse network connection to ${s.host}${s.port ? ':' + s.port : ''}`;
+  const tName = params.toolName || s.toolName || s.kind || 'tool';
+  let parsed = {};
+  try { parsed = params.rawArgs ? JSON.parse(params.rawArgs) : {}; } catch {}
+  const sum = summarizeArgs(tName, parsed);
+  return sum ? `${prefix}Allow Muse to run ${tName}: ${sum}` : `${prefix}Allow Muse to use ${tName}`;
 }
 
 function runTurn(req, emit) {
@@ -145,133 +383,586 @@ function runTurn(req, emit) {
       done: Promise.reject(new Error('Muse Code CLI (`muse`) is not installed.')),
     };
   }
-  if (req.accessMode === 'ask') {
-    return {
-      abort: () => {},
-      respondApproval: () => false,
-      done: Promise.reject(Object.assign(
-        new Error('Muse Code interactive approval cards are not wired yet. Use Just look, Full access, or the raw terminal fallback.'),
-        { status: 409, code: 'CAPABILITY_UNSUPPORTED' }
-      )),
-    };
-  }
 
   const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : homeDir(env);
-  const staged = stageImages(req.images, 'chattering-v2-muse');
-  const promptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chattering-v2-muse-p-'));
-  const promptFile = path.join(promptDir, 'prompt.txt');
-  const fullPrompt = Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0
-    ? renderPromptWithHistory(req.handoffTurns, req.promptText, 'Muse Code')
-    : String(req.promptText || '');
-  fs.writeFileSync(promptFile, fullPrompt, { mode: 0o600 });
+  const account = req.accountId || 'default';
+  let extraEnv;
+  try {
+    extraEnv = accountEnv(account, env);
+  } catch (e) {
+    return { abort: () => {}, respondApproval: () => false, done: Promise.reject(e) };
+  }
+  const mergedEnv = { ...env, ...extraEnv };
+  const hasBwrap = !!findBwrap(mergedEnv);
 
-  const args = ['exec', '--json', '--yolo'];
-  if (req.modelId && req.modelId !== 'default') args.push('--model', req.modelId);
-  const nativeEffort = mapEffortToNative(req.effort, EFFORTS);
-  if (nativeEffort) args.push('--reasoning-effort', nativeEffort);
-  for (const imgPath of staged.paths) args.push('--image', imgPath);
-  args.push('--prompt-file', promptFile);
+  const serveArgs = ['serve'];
+  let approvalMode = 'allowAll';
+  if (req.accessMode === 'look') {
+    serveArgs.push('--disable-write', '--trust-workspace');
+    if (!hasBwrap) {
+      serveArgs.push('--disable-shell');
+      approvalMode = 'denyUnmatched';
+    } else {
+      approvalMode = 'allowAll';
+    }
+  } else if (req.accessMode === 'ask') {
+    serveArgs.push('--trust-workspace');
+    approvalMode = 'onRequest';
+  } else {
+    serveArgs.push('--disable-sandbox', '--trust-workspace');
+    approvalMode = 'allowAll';
+  }
+  if (req.modelId && req.modelId !== 'default') {
+    serveArgs.push('--model', req.modelId);
+  }
 
-  const launch = wrapCommand(bin, args, {
-    agentId: 'muse',
-    cwd,
-    access: req.accessMode === 'look' ? 'look' : 'full',
-    extraReadable: [promptDir, staged.dir].filter(Boolean),
-    env,
-  });
+  let launch = { file: bin, args: serveArgs };
+  if (req.accessMode === 'look' && hasBwrap) {
+    launch = wrapCommand(bin, serveArgs, {
+      agentId: 'muse',
+      cwd,
+      access: 'look',
+      env: mergedEnv,
+    });
+  }
 
-  let child = null;
+  const mcpScript = mergedEnv && (mergedEnv.CHATTERING_PORT || mergedEnv.CHATTERING_TOKEN || mergedEnv.CHATTERING_TOKEN_FILE)
+    ? chatteringMcpScript()
+    : null;
+
+  const rpc = startMspClient(launch.file, launch.args, mergedEnv, cwd);
+  const pendingApprovals = new Map(); // nativeRequestId -> { kind: 'approval'|'userInput', params }
+  const seenRequests = new Set();
+
+  let sessionId = req.nativeSessionId || null;
+  let sessionPath = req.nativeSessionPath || null;
+  let turnId = null;
   let aborted = false;
+  let settled = false;
+  let finalText = '';
+  let usage = null;
 
-  const done = new Promise((resolve, reject) => {
-    try {
-      child = spawn(launch.file, launch.args, {
-        cwd,
-        env: cleanChildEnv(env),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (e) {
-      staged.cleanup();
-      try { fs.rmSync(promptDir, { recursive: true, force: true }); } catch {}
-      return reject(e);
+  const itemById = new Map();       // itemId -> { kind, textLen, thinkSent, output, toolName, subagentId }
+  const openToolIds = new Set();
+
+  const emitPendingApproval = params => {
+    if (!params || !params.approvalId) return;
+    const key = `apr:${params.approvalId}:${params.currentRequirementId ? params.currentRequirementId.sourceIndex : 0}`;
+    if (seenRequests.has(key)) return;
+    seenRequests.add(key);
+
+    if (req.accessMode === 'full') {
+      const allowChoice = (params.availableChoices || []).find(c => /approv/i.test(c.decision || '')) || (params.availableChoices || [])[0];
+      if (allowChoice) {
+        rpc.request('approval/decide', {
+          commandId: uuidv7(),
+          sessionId: params.sessionId || sessionId,
+          approvalId: params.approvalId,
+          choiceId: allowChoice.choiceId,
+          requirementId: params.currentRequirementId,
+        }, 10000).catch(() => {});
+        return;
+      }
     }
 
-    let buf = '';
-    let stderr = '';
-    let settled = false;
-    let finalText = '';
-    let terminalError = null;
-    let sessionId = null;
+    const nativeRequestId = `apr:${params.approvalId}`;
+    pendingApprovals.set(nativeRequestId, { kind: 'approval', params });
+    const rawChoices = Array.isArray(params.availableChoices) && params.availableChoices.length
+      ? params.availableChoices
+      : [
+          { choiceId: 'approve', label: 'Allow once', decision: 'approved', scope: 'once' },
+          { choiceId: 'deny', label: 'Deny', decision: 'denied', scope: 'once' },
+        ];
+    const choices = rawChoices.map(c => ({
+      id: String(c.choiceId),
+      label: String(c.label || c.choiceId),
+      effect: /approv/i.test(String(c.decision || c.choiceId)) ? 'allow' : 'deny',
+      scope: c.scope || 'once',
+    }));
+    let parsedInput = null;
+    try { parsedInput = params.rawArgs ? JSON.parse(params.rawArgs) : null; } catch {}
+    emit({
+      kind: 'approval_request',
+      nativeRequestId,
+      approvalKind: 'permission',
+      subject: describeApprovalSubject(params),
+      detail: {
+        toolName: params.toolName || (params.subject && params.subject.toolName) || '',
+        command: (params.subject && params.subject.command) || '',
+        input: parsedInput,
+        subagentOrigin: params.subagentOrigin || null,
+      },
+      choices,
+    });
+  };
 
-    const cleanup = () => {
-      staged.cleanup();
-      try { fs.rmSync(promptDir, { recursive: true, force: true }); } catch {}
-    };
+  const emitPendingUserInput = params => {
+    if (!params || !params.userInputId) return;
+    const key = `ui:${params.userInputId}`;
+    if (seenRequests.has(key)) return;
+    seenRequests.add(key);
 
+    const nativeRequestId = `ui:${params.userInputId}`;
+    pendingApprovals.set(nativeRequestId, { kind: 'userInput', params });
+    const qs = Array.isArray(params.questions) ? params.questions : [];
+    const firstQ = qs[0] || {};
+    const opts = Array.isArray(firstQ.options) ? firstQ.options : [];
+    const choices = opts.length
+      ? opts.map(o => ({
+          id: String(o.label),
+          label: o.description ? `${o.label} — ${o.description}` : String(o.label),
+          effect: 'other',
+          scope: 'once',
+        }))
+      : [
+          { id: 'Continue', label: 'Continue', effect: 'allow', scope: 'once' },
+          { id: 'Cancel', label: 'Cancel', effect: 'deny', scope: 'once' },
+        ];
+    emit({
+      kind: 'approval_request',
+      nativeRequestId,
+      approvalKind: 'question',
+      subject: firstQ.question || firstQ.header || 'Muse Code asks for your input',
+      detail: { questions: qs, allowFreeText: true },
+      choices,
+    });
+  };
+
+  const done = new Promise((resolve, reject) => {
     const finish = (outcome, err) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      rpc.kill();
       if (err) reject(err);
       else resolve(outcome);
     };
 
-    child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
-    child.on('error', err => finish(null, err));
-
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      buf += chunk;
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).replace(/\r$/, '');
-        buf = buf.slice(nl + 1);
-        if (!line.trim().startsWith('{')) continue;
-        let rec;
-        try { rec = JSON.parse(line); } catch { continue; }
-        const kind = rec.type || rec.event || rec.payload_type || '';
-        const p = rec.payload || rec;
-        if (rec.session_id && !sessionId) {
-          sessionId = rec.session_id;
-          const rp = resolveRealAndAlt(findMuseSessionFile(env, sessionId));
-          emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
-        }
-        if (kind === 'run.output.delta' || kind === 'output.delta') {
-          const delta = p.delta || p.text || '';
-          if (delta) {
-            finalText += delta;
-            emit({ kind: 'text_delta', delta });
+    rpc.setHandlers({
+      onClose(why) {
+        if (!settled) {
+          const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+          if (aborted) {
+            finish({
+              status: 'cancelled',
+              nativeSessionId: sessionId,
+              nativeSessionPath: rp.sessionPath,
+              nativeTurnId: turnId,
+              altPaths: rp.altPaths,
+              text: finalText.trimEnd(),
+              usage,
+            });
+          } else {
+            finish(null, why);
           }
-        } else if (kind === 'task.lifecycle.started' || kind === 'tool.started') {
-          const cid = String(p.task_id || p.call_id || crypto.randomUUID());
-          emit({ kind: 'tool_start', callId: cid, name: p.tool_name || p.name || 'task', args: p.args || {}, summary: String(p.summary || p.title || '').slice(0, 160) });
-        } else if (kind === 'task.lifecycle.completed' || kind === 'task.lifecycle.failed' || kind === 'tool.completed') {
-          const cid = String(p.task_id || p.call_id || '');
-          if (cid) emit({ kind: 'tool_end', callId: cid, name: p.tool_name || p.name || 'task', output: String(p.output || p.summary || ''), isError: kind.endsWith('failed') || !!p.is_error });
-        } else if (kind === 'run.terminal.failed' || kind === 'run.failed') {
-          terminalError = String(p.error || p.message || 'Muse Code failed');
         }
-      }
+      },
+      onServerRequest(msg) {
+        // SS5.3.3: respond `{}` immediately as presentation receipt; actual decision travels via command.
+        if (msg.method === 'approval/request') {
+          rpc.respond(msg.id, {});
+          emitPendingApproval(msg.params || {});
+        } else if (msg.method === 'userInput/request') {
+          rpc.respond(msg.id, {});
+          emitPendingUserInput(msg.params || {});
+        } else {
+          rpc.respondError(msg.id, `Unsupported server request: ${msg.method}`);
+        }
+      },
+      onNotification(msg) {
+        const p = msg.params || {};
+        switch (msg.method) {
+          case 'session/started':
+            if (p.session && p.session.sessionId) {
+              sessionId = p.session.sessionId;
+              if (p.session.path) sessionPath = p.session.path;
+              const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+              if (rp.sessionPath) sessionPath = rp.sessionPath;
+              emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+            }
+            break;
+          case 'turn/started':
+            if (p.turnId) turnId = p.turnId;
+            break;
+          case 'approval/requested':
+          case 'approval/updated':
+            emitPendingApproval(p);
+            break;
+          case 'userInput/requested':
+            emitPendingUserInput(p);
+            break;
+          case 'item/started':
+          case 'item/updated': {
+            const it = p.item || {};
+            if (!it.itemId) break;
+            const prev = itemById.get(it.itemId) || { kind: it.kind, textLen: 0, thinkSent: '', output: '' };
+            prev.kind = it.kind || prev.kind;
+            itemById.set(it.itemId, prev);
+
+            if (it.kind === 'toolCall') {
+              let parsedArgs = {};
+              try { parsedArgs = it.args ? JSON.parse(it.args) : {}; } catch {}
+              const callId = it.callId || it.itemId;
+              prev.callId = callId;
+              prev.toolName = it.tool || 'tool';
+              if (!openToolIds.has(callId)) {
+                openToolIds.add(callId);
+                emit({
+                  kind: 'tool_start',
+                  callId,
+                  name: prev.toolName,
+                  args: parsedArgs,
+                  summary: it.statusLine || summarizeArgs(prev.toolName, parsedArgs),
+                });
+              } else if (it.visibleOutput && it.visibleOutput !== prev.output) {
+                prev.output = it.visibleOutput;
+                emit({ kind: 'tool_update', callId, output: prev.output });
+              }
+            } else if (it.kind === 'subagent' || it.kind === 'workflow') {
+              const callId = it.subagentId || it.itemId;
+              prev.callId = callId;
+              const title = it.role ? `${it.role}${it.objective ? ': ' + String(it.objective).slice(0, 80) : ''}` : String(it.objective || it.fallbackText || 'Subagent').slice(0, 100);
+              if (!openToolIds.has(callId)) {
+                openToolIds.add(callId);
+                emit({
+                  kind: 'tool_start',
+                  callId,
+                  name: it.kind,
+                  args: { role: it.role || '', objective: it.objective || '' },
+                  summary: title,
+                });
+              }
+              emit({
+                kind: 'subagent_event',
+                subagentId: callId,
+                parentCallId: callId,
+                title,
+                role: it.role || it.kind,
+                status: it.status === 'inProgress' ? 'running' : 'completed',
+                sessionId: it.childSessionId || null,
+              });
+            }
+            break;
+          }
+          case 'item/delta': {
+            const delta = typeof p.delta === 'string' ? p.delta : '';
+            if (!delta || !p.itemId) break;
+            const field = p.field || 'text';
+            const rec = itemById.get(p.itemId) || { kind: null, textLen: 0, thinkSent: '', output: '' };
+            itemById.set(p.itemId, rec);
+
+            if (rec.kind === 'reasoning' || String(field).startsWith('summary')) {
+              rec.kind = rec.kind || 'reasoning';
+              rec.thinkSent += delta;
+              emit({ kind: 'thinking_delta', delta });
+            } else if (rec.kind === 'toolCall' || field === 'output') {
+              rec.kind = rec.kind || 'toolCall';
+              rec.output = (rec.output + delta).slice(-12000);
+              emit({ kind: 'tool_update', callId: rec.callId || p.itemId, output: rec.output });
+            } else {
+              rec.kind = rec.kind || 'agentMessage';
+              rec.textLen += delta.length;
+              finalText += delta;
+              emit({ kind: 'text_delta', delta });
+            }
+            break;
+          }
+          case 'item/completed': {
+            const it = p.item || {};
+            if (!it.itemId) break;
+            const rec = itemById.get(it.itemId) || { kind: it.kind, textLen: 0, thinkSent: '', output: '' };
+            itemById.set(it.itemId, rec);
+
+            if (it.kind === 'agentMessage' && typeof it.text === 'string' && it.text.length > rec.textLen) {
+              const tail = it.text.slice(rec.textLen);
+              rec.textLen = it.text.length;
+              finalText += tail;
+              emit({ kind: 'text_delta', delta: tail });
+            } else if (it.kind === 'reasoning') {
+              const fullThink = Array.isArray(it.summary) && it.summary.length
+                ? it.summary.filter(Boolean).join('\n\n')
+                : (typeof it.text === 'string' ? it.text : '');
+              if (fullThink && fullThink.length > rec.thinkSent.length) {
+                const slice = fullThink.startsWith(rec.thinkSent) ? fullThink.slice(rec.thinkSent.length) : fullThink;
+                rec.thinkSent = fullThink;
+                if (slice) emit({ kind: 'thinking_delta', delta: slice });
+              }
+            } else if (it.kind === 'toolCall') {
+              const callId = rec.callId || it.callId || it.itemId;
+              const name = rec.toolName || it.tool || 'tool';
+              const out = String(it.visibleOutput || it.failureReason || rec.output || '');
+              const isErr = it.status === 'failed' || it.status === 'rejected' || !!it.failureReason;
+              const diff = formatPatchSummaryDiff(it.patchSummary);
+              openToolIds.delete(callId);
+              emit({ kind: 'tool_end', callId, name, output: out, isError: isErr, diff });
+            } else if (it.kind === 'subagent' || it.kind === 'workflow') {
+              const callId = rec.callId || it.subagentId || it.itemId;
+              const resText = (it.result && (it.result.summary || it.result.text)) || it.finalSummary || it.message || it.failureReason || '';
+              const isErr = it.status === 'failed' || it.status === 'rejected' || !!it.failureReason;
+              openToolIds.delete(callId);
+              emit({
+                kind: 'subagent_event',
+                subagentId: callId,
+                parentCallId: callId,
+                title: it.role || it.kind,
+                role: it.role || it.kind,
+                status: isErr ? 'failed' : 'completed',
+                summary: String(resText).slice(0, 2000),
+                sessionId: it.childSessionId || null,
+              });
+              emit({ kind: 'tool_end', callId, name: it.kind, output: String(resText), isError: isErr });
+            }
+            break;
+          }
+          case 'session/tokenUsage': {
+            const u = p.usage || {};
+            usage = {
+              input: Number(p.promptTokens ?? u.inputTokens ?? u.input_tokens ?? 0),
+              output: Number(u.outputTokens ?? u.output_tokens ?? 0),
+              totalTokens: Number(p.totalTokens ?? 0),
+            };
+            emit({ kind: 'usage', usage });
+            break;
+          }
+          case 'turn/completed': {
+            const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+            if (p.turnId) turnId = p.turnId;
+            if (p.usage && !usage) {
+              usage = {
+                input: Number(p.usage.inputTokens ?? p.usage.input_tokens ?? 0),
+                output: Number(p.usage.outputTokens ?? p.usage.output_tokens ?? 0),
+              };
+            }
+            for (const cid of openToolIds) {
+              emit({ kind: 'tool_end', callId: cid, name: 'tool', output: '', isError: p.terminal === 'failed' });
+            }
+            openToolIds.clear();
+
+            if (p.terminal === 'cancelled' || p.terminal === 'interrupted' || aborted) {
+              finish({
+                status: 'cancelled',
+                nativeSessionId: sessionId,
+                nativeSessionPath: rp.sessionPath,
+                nativeTurnId: turnId,
+                altPaths: rp.altPaths,
+                text: finalText.trimEnd(),
+                usage,
+              });
+            } else if (p.terminal === 'failed' || p.error) {
+              const errMsg = String((p.error && (p.error.message || p.error.reason)) || p.reason || 'Muse Code turn failed');
+              finish(null, new Error(errMsg));
+            } else {
+              finish({
+                status: 'completed',
+                nativeSessionId: sessionId,
+                nativeSessionPath: rp.sessionPath,
+                nativeTurnId: turnId,
+                altPaths: rp.altPaths,
+                text: finalText.trimEnd(),
+                usage,
+              });
+            }
+            break;
+          }
+        }
+      },
     });
 
-    child.on('exit', code => {
-      const rp = resolveRealAndAlt(findMuseSessionFile(env, sessionId));
-      if (aborted) return finish({ status: 'cancelled', nativeSessionId: sessionId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd() });
-      if (terminalError) return finish(null, new Error(terminalError));
-      if (code !== 0) return finish(null, new Error(`Muse Code exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
-      finish({ status: 'completed', nativeSessionId: sessionId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd() });
-    });
+    (async () => {
+      try {
+        const initRes = await rpc.request('initialize', {
+          clientInfo: { name: 'chattering_v2', title: 'Chattering v2', version: '2.0' },
+          capabilities: { requestedCapabilities: ['sessionMcp'], userInputDialogs: true },
+        }, 12000);
+        rpc.notify('initialized');
+
+        const granted = new Set((initRes && initRes.grantedCapabilities) || []);
+        const canSessionMcp = granted.has('sessionMcp') && !!mcpScript;
+        const sessionConfig = canSessionMcp ? {
+          mcpServers: {
+            chattering: {
+              transport: 'stdio',
+              command: process.execPath,
+              args: [mcpScript],
+              mode: 'optional',
+              env: {
+                CHATTERING_SESSION: req.chatteringKey || '',
+                ...(mergedEnv.CHATTERING_PORT ? { CHATTERING_PORT: String(mergedEnv.CHATTERING_PORT) } : {}),
+                ...(mergedEnv.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(mergedEnv.CHATTERING_TOKEN) } : {}),
+                ...(mergedEnv.CHATTERING_TOKEN_FILE ? { CHATTERING_TOKEN_FILE: String(mergedEnv.CHATTERING_TOKEN_FILE) } : {}),
+              },
+            },
+          },
+        } : undefined;
+
+        let usedNativeHistory = false;
+        let isFreshSession = false;
+
+        if (req.forkFrom && req.forkFrom.nativeSessionId) {
+          try {
+            const forkParams = {
+              commandId: uuidv7(),
+              sessionId: req.forkFrom.nativeSessionId,
+              excludeItems: true,
+              ...(req.forkFrom.nativeTurnId ? { cutPoint: { lastTurnId: req.forkFrom.nativeTurnId } } : {}),
+            };
+            const fRes = await rpc.request('session/fork', forkParams, 20000);
+            if (fRes && fRes.session && fRes.session.sessionId) {
+              sessionId = fRes.session.sessionId;
+              sessionPath = fRes.session.path || sessionPath;
+              usedNativeHistory = true;
+              const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+              if (rp.sessionPath) sessionPath = rp.sessionPath;
+              emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+            }
+          } catch {
+            sessionId = null;
+          }
+        } else if (sessionId) {
+          try {
+            const rRes = await rpc.request('session/resume', {
+              commandId: uuidv7(),
+              sessionId,
+              excludeItems: true,
+              ...(sessionConfig ? { config: sessionConfig } : {}),
+            }, 20000);
+            if (rRes && rRes.session && rRes.session.sessionId) {
+              sessionId = rRes.session.sessionId;
+              sessionPath = rRes.session.path || sessionPath;
+              usedNativeHistory = true;
+              const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+              if (rp.sessionPath) sessionPath = rp.sessionPath;
+              emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+            }
+          } catch {
+            sessionId = null;
+          }
+        }
+
+        if (usedNativeHistory && sessionId) {
+          await rpc.request('session/setApprovalMode', {
+            commandId: uuidv7(),
+            sessionId,
+            mode: approvalMode,
+          }, 8000).catch(() => {});
+          if (req.modelId && req.modelId !== 'default') {
+            await rpc.request('session/setModel', {
+              commandId: uuidv7(),
+              sessionId,
+              modelId: req.modelId,
+            }, 8000).catch(() => {});
+          }
+        } else {
+          isFreshSession = true;
+          const sRes = await rpc.request('session/start', {
+            commandId: uuidv7(),
+            workspaceRoot: cwd,
+            approvalMode,
+            ...(req.modelId && req.modelId !== 'default' ? { modelId: req.modelId } : {}),
+            ...(sessionConfig ? { config: sessionConfig } : {}),
+          }, 20000);
+          if (sRes && sRes.session && sRes.session.sessionId) {
+            sessionId = sRes.session.sessionId;
+            sessionPath = sRes.session.path || sessionPath;
+            const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+            if (rp.sessionPath) sessionPath = rp.sessionPath;
+            emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+          }
+        }
+
+        let promptBody = String(req.promptText || '');
+        if (!usedNativeHistory && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
+          promptBody = renderPromptWithHistory(req.handoffTurns, promptBody, 'Muse Code');
+        }
+        if (isFreshSession && canSessionMcp) {
+          promptBody = chatteringToolNote('chattering:') + '\n\n' + promptBody;
+        }
+
+        const input = [];
+        for (const img of req.images || []) {
+          if (img && img.data) {
+            input.push({
+              type: 'image',
+              mediaType: img.mimeType || 'image/png',
+              base64Data: String(img.data),
+            });
+          }
+        }
+        input.push({ type: 'text', text: promptBody, ...(isFreshSession && canSessionMcp ? {} : {}) });
+
+        const nativeEffort = mapEffortToNative(req.effort, EFFORTS);
+        const turnRes = await rpc.request('turn/start', {
+          commandId: uuidv7(),
+          sessionId,
+          input,
+          ...(req.promptText && promptBody !== req.promptText ? { displayText: String(req.promptText) } : {}),
+          ...(nativeEffort ? { reasoningEffort: nativeEffort } : {}),
+        }, 20000);
+        if (turnRes && turnRes.turnId) turnId = turnRes.turnId;
+      } catch (e) {
+        finish(null, e);
+      }
+    })();
   });
 
   return {
     abort() {
       aborted = true;
-      if (child && !child.killed) {
-        try { child.kill('SIGINT'); } catch {}
-        setTimeout(() => { try { if (child && !child.killed) child.kill('SIGTERM'); } catch {} }, 800).unref();
+      if (sessionId) {
+        rpc.request('turn/interrupt', {
+          commandId: uuidv7(),
+          sessionId,
+          ...(turnId ? { turnId } : {}),
+        }, 4000).catch(() => {});
       }
+      setTimeout(() => rpc.kill(), 800).unref();
     },
-    respondApproval: () => false,
+    respondApproval(nativeRequestId, choiceId, extra = {}) {
+      const pending = pendingApprovals.get(String(nativeRequestId));
+      if (!pending) return false;
+      pendingApprovals.delete(String(nativeRequestId));
+
+      if (pending.kind === 'approval') {
+        const p = pending.params;
+        rpc.request('approval/decide', {
+          commandId: uuidv7(),
+          sessionId: p.sessionId || sessionId,
+          approvalId: p.approvalId,
+          choiceId: String(choiceId),
+          requirementId: p.currentRequirementId,
+          ...(typeof extra.feedback === 'string' && extra.feedback ? { feedback: extra.feedback } : {}),
+        }, 10000).catch(() => {});
+        return true;
+      }
+
+      if (pending.kind === 'userInput') {
+        const p = pending.params;
+        const qs = Array.isArray(p.questions) ? p.questions : [];
+        const freeText = typeof extra.freeText === 'string' && extra.freeText.trim() ? extra.freeText.trim() : null;
+        if (!freeText && choiceId === 'Cancel' && (!qs.length || !(qs[0].options || []).some(o => o.label === 'Cancel'))) {
+          rpc.request('userInput/cancel', {
+            commandId: uuidv7(),
+            sessionId: p.sessionId || sessionId,
+            userInputId: p.userInputId,
+          }, 10000).catch(() => {});
+          return true;
+        }
+        const answers = qs.length
+          ? qs.map((q, idx) => ({
+              questionId: q.id,
+              ...(idx === 0 && freeText ? { freeText } : { selectedLabel: String(choiceId) }),
+            }))
+          : [{ questionId: 'default', ...(freeText ? { freeText } : { selectedLabel: String(choiceId) }) }];
+        rpc.request('userInput/answer', {
+          commandId: uuidv7(),
+          sessionId: p.sessionId || sessionId,
+          userInputId: p.userInputId,
+          answers,
+        }, 10000).catch(() => {});
+        return true;
+      }
+
+      return false;
+    },
     done,
   };
 }

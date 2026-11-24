@@ -153,6 +153,30 @@ test('Chattering v2 Real Chromium E2E: single timeline, project memory, queue-be
           handlers.onEvent({ kind: 'text_delta', delta: ' DONE!' });
           handlers.onDone({ status: 'completed', nativeSessionId: 'agy-s1', text: 'Streaming reply one... DONE!' });
         };
+      } else if (spec.promptText.includes('Ask with subagent')) {
+        approvalCtrl = handlers;
+        handlers.onEvent({ kind: 'tool_start', callId: 'sub_tc_1', name: 'Task', args: { description: 'Audit endpoints' }, summary: 'Audit endpoints' });
+        handlers.onEvent({
+          kind: 'subagent_event',
+          subagentId: 'sub_tc_1',
+          parentCallId: 'sub_tc_1',
+          title: 'Security Reviewer',
+          role: 'audit',
+          status: 'completed',
+          toolSummary: 'grep: policy.js',
+          summary: 'Checked 12 routes',
+        });
+        handlers.onEvent({ kind: 'tool_end', callId: 'sub_tc_1', name: 'Task', output: 'Checked 12 routes', isError: false });
+        handlers.onEvent({
+          kind: 'approval_request',
+          nativeRequestId: 'q-port-1',
+          approvalKind: 'question',
+          subject: 'Which port should the preview bind to?',
+          detail: { allowFreeText: true },
+          choices: [
+            { id: '7550', label: '7550', effect: 'other', scope: 'once' },
+          ],
+        });
       } else if (spec.accessMode === 'ask') {
         approvalCtrl = handlers;
         handlers.onEvent({
@@ -178,13 +202,14 @@ test('Chattering v2 Real Chromium E2E: single timeline, project memory, queue-be
       return { started: true, runId: spec.runId };
     },
     async abortRun() { return { ok: true }; },
-    async respondApproval(runId, nativeRequestId, choiceId) {
+    async respondApproval(runId, nativeRequestId, choiceId, extra = {}) {
       if (approvalCtrl) {
         const h = approvalCtrl;
         approvalCtrl = null;
+        const picked = (choiceId === '__custom__' && extra && extra.freeText) ? extra.freeText : choiceId;
         setTimeout(() => {
-          h.onEvent({ kind: 'text_delta', delta: `Approved (${choiceId}) and tests passed!` });
-          h.onDone({ status: 'completed', text: `Approved (${choiceId}) and tests passed!` });
+          h.onEvent({ kind: 'text_delta', delta: `Approved (${picked}) and tests passed!` });
+          h.onDone({ status: 'completed', text: `Approved (${picked}) and tests passed!` });
         }, 30);
       }
       return { ok: true };
@@ -270,6 +295,25 @@ test('Chattering v2 Real Chromium E2E: single timeline, project memory, queue-be
   await page.waitFor(`document.querySelector('[data-merge-user]')`, 'side-by-side multi-model bar');
   await page.evalJs(`document.querySelector('[data-merge-user]').click()`);
   await page.waitFor(`document.querySelector('.merge-card')?.textContent.includes('Unified best-of-all merged answer!')`, 'merged answer card');
+
+  // 6b. Inline collapsible Subagent card + Question custom write-in answer!
+  await page.evalJs(`(() => {
+    const s = window.__chatteringV2.store;
+    s.selectedTargets = [{ agentId: 'claude', accountId: 'default', modelId: 'claude-opus-4-6', modelLabel: 'Claude Opus 4.6' }];
+    s.selectedAccess = 'full';
+    window.__chatteringV2.mainComposer.sync();
+    const ta = document.querySelector('[data-input]');
+    ta.value = 'Ask with subagent';
+    ta.dispatchEvent(new Event('input'));
+    document.querySelector('[data-send-btn]').click();
+  })()`);
+  await page.waitFor(`document.querySelector('.v2-subagent-card')?.textContent.includes('Security Reviewer') && document.querySelector('input[data-writein-for]')`, 'subagent card and question write-in rendered');
+  await page.evalJs(`(() => {
+    const inp = document.querySelector('input[data-writein-for]');
+    inp.value = '8443-custom';
+    document.querySelector('[data-writein-submit]').click();
+  })()`);
+  await page.waitFor(`document.body.textContent.includes('Approved (8443-custom) and tests passed!')`, 'question write-in resolved');
 
   // 7. Files panel + Ctrl+K Ask reuses exact same ComposerController with [file] clipped on!
   await page.evalJs(`document.querySelector('#toggleFilesBtn').click()`);

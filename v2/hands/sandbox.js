@@ -177,7 +177,17 @@ function wrapCommand(bin, args, {
       if (exists(dir)) bwrapArgs.push('--bind', dir, dir);
     }
     for (const [from, to] of binds || []) {
-      if (exists(from)) bwrapArgs.push('--bind', from, to);
+      if (exists(from)) {
+        try {
+          const st = fs.statSync(from);
+          if (st.isDirectory()) fs.mkdirSync(to, { recursive: true });
+          else {
+            fs.mkdirSync(path.dirname(to), { recursive: true });
+            if (!exists(to)) fs.writeFileSync(to, '', { mode: 0o600 });
+          }
+        } catch {}
+        bwrapArgs.push('--bind', from, to);
+      }
     }
     bwrapArgs.push('--unsetenv', 'DBUS_SESSION_BUS_ADDRESS');
     if (cwd && exists(cwd)) bwrapArgs.push('--chdir', cwd);
@@ -193,7 +203,17 @@ function wrapCommand(bin, args, {
     }
     const bwrapArgs = ['--dev-bind', '/', '/', '--die-with-parent'];
     for (const [from, to] of binds) {
-      if (exists(from)) bwrapArgs.push('--bind', from, to);
+      if (exists(from)) {
+        try {
+          const st = fs.statSync(from);
+          if (st.isDirectory()) fs.mkdirSync(to, { recursive: true });
+          else {
+            fs.mkdirSync(path.dirname(to), { recursive: true });
+            if (!exists(to)) fs.writeFileSync(to, '', { mode: 0o600 });
+          }
+        } catch {}
+        bwrapArgs.push('--bind', from, to);
+      }
     }
     if (cwd && exists(cwd)) bwrapArgs.push('--chdir', cwd);
     return { file: bwrap, args: [...bwrapArgs, '--', bin, ...args] };

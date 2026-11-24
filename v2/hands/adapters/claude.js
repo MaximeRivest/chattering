@@ -2,13 +2,14 @@
 // Claude Code Translator Plug (`claude -p --input-format stream-json
 // --output-format stream-json --permission-prompt-tool stdio`).
 //
-// First-class native support in Chattering v2's unified chat box:
+// Full parity support in Chattering v2:
 //   - Smooth word-by-word streaming + thinking + tool calls
 //   - FULL clickable interactive approval cards (`can_use_tool` -> Allow Once /
-//     Allow for Session / Deny -> `control_response`) right inside the timeline!
-//   - Native session continuity (`--session-id` / `--resume`)
-//   - Multiple Claude accounts (~/.claude-accounts/<name>)
-//   - Kernel bubblewrap read-only sandbox in `Just look` mode
+//     Allow for Session / Deny) + `AskUserQuestion` structured question / write-in cards
+//   - Native session continuity (`--session-id` / `--resume`) + turn-exact native
+//     branching (`forkClaudeSessionFile` & `--fork-session`)
+//   - Live inline subagent timelines (`parent_tool_use_id` -> `subagent_event`)
+//   - Multiple Claude accounts (`~/.claude-accounts/<name>`) + kernel `bwrap` `Just look`
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -17,12 +18,17 @@ const { spawn, execFile } = require('node:child_process');
 const {
   makeAdapterDescriptor,
   capabilitySupported,
-  capabilityUnsupported,
   mapEffortToNative,
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { summarizeArgs, resolveRealAndAlt, chatteringMcpScript, chatteringToolNote } = require('./base.js');
+const {
+  summarizeArgs,
+  resolveRealAndAlt,
+  chatteringMcpScript,
+  chatteringToolNote,
+  listNamedAccountDirs,
+} = require('./base.js');
 
 function claudeSessionFileFor(cwd, sessionId, account, env) {
   if (!sessionId || !cwd) return null;
@@ -34,7 +40,47 @@ function claudeSessionFileFor(cwd, sessionId, account, env) {
   return path.join(cfgRoot, 'projects', projSlug, `${sessionId}.jsonl`);
 }
 
-const EFFORTS = ['low', 'medium', 'high', 'max'];
+function readClaudeLineCount(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    return fs.readFileSync(filePath, 'utf8').split('\n').filter(l => l.trim()).length;
+  } catch {
+    return null;
+  }
+}
+
+// Copy exact JSONL prefix `0..nativeLineCount` into a new Claude session file,
+// rewriting `sessionId` fields so non-tip branches never mutate or leak later turns.
+function forkClaudeSessionFile(forkFrom, targetPath, newSessionId) {
+  if (!forkFrom || !forkFrom.nativeSessionPath || !targetPath || !fs.existsSync(forkFrom.nativeSessionPath)) {
+    return false;
+  }
+  const count = forkFrom.nativeLineCount;
+  if (!Number.isInteger(count) || count <= 0) {
+    if (!forkFrom.isTip) return false;
+  }
+  try {
+    const rawLines = fs.readFileSync(forkFrom.nativeSessionPath, 'utf8').split('\n').filter(l => l.trim());
+    const sliced = Number.isInteger(count) && count > 0 ? rawLines.slice(0, count) : rawLines;
+    if (!sliced.length) return false;
+    const rewritten = sliced.map(line => {
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object' && obj.sessionId) obj.sessionId = newSessionId;
+        return JSON.stringify(obj);
+      } catch {
+        return line;
+      }
+    });
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(targetPath, rewritten.join('\n') + '\n', { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_CLAUDE_MODELS = [
   { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', group: 'Claude Code', efforts: EFFORTS, supportsImages: true },
   { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', group: 'Claude Code', efforts: EFFORTS, supportsImages: true },
@@ -51,17 +97,6 @@ function findClaude(env = process.env) {
     '/run/current-system/sw/bin/claude',
     '/usr/local/bin/claude',
   ]);
-}
-
-function listAccounts(env = process.env) {
-  const accounts = ['default'];
-  const root = path.join(homeDir(env), '.claude-accounts');
-  try {
-    for (const e of fs.readdirSync(root, { withFileTypes: true })) {
-      if (e.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(e.name)) accounts.push(e.name);
-    }
-  } catch {}
-  return accounts;
 }
 
 function accountEnv(account, env = process.env) {
@@ -92,7 +127,7 @@ async function discover({ env = process.env, refresh = false } = {}) {
   }
 
   const hasBwrap = !!findBwrap(env);
-  return listAccounts(env).map(account => makeAdapterDescriptor({
+  return listNamedAccountDirs('.claude-accounts', env).map(account => makeAdapterDescriptor({
     id: 'claude',
     name: 'Claude Code',
     maker: 'Anthropic',
@@ -134,12 +169,35 @@ function runTurn(req, emit) {
 
   const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : homeDir(env);
   const account = req.accountId || 'default';
-  const extraEnv = accountEnv(account, env);
-  const resumeId = req.nativeSessionId || null;
-  const newSessionId = resumeId ? null : crypto.randomUUID();
+  let extraEnv;
+  try {
+    extraEnv = accountEnv(account, env);
+  } catch (e) {
+    return { abort: () => {}, respondApproval: () => false, done: Promise.reject(e) };
+  }
+
+  let resumeId = req.nativeSessionId || null;
+  let newSessionId = resumeId ? null : crypto.randomUUID();
+  let useCliForkFlag = false;
+  let usedNativeHistory = !!resumeId;
+
+  if (!resumeId && req.forkFrom && req.forkFrom.nativeSessionId) {
+    const forkUuid = crypto.randomUUID();
+    const targetFile = claudeSessionFileFor(cwd, forkUuid, account, env);
+    if (forkClaudeSessionFile(req.forkFrom, targetFile, forkUuid)) {
+      resumeId = forkUuid;
+      newSessionId = null;
+      usedNativeHistory = true;
+    } else if (req.forkFrom.isTip) {
+      resumeId = req.forkFrom.nativeSessionId;
+      newSessionId = forkUuid;
+      useCliForkFlag = true;
+      usedNativeHistory = true;
+    }
+  }
 
   let promptBody = String(req.promptText || '');
-  if (!resumeId && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
+  if (!usedNativeHistory && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
     promptBody = renderPromptWithHistory(req.handoffTurns, promptBody, 'Claude Code');
   }
 
@@ -151,8 +209,14 @@ function runTurn(req, emit) {
     '--include-partial-messages',
     '--permission-prompt-tool', 'stdio',
   ];
-  if (resumeId) args.push('--resume', resumeId);
-  else if (newSessionId) args.push('--session-id', newSessionId);
+  if (resumeId && useCliForkFlag) {
+    args.push('--resume', resumeId, '--fork-session');
+    if (newSessionId) args.push('--session-id', newSessionId);
+  } else if (resumeId) {
+    args.push('--resume', resumeId);
+  } else if (newSessionId) {
+    args.push('--session-id', newSessionId);
+  }
   if (req.modelId) args.push('--model', req.modelId);
   const nativeEffort = mapEffortToNative(req.effort, EFFORTS);
   if (nativeEffort) args.push('--effort', nativeEffort);
@@ -161,7 +225,7 @@ function runTurn(req, emit) {
   else if (req.accessMode === 'look') args.push('--permission-mode', 'plan');
   else args.push('--permission-mode', 'default');
 
-  const initialSessionId = resumeId || newSessionId;
+  const initialSessionId = newSessionId || resumeId;
   const initResolved = resolveRealAndAlt(claudeSessionFileFor(cwd, initialSessionId, account, env));
   const mcpScript = env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE)
     ? chatteringMcpScript()
@@ -198,7 +262,7 @@ function runTurn(req, emit) {
 
   let child = null;
   let aborted = false;
-  const pendingPermissions = new Map(); // nativeRequestId -> control_request record
+  const pendingPermissions = new Map(); // nativeRequestId -> { ctrlRec, kind }
   const sessionAllowedTools = new Set();
 
   const done = new Promise((resolve, reject) => {
@@ -212,26 +276,27 @@ function runTurn(req, emit) {
       return reject(e);
     }
 
-    let sessionId = resumeId || newSessionId;
+    let sessionId = initialSessionId;
     let buf = '';
     let stderr = '';
     let settled = false;
     let finalText = '';
     let usage = null;
     const blocks = new Map();
-    const openTools = new Map();
+    const childBlocks = new Map(); // `${parentId}:${index}` -> block
+    const openTools = new Map();   // callId -> { name, args }
 
     const writeJson = obj => {
       if (!child || child.killed || !child.stdin.writable) return false;
       try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
     };
 
-    const sendPermissionAnswer = (ctrlRec, allow, { rememberSession = false, message = 'Denied by user' } = {}) => {
+    const sendPermissionAnswer = (ctrlRec, allow, { rememberSession = false, updatedInput = null, message = 'Denied by user' } = {}) => {
       const reqBody = ctrlRec.request || {};
       const resp = allow
         ? {
             behavior: 'allow',
-            updatedInput: reqBody.input || {},
+            updatedInput: updatedInput || reqBody.input || {},
             ...(rememberSession && Array.isArray(reqBody.permission_suggestions) ? { updatedPermissions: reqBody.permission_suggestions } : {}),
           }
         : { behavior: 'deny', message };
@@ -239,6 +304,19 @@ function runTurn(req, emit) {
         type: 'control_response',
         response: { subtype: 'success', request_id: ctrlRec.request_id, response: resp },
       });
+    };
+
+    const buildOutcome = (status, overrideText = null, overrideUsage = null) => {
+      const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
+      return {
+        status,
+        nativeSessionId: sessionId,
+        nativeSessionPath: resPath.sessionPath,
+        nativeLineCount: readClaudeLineCount(resPath.sessionPath),
+        altPaths: resPath.altPaths,
+        text: (overrideText != null ? overrideText : finalText).trimEnd(),
+        usage: overrideUsage || usage,
+      };
     };
 
     const finish = (outcome, err) => {
@@ -253,9 +331,8 @@ function runTurn(req, emit) {
     child.on('error', err => finish(null, err));
     child.on('exit', code => {
       if (!settled) {
-        const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
-        if (aborted) finish({ status: 'cancelled', nativeSessionId: sessionId, nativeSessionPath: resPath.sessionPath, altPaths: resPath.altPaths, text: finalText.trimEnd(), usage });
-        else if (code === 0) finish({ status: 'completed', nativeSessionId: sessionId, nativeSessionPath: resPath.sessionPath, altPaths: resPath.altPaths, text: finalText.trimEnd(), usage });
+        if (aborted) finish(buildOutcome('cancelled'));
+        else if (code === 0) finish(buildOutcome('completed'));
         else finish(null, new Error(`Claude Code exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
       }
     });
@@ -275,6 +352,34 @@ function runTurn(req, emit) {
         if (rec.request.subtype === 'can_use_tool') {
           const toolName = rec.request.tool_name || 'tool';
           const toolInput = rec.request.input || {};
+          const nativeRequestId = String(rec.request_id);
+
+          if (toolName === 'AskUserQuestion') {
+            const qs = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+            const firstQ = qs[0] || {};
+            const opts = Array.isArray(firstQ.options) ? firstQ.options : [];
+            pendingPermissions.set(nativeRequestId, { ctrlRec: rec, kind: 'question', qs });
+            emit({
+              kind: 'approval_request',
+              nativeRequestId,
+              approvalKind: 'question',
+              subject: firstQ.question || 'Claude Code asks for your input',
+              detail: { questions: qs, allowFreeText: true },
+              choices: opts.length
+                ? opts.map(o => ({
+                    id: String(o.label || o),
+                    label: o.description ? `${o.label} — ${o.description}` : String(o.label || o),
+                    effect: 'other',
+                    scope: 'once',
+                  }))
+                : [
+                    { id: 'Proceed', label: 'Proceed', effect: 'allow', scope: 'once' },
+                    { id: 'Cancel', label: 'Cancel', effect: 'deny', scope: 'once' },
+                  ],
+            });
+            return;
+          }
+
           if (req.accessMode === 'full' || sessionAllowedTools.has(toolName)) {
             sendPermissionAnswer(rec, true);
             return;
@@ -283,8 +388,7 @@ function runTurn(req, emit) {
             sendPermissionAnswer(rec, false, { message: 'Blocked by Just look (read-only) mode.' });
             return;
           }
-          const nativeRequestId = String(rec.request_id);
-          pendingPermissions.set(nativeRequestId, rec);
+          pendingPermissions.set(nativeRequestId, { ctrlRec: rec, kind: 'permission' });
           const summary = summarizeArgs(toolName, toolInput);
           emit({
             kind: 'approval_request',
@@ -312,7 +416,57 @@ function runTurn(req, emit) {
         return;
       }
 
-      if (rec.type === 'stream_event' && rec.event && !rec.parent_tool_use_id) {
+      // Route subagent events cleanly into `subagent_event` without polluting parent `finalText`!
+      if (rec.parent_tool_use_id) {
+        const pid = String(rec.parent_tool_use_id);
+        if (rec.type === 'stream_event' && rec.event) {
+          const e = rec.event;
+          const bKey = `${pid}:${e.index}`;
+          if (e.type === 'content_block_start' && e.content_block) {
+            childBlocks.set(bKey, { type: e.content_block.type, name: e.content_block.name || null, json: '' });
+          } else if (e.type === 'content_block_delta' && e.delta) {
+            const cb = childBlocks.get(bKey) || { type: '', name: null, json: '' };
+            childBlocks.set(bKey, cb);
+            if (e.delta.type === 'text_delta' && e.delta.text) {
+              emit({ kind: 'subagent_event', subagentId: pid, parentCallId: pid, status: 'running', textDelta: e.delta.text });
+            } else if (e.delta.type === 'thinking_delta' && e.delta.thinking) {
+              emit({ kind: 'subagent_event', subagentId: pid, parentCallId: pid, status: 'running', thinkingDelta: e.delta.thinking });
+            } else if (e.delta.type === 'input_json_delta' && e.delta.partial_json) {
+              cb.json += e.delta.partial_json;
+            }
+          } else if (e.type === 'content_block_stop') {
+            const cb = childBlocks.get(bKey);
+            if (cb && cb.type === 'tool_use' && cb.name) {
+              let cArgs = {};
+              try { cArgs = cb.json ? JSON.parse(cb.json) : {}; } catch {}
+              const sum = summarizeArgs(cb.name, cArgs);
+              emit({
+                kind: 'subagent_event',
+                subagentId: pid,
+                parentCallId: pid,
+                status: 'running',
+                toolSummary: sum ? `${cb.name}: ${sum}` : cb.name,
+              });
+            }
+          }
+        } else if (rec.type === 'assistant' && rec.message && Array.isArray(rec.message.content)) {
+          for (const c of rec.message.content) {
+            if (c && c.type === 'tool_use' && c.name) {
+              const sum = summarizeArgs(c.name, c.input || {});
+              emit({
+                kind: 'subagent_event',
+                subagentId: pid,
+                parentCallId: pid,
+                status: 'running',
+                toolSummary: sum ? `${c.name}: ${sum}` : c.name,
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (rec.type === 'stream_event' && rec.event) {
         const e = rec.event;
         if (e.type === 'content_block_start' && e.content_block) {
           const cb = e.content_block;
@@ -337,8 +491,19 @@ function runTurn(req, emit) {
           if (b && b.type === 'tool_use') {
             let parsedArgs = {};
             try { parsedArgs = b.json ? JSON.parse(b.json) : {}; } catch {}
-            openTools.set(b.id, b.name);
+            openTools.set(b.id, { name: b.name, args: parsedArgs });
             emit({ kind: 'tool_start', callId: b.id, name: b.name, args: parsedArgs, summary: summarizeArgs(b.name, parsedArgs) });
+            if (b.name === 'Task' || b.name === 'Agent') {
+              emit({
+                kind: 'subagent_event',
+                subagentId: b.id,
+                parentCallId: b.id,
+                title: String(parsedArgs.description || parsedArgs.subagent_type || b.name).slice(0, 120),
+                role: String(parsedArgs.subagent_type || 'subagent').slice(0, 80),
+                status: 'running',
+                summary: String(parsedArgs.prompt || '').slice(0, 300),
+              });
+            }
           }
         } else if (e.type === 'message_delta' && e.usage) {
           usage = { ...(usage || {}), ...e.usage };
@@ -347,12 +512,24 @@ function runTurn(req, emit) {
         return;
       }
 
-      if (rec.type === 'user' && rec.message && Array.isArray(rec.message.content) && !rec.parent_tool_use_id) {
+      if (rec.type === 'user' && rec.message && Array.isArray(rec.message.content)) {
         for (const b of rec.message.content) {
           if (b && b.type === 'tool_result' && b.tool_use_id) {
-            const name = openTools.get(b.tool_use_id) || 'tool';
+            const cur = openTools.get(b.tool_use_id) || { name: 'tool', args: {} };
             openTools.delete(b.tool_use_id);
-            emit({ kind: 'tool_end', callId: b.tool_use_id, name, output: toolResultText(b.content), isError: !!b.is_error });
+            const outTxt = toolResultText(b.content);
+            if (cur.name === 'Task' || cur.name === 'Agent') {
+              emit({
+                kind: 'subagent_event',
+                subagentId: b.tool_use_id,
+                parentCallId: b.tool_use_id,
+                title: String((cur.args && (cur.args.description || cur.args.subagent_type)) || cur.name).slice(0, 120),
+                role: String((cur.args && cur.args.subagent_type) || 'subagent').slice(0, 80),
+                status: b.is_error ? 'failed' : 'completed',
+                summary: outTxt.slice(0, 1000),
+              });
+            }
+            emit({ kind: 'tool_end', callId: b.tool_use_id, name: cur.name, output: outTxt, isError: !!b.is_error });
           }
         }
         return;
@@ -365,15 +542,7 @@ function runTurn(req, emit) {
           const msg = String(rec.result || (Array.isArray(rec.errors) && rec.errors.join('; ')) || rec.subtype || 'Claude Code stopped with an error');
           finish(null, new Error(msg));
         } else {
-          const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
-          finish({
-            status: aborted ? 'cancelled' : 'completed',
-            nativeSessionId: sessionId,
-            nativeSessionPath: resPath.sessionPath,
-            altPaths: resPath.altPaths,
-            text: (finalText || String(rec.result || '')).trimEnd(),
-            usage: rec.usage || usage,
-          });
+          finish(buildOutcome(aborted ? 'cancelled' : 'completed', finalText || String(rec.result || ''), rec.usage || usage));
         }
       }
     };
@@ -390,7 +559,6 @@ function runTurn(req, emit) {
       }
     });
 
-    // Send initialize handshake + user turn over stream-json stdin.
     writeJson({ type: 'control_request', request_id: 'init-' + crypto.randomBytes(4).toString('hex'), request: { subtype: 'initialize' } });
 
     const content = [];
@@ -417,15 +585,42 @@ function runTurn(req, emit) {
         setTimeout(() => { try { if (child && !child.killed) child.kill('SIGTERM'); } catch {} }, 800).unref();
       }
     },
-    respondApproval(nativeRequestId, choiceId) {
-      const rec = pendingPermissions.get(String(nativeRequestId));
-      if (!rec || !child || child.killed) return false;
+    respondApproval(nativeRequestId, choiceId, extra = {}) {
+      const entry = pendingPermissions.get(String(nativeRequestId));
+      if (!entry || !child || child.killed) return false;
       pendingPermissions.delete(String(nativeRequestId));
-      const allow = choiceId === 'allow_once' || choiceId === 'allow_session';
-      if (choiceId === 'allow_session' && rec.request && rec.request.tool_name) {
-        sessionAllowedTools.add(rec.request.tool_name);
+      const { ctrlRec, kind, qs } = entry;
+      const reqBody = ctrlRec.request || {};
+
+      if (kind === 'question') {
+        const freeText = typeof extra.freeText === 'string' && extra.freeText.trim() ? extra.freeText.trim() : null;
+        const answerVal = freeText || String(choiceId);
+        const answersMap = {};
+        if (Array.isArray(qs) && qs[0] && qs[0].question) {
+          answersMap[qs[0].question] = answerVal;
+        }
+        try {
+          child.stdin.write(JSON.stringify({
+            type: 'control_response',
+            response: {
+              subtype: 'success',
+              request_id: ctrlRec.request_id,
+              response: {
+                behavior: 'allow',
+                updatedInput: { ...(reqBody.input || {}), answers: answersMap },
+              },
+            },
+          }) + '\n');
+          return true;
+        } catch {
+          return false;
+        }
       }
-      const reqBody = rec.request || {};
+
+      const allow = choiceId === 'allow_once' || choiceId === 'allow_session';
+      if (choiceId === 'allow_session' && reqBody.tool_name) {
+        sessionAllowedTools.add(reqBody.tool_name);
+      }
       const resp = allow
         ? {
             behavior: 'allow',
@@ -436,7 +631,7 @@ function runTurn(req, emit) {
       try {
         child.stdin.write(JSON.stringify({
           type: 'control_response',
-          response: { subtype: 'success', request_id: rec.request_id, response: resp },
+          response: { subtype: 'success', request_id: ctrlRec.request_id, response: resp },
         }) + '\n');
         return true;
       } catch {
@@ -451,4 +646,5 @@ module.exports = {
   id: 'claude',
   discover,
   runTurn,
+  forkClaudeSessionFile,
 };

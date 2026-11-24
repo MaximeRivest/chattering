@@ -47,10 +47,16 @@ test('Live smoke: Brain+Hands startup, real CLI discovery, project memory, read-
   for (const id of ['agy', 'claude', 'codex', 'pi', 'muse']) {
     assert.ok(byId[id], `adapter ${id} present in discovery`);
   }
-  // Verify honest capability truth: Claude & Codex support `ask`; Agy reports unsupported
-  assert.equal(byId.claude.capabilities.ask.state, 'supported');
-  assert.equal(byId.codex.capabilities.ask.state, 'supported');
-  assert.equal(byId.agy.capabilities.ask.state, 'unsupported');
+  // Verify full parity capability truth across all 5 adapters on this Linux host
+  for (const id of ['agy', 'claude', 'codex', 'pi', 'muse']) {
+    assert.equal(byId[id].capabilities.ask.state, 'supported', `${id} supports Ask me first`);
+    assert.equal(byId[id].capabilities.look.state, 'supported', `${id} supports Just look`);
+    assert.equal(byId[id].capabilities.full.state, 'supported', `${id} supports Full access`);
+    assert.equal(byId[id].capabilities.nativeContinue.state, 'supported', `${id} supports nativeContinue`);
+  }
+  for (const id of ['claude', 'codex', 'pi', 'muse']) {
+    assert.equal(byId[id].capabilities.nativeFork.state, 'supported', `${id} supports nativeFork`);
+  }
 
   // 4. Real project list & project memory for /home/maxime/Projects/chattering
   const projRes = await fetch(`${base}/api/v2/projects`, { headers: authHeaders });

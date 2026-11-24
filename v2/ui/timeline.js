@@ -116,6 +116,47 @@ function synthesizeEditDiff(b) {
   return [`--- a/${p}`, `+++ b/${p}`, '@@ @@', ...oldLines, ...newLines].join('\n');
 }
 
+function renderSubagentsHtml(nodeId, subagents, openDetailsSet) {
+  if (!Array.isArray(subagents) || !subagents.length) return '';
+  return `<div class="v2-subagents-list">` + subagents.map((s, sIdx) => {
+    const subKey = `${nodeId}:sub:${s.id || sIdx}`;
+    const isRunning = s.status === 'running';
+    const isErr = s.status === 'failed';
+    const hasPref = openDetailsSet && openDetailsSet.has(subKey);
+    const isOpen = hasPref ? openDetailsSet.get(subKey) : (isRunning || isErr);
+    const stText = isRunning ? 'running…' : (isErr ? '✗ failed' : '✓ done');
+    const stCls = isErr ? 'tool-state err' : (isRunning ? 'tool-state' : 'tool-state ok');
+    const roleTag = s.role && s.title && !s.title.toLowerCase().includes(s.role.toLowerCase())
+      ? `<span class="v2-subagent-role">${esc(s.role)}</span>`
+      : '';
+    const stepsHtml = Array.isArray(s.steps) && s.steps.length
+      ? `<div class="v2-subagent-steps">${s.steps.map(st => `<div class="v2-subagent-step">⚙ ${esc(st)}</div>`).join('')}</div>`
+      : '';
+    const thinkHtml = s.thinking
+      ? `<div class="v2-step-think"><div class="v2-step-think-lbl">◌ helper thinking · ${s.thinking.length} chars</div><div class="thinking-body">${esc(s.thinking)}</div></div>`
+      : '';
+    const bodyText = s.text || s.summary || '';
+    const textHtml = bodyText
+      ? `<pre class="tool-output v2-subagent-out">${esc(bodyText)}</pre>`
+      : '';
+    return `
+      <details class="v2-subagent-card" data-block-key="${esc(subKey)}" ${isOpen ? 'open' : ''}>
+        <summary>
+          <span class="v2-subagent-glyph" aria-hidden="true">⇄</span>
+          <span class="v2-subagent-title">${esc(s.title || s.role || 'Subagent')}</span>
+          ${roleTag}
+          <span class="${stCls}">${stText}</span>
+        </summary>
+        <div class="v2-subagent-body">
+          ${stepsHtml}
+          ${thinkHtml}
+          ${textHtml}
+        </div>
+      </details>
+    `;
+  }).join('') + `</div>`;
+}
+
 function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
   const groupKey = `${node.id}:steps:${groupIdx}`;
   const summary = summarizeStepGroup(items, node.status);
@@ -134,8 +175,10 @@ function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
       `;
     }
     const toolKey = `${node.id}:tool:${b.callId || idx}`;
+    const hasSubs = Array.isArray(b.subagents) && b.subagents.length > 0;
+    const anySubRunning = hasSubs && b.subagents.some(s => s.status === 'running');
     const hasToolPref = openDetailsSet && openDetailsSet.has(toolKey);
-    const toolOpen = hasToolPref ? openDetailsSet.get(toolKey) : (!b.done || !!b.isError);
+    const toolOpen = hasToolPref ? openDetailsSet.get(toolKey) : (!b.done || !!b.isError || anySubRunning);
     const stateCls = b.isError ? 'tool-state err' : b.done ? 'tool-state ok' : 'tool-state';
     const stateText = b.done ? (b.isError ? '✗ error' : '✓') : 'running…';
     const toolPath = extractToolPath(b);
@@ -144,21 +187,25 @@ function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
     const pathChipHtml = toolPath
       ? `<button type="button" class="transcript-path v2-tool-path" data-transcript-path="${esc(toolPath)}">${esc(shortPath)}</button>`
       : '';
+    const subagentsHtml = renderSubagentsHtml(node.id, b.subagents, openDetailsSet);
     const diffText = synthesizeEditDiff(b);
     const outHtml = diffText
       ? `<div class="tool-output">${renderDiffHtml(diffText)}</div>`
-      : b.output
+      : (b.output && !hasSubs)
         ? `<pre class="tool-output">${esc(b.output)}</pre>`
-        : '';
+        : (b.output && hasSubs && (!b.subagents[0] || !b.subagents[0].summary))
+          ? `<pre class="tool-output">${esc(b.output)}</pre>`
+          : '';
     return `
-      <details class="v2-tool-row" data-block-key="${esc(toolKey)}" ${toolOpen ? 'open' : ''}>
+      <details class="v2-tool-row${hasSubs ? ' has-subagents' : ''}" data-block-key="${esc(toolKey)}" ${toolOpen ? 'open' : ''}>
         <summary>
-          <span class="v2-tool-glyph" aria-hidden="true">⚙</span>
+          <span class="v2-tool-glyph" aria-hidden="true">${hasSubs ? '⇄' : '⚙'}</span>
           <span class="tool-name">${esc(String(b.name || 'tool').replace(/^mcp__chattering__/, ''))}</span>
           ${pathChipHtml}
           ${summaryRest ? `<span class="tool-summary">${esc(summaryRest)}</span>` : ''}
           <span class="${stateCls}">${stateText}</span>
         </summary>
+        ${subagentsHtml}
         ${outHtml}
       </details>
     `;
@@ -223,10 +270,11 @@ function renderBlocksHtml(node, openDetailsSet) {
 
 function renderApprovalHtml(apr) {
   const isPending = apr.state === 'pending';
+  const allowsWriteIn = apr.kind === 'question' || Boolean(apr.detail && apr.detail.allowFreeText);
   const detailText = apr.detail && (apr.detail.command || apr.detail.reason || apr.detail.message || (apr.detail.input ? JSON.stringify(apr.detail.input, null, 2) : ''));
   return `
-    <div class="approval-card ${isPending ? '' : 'resolved'}" data-approval-id="${esc(apr.id)}">
-      <div class="approval-title">${isPending ? '⏸ ' : '✓ '}${esc(apr.subject)}</div>
+    <div class="approval-card ${isPending ? '' : 'resolved'}${apr.kind === 'question' ? ' is-question' : ''}" data-approval-id="${esc(apr.id)}">
+      <div class="approval-title">${isPending ? (apr.kind === 'question' ? '? ' : '⏸ ') : '✓ '}${esc(apr.subject)}</div>
       ${detailText ? `<div class="approval-detail">${esc(String(detailText).slice(0, 1200))}</div>` : ''}
       ${isPending ? `
         <div class="approval-actions">
@@ -235,6 +283,12 @@ function renderApprovalHtml(apr) {
             return `<button type="button" class="${cls}" data-approve-id="${esc(apr.id)}" data-choice-id="${esc(c.id)}">${esc(c.label)}</button>`;
           }).join('')}
         </div>
+        ${allowsWriteIn ? `
+          <div class="approval-writein">
+            <input type="text" class="approval-writein-input" data-writein-for="${esc(apr.id)}" placeholder="Or type your own answer…" />
+            <button type="button" class="approval-btn allow approval-writein-btn" data-writein-submit="${esc(apr.id)}">Send</button>
+          </div>
+        ` : ''}
       ` : `
         <div class="approval-resolved-note">
           ${esc(apr.resolution && apr.resolution.label ? `Answered: ${apr.resolution.label}` : `Status: ${apr.state}`)}
@@ -250,7 +304,10 @@ function nodeSignature(node, aprs, extra = '') {
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (!b) continue;
-    bSig += `${b.kind}:${(b.text || '').length}:${(b.output || '').length}:${b.done ? 1 : 0}:${b.isError ? 1 : 0};`;
+    const subSig = Array.isArray(b.subagents) && b.subagents.length
+      ? b.subagents.map(s => `${s.id}:${s.status}:${(s.thinking || '').length}:${(s.text || '').length}:${(s.steps || []).length}:${(s.summary || '').length}`).join(',')
+      : '';
+    bSig += `${b.kind}:${(b.text || '').length}:${(b.output || '').length}:${b.done ? 1 : 0}:${b.isError ? 1 : 0}:${subSig};`;
   }
   const aSig = (aprs || []).map(a => `${a.id}:${a.state}:${a.resolvedAt || ''}`).join(',');
   const wait = waitingFirstWordInfo(node);
@@ -358,8 +415,9 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
               ].filter(Boolean).join(' ');
               const aprs = approvalsByNode.get(ans.id) || [];
               const stText = statusLabel(ans.status);
+              const receiptIcon = ans.handoffReceipt && ans.handoffReceipt.nativeFork ? '⑂' : '⇄';
               const receipt = ans.handoffReceipt && ans.handoffReceipt.summary
-                ? `<div class="abortbar handoff-receipt">⇄ ${esc(ans.handoffReceipt.summary)}</div>`
+                ? `<div class="abortbar handoff-receipt${ans.handoffReceipt.nativeFork ? ' native-fork' : ''}">${receiptIcon} ${esc(ans.handoffReceipt.summary)}</div>`
                 : '';
               const usageStr = formatUsageMeta(ans.usage);
 
@@ -554,15 +612,30 @@ export function renderTimeline({
         cursor = cursor.nextElementSibling;
       }
       if (wrap.dataset.rowSig !== row.sig) {
-        // Capture any open/closed <details> states and salvage live widget frames before patching.
+        // Capture any open/closed <details> states, typed write-in drafts, and live widget frames before patching.
         for (const det of wrap.querySelectorAll('details[data-block-key]')) {
           openDetailsSet.set(det.dataset.blockKey, det.open);
+        }
+        const savedWriteIns = new Map();
+        let focusedWriteIn = null;
+        for (const inp of wrap.querySelectorAll('input[data-writein-for]')) {
+          const aid = inp.dataset.writeinFor;
+          if (aid && inp.value) savedWriteIns.set(aid, inp.value);
+          if (aid && document.activeElement === inp) focusedWriteIn = aid;
         }
         if (typeof window !== 'undefined' && window.Artifacts && typeof window.Artifacts.salvage === 'function') {
           try { window.Artifacts.salvage(wrap); } catch {}
         }
         wrap.dataset.rowSig = row.sig;
         wrap.innerHTML = row.render();
+        for (const [aid, val] of savedWriteIns) {
+          const restored = wrap.querySelector(`input[data-writein-for="${CSS.escape(aid)}"]`);
+          if (restored) restored.value = val;
+        }
+        if (focusedWriteIn) {
+          const focusEl = wrap.querySelector(`input[data-writein-for="${CSS.escape(focusedWriteIn)}"]`);
+          if (focusEl) { try { focusEl.focus(); } catch {} }
+        }
         mutated = true;
       }
     }
@@ -615,6 +688,16 @@ export function bindTimelineEvents(listEl, queueEl) {
     }
   }, true);
 
+  listEl.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const input = e.target && e.target.closest && e.target.closest('input[data-writein-for]');
+    if (!input) return;
+    e.preventDefault();
+    const card = input.closest('[data-approval-id]');
+    const btn = card && card.querySelector('[data-writein-submit]');
+    if (btn && !btn.disabled) btn.click();
+  });
+
   listEl.addEventListener('click', async e => {
     const h = listEl._handlers;
     if (!h) return;
@@ -665,6 +748,31 @@ export function bindTimelineEvents(listEl, queueEl) {
         const prev = copyNodeBtn.textContent;
         copyNodeBtn.textContent = 'copied';
         setTimeout(() => { if (copyNodeBtn.isConnected) copyNodeBtn.textContent = prev; }, 1200);
+      }
+      return;
+    }
+
+    const writeInBtn = e.target.closest('[data-writein-submit]');
+    if (writeInBtn) {
+      const aprId = writeInBtn.dataset.writeinSubmit;
+      const card = writeInBtn.closest('[data-approval-id]');
+      const input = card && card.querySelector('input[data-writein-for]');
+      const val = input ? input.value.trim() : '';
+      if (!val) {
+        if (input) input.focus();
+        return;
+      }
+      writeInBtn.disabled = true;
+      if (input) input.disabled = true;
+      try {
+        await api(`/api/v2/approvals/${encodeURIComponent(aprId)}/respond`, {
+          method: 'POST',
+          body: { choiceId: '__custom__', extra: { freeText: val } },
+        });
+      } catch (err) {
+        onToast(err.message);
+        writeInBtn.disabled = false;
+        if (input) input.disabled = false;
       }
       return;
     }

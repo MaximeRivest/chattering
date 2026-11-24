@@ -261,3 +261,67 @@ test('v2 restart recovery: structural version stays stable across recoverInterru
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Multi-user OS account Antigravity hook enrichment populates per-step model names and stop reasons', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const personOps = require('../../person-ops.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-hook-acct-'));
+  const prevStateHome = process.env.XDG_STATE_HOME;
+  try {
+    const stateHome = path.join(tmp, 'state');
+    process.env.XDG_STATE_HOME = stateHome;
+    const sid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const convDir = path.join(tmp, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    const dbFile = path.join(convDir, `${sid}.db`);
+
+    // Build a minimal real-shaped Antigravity `.db` with step 0 (user) and step 1 (planner_response)
+    const varint = n => {
+      const out = [];
+      let v = n;
+      while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); }
+      out.push(v);
+      return Buffer.from(out);
+    };
+    const lenField = (no, buf) => Buffer.concat([varint(no * 8 + 2), varint(buf.length), buf]);
+    const intField = (no, n) => Buffer.concat([varint(no * 8), varint(n)]);
+    const strField = (no, s) => lenField(no, Buffer.from(s, 'utf8'));
+
+    const db = new DatabaseSync(dbFile);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)');
+    db.exec('CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)');
+    const userPayload = Buffer.concat([intField(1, 14), intField(4, 3), lenField(19, strField(2, 'Hello from Lilly'))]);
+    const asstPayload = Buffer.concat([intField(1, 15), intField(4, 3), lenField(20, strField(1, 'Answer from Carbon'))]);
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(0, 14, 3, userPayload);
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(1, 15, 3, asstPayload);
+    db.close();
+
+    // Write hook state in this OS account's XDG_STATE_HOME/chattering/agy-live/<sid>.json
+    const liveDir = path.join(stateHome, 'chattering', 'agy-live');
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(path.join(liveDir, `${sid}.json`), JSON.stringify({
+      v: 1,
+      at: Date.now(),
+      model: 'gemini-4-carbon-high',
+      phase: 'idle',
+      models: [[0, 'gemini-4-carbon-high']],
+      stop: { reason: 'MAX_INVOCATIONS', error: '', idle: true, at: Date.now() },
+    }));
+
+    // 1. Verify v1 person-ops `agent.transcript` enriches assistant model & hookStop for non-owner OS accounts
+    const v1Parsed = await personOps.call('agent.transcript', 'agy', dbFile, {});
+    const v1Asst = v1Parsed.messages.find(m => m.role === 'assistant');
+    assert.equal(v1Asst.model, 'gemini-4-carbon-high');
+    assert.equal(v1Parsed.meta.agy.hookStop.reason, 'MAX_INVOCATIONS');
+
+    // 2. Verify v2 external-sessions `parseExternalSessionFile` enriches modelId on imported turns
+    const ext = require('../hands/external-sessions.js');
+    const v2Parsed = await ext.parseExternalSessionFile('agy', dbFile, {});
+    const v2Asst = v2Parsed.messages.find(m => m.role === 'assistant');
+    assert.equal(v2Asst.modelId, 'gemini-4-carbon-high');
+  } finally {
+    if (prevStateHome === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevStateHome;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

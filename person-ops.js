@@ -48,9 +48,32 @@ const AGENT_READERS = {
   // Antigravity: its database, and the pictures its steps looked at (files
   // beside it, design/115; "media:<n>" names one of those).
   agy: () => {
-    const t = require('./harness/agy-transcript.js'), media = require('./harness/agy-media.js');
+    const t = require('./harness/agy-transcript.js'), media = require('./harness/agy-media.js'), live = require('./harness/agy-live.js');
     return {
-      parse: (file, opts = {}) => t.parseAgyConversation(file, { ...opts, media: media.mediaOf(file) }),
+      parse: (file, opts = {}) => {
+        const parsed = t.parseAgyConversation(file, { ...opts, media: media.mediaOf(file) });
+        const sid = parsed && parsed.meta && parsed.meta.sessionId;
+        if (sid && /^[0-9a-f-]{36}$/i.test(sid)) {
+          let hook = null;
+          const stateRoot = process.env.XDG_STATE_HOME && path.isAbsolute(process.env.XDG_STATE_HOME)
+            ? process.env.XDG_STATE_HOME
+            : path.join(require('os').homedir(), '.local', 'state');
+          try { hook = JSON.parse(fs.readFileSync(path.join(stateRoot, 'chattering', 'agy-live', sid + '.json'), 'utf8')); } catch {}
+          if (hook) {
+            for (const m of parsed.messages || []) {
+              if (m.role !== 'assistant' || m.model) continue;
+              const idx = /^s(\d+)$/.exec(String(m.eid || ''));
+              const model = idx ? live.modelOfStep(hook, Number(idx[1])) : null;
+              if (model) m.model = model;
+            }
+            if (parsed.meta.ctx && !parsed.meta.ctx.model && hook.model) parsed.meta.ctx.model = hook.model;
+            if (hook.phase === 'idle' && hook.stop) {
+              parsed.meta.agy = { ...(parsed.meta.agy || {}), hookStop: hook.stop };
+            }
+          }
+        }
+        return parsed;
+      },
       image: (file, entry, at) => { const m = /^media:(\d+)$/.exec(String(at)); return m ? media.mediaAt(file, entry, m[1]) : t.agyImageAt(file, entry, at); },
     };
   },

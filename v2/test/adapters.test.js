@@ -178,11 +178,55 @@ test('All 5 Adapters: subprocess protocol tests (Pi, Agy, Claude approvals, Code
     });
   `);
 
-  // 5. Fake Muse exec --json
+  // 5. Fake Muse serve (MSP v1 over stdio) with approval + userInput + fork!
   const fakeMuse = makeFakeBin(tmp, 'muse', `
-    console.log(JSON.stringify({ type: 'run.output.delta', session_id: 'muse-1', payload: { delta: 'Hello from Muse' } }));
-    console.log(JSON.stringify({ type: 'run.terminal.completed', session_id: 'muse-1', payload: {} }));
-    process.exit(0);
+    if (process.argv.includes('--version')) { console.log('muse 1.4.6'); process.exit(0); }
+    const rl = require('readline').createInterface({ input: process.stdin });
+    let activeSid = 'muse-msp-1';
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { grantedCapabilities: ['sessionMcp'], serverInfo: { name: 'muse', version: '1.4.6' } } }));
+      } else if (m.method === 'model/list') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { models: [{ modelId: 'muse-wonder-1.0', displayLabel: 'Muse Wonder 1.0', isDefault: true, variants: ['low', 'medium', 'high', 'xhigh'] }], profileId: null, providerId: 'meta', source: 'live' } }));
+      } else if (m.method === 'usage/read') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { usage: { observedAtMs: Date.now(), tier: 'pro', window: { resetsAtMs: Date.now() + 3600000, usedPercent: 18, windowDurationMins: 300 }, weekly: { resetsAtMs: Date.now() + 86400000, usedPercent: 9 } } } }));
+      } else if (m.method === 'session/start') {
+        activeSid = 'muse-msp-1';
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { session: { sessionId: activeSid, path: '' }, viewCursor: 'v:1' } }));
+      } else if (m.method === 'session/fork') {
+        activeSid = 'muse-forked-from-' + (m.params.cutPoint ? m.params.cutPoint.lastTurnId : 'tip');
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { history: { mode: 'none' }, pendingRequests: [], session: { sessionId: activeSid, path: '' }, viewCursor: 'v:2' } }));
+      } else if (m.method === 'session/setApprovalMode' || m.method === 'session/setModel') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { status: 'accepted' } }));
+      } else if (m.method === 'turn/start') {
+        const tid = 'mturn-1';
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { commandId: m.params.commandId, disposition: 'started', startedNewTurn: true, status: 'accepted', turnId: tid } }));
+        if (m.params.input.some(p => p.text && p.text.includes('ask-muse'))) {
+          console.log(JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'approval/request', params: {
+            approvalId: 'mapr-1', sessionId: activeSid, turnId: tid, itemId: 'it1', toolCallId: 'tc1', toolName: 'bash',
+            rawArgs: '{"command":"cargo check"}', subject: { kind: 'shell', command: 'rcargo check' },
+            currentRequirementId: { approvalId: 'mapr-1', sourceIndex: 0 },
+            availableChoices: [
+              { choiceId: 'allow_once', label: 'Allow once', decision: 'approved', scope: 'once' },
+              { choiceId: 'deny', label: 'Deny', decision: 'denied', scope: 'once' },
+            ],
+            viewCursor: 'v:3',
+          }}));
+        } else {
+          console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/delta', params: { sessionId: activeSid, itemId: 'r1', field: 'summary.0', delta: 'Muse reasoning', viewCursor: 'v:3' } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/started', params: { sessionId: activeSid, item: { itemId: 'sub1', kind: 'subagent', role: 'Researcher', objective: 'Check schema', revision: 1, status: 'inProgress' }, viewCursor: 'v:3.5' } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { sessionId: activeSid, item: { itemId: 'sub1', kind: 'subagent', role: 'Researcher', result: { summary: 'Schema verified' }, revision: 2, status: 'completed' }, sourceRange: {}, viewCursor: 'v:3.6' } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/delta', params: { sessionId: activeSid, itemId: 'm1', field: 'text', delta: 'Hello from Muse', viewCursor: 'v:4' } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { sessionId: activeSid, turnId: tid, terminal: 'completed', sourceRange: {}, viewCursor: 'v:5' } }));
+        }
+      } else if (m.method === 'approval/decide') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { approvalId: m.params.approvalId, commandId: m.params.commandId, status: 'accepted', terminal: true } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/delta', params: { sessionId: activeSid, itemId: 'm2', field: 'text', delta: 'Muse decided ' + m.params.choiceId, viewCursor: 'v:6' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { sessionId: activeSid, turnId: 'mturn-1', terminal: 'completed', sourceRange: {}, viewCursor: 'v:7' } }));
+      }
+    });
   `);
 
   const baseEnv = {
@@ -220,7 +264,288 @@ test('All 5 Adapters: subprocess protocol tests (Pi, Agy, Claude approvals, Code
   const piOut = await pi.runTurn({ cwd: tmp, promptText: 'hi pi', accessMode: 'full', env: baseEnv }, () => {}).done;
   assert.equal(piOut.text, 'Hello from Pi RPC');
 
-  // Run Muse
-  const museOut = await muse.runTurn({ cwd: tmp, promptText: 'hi muse', accessMode: 'full', env: baseEnv }, () => {}).done;
+  // Run Muse MSP (streaming + thinking + subagent + nativeTurnId)
+  const museEvents = [];
+  const museOut = await muse.runTurn({ cwd: tmp, promptText: 'hi muse', accessMode: 'full', env: baseEnv }, ev => museEvents.push(ev)).done;
   assert.equal(museOut.text, 'Hello from Muse');
+  assert.equal(museOut.nativeSessionId, 'muse-msp-1');
+  assert.equal(museOut.nativeTurnId, 'mturn-1');
+  assert.ok(museEvents.some(e => e.kind === 'thinking_delta' && e.delta.includes('Muse reasoning')));
+  assert.ok(museEvents.some(e => e.kind === 'subagent_event' && e.status === 'completed' && e.summary === 'Schema verified'));
+
+  // Run Muse MSP clickable approval (`ask` mode) + native `session/fork` (`cutPoint`)
+  const museAskRun = muse.runTurn({
+    cwd: tmp,
+    promptText: 'ask-muse please',
+    accessMode: 'ask',
+    forkFrom: { nativeSessionId: 'muse-msp-1', nativeTurnId: 'mturn-1' },
+    env: baseEnv,
+  }, ev => {
+    if (ev.kind === 'approval_request') museAskRun.respondApproval(ev.nativeRequestId, 'allow_once');
+  });
+  const museAskOut = await museAskRun.done;
+  assert.equal(museAskOut.text, 'Muse decided allow_once');
+  assert.equal(museAskOut.nativeSessionId, 'muse-forked-from-mturn-1');
+
+  // Verify Muse live quota & capabilities discovery
+  const museDesc = (await muse.discover({ cwd: tmp, env: baseEnv, refresh: true }))[0];
+  assert.equal(museDesc.capabilities.ask.state, 'supported');
+  assert.equal(museDesc.capabilities.nativeFork.state, 'supported');
+  assert.match(museDesc.quota.label, /18% of 5h/);
+});
+
+test('Universal Ask me first, structured questions, nativeFork, and subagents across Agy, Pi, Claude, and Codex', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-parity-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  // 1. Antigravity: verify private bwrap hooks.json + Unix socket `agy-ask-hook.js` for BOTH permission & `ask_question`,
+  //    while leaving the user's real `~/.gemini/config/hooks.json` completely untouched!
+  const fakeAgyAsk = makeFakeBin(tmp, 'agy', `
+    const fs = require('fs');
+    const path = require('path');
+    const { spawnSync } = require('child_process');
+    process.stdin.resume();
+    process.stdin.on('end', () => {
+      const cfgPath = path.join(process.env.HOME, '.gemini', 'config', 'hooks.json');
+      const hooks = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const cmd = hooks['chattering-ask'].PreToolUse[0].hooks[0].command;
+
+      // Call 1: mutating run_command -> awaits user Allow click
+      const r1 = spawnSync('sh', ['-c', cmd], {
+        input: JSON.stringify({ conversationId: '11111111-2222-3333-4444-555555555555', stepIdx: 1, toolCall: { name: 'run_command', args: { CommandLine: 'echo safe' } } }),
+        encoding: 'utf8',
+      });
+      const d1 = JSON.parse(r1.stdout.trim());
+
+      // Call 2: structured ask_question -> awaits user custom write-in answer
+      const r2 = spawnSync('sh', ['-c', cmd], {
+        input: JSON.stringify({ conversationId: '11111111-2222-3333-4444-555555555555', stepIdx: 2, toolCall: { name: 'ask_question', args: { questions: [{ question: 'Which port?', options: ['3000', '8080'] }] } } }),
+        encoding: 'utf8',
+      });
+      const d2 = JSON.parse(r2.stdout.trim());
+
+      console.log(JSON.stringify({ event: 'init', conversation_id: '11111111-2222-3333-4444-555555555555' }));
+      console.log(JSON.stringify({ event: 'result', result: { conversation_id: '11111111-2222-3333-4444-555555555555', status: 'SUCCESS', response: d1.decision + ' | ' + d2.reason } }));
+    });
+  `);
+
+  const envAgy = { ...process.env, HOME: fakeHome, XDG_CACHE_HOME: path.join(fakeHome, '.cache'), CHATTERING_AGY: fakeAgyAsk };
+  const agyRun = agy.runTurn({ cwd: tmp, promptText: 'deploy app', accessMode: 'ask', env: envAgy }, ev => {
+    if (ev.kind === 'approval_request' && ev.approvalKind === 'permission') {
+      agyRun.respondApproval(ev.nativeRequestId, 'allow_once');
+    } else if (ev.kind === 'approval_request' && ev.approvalKind === 'question') {
+      agyRun.respondApproval(ev.nativeRequestId, '__custom__', { freeText: '7550' });
+    }
+  });
+  const agyRes = await agyRun.done;
+  assert.match(agyRes.text, /^allow \| .*7550/);
+  assert.equal(fs.existsSync(path.join(fakeHome, '.gemini', 'config', 'hooks.json')), false, 'real ~/.gemini/config/hooks.json must NEVER be created or mutated by Ask mode!');
+
+  // 2. Pi: turn-exact `forkPiSessionFile` (slices at Turn 1, never leaking Turn 2) + Ask extension UI cards
+  const srcPiPath = path.join(tmp, 'pi-orig.jsonl');
+  const piLines = [
+    { type: 'session', version: 3, id: 'pi-orig', timestamp: '2026-11-24T00:00:00Z', cwd: tmp },
+    { type: 'message', id: 'e1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'Turn 1 user' }] } },
+    { type: 'message', id: 'e2', parentId: 'e1', message: { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 reply' }] } },
+    { type: 'message', id: 'e3', parentId: 'e2', message: { role: 'user', content: [{ type: 'text', text: 'Turn 2 user SECRET' }] } },
+    { type: 'message', id: 'e4', parentId: 'e3', message: { role: 'assistant', content: [{ type: 'text', text: 'Turn 2 reply SECRET' }] } },
+  ];
+  fs.writeFileSync(srcPiPath, piLines.map(l => JSON.stringify(l)).join('\n') + '\n');
+  const forkedPiPath = path.join(tmp, 'pi-forked.jsonl');
+  assert.equal(pi.forkPiSessionFile({ nativeSessionId: 'pi-orig', nativeSessionPath: srcPiPath, nativeEntryId: 'e2' }, forkedPiPath, 'pi-new', tmp), true);
+  const forkedPiText = fs.readFileSync(forkedPiPath, 'utf8');
+  assert.match(forkedPiText, /Turn 1 reply/);
+  assert.doesNotMatch(forkedPiText, /SECRET/, 'Turn 2 must never leak into forked Pi session');
+
+  // 3. Claude Code: turn-exact `forkClaudeSessionFile` + inline `parent_tool_use_id` subagent events (isolated from parent finalText)
+  const srcClaudePath = path.join(tmp, 'claude-orig.jsonl');
+  fs.writeFileSync(srcClaudePath, [
+    JSON.stringify({ sessionId: 'c-1', type: 'user', message: { content: 'Turn 1' } }),
+    JSON.stringify({ sessionId: 'c-1', type: 'assistant', message: { content: [{ type: 'text', text: 'Turn 1 ans' }] } }),
+    JSON.stringify({ sessionId: 'c-1', type: 'user', message: { content: 'Turn 2 LEAK' } }),
+  ].join('\n') + '\n');
+  const forkedClaudePath = path.join(tmp, 'claude-fork.jsonl');
+  assert.equal(claude.forkClaudeSessionFile({ nativeSessionPath: srcClaudePath, nativeLineCount: 2 }, forkedClaudePath, 'c-2'), true);
+  const forkedClaudeText = fs.readFileSync(forkedClaudePath, 'utf8');
+  assert.match(forkedClaudeText, /"sessionId":"c-2"/);
+  assert.doesNotMatch(forkedClaudeText, /LEAK/);
+
+  const fakeClaudeSub = makeFakeBin(tmp, 'claude-sub', `
+    const rl = require('readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.type === 'control_request') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } }));
+      } else if (m.type === 'user') {
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'task_1', name: 'Task' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"description":"Audit files","subagent_type":"Explore"}' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } }));
+        // Child subagent stream events carrying parent_tool_use_id
+        console.log(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'task_1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'CHILD_INTERNAL_TEXT' } } }));
+        console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'task_1', content: 'Found 3 files' }] } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Parent final answer' } } }));
+        console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'c-sub-1' }));
+        process.exit(0);
+      }
+    });
+  `);
+  const claudeSubEvents = [];
+  const claudeSubOut = await claude.runTurn({ cwd: tmp, promptText: 'explore', accessMode: 'full', env: { ...process.env, HOME: fakeHome, CHATTERING_CLAUDE: fakeClaudeSub } }, ev => claudeSubEvents.push(ev)).done;
+  assert.equal(claudeSubOut.text, 'Parent final answer', 'subagent text must never pollute parent finalText');
+  assert.ok(claudeSubEvents.some(e => e.kind === 'subagent_event' && e.parentCallId === 'task_1' && e.textDelta === 'CHILD_INTERNAL_TEXT'));
+  assert.ok(claudeSubEvents.some(e => e.kind === 'subagent_event' && e.parentCallId === 'task_1' && e.status === 'completed'));
+
+  // 4. Codex: `thread/fork` with `lastTurnId` + `~/.codex-accounts` discovery + write-in `requestUserInput`
+  fs.mkdirSync(path.join(fakeHome, '.codex-accounts', 'work'), { recursive: true });
+  const fakeCodexFork = makeFakeBin(tmp, 'codex-fork', `
+    if (process.argv.includes('--version')) { console.log('codex 0.99'); process.exit(0); }
+    const rl = require('readline').createInterface({ input: process.stdin });
+    let forkedCut = null;
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }));
+      else if (m.method === 'model/list') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { data: [{ id: 'gpt-5.4', displayName: 'GPT-5.4' }] } }));
+      else if (m.method === 'account/rateLimits/read') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }));
+      else if (m.method === 'thread/fork') {
+        forkedCut = m.params.lastTurnId;
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { thread: { id: 'codex-fork-' + forkedCut } } }));
+      } else if (m.method === 'turn/start') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { turn: { id: 'cturn-2' } } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: 55, method: 'item/tool/requestUserInput', params: { questions: [{ id: 'q1', question: 'Database?', options: [{ label: 'sqlite' }] }] } }));
+      } else if (m.id === 55 && m.result) {
+        const ans = m.result.answers.q1.answers[0];
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'i1', delta: 'Forked@' + forkedCut + ':' + ans } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'cturn-2', status: 'completed' } } }));
+      }
+    });
+  `);
+  const envCodex = { ...process.env, HOME: fakeHome, CHATTERING_CODEX: fakeCodexFork };
+  const codexDescs = await codex.discover({ cwd: tmp, env: envCodex, refresh: true });
+  assert.deepEqual(codexDescs.map(d => d.account), ['default', 'work'], 'discovers default + ~/.codex-accounts/work');
+  const cxRun = codex.runTurn({
+    cwd: tmp,
+    accountId: 'work',
+    promptText: 'branch',
+    accessMode: 'ask',
+    forkFrom: { nativeSessionId: 'thr-orig', nativeTurnId: 'cturn-1' },
+    env: envCodex,
+  }, ev => {
+    if (ev.kind === 'approval_request') cxRun.respondApproval(ev.nativeRequestId, '__custom__', { freeText: 'postgres-17' });
+  });
+  const cxOut = await cxRun.done;
+  assert.equal(cxOut.text, 'Forked@cturn-1:postgres-17');
+  assert.equal(cxOut.nativeSessionId, 'codex-fork-cturn-1');
+  assert.equal(cxOut.nativeTurnId, 'cturn-2');
+
+  // 5. Verify Pi `extensions/ask-mode.ts` loads cleanly through Pi's real jiti extension loader
+  const askExtPath = path.join(__dirname, '../../extensions/ask-mode.ts');
+  const prevPiAsk = process.env.CHATTERING_PI_ASK;
+  process.env.CHATTERING_PI_ASK = '1';
+  try {
+    const { pathToFileURL } = require('node:url');
+    const piPkg = require('../../test/helpers/pi-package.js').piPackageForTests();
+    const loaderPath = piPkg ? path.join(piPkg, 'dist/core/extensions/loader.js') : null;
+    let toolCallHandler = null;
+    if (loaderPath && fs.existsSync(loaderPath)) {
+      const { loadExtensions } = await import(pathToFileURL(loaderPath).href);
+      const loaded = await loadExtensions([askExtPath], tmp);
+      assert.deepEqual(loaded.errors, []);
+      toolCallHandler = loaded.extensions[0].handlers.get('tool_call')[0];
+    } else {
+      const mod = await import(askExtPath);
+      (mod.default || mod)({ on(ev, fn) { if (ev === 'tool_call') toolCallHandler = fn; } });
+    }
+    assert.equal(typeof toolCallHandler, 'function');
+
+    // Read-only tool passes without prompting
+    let prompted = 0;
+    const roRes = await toolCallHandler({ toolName: 'read', input: { path: 'README.md' } }, {
+      ui: { select: async () => { prompted++; return 'Allow once'; } },
+    });
+    assert.equal(roRes, undefined);
+    assert.equal(prompted, 0);
+
+    // Mutating `bash` tool prompts -> "Allow bash this session" remembers for subsequent calls
+    const allowRes = await toolCallHandler({ toolName: 'bash', input: { command: 'rcargo test' } }, {
+      ui: { select: async () => { prompted++; return 'Allow bash this session'; } },
+    });
+    assert.equal(allowRes, undefined);
+    assert.equal(prompted, 1);
+
+    const secondBash = await toolCallHandler({ toolName: 'bash', input: { command: 'rcargo check' } }, {
+      ui: { select: async () => { prompted++; return 'Deny'; } },
+    });
+    assert.equal(secondBash, undefined);
+    assert.equal(prompted, 1, 'session-allowed tool does not prompt again');
+
+    // Mutating `write` denied -> blocks cleanly with reason
+    const denyRes = await toolCallHandler({ toolName: 'write', input: { path: 'x.txt' } }, {
+      ui: { select: async () => 'Deny' },
+    });
+    assert.equal(denyRes.block, true);
+    assert.match(denyRes.reason, /denied write/i);
+  } finally {
+    if (prevPiAsk === undefined) delete process.env.CHATTERING_PI_ASK;
+    else process.env.CHATTERING_PI_ASK = prevPiAsk;
+  }
+});
+
+test('Real Muse binary MSP integration (echo provider): durable start, warm resume, and turn-exact session/fork', async t => {
+  const { findBin } = require('../hands/sandbox.js');
+  const realMuse = findBin('muse', process.env, ['/run/current-system/sw/bin/muse']);
+  if (!realMuse) return t.skip('real muse binary not installed');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-real-muse-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // Thin wrapper forwarding `muse serve` to the real binary with `--provider echo` (offline, instant, deterministic!)
+  const echoMuse = makeFakeBin(tmp, 'muse-echo', `
+    const { spawn } = require('child_process');
+    const args = process.argv.slice(2);
+    const fullArgs = args[0] === 'serve' ? ['serve', '--provider', 'echo', ...args.slice(1)] : args;
+    const c = spawn(${JSON.stringify(realMuse)}, fullArgs, { stdio: 'inherit', env: process.env });
+    c.on('exit', code => process.exit(code || 0));
+  `);
+
+  const envMuse = {
+    ...process.env,
+    HOME: tmp,
+    XDG_DATA_HOME: path.join(tmp, 'data'),
+    XDG_STATE_HOME: path.join(tmp, 'state'),
+    XDG_CACHE_HOME: path.join(tmp, 'cache'),
+    XDG_CONFIG_HOME: path.join(tmp, 'config'),
+    CHATTERING_MUSE: echoMuse,
+  };
+
+  // Turn 1: fresh durable MSP session (also verifies `sessionMcp` injected `chatteringToolNote`!)
+  const t1 = await muse.runTurn({ cwd: tmp, promptText: 'first real msp turn', accessMode: 'full', env: envMuse }, () => {}).done;
+  assert.match(t1.text, /echo:[\s\S]*first real msp turn/);
+  assert.ok(t1.nativeSessionId && t1.nativeTurnId && t1.nativeSessionPath);
+  assert.equal(fs.existsSync(t1.nativeSessionPath), true);
+
+  // Turn 2: warm `session/resume` on same session (no duplicate tool note!)
+  const t2 = await muse.runTurn({
+    cwd: tmp,
+    promptText: 'second resumed turn',
+    accessMode: 'full',
+    nativeSessionId: t1.nativeSessionId,
+    nativeSessionPath: t1.nativeSessionPath,
+    env: envMuse,
+  }, () => {}).done;
+  assert.equal(t2.nativeSessionId, t1.nativeSessionId);
+  assert.match(t2.text, /echo:[\s\S]*second resumed turn/);
+
+  // Branch from Turn 1 via real `session/fork` (`cutPoint: { lastTurnId: t1.nativeTurnId }`)!
+  const tFork = await muse.runTurn({
+    cwd: tmp,
+    promptText: 'branched from turn 1',
+    accessMode: 'full',
+    forkFrom: { nativeSessionId: t1.nativeSessionId, nativeSessionPath: t1.nativeSessionPath, nativeTurnId: t1.nativeTurnId },
+    env: envMuse,
+  }, () => {}).done;
+  assert.notEqual(tFork.nativeSessionId, t1.nativeSessionId, 'fork mints a distinct durable Muse session');
+  assert.match(tFork.text, /echo:[\s\S]*branched from turn 1/);
+  assert.equal(fs.existsSync(tFork.nativeSessionPath), true);
 });

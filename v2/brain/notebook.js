@@ -598,16 +598,19 @@ class MasterNotebook {
       // before `setNativeBinding` completed (e.g. pre-existing incomplete turns).
       const n = this.getNode(syncedNodeId);
       if (!n || n.conversationId !== conversationId || n.agentId !== agentId || (n.accountId || 'default') !== acct) return null;
-      if (!n.nativeBookmark || !n.nativeBookmark.sessionId) return null;
+      const bm = n.nativeBookmark || null;
+      const bmSessionId = bm && (bm.sessionId || (bm.entryId && bm.sessionPath ? path.basename(bm.sessionPath, '.jsonl') : null));
+      if (!bm || !bmSessionId) return null;
       const conv = this.getConversation(conversationId);
       if (osAccount !== null && String((conv && conv.ownerAccount) || '') !== String(osAccount || '')) return null;
       if (onlyIfTip) {
+        if (bm.entryId && !bm.sessionId) return null;
         const latest = this.db.prepare(`
           SELECT synced_node_id, updated_at FROM native_bindings
           WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND native_session_id = ?
           ORDER BY updated_at DESC, rowid DESC
           LIMIT 1
-        `).get(conversationId, agentId, acct, n.nativeBookmark.sessionId);
+        `).get(conversationId, agentId, acct, bmSessionId);
         if (latest && latest.synced_node_id !== syncedNodeId && String(latest.updated_at || '') > String(n.updatedAt || '')) {
           return null;
         }
@@ -618,9 +621,13 @@ class MasterNotebook {
         accountId: acct,
         osAccount: String((conv && conv.ownerAccount) || osAccount || ''),
         syncedNodeId,
-        nativeSessionId: n.nativeBookmark.sessionId,
-        nativeSessionPath: n.nativeBookmark.sessionPath || null,
-        meta: {},
+        nativeSessionId: bmSessionId,
+        nativeSessionPath: bm.sessionPath || null,
+        meta: {
+          ...(bm.turnId ? { nativeTurnId: bm.turnId } : {}),
+          ...(Number.isInteger(bm.lineCount) ? { nativeLineCount: bm.lineCount } : {}),
+          ...(bm.entryId ? { nativeEntryId: bm.entryId } : {}),
+        },
         updatedAt: n.updatedAt,
       };
     }
@@ -1046,7 +1053,9 @@ class MasterNotebook {
           modelLabel: m.modelId || entry.harness,
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
-          nativeBookmark: m.entryId ? { entryId: m.entryId, sessionPath: entry.sourcePath } : null,
+          nativeBookmark: m.entryId
+            ? { sessionId: (parsed.meta && parsed.meta.sessionId) || path.basename(entry.sourcePath || '', '.jsonl') || null, entryId: m.entryId, sessionPath: entry.sourcePath }
+            : null,
           setHead: false,
           silent: true,
         });
@@ -1156,7 +1165,9 @@ class MasterNotebook {
           modelLabel: m.modelId || entry.harness,
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
-          nativeBookmark: m.entryId ? { entryId: m.entryId, sessionPath: entry.sourcePath } : null,
+          nativeBookmark: m.entryId
+            ? { sessionId: (parsed.meta && parsed.meta.sessionId) || path.basename(entry.sourcePath || '', '.jsonl') || null, entryId: m.entryId, sessionPath: entry.sourcePath }
+            : null,
           setHead: true,
         });
         if (m.entryId) idMap.set(m.entryId, node.id);

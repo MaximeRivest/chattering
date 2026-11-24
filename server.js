@@ -1737,7 +1737,13 @@ function rekeyLiveNotify(from, to) {
 }
 function agyHookStop(key, sinceMs) {
   const entry = index[key];
-  if (!entry || harnessOfSource(entry.source) !== 'agy' || accountOfSource(entry.source)) return null;
+  if (!entry || harnessOfSource(entry.source) !== 'agy') return null;
+  if (accountOfSource(entry.source)) {
+    const hs = entry.agy && entry.agy.hookStop;
+    if (!hs) return null;
+    if (sinceMs && (hs.at || 0) < sinceMs - 10000) return null;
+    return hs;
+  }
   const hook = agyHookState(agySessionIdOf(key));
   if (!hook || hook.phase !== 'idle' || !hook.stop) return null;
   if (sinceMs && (hook.stop.at || 0) < sinceMs - 10000) return null;
@@ -2377,7 +2383,7 @@ async function indexFile(source, relPath, stat) {
         source: meta.codex.source || undefined, subagent: meta.codex.subagent || undefined, forkedFromId: meta.codex.forkedFromId || undefined,
         imported: meta.codex.imported || undefined, model: meta.codex.model || undefined, effort: meta.codex.effort || undefined,
         timesApproximate: meta.codex.timesApproximate || undefined, lastMessageEid: meta.codex.lastMessageEid || undefined } : undefined,
-      agy: meta.agy && (meta.agy.helper || meta.agy.parentId) ? { parentId: meta.agy.parentId || undefined, helper: meta.agy.helper || undefined } : undefined,
+      agy: meta.agy && (meta.agy.helper || meta.agy.parentId || meta.agy.hookStop) ? { parentId: meta.agy.parentId || undefined, helper: meta.agy.helper || undefined, hookStop: meta.agy.hookStop || undefined } : undefined,
       densityChat: densityProfile(messages, meta.firstTs, meta.lastTs, false),
       densityAll: densityProfile(messages, meta.firstTs, meta.lastTs, true),
     };
