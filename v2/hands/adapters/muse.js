@@ -19,7 +19,33 @@ const {
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { stageImages } = require('./base.js');
+const { stageImages, resolveRealAndAlt } = require('./base.js');
+const museTranscript = require('./muse-transcript.js');
+
+function findMuseSessionFile(env, sessionId) {
+  if (!sessionId) return null;
+  const root = museTranscript.museSessionsDir(env, homeDir(env));
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 400) {
+    const dir = stack.pop();
+    guard++;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (e.name === 'subagent') continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === sessionId) {
+          const cand = path.join(full, 'session.jsonl');
+          if (fs.existsSync(cand)) return cand;
+        }
+        stack.push(full);
+      }
+    }
+  }
+  return null;
+}
 
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 let cachedCatalog = null;
@@ -207,7 +233,8 @@ function runTurn(req, emit) {
         const p = rec.payload || rec;
         if (rec.session_id && !sessionId) {
           sessionId = rec.session_id;
-          emit({ kind: 'native_session', sessionId });
+          const rp = resolveRealAndAlt(findMuseSessionFile(env, sessionId));
+          emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
         }
         if (kind === 'run.output.delta' || kind === 'output.delta') {
           const delta = p.delta || p.text || '';
@@ -228,10 +255,11 @@ function runTurn(req, emit) {
     });
 
     child.on('exit', code => {
-      if (aborted) return finish({ status: 'cancelled', nativeSessionId: sessionId, text: finalText.trimEnd() });
+      const rp = resolveRealAndAlt(findMuseSessionFile(env, sessionId));
+      if (aborted) return finish({ status: 'cancelled', nativeSessionId: sessionId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd() });
       if (terminalError) return finish(null, new Error(terminalError));
       if (code !== 0) return finish(null, new Error(`Muse Code exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
-      finish({ status: 'completed', nativeSessionId: sessionId, text: finalText.trimEnd() });
+      finish({ status: 'completed', nativeSessionId: sessionId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd() });
     });
   });
 

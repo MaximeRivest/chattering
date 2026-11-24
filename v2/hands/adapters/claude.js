@@ -22,7 +22,17 @@ const {
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { summarizeArgs } = require('./base.js');
+const { summarizeArgs, resolveRealAndAlt, chatteringMcpScript, chatteringToolNote } = require('./base.js');
+
+function claudeSessionFileFor(cwd, sessionId, account, env) {
+  if (!sessionId || !cwd) return null;
+  const h = homeDir(env);
+  const cfgRoot = account && account !== 'default'
+    ? path.join(h, '.claude-accounts', account)
+    : (env.CLAUDE_CONFIG_DIR || path.join(h, '.claude'));
+  const projSlug = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+  return path.join(cfgRoot, 'projects', projSlug, `${sessionId}.jsonl`);
+}
 
 const EFFORTS = ['low', 'medium', 'high', 'max'];
 const DEFAULT_CLAUDE_MODELS = [
@@ -151,6 +161,35 @@ function runTurn(req, emit) {
   else if (req.accessMode === 'look') args.push('--permission-mode', 'plan');
   else args.push('--permission-mode', 'default');
 
+  const initialSessionId = resumeId || newSessionId;
+  const initResolved = resolveRealAndAlt(claudeSessionFileFor(cwd, initialSessionId, account, env));
+  const mcpScript = env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE)
+    ? chatteringMcpScript()
+    : null;
+  if (mcpScript) {
+    const mcpEnv = {
+      CHATTERING_SESSION: req.chatteringKey || initResolved.sessionPath || '',
+      ...(env.CHATTERING_PORT ? { CHATTERING_PORT: String(env.CHATTERING_PORT) } : {}),
+      ...(env.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(env.CHATTERING_TOKEN) } : {}),
+      ...(env.CHATTERING_TOKEN_FILE ? { CHATTERING_TOKEN_FILE: String(env.CHATTERING_TOKEN_FILE) } : {}),
+    };
+    const mcpConfig = {
+      mcpServers: {
+        chattering: {
+          type: 'stdio',
+          command: process.execPath,
+          args: [mcpScript],
+          env: mcpEnv,
+        },
+      },
+    };
+    args.push(
+      '--mcp-config=' + JSON.stringify(mcpConfig),
+      '--allowedTools=mcp__chattering__artifact,mcp__chattering__show,mcp__chattering__records_search,mcp__chattering__records_show',
+      '--append-system-prompt=' + chatteringToolNote('mcp__chattering__')
+    );
+  }
+
   let launch = { file: bin, args };
   if (req.accessMode === 'look' && findBwrap(env)) {
     const extraW = extraEnv.CLAUDE_CONFIG_DIR ? [extraEnv.CLAUDE_CONFIG_DIR] : [];
@@ -214,8 +253,9 @@ function runTurn(req, emit) {
     child.on('error', err => finish(null, err));
     child.on('exit', code => {
       if (!settled) {
-        if (aborted) finish({ status: 'cancelled', nativeSessionId: sessionId, text: finalText.trimEnd(), usage });
-        else if (code === 0) finish({ status: 'completed', nativeSessionId: sessionId, text: finalText.trimEnd(), usage });
+        const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
+        if (aborted) finish({ status: 'cancelled', nativeSessionId: sessionId, nativeSessionPath: resPath.sessionPath, altPaths: resPath.altPaths, text: finalText.trimEnd(), usage });
+        else if (code === 0) finish({ status: 'completed', nativeSessionId: sessionId, nativeSessionPath: resPath.sessionPath, altPaths: resPath.altPaths, text: finalText.trimEnd(), usage });
         else finish(null, new Error(`Claude Code exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
       }
     });
@@ -225,7 +265,8 @@ function runTurn(req, emit) {
       if (rec.type === 'system' && rec.subtype === 'init') {
         if (rec.session_id) {
           sessionId = rec.session_id;
-          emit({ kind: 'native_session', sessionId });
+          const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
+          emit({ kind: 'native_session', sessionId, sessionPath: resPath.sessionPath, altPaths: resPath.altPaths });
         }
         return;
       }
@@ -324,9 +365,12 @@ function runTurn(req, emit) {
           const msg = String(rec.result || (Array.isArray(rec.errors) && rec.errors.join('; ')) || rec.subtype || 'Claude Code stopped with an error');
           finish(null, new Error(msg));
         } else {
+          const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
           finish({
             status: aborted ? 'cancelled' : 'completed',
             nativeSessionId: sessionId,
+            nativeSessionPath: resPath.sessionPath,
+            altPaths: resPath.altPaths,
             text: (finalText || String(rec.result || '')).trimEnd(),
             usage: rec.usage || usage,
           });

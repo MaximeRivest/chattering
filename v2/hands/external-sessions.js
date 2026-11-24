@@ -149,30 +149,40 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
     } catch {}
   }
 
-  // 2. Antigravity conversations (.db)
-  const agyDir = path.join(h, '.gemini', 'antigravity-cli', 'conversations');
-  const agyFiles = await collectFiles(agyDir, (full, name) => name.endsWith('.db'), { maxDepth: 1, limit: perAgentLimit });
-  for (const f of agyFiles) {
-    const sourceKey = `agy:${f.full}`;
-    if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
-    try {
-      const parsed = agyTranscript.parseAgyConversation(f.full, { mtimeMs: f.mtimeMs });
-      const firstUser = (parsed.messages || []).find(m => m.role === 'user' && m.text);
-      const cwd = (parsed.meta && parsed.meta.cwd) || '';
-      entries.push({
-        sourceKey,
-        harness: 'agy',
-        sourcePath: f.full,
-        title: cleanTitle((parsed.meta && parsed.meta.title) || (firstUser && firstUser.text), path.basename(f.full, '.db').slice(0, 12)),
-        cwd,
-        projectId: projectNameOf(cwd),
-        mtimeMs: f.mtimeMs,
-        sizeBytes: f.sizeBytes,
-        messageCount: (parsed.messages || []).length,
-        preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
-        updatedAt: new Date(f.mtimeMs).toISOString(),
-      });
-    } catch {}
+  // 2. Antigravity conversations (.db) — default + alternate ~/.gemini-accounts/<acct>
+  const agyRoots = [{ accountId: 'default', dir: path.join(h, '.gemini', 'antigravity-cli', 'conversations') }];
+  try {
+    for (const d of fs.readdirSync(path.join(h, '.gemini-accounts'), { withFileTypes: true })) {
+      if (d.isDirectory() && !d.name.startsWith('.')) {
+        agyRoots.push({ accountId: d.name, dir: path.join(h, '.gemini-accounts', d.name, 'conversations') });
+      }
+    }
+  } catch {}
+  for (const { accountId, dir: agyDir } of agyRoots) {
+    const agyFiles = await collectFiles(agyDir, (full, name) => name.endsWith('.db'), { maxDepth: 1, limit: perAgentLimit });
+    for (const f of agyFiles) {
+      const sourceKey = `agy:${f.full}`;
+      if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
+      try {
+        const parsed = agyTranscript.parseAgyConversation(f.full, { mtimeMs: f.mtimeMs });
+        const firstUser = (parsed.messages || []).find(m => m.role === 'user' && m.text);
+        const cwd = (parsed.meta && parsed.meta.cwd) || '';
+        entries.push({
+          sourceKey,
+          harness: 'agy',
+          accountId,
+          sourcePath: f.full,
+          title: cleanTitle((parsed.meta && parsed.meta.title) || (firstUser && firstUser.text), path.basename(f.full, '.db').slice(0, 12)),
+          cwd,
+          projectId: projectNameOf(cwd),
+          mtimeMs: f.mtimeMs,
+          sizeBytes: f.sizeBytes,
+          messageCount: (parsed.messages || []).length,
+          preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
+          updatedAt: new Date(f.mtimeMs).toISOString(),
+        });
+      } catch {}
+    }
   }
 
   // 3. Codex sessions
@@ -201,27 +211,37 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
     } catch {}
   }
 
-  // 4. Claude Code sessions
-  const claudeDir = path.join(h, '.claude', 'projects');
-  const claudeFiles = await collectFiles(claudeDir, (full, name) => name.endsWith('.jsonl') && !name.startsWith('agent-'), { maxDepth: 3, limit: perAgentLimit });
-  for (const f of claudeFiles) {
-    const sourceKey = `claude:${f.full}`;
-    if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
-    try {
-      const info = await peekClaudeJsonl(f.full);
-      entries.push({
-        sourceKey,
-        harness: 'claude',
-        sourcePath: f.full,
-        title: info.title,
-        cwd: info.cwd,
-        projectId: projectNameOf(info.cwd),
-        mtimeMs: f.mtimeMs,
-        sizeBytes: f.sizeBytes,
-        preview: info.preview,
-        updatedAt: new Date(f.mtimeMs).toISOString(),
-      });
-    } catch {}
+  // 4. Claude Code sessions — default + alternate ~/.claude-accounts/<acct>
+  const claudeRoots = [{ accountId: 'default', dir: path.join(h, '.claude', 'projects') }];
+  try {
+    for (const d of fs.readdirSync(path.join(h, '.claude-accounts'), { withFileTypes: true })) {
+      if (d.isDirectory() && !d.name.startsWith('.')) {
+        claudeRoots.push({ accountId: d.name, dir: path.join(h, '.claude-accounts', d.name, 'projects') });
+      }
+    }
+  } catch {}
+  for (const { accountId, dir: claudeDir } of claudeRoots) {
+    const claudeFiles = await collectFiles(claudeDir, (full, name) => name.endsWith('.jsonl') && !name.startsWith('agent-'), { maxDepth: 3, limit: perAgentLimit });
+    for (const f of claudeFiles) {
+      const sourceKey = `claude:${f.full}`;
+      if (isUnchanged(sourceKey, f)) { unchanged++; continue; }
+      try {
+        const info = await peekClaudeJsonl(f.full);
+        entries.push({
+          sourceKey,
+          harness: 'claude',
+          accountId,
+          sourcePath: f.full,
+          title: info.title,
+          cwd: info.cwd,
+          projectId: projectNameOf(info.cwd),
+          mtimeMs: f.mtimeMs,
+          sizeBytes: f.sizeBytes,
+          preview: info.preview,
+          updatedAt: new Date(f.mtimeMs).toISOString(),
+        });
+      } catch {}
+    }
   }
 
   // 5. Muse Code sessions
@@ -438,17 +458,45 @@ function collapseFlatMessages(flatMessages, harness) {
   return turns.map(t => ({ ...t, agentId: t.role === 'assistant' ? harness : null }));
 }
 
+function inferAccountFromPath(sourcePath) {
+  const s = String(sourcePath || '');
+  const m = /[\\/](?:\.gemini-accounts|\.claude-accounts)[\\/]([^\\/]+)[\\/]/.exec(s);
+  return m ? m[1] : 'default';
+}
+
+async function statExternalFile(sourcePath) {
+  if (!sourcePath) return { exists: false, mtimeMs: 0, sizeBytes: 0 };
+  try {
+    const st = await fsp.stat(sourcePath);
+    let mtimeMs = st.mtimeMs;
+    if (sourcePath.endsWith('.db')) {
+      try {
+        const wal = await fsp.stat(sourcePath + '-wal');
+        if (wal.mtimeMs > mtimeMs) mtimeMs = wal.mtimeMs;
+      } catch {}
+    }
+    return { exists: true, mtimeMs, sizeBytes: st.size };
+  } catch {
+    return { exists: false, mtimeMs: 0, sizeBytes: 0 };
+  }
+}
+
 async function parseExternalSessionFile(harness, sourcePath, { mtimeMs = null } = {}) {
+  const accountId = inferAccountFromPath(sourcePath);
   if (harness === 'pi') {
-    return parsePiFullTree(sourcePath);
+    const res = await parsePiFullTree(sourcePath);
+    res.meta = { ...(res.meta || {}), accountId };
+    return res;
   }
   if (harness === 'claude') {
-    return parseClaudeFull(sourcePath);
+    const res = await parseClaudeFull(sourcePath);
+    res.meta = { ...(res.meta || {}), accountId };
+    return res;
   }
   if (harness === 'agy') {
     const raw = agyTranscript.parseAgyConversation(sourcePath, { mtimeMs });
     return {
-      meta: { cwd: raw.meta && raw.meta.cwd, sessionId: path.basename(sourcePath, '.db'), title: raw.meta && raw.meta.title },
+      meta: { cwd: raw.meta && raw.meta.cwd, sessionId: path.basename(sourcePath, '.db'), title: raw.meta && raw.meta.title, accountId },
       isTree: false,
       messages: collapseFlatMessages(raw.messages, 'agy'),
     };
@@ -456,7 +504,7 @@ async function parseExternalSessionFile(harness, sourcePath, { mtimeMs = null } 
   if (harness === 'codex') {
     const raw = await codexTranscript.parseCodexRollout(sourcePath, { mtimeMs });
     return {
-      meta: { cwd: raw.meta && raw.meta.cwd, sessionId: (raw.meta && raw.meta.id) || path.basename(sourcePath, '.jsonl') },
+      meta: { cwd: raw.meta && raw.meta.cwd, sessionId: (raw.meta && raw.meta.id) || path.basename(sourcePath, '.jsonl'), accountId },
       isTree: false,
       messages: collapseFlatMessages(raw.messages, 'codex'),
     };
@@ -464,7 +512,7 @@ async function parseExternalSessionFile(harness, sourcePath, { mtimeMs = null } 
   if (harness === 'muse') {
     const raw = await museTranscript.parseMuseSession(sourcePath);
     return {
-      meta: { cwd: raw.meta && raw.meta.cwd, sessionId: path.basename(path.dirname(sourcePath)) },
+      meta: { cwd: raw.meta && raw.meta.cwd, sessionId: path.basename(path.dirname(sourcePath)), accountId },
       isTree: false,
       messages: collapseFlatMessages(raw.messages, 'muse'),
     };
@@ -474,6 +522,7 @@ async function parseExternalSessionFile(harness, sourcePath, { mtimeMs = null } 
 
 module.exports = {
   scanExternalFiles,
+  statExternalFile,
   parseExternalSessionFile,
   parsePiFullTree,
   projectNameOf,

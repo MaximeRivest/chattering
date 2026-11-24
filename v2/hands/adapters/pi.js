@@ -19,7 +19,7 @@ const {
 } = require('../../protocol/schema.js');
 const { buildPiImportLines } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { summarizeArgs } = require('./base.js');
+const { summarizeArgs, resolveRealAndAlt, chatteringPiExtensionArgs } = require('./base.js');
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MODEL_CACHE_MS = 5 * 60 * 1000;
@@ -170,7 +170,11 @@ function runTurn(req, emit) {
     }
   }
 
-  const args = ['--mode', 'rpc', '--session', sessionPath];
+  const resolvedPath = resolveRealAndAlt(sessionPath);
+  const canonicalSessionPath = resolvedPath.sessionPath || sessionPath;
+  const altPaths = resolvedPath.altPaths;
+
+  const args = ['--mode', 'rpc', '--session', canonicalSessionPath, ...chatteringPiExtensionArgs(env)];
   if (req.modelId) {
     const slash = req.modelId.indexOf('/');
     if (slash > 0) {
@@ -191,7 +195,7 @@ function runTurn(req, emit) {
       agentId: 'pi',
       cwd,
       access: 'look',
-      extraWritable: [storeDir, path.dirname(sessionPath)],
+      extraWritable: [storeDir, path.dirname(canonicalSessionPath)],
       env,
     });
   }
@@ -204,14 +208,16 @@ function runTurn(req, emit) {
     try {
       child = spawn(launch.file, launch.args, {
         cwd,
-        env: cleanChildEnv(env),
+        env: cleanChildEnv(env, {
+          CHATTERING_SESSION: req.chatteringKey || canonicalSessionPath,
+        }),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (e) {
       return reject(e);
     }
 
-    emit({ kind: 'native_session', sessionId, sessionPath });
+    emit({ kind: 'native_session', sessionId, sessionPath: canonicalSessionPath, altPaths });
 
     let buf = '';
     let stderr = '';
@@ -333,7 +339,8 @@ function runTurn(req, emit) {
           finish({
             status: aborted ? 'cancelled' : 'completed',
             nativeSessionId: sessionId,
-            nativeSessionPath: sessionPath,
+            nativeSessionPath: canonicalSessionPath,
+            altPaths,
             text: finalText.trimEnd(),
             usage,
           });

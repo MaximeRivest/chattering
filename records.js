@@ -177,8 +177,21 @@ function createRecords(deps) {
   const cli = 'chattering';
   const noteLabel = p => (p ? trustLabel(p) : '');
 
+  let currentIdentity = null;
+  function visibleIdx({ allowShadowed = false } = {}) {
+    const raw = index();
+    const out = {};
+    for (const [k, e] of Object.entries(raw || {})) {
+      if (!e || e.v2Empty || e.hiddenFanout || e.importCopyOf) continue;
+      if (!allowShadowed && typeof deps.isShadowed === 'function' && deps.isShadowed(k, e)) continue;
+      if (currentIdentity && typeof deps.canSee === 'function' && !deps.canSee(currentIdentity, k)) continue;
+      out[k] = e;
+    }
+    return out;
+  }
+
   // Short ids as printed: unique within the index as it is at this answer.
-  const sid = key => convIds.shortIdOf(index(), key);
+  const sid = key => convIds.shortIdOf(visibleIdx(), key);
 
   // Live markers come from a /proc scan: one scan per answer, not per line.
   let liveSet = null;
@@ -196,20 +209,26 @@ function createRecords(deps) {
   // any unique substring of the key. Several candidates: an error that lists
   // them with their ids as they are now, never a pick.
   function resolveKey(id) {
-    const idx = index();
+    const idx = visibleIdx();
+    const fullIdx = visibleIdx({ allowShadowed: true });
     const raw = String(id || '').trim();
     if (!raw) throw new Error('missing conversation id');
     if (idx[raw]) return raw;
+    if (fullIdx[raw]) return raw;
     if (path.isAbsolute(raw)) {
       const k = keyForSessionPath(raw);
-      if (k) return k;
+      if (k && (idx[k] || fullIdx[k])) return k;
     }
     const r = convIds.resolveShortId(idx, raw);
     if (r.key) return r.key;
     let hits = r.keys;
     if (!hits.length) hits = Object.keys(idx).filter(k => k.includes(raw));
     if (hits.length === 1) return hits[0];
-    if (!hits.length) throw new Error(`no conversation matches "${raw}". Run: ${cli} conversations, or ${cli} search "<words>".`);
+    if (!hits.length) {
+      const rShadow = convIds.resolveShortId(fullIdx, raw);
+      if (rShadow.key) return rShadow.key;
+      throw new Error(`no conversation matches "${raw}". Run: ${cli} conversations, or ${cli} search "<words>".`);
+    }
     const list = convIds.describeMatches(idx, hits, { title: e => e.title || e.timelineTitle || '(untitled)' }).join('\n');
     throw new Error(`"${raw}" matches ${hits.length} conversations. Use one short id:\n${list}`);
   }
@@ -269,7 +288,12 @@ function createRecords(deps) {
     const lex = await (deps.search ? deps.search(q, { limit: 100, offset: 0, boostProject: boost }) : idx.search(q, { limit: 100, offset: 0, boostProject: boost }));
     if (lex.repairing) throw new Error(lex.error);
     if (lex.error) throw new Error(`bad query: ${q0} (check quotes and field: operators)`);
-    let groups = lex.groups.filter(g => !(g.key && exclude.has(g.key)));
+    const vis = visibleIdx();
+    let groups = lex.groups.filter(g => {
+      if (!g.key) return !currentIdentity || !deps.canSeeProject || !g.project || deps.canSeeProject(currentIdentity, g.project);
+      if (exclude.has(g.key)) return false;
+      return !!vis[g.key];
+    });
     let semUsed = false, semError = null;
     const wantSem = params.semantic === undefined ? true : flag(params.semantic);
     if (wantSem && semanticEnabled()) {
@@ -278,7 +302,7 @@ function createRecords(deps) {
         const seen = new Set(groups.map(g => g.key ? 'c:' + g.key : 'f:' + g.file));
         const extra = [];
         for (const g of semanticGroups(r.hits || [], project || boost)) {
-          if (g.key && exclude.has(g.key)) continue;
+          if (g.key && (exclude.has(g.key) || !vis[g.key])) continue;
           // A record (note, epic, memory) can be in several projects.
           if (project && !(g.projects || (g.project ? [g.project] : [])).includes(project)) continue;
           const gid = g.key ? 'c:' + g.key : 'f:' + g.file;
@@ -431,7 +455,7 @@ function createRecords(deps) {
     const since = sinceToIso(params.since, now());
     const limit = num(params.limit, 20, 1, 200);
     const max = num(params.max, DEFAULT_MAX.list, 500);
-    let rows = Object.entries(idx).filter(([, e]) => e);
+    let rows = Object.entries(visibleIdx()).filter(([, e]) => e);
     let scope = 'all projects';
     if (project) { rows = rows.filter(([k, e]) => projectNameOf(e.cwd, k) === project); scope = project; }
     else if (dir && flag(params.underDir)) { rows = rows.filter(([, e]) => e.cwd && require('./platform.js').isInside(e.cwd, dir)); scope = 'under ' + dir; }
@@ -589,7 +613,7 @@ function createRecords(deps) {
   async function here(params) {
     const dir = String(params.dir || '').trim();
     if (!dir) throw new Error('here needs a folder');
-    const idx = index();
+    const idx = visibleIdx();
     const hits = Object.entries(idx)
       .filter(([, e]) => e && e.cwd && require('./platform.js').isInside(e.cwd, dir))
       .sort((a, b) => String(b[1].lastTs || '').localeCompare(String(a[1].lastTs || '')));
@@ -621,12 +645,18 @@ function createRecords(deps) {
 
   const OPS = { search, show, conversations, projects, memory, notes, note, epics: epicsList, epic, evidence, here };
 
-  async function run(op, params = {}) {
+  async function run(op, params = {}, identity = null) {
     if (op === 'help') return { text: HELP };
     const fn = OPS[op];
     if (!fn) throw new Error(`unknown records op "${op}". Ops: help, ${Object.keys(OPS).join(', ')}`);
     liveSet = null;
-    return fn(params);
+    const prev = currentIdentity;
+    currentIdentity = identity || null;
+    try {
+      return await fn(params);
+    } finally {
+      currentIdentity = prev;
+    }
   }
 
   return { run, ops: Object.keys(OPS), resolveKey };

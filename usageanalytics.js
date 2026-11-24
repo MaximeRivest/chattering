@@ -309,6 +309,81 @@ async function parseCodexUsageFile(file, context, catalog) {
   return { facts, speed: [] };
 }
 
+function parseV2Usage(v2Data, context = {}, catalog = new PricingCatalog()) {
+  const facts = [];
+  if (!v2Data || !Array.isArray(v2Data.nodes)) return { facts, speed: [] };
+  const conv = v2Data.conv || {};
+  const defaultPerson = (conv.ownerId && conv.ownerId !== 'owner') ? conv.ownerId : (context.createdBy || null);
+  let activePerson = defaultPerson;
+
+  for (const n of v2Data.nodes) {
+    if (!n) continue;
+    if (n.kind === 'user') {
+      if (typeof n.author === 'string' && n.author.startsWith('user:')) {
+        activePerson = n.author.slice(5) || defaultPerson;
+      }
+      continue;
+    }
+    if (!n.usage || typeof n.usage !== 'object') continue;
+    const u = n.usage;
+    const rawIn = number(u.inputTokens ?? u.input ?? u.input_tokens ?? 0);
+    const rawOut = number(u.outputTokens ?? u.output ?? u.output_tokens ?? 0);
+    const cacheRead = number(u.cacheRead ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? 0);
+    const cacheWrite = number(u.cacheWrite ?? u.cache_creation_input_tokens ?? 0);
+    const reasoning = number(u.reasoningTokens ?? u.reasoning ?? u.reasoning_output_tokens ?? 0);
+    if (!rawIn && !rawOut && !cacheRead && !cacheWrite) continue;
+
+    const agentId = String(n.agentId || 'pi');
+    const rawModel = String(n.modelId || n.modelLabel || 'unknown');
+    const slash = rawModel.indexOf('/');
+    const provider = slash > 0
+      ? rawModel.slice(0, slash)
+      : (agentId === 'claude' ? 'anthropic'
+        : agentId === 'codex' ? 'openai-codex'
+        : agentId === 'agy' ? 'google'
+        : agentId);
+    const model = slash > 0 ? rawModel.slice(slash + 1) : rawModel;
+    const nonCachedIn = Math.max(0, rawIn >= cacheRead ? rawIn - cacheRead : rawIn);
+    const usage = {
+      input: nonCachedIn,
+      output: rawOut,
+      cacheRead,
+      cacheWrite,
+      cacheWrite1h: 0,
+      reasoning,
+      totalTokens: nonCachedIn + cacheRead + cacheWrite + rawOut,
+      cost: typeof u.cost === 'number' && u.cost > 0 ? u.cost : null,
+    };
+    const price = catalog.resolve(provider, model)
+      || (provider === 'openai-codex' ? catalog.resolve('openai', model) : null)
+      || (provider === 'claude-code' ? catalog.resolve('anthropic', model) : null);
+    const cost = price ? calculateCost(price.rates, usage) : null;
+    const estTotal = usage.cost != null ? usage.cost : (cost ? cost.total : null);
+    const ts = timestampMs(n.finishedAt || n.updatedAt || n.createdAt, context.mtimeMs);
+    facts.push({
+      eventKey: `v2:${conv.id || context.sessionId || 'conv'}:${n.id}`,
+      id: n.id,
+      ts,
+      source: agentId,
+      provider,
+      model,
+      api: `v2-${agentId}`,
+      category: 'assistant',
+      stopReason: n.status === 'completed' ? 'stop' : String(n.status || ''),
+      ...usage,
+      estimatedCost: estTotal,
+      costInput: cost ? cost.input : null,
+      costOutput: cost ? cost.output : null,
+      costCacheRead: cost ? cost.cacheRead : null,
+      costCacheWrite: cost ? cost.cacheWrite : null,
+      priceSource: price ? price.source : (usage.cost != null ? 'reported' : null),
+      priceConfidence: price ? price.confidence : (usage.cost != null ? 'exact' : null),
+      person: activePerson,
+    });
+  }
+  return { facts, speed: [] };
+}
+
 async function parseUsageFile(file, context = {}, catalog = new PricingCatalog()) {
   if (context.source === 'codex') return parseCodexUsageFile(file, context, catalog);
   const facts = [];
@@ -709,7 +784,14 @@ class UsageIndex {
 
   async _updateFile(key, entry, absPath, catalog) {
     let facts = [], speed = [], error = null;
-    try { ({ facts, speed } = await parseUsageFile(absPath, { source: String(entry.source || '').split('@')[0], mtimeMs: entry.mtimeMs, sessionId: entry.sessionId, openStream: this.openStream || null }, catalog)); }
+    try {
+      if (entry.source === 'v2') {
+        const v2Data = typeof this.readV2Nodes === 'function' ? await this.readV2Nodes(key) : null;
+        ({ facts, speed } = parseV2Usage(v2Data, { mtimeMs: entry.mtimeMs, sessionId: entry.sessionId, createdBy: entry.createdBy || null }, catalog));
+      } else {
+        ({ facts, speed } = await parseUsageFile(absPath, { source: String(entry.source || '').split('@')[0], mtimeMs: entry.mtimeMs, sessionId: entry.sessionId, openStream: this.openStream || null }, catalog));
+      }
+    }
     catch (e) { error = String(e.message || e).slice(0, 500); }
     this.db.exec('BEGIN IMMEDIATE');
     try {

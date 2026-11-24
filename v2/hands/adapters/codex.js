@@ -19,6 +19,26 @@ const {
   mapEffortToNative,
 } = require('../../protocol/schema.js');
 const { findBin, cleanChildEnv, homeDir } = require('../sandbox.js');
+const { resolveRealAndAlt, chatteringMcpScript, chatteringToolNote } = require('./base.js');
+
+function findCodexRolloutFile(env, threadId) {
+  if (!threadId) return null;
+  const root = path.join(env.CODEX_HOME || path.join(homeDir(env), '.codex'), 'sessions');
+  const stack = [root];
+  let guard = 0;
+  while (stack.length && guard < 400) {
+    const dir = stack.pop();
+    guard++;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) stack.push(full);
+      else if (e.isFile() && e.name.includes(threadId) && /\.(jsonl|json)$/.test(e.name)) return full;
+    }
+  }
+  return null;
+}
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const MODEL_CACHE_MS = 5 * 60 * 1000;
@@ -39,10 +59,10 @@ function findCodex(env = process.env) {
   ]);
 }
 
-function startRpcClient(bin, env, cwd) {
-  const child = spawn(bin, ['app-server'], {
+function startRpcClient(bin, env, cwd, extraArgs = [], extraEnv = {}) {
+  const child = spawn(bin, [...extraArgs, 'app-server'], {
     cwd: cwd || homeDir(env),
-    env: cleanChildEnv(env),
+    env: cleanChildEnv(env, extraEnv),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let nextId = 1;
@@ -271,9 +291,22 @@ function runTurn(req, emit) {
   }
 
   const cwd = req.cwd && fs.existsSync(req.cwd) ? req.cwd : homeDir(env);
-  const rpc = startRpcClient(bin, env, cwd);
+  const mcpScript = env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE)
+    ? chatteringMcpScript()
+    : null;
+  const codexExtraArgs = [];
+  const codexExtraEnv = {};
+  if (mcpScript) {
+    codexExtraEnv.CHATTERING_SESSION = req.chatteringKey || '';
+    codexExtraArgs.push(
+      '-c', `mcp_servers.chattering.command=${JSON.stringify(process.execPath)}`,
+      '-c', `mcp_servers.chattering.args=[${JSON.stringify(mcpScript)}]`
+    );
+  }
+  const rpc = startRpcClient(bin, env, cwd, codexExtraArgs, codexExtraEnv);
   const pendingApprovals = new Map(); // nativeRequestId -> rpcMsg
   let threadId = req.nativeSessionId || null;
+  let threadPath = req.nativeSessionPath || null;
   let turnId = null;
   let aborted = false;
   let settled = false;
@@ -320,7 +353,10 @@ function runTurn(req, emit) {
           case 'thread/started':
             if (p.thread && p.thread.id) {
               threadId = p.thread.id;
-              emit({ kind: 'native_session', sessionId: threadId });
+              if (p.thread.path || p.thread.rolloutPath) threadPath = p.thread.path || p.thread.rolloutPath;
+              const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(env, threadId));
+              if (rp.sessionPath) threadPath = rp.sessionPath;
+              emit({ kind: 'native_session', sessionId: threadId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
             }
             break;
           case 'turn/started':
@@ -383,13 +419,14 @@ function runTurn(req, emit) {
             break;
           case 'turn/completed': {
             const turn = p.turn || {};
+            const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(env, threadId));
             if (turn.status === 'interrupted' || aborted) {
-              finish({ status: 'cancelled', nativeSessionId: threadId, text: finalText.trimEnd(), usage });
+              finish({ status: 'cancelled', nativeSessionId: threadId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd(), usage });
             } else if (turn.status === 'failed' || turn.error) {
               const errMsg = String((turn.error && (turn.error.message || turn.error)) || 'Codex turn failed');
               finish(null, new Error(errMsg));
             } else {
-              finish({ status: 'completed', nativeSessionId: threadId, text: finalText.trimEnd(), usage });
+              finish({ status: 'completed', nativeSessionId: threadId, nativeSessionPath: rp.sessionPath, altPaths: rp.altPaths, text: finalText.trimEnd(), usage });
             }
             break;
           }
@@ -412,10 +449,19 @@ function runTurn(req, emit) {
         if (threadId) {
           const r = await rpc.request('thread/resume', { threadId, excludeTurns: true, ...baseOpts }, 20000);
           threadId = (r && r.thread && r.thread.id) || threadId;
+          if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
         } else {
-          const r = await rpc.request('thread/start', baseOpts, 20000);
+          const r = await rpc.request('thread/start', {
+            ...baseOpts,
+            ...(mcpScript ? { developerInstructions: chatteringToolNote('chattering:') } : {}),
+          }, 20000);
           threadId = (r && r.thread && r.thread.id) || threadId;
-          if (threadId) emit({ kind: 'native_session', sessionId: threadId });
+          if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
+          if (threadId) {
+            const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(env, threadId));
+            if (rp.sessionPath) threadPath = rp.sessionPath;
+            emit({ kind: 'native_session', sessionId: threadId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+          }
 
           // Native handoff catch-up via `thread/inject_items` when switching into Codex!
           if (Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {

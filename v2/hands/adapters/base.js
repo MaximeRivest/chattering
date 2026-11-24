@@ -52,7 +52,72 @@ function summarizeArgs(name, args) {
   return s.length > 160 ? s.slice(0, 159) + '…' : s;
 }
 
+// Resolve canonical realpath (even before the target file exists, by resolving
+// its parent symlink directory such as ~/.gemini/antigravity-cli/conversations -> /var/lib/chattering/people/<user>/agy)
+// alongside any alternate symlink path so Chattering's deduplicator and Made view always match.
+function resolveRealAndAlt(filePath) {
+  if (!filePath || typeof filePath !== 'string') return { sessionPath: null, altPaths: [] };
+  const abs = path.resolve(filePath);
+  let real = abs;
+  try {
+    real = fs.realpathSync(abs);
+  } catch {
+    try {
+      const realDir = fs.realpathSync(path.dirname(abs));
+      real = path.join(realDir, path.basename(abs));
+    } catch {}
+  }
+  const altPaths = real !== abs ? [abs, real] : [real];
+  return { sessionPath: real, altPaths };
+}
+
+function chatteringAppRoot() {
+  return path.resolve(__dirname, '..', '..', '..');
+}
+
+function chatteringMcpScript() {
+  const p = path.join(chatteringAppRoot(), 'harness', 'terminal', 'chattering-mcp.js');
+  return fs.existsSync(p) ? p : null;
+}
+
+function chatteringToolNote(prefix = 'mcp__chattering__') {
+  return [
+    'This session runs inside Chattering (read on laptop, phone or e-ink tablet).',
+    `- To show a page, app, slides, PDF, image or document you wrote, save the files first and call \`${prefix}artifact\` with their path so it opens beside the conversation.`,
+    `- For a small self-contained visual inline in your reply (chart, diagram, interactive), call \`${prefix}show\`.`,
+    `- Before asking what was decided or tried earlier, search past conversations and project memory with \`${prefix}records_search\` and \`${prefix}records_show\`.`,
+  ].join('\n');
+}
+
+function chatteringPiExtensionArgs(env = process.env) {
+  if (!env || (!env.CHATTERING_PORT && !env.CHATTERING_TOKEN && !env.CHATTERING_TOKEN_FILE)) return [];
+  const root = chatteringAppRoot();
+  const out = [];
+  const home = env.HOME || os.homedir();
+  const claudeExtCandidates = [
+    path.join(home, '.pi', 'agent', 'extensions', 'claude-code'),
+    path.join(root, 'owner-extensions', 'claude-code'),
+  ];
+  for (const cand of claudeExtCandidates) {
+    if (fs.existsSync(cand)) {
+      out.push('-e', cand);
+      break;
+    }
+  }
+  const names = ['delegation.ts', 'records.ts', 'artifacts.ts', 'frog.ts', 'image-budget.ts', 'plan-limits.ts'];
+  for (const name of names) {
+    const extPath = path.join(root, 'extensions', name);
+    if (fs.existsSync(extPath)) out.push('-e', extPath);
+  }
+  return out;
+}
+
 module.exports = {
   stageImages,
   summarizeArgs,
+  resolveRealAndAlt,
+  chatteringAppRoot,
+  chatteringMcpScript,
+  chatteringToolNote,
+  chatteringPiExtensionArgs,
 };

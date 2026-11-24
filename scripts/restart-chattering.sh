@@ -85,11 +85,19 @@ while IFS= read -r key; do
   say "after 15 s, ${key: -44}: working=$busy"
 done <<< "$RESUMED"
 if [ -n "$REPORT" ]; then
-  key=$(ls ~/.pi/agent/sessions/*/*"$REPORT"*.jsonl 2>/dev/null | head -1 | sed "s|$HOME/.pi/agent/sessions/|pi:|")
+  key=$(api -G --data-urlencode "id=$REPORT" "$BASE/api/records/show" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("key") or "")' 2>/dev/null)
+  if [ -z "$key" ]; then
+    key=$(ls ~/.pi/agent/sessions/*/*"$REPORT"*.jsonl 2>/dev/null | head -1 | sed "s|$HOME/.pi/agent/sessions/|pi:|")
+  fi
   if [ -n "$key" ]; then
     msg="(From the restart script, not Maxime.) Chattering was restarted as Maxime asked. Read $LOG, check that the conversations it resumed are working again, and tell Maxime in one or two sentences; if one did not resume, say so and why."
-    out=$(python3 -c 'import json,sys; print(json.dumps({"id": sys.argv[1], "prompt": sys.argv[2]}))' "$key" "$msg" | api -X POST -H 'Content-Type: application/json' --data @- "$BASE/api/node/send")
-    say "woke $REPORT: $(echo "$out" | head -c 120)"
+    if [[ "$key" == v2:* ]]; then
+      cid="${key#v2:}"
+      out=$(python3 -c 'import json,sys; print(json.dumps({"text": sys.argv[1]}))' "$msg" | api -X POST -H 'Content-Type: application/json' --data @- "$BASE/api/v2/conversations/$cid/send")
+    else
+      out=$(python3 -c 'import json,sys; print(json.dumps({"id": sys.argv[1], "prompt": sys.argv[2]}))' "$key" "$msg" | api -X POST -H 'Content-Type: application/json' --data @- "$BASE/api/node/send")
+    fi
+    say "woke $REPORT ($key): $(echo "$out" | head -c 120)"
   else say "report: no conversation matches $REPORT"; fi
 fi
 say "done"

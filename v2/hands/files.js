@@ -21,28 +21,48 @@ function notesDir(env = process.env) {
   return env.CHATTERING_NOTES_DIR || path.join(homeDir(env), 'notes', 'chattering');
 }
 
-// Discover projects under ~/Projects plus any memory folders under ~/notes/chattering/projects.
+const PROJECT_MARKERS = [
+  '.git', 'package.json', 'pyproject.toml', 'Cargo.toml', 'flake.nix',
+  'go.mod', 'AGENTS.md', 'CLAUDE.md', 'README.md',
+];
+
+// Discover projects under ~/Projects (including nested sub-projects up to depth 3,
+// e.g. ~/Projects/datascience/lilly-experiments/mcp-exploration) plus memory folders.
 async function listProjects(env = process.env) {
   const root = projectsRoot(env);
   const byPath = new Map();
-  try {
-    const entries = await fsp.readdir(root, { withFileTypes: true });
+
+  async function walk(dir, depth) {
+    if (depth > 3 || byPath.size >= 160) return;
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (!e.isDirectory() || e.name.startsWith('.')) continue;
-      const full = path.join(root, e.name);
-      let mtimeMs = 0;
-      try { mtimeMs = (await fsp.stat(full)).mtimeMs; } catch {}
+      if (!e.isDirectory() || e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      const isDirectChild = depth === 1;
       const isGit = fs.existsSync(path.join(full, '.git'));
-      byPath.set(full, {
-        id: e.name,
-        name: e.name,
-        path: full,
-        isGit,
-        hasMemory: false,
-        mtimeMs,
-      });
+      const hasMarker = isGit || isDirectChild || PROJECT_MARKERS.some(m => fs.existsSync(path.join(full, m)));
+      if (hasMarker) {
+        let mtimeMs = 0;
+        try { mtimeMs = (await fsp.stat(full)).mtimeMs; } catch {}
+        const rel = path.relative(root, full);
+        byPath.set(full, {
+          id: e.name,
+          name: depth > 1 ? rel : e.name,
+          path: full,
+          isGit,
+          hasMemory: false,
+          mtimeMs,
+        });
+      }
+      // Recurse into non-git umbrella folders (or depth 1-2 folders) so sub-projects are discoverable too.
+      if (depth < 3 && !isGit) {
+        await walk(full, depth + 1);
+      }
     }
-  } catch {}
+  }
+
+  await walk(root, 1);
 
   // Match existing Chattering project memory directories (~notes/chattering/projects/<slug>-<hash>).
   const memRoot = path.join(notesDir(env), 'projects');
@@ -52,7 +72,7 @@ async function listProjects(env = process.env) {
       if (!d.isDirectory()) continue;
       const slug = d.name.replace(/-[0-9a-f]{6,12}$/i, '');
       for (const proj of byPath.values()) {
-        if (proj.name.toLowerCase() === slug.toLowerCase()) {
+        if (proj.id.toLowerCase() === slug.toLowerCase()) {
           proj.hasMemory = true;
           proj.memoryDir = path.join(memRoot, d.name);
         }
@@ -61,6 +81,44 @@ async function listProjects(env = process.env) {
   } catch {}
 
   return [...byPath.values()].sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+}
+
+async function browseFolders(targetDir, env = process.env) {
+  const fallback = fs.existsSync(projectsRoot(env)) ? projectsRoot(env) : homeDir(env);
+  const raw = String(targetDir || '').trim().replace(/^~(?=\/|$)/, homeDir(env));
+  const resolved = raw && path.isAbsolute(raw) ? path.resolve(raw) : fallback;
+  let real = resolved;
+  try { real = fs.realpathSync(resolved); } catch {}
+  const entries = await fsp.readdir(real, { withFileTypes: true });
+  const dirs = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue;
+    const abs = path.join(real, e.name);
+    dirs.push({
+      name: e.name,
+      path: abs,
+      isGit: fs.existsSync(path.join(abs, '.git')),
+    });
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  const parent = path.dirname(real);
+  return {
+    current: real,
+    parent: parent !== real ? parent : null,
+    home: homeDir(env),
+    projectsRoot: projectsRoot(env),
+    dirs,
+  };
+}
+
+async function ensureLooseDir(convId, env = process.env) {
+  const safeId = String(convId || 'loose').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const dataRoot = env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)
+    ? env.XDG_DATA_HOME
+    : path.join(homeDir(env), '.local', 'share');
+  const dir = path.join(dataRoot, 'chattering', 'loose', safeId);
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  return dir;
 }
 
 // Load project memory for ANY folder — works identically for EVERY AI agent!
@@ -265,6 +323,8 @@ module.exports = {
   projectsRoot,
   notesDir,
   listProjects,
+  browseFolders,
+  ensureLooseDir,
   loadProjectMemory,
   listDirectory,
   searchFiles,

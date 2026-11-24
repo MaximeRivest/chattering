@@ -84,9 +84,10 @@ const ROUTES = {
   'POST /api/recent-files': 'member',
   '/api/handoff': 'member',
 
-  // Chattering v2 unified chat engine (Master Notebook + per-account Hands worker).
-  '/api/v2/*': 'member',
-  '/api/v2/ws': 'member',
+  // Chattering v2 unified chat engine (Master Notebook + per-account/guest Hands worker).
+  // Guests are restricted inside the handler to their shared project and paths (assertPathAccess).
+  '/api/v2/*': 'guest',
+  '/api/v2/ws': 'guest',
 
   // ---- conversations: object checked in the handler or declared here ----
   '/api/sessions': 'guest',
@@ -397,6 +398,9 @@ const ROUTES = {
   '/api/voice/note': 'member',
   '/api/voice/history/clear': 'member',
   '/api/voice/outcome': 'member',
+  '/api/voice/engine': 'member',
+  '/api/voice/print': 'member',
+  '/api/voice/print/claim': 'member',
   '/api/speech/transcribe': 'member',
   '/api/tts': 'member',
   '/api/tts/audio': 'member',
@@ -643,7 +647,7 @@ const ACCOUNT_ROUTES = {
   '/api/voice/state': 'index', '/api/voice/pause': 'index', '/api/voice/preview': 'index', '/api/voice/mute': 'index', '/api/voice/status': 'index',
   // Chattering v2 unified chat engine: per-account Hands worker runs as them.
   '/api/v2/*': 'theirs', '/api/v2/ws': 'theirs',
-  '/api/voice/decide': 'index', '/api/voice/delegate': 'index', '/api/voice/history': 'index', '/api/voice/note': 'index', '/api/voice/history/clear': 'index', '/api/voice/outcome': 'index', '/api/voice/listen': 'index',
+  '/api/voice/decide': 'index', '/api/voice/delegate': 'index', '/api/voice/history': 'index', '/api/voice/note': 'index', '/api/voice/history/clear': 'index', '/api/voice/outcome': 'index', '/api/voice/engine': 'index', '/api/voice/print': 'index', '/api/voice/print/claim': 'index', '/api/voice/listen': 'index',
 };
 // Refused to people on their own account for good, with why: they act on
 // the desktop of the computer this server runs on (its owner's screen: a
@@ -807,6 +811,7 @@ const EVENTS = {
   'voice-playing': () => can => can.member,
   // The frog's speech stops on every screen of a new turn (design/102): no content.
   'frog-cut': () => can => can.member,
+  'frog-home': () => () => false, // the owner's frog moving to its new segment
   'voice-state': () => can => can.member,
 };
 function narrowKeyMaps(ev, can) {

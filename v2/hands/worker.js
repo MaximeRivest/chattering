@@ -47,6 +47,14 @@ const OPS = {
     return files.listProjects(process.env);
   },
 
+  async foldersBrowse(dirPath) {
+    return files.browseFolders(dirPath, process.env);
+  },
+
+  async ensureLooseDir(convId) {
+    return files.ensureLooseDir(convId, process.env);
+  },
+
   async projectMemory(cwd, opts = {}) {
     return files.loadProjectMemory(cwd, process.env, opts || {});
   },
@@ -73,6 +81,10 @@ const OPS = {
 
   async scanExternalSessions(opts = {}) {
     return externalSessions.scanExternalFiles(process.env, opts || {});
+  },
+
+  async statExternalSession(sourcePath) {
+    return externalSessions.statExternalFile(sourcePath);
   },
 
   async parseExternalSession(harness, sourcePath, opts = {}) {

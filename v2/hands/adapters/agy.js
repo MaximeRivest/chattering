@@ -25,8 +25,9 @@ const {
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
-const { stageImages, summarizeArgs } = require('./base.js');
+const { stageImages, summarizeArgs, resolveRealAndAlt } = require('./base.js');
 const agyTranscript = require('./agy-transcript.js');
+const agyInstructions = require('./agy-instructions.js');
 
 const MODEL_CACHE_MS = 5 * 60 * 1000;
 const USAGE_CACHE_MS = 45 * 1000;
@@ -456,13 +457,36 @@ function runTurn(req, emit) {
   if (modelArg) args.push('--model', modelArg);
   if (effortArg) args.push('--effort', effortArg);
 
+  // Wire `CHATTERING_MODE_FILE` so Antigravity's `PreInvocation` hook delivers
+  // Chattering's MCP tool note (`artifact`, `show`, `records_search`, `records_show`)
+  // once per conversation, plus any prompt mode switch (`agy-instructions.js`).
+  let modeFile = null;
+  let modeDir = null;
+  if (env && (env.CHATTERING_PORT || env.CHATTERING_TOKEN || env.CHATTERING_TOKEN_FILE || req.modeStep)) {
+    try {
+      const cacheRoot = env.XDG_CACHE_HOME || path.join(homeDir(env), '.cache');
+      modeDir = path.join(cacheRoot, 'chattering-v2-agy-modes');
+      fs.mkdirSync(modeDir, { recursive: true, mode: 0o700 });
+      const fileStem = String(req.conversationId || req.nativeSessionId || ('run-' + crypto.randomUUID())).replace(/[^a-zA-Z0-9_-]/g, '_');
+      modeFile = path.join(modeDir, `${fileStem}.json`);
+      const hookPayload = agyInstructions.hookFile({
+        chattering: agyInstructions.noteStep(),
+        mode: req.modeStep ? { id: req.modeStep.id, text: req.modeStep.text } : null,
+      });
+      fs.writeFileSync(modeFile, JSON.stringify(hookPayload), { mode: 0o600 });
+    } catch {
+      modeFile = null;
+    }
+  }
+
   const binds = accountBinds(account, env);
   const launch = wrapCommand(bin, args, {
     agentId: 'agy',
     cwd,
     access: req.accessMode === 'look' ? 'look' : 'full',
     binds,
-    extraReadable: staged.dir ? [staged.dir] : [],
+    extraReadable: [staged.dir, modeDir].filter(Boolean),
+    extraWritable: modeDir ? [modeDir] : [],
     env,
   });
 
@@ -474,7 +498,10 @@ function runTurn(req, emit) {
     try {
       child = spawn(launch.file, launch.args, {
         cwd,
-        env: cleanChildEnv(env),
+        env: cleanChildEnv(env, {
+          ...(modeFile ? { CHATTERING_MODE_FILE: modeFile } : {}),
+          ...(req.chatteringKey ? { CHATTERING_SESSION: req.chatteringKey } : {}),
+        }),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (e) {
@@ -490,16 +517,26 @@ function runTurn(req, emit) {
     let resultError = null;
     let usage = null;
 
-    const merger = createAgyStreamMerger(ev => {
-      if (ev.kind === 'text_delta') finalText += ev.delta;
-      if (ev.kind === 'native_session' && ev.sessionId) conversationId = ev.sessionId;
-      emit(ev);
-    });
-
     // Poll `.db-wal` every 150ms for live thinking / command stdout.
     const convDir = account === 'default'
       ? path.join(agyHome(env), 'conversations')
       : path.join(homeDir(env), '.gemini-accounts', account, 'conversations');
+
+    const resolveAgyPaths = cid => {
+      if (!cid) return { sessionPath: null, altPaths: [] };
+      return resolveRealAndAlt(path.join(convDir, `${cid}.db`));
+    };
+
+    const merger = createAgyStreamMerger(ev => {
+      if (ev.kind === 'text_delta') finalText += ev.delta;
+      if (ev.kind === 'native_session' && ev.sessionId) {
+        conversationId = ev.sessionId;
+        const rp = resolveAgyPaths(conversationId);
+        emit({ ...ev, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
+        return;
+      }
+      emit(ev);
+    });
 
     walTimer = setInterval(() => {
       if (!conversationId || settled) return;
@@ -554,9 +591,12 @@ function runTurn(req, emit) {
     child.on('close', code => {
       if (buf.trim()) feedLine(buf);
       if (aborted) {
+        const rp = resolveAgyPaths(conversationId);
         return finish({
           status: 'cancelled',
           nativeSessionId: conversationId,
+          nativeSessionPath: rp.sessionPath,
+          altPaths: rp.altPaths,
           text: finalText.replace(/\n+$/, ''),
           usage,
         });
@@ -565,10 +605,12 @@ function runTurn(req, emit) {
       if (code !== 0) {
         return finish(null, new Error(`Antigravity exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
       }
+      const rp = resolveAgyPaths(conversationId);
       finish({
         status: 'completed',
         nativeSessionId: conversationId,
-        nativeSessionPath: conversationId ? path.join(convDir, `${conversationId}.db`) : null,
+        nativeSessionPath: rp.sessionPath,
+        altPaths: rp.altPaths,
         text: finalText.replace(/\n+$/, ''),
         usage,
       });

@@ -204,6 +204,24 @@ class MasterNotebook {
     const impCols = new Set(this.db.prepare('PRAGMA table_info(imported_index)').all().map(r => r.name));
     if (!impCols.has('owner_id')) this.db.exec("ALTER TABLE imported_index ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''");
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_imported_owner ON imported_index(owner_id, mtime_ms DESC)');
+
+    const bindCols = new Set(this.db.prepare('PRAGMA table_info(native_bindings)').all().map(r => r.name));
+    if (!bindCols.has('os_account')) this.db.exec("ALTER TABLE native_bindings ADD COLUMN os_account TEXT NOT NULL DEFAULT ''");
+  }
+
+  repairEmptyOwnerAccounts(resolveAccountForOwnerId) {
+    if (typeof resolveAccountForOwnerId !== 'function') return 0;
+    const rows = this.db.prepare("SELECT id, owner_id FROM conversations WHERE owner_account = '' AND owner_id != ''").all();
+    let fixed = 0;
+    for (const r of rows) {
+      const acct = String(resolveAccountForOwnerId(r.owner_id) || '');
+      if (acct) {
+        this.db.prepare('UPDATE conversations SET owner_account = ? WHERE id = ?').run(acct, r.id);
+        this.db.prepare("UPDATE native_bindings SET os_account = ? WHERE conversation_id = ? AND os_account = ''").run(acct, r.id);
+        fixed++;
+      }
+    }
+    return fixed;
   }
 
   transaction(fn) {
@@ -554,30 +572,50 @@ class MasterNotebook {
   }
 
   // ---- Native Session Bindings ----
-  setNativeBinding({ conversationId, agentId, accountId = 'default', syncedNodeId, nativeSessionId, nativeSessionPath = null, meta = {} }) {
+  setNativeBinding({ conversationId, agentId, accountId = 'default', osAccount = '', syncedNodeId, nativeSessionId, nativeSessionPath = null, meta = {} }) {
     const ts = nowIso();
     this.db.prepare(`
-      INSERT INTO native_bindings (conversation_id, agent_id, account_id, synced_node_id, native_session_id, native_session_path, meta_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO native_bindings (conversation_id, agent_id, account_id, os_account, synced_node_id, native_session_id, native_session_path, meta_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(conversation_id, agent_id, account_id, synced_node_id) DO UPDATE SET
+        os_account = excluded.os_account,
         native_session_id = excluded.native_session_id,
         native_session_path = excluded.native_session_path,
         meta_json = excluded.meta_json,
         updated_at = excluded.updated_at
-    `).run(conversationId, agentId, accountId || 'default', syncedNodeId, nativeSessionId, nativeSessionPath, JSON.stringify(meta || {}), ts);
+    `).run(conversationId, agentId, accountId || 'default', String(osAccount || ''), syncedNodeId, nativeSessionId, nativeSessionPath, JSON.stringify(meta || {}), ts);
   }
 
-  getNativeBinding(conversationId, agentId, accountId = 'default', syncedNodeId) {
+  getNativeBinding(conversationId, agentId, accountId = 'default', syncedNodeId, { osAccount = null, onlyIfTip = false } = {}) {
     if (!syncedNodeId) return null;
     const row = this.db.prepare(`
       SELECT * FROM native_bindings
       WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND synced_node_id = ?
     `).get(conversationId, agentId, accountId || 'default', syncedNodeId);
     if (!row) return null;
+    if (osAccount !== null && String(row.os_account || '') !== String(osAccount || '')) {
+      // Never drive another OS account's native session file (design/108).
+      return null;
+    }
+    if (onlyIfTip) {
+      const latest = this.db.prepare(`
+        SELECT synced_node_id FROM native_bindings
+        WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND native_session_id = ?
+        ORDER BY updated_at DESC, rowid DESC
+        LIMIT 1
+      `).get(conversationId, agentId, accountId || 'default', row.native_session_id);
+      if (latest && latest.synced_node_id !== syncedNodeId) {
+        // Native session already advanced on another branch/turn; branching from
+        // an earlier node must start a fresh session via handoffTurns rather than
+        // mutating or leaking the later turn's context.
+        return null;
+      }
+    }
     return {
       conversationId: row.conversation_id,
       agentId: row.agent_id,
       accountId: row.account_id,
+      osAccount: row.os_account || '',
       syncedNodeId: row.synced_node_id,
       nativeSessionId: row.native_session_id,
       nativeSessionPath: row.native_session_path || null,
@@ -586,12 +624,43 @@ class MasterNotebook {
     };
   }
 
+  getLatestNativeBinding(conversationId, { agentId = null, osAccount = null } = {}) {
+    const rows = this.db.prepare(`
+      SELECT * FROM native_bindings
+      WHERE conversation_id = ?
+      ORDER BY updated_at DESC, rowid DESC
+    `).all(conversationId);
+    for (const row of rows) {
+      if (agentId && row.agent_id !== agentId) continue;
+      if (osAccount !== null && String(row.os_account || '') !== String(osAccount || '')) continue;
+      return {
+        conversationId: row.conversation_id,
+        agentId: row.agent_id,
+        accountId: row.account_id,
+        osAccount: row.os_account || '',
+        syncedNodeId: row.synced_node_id,
+        nativeSessionId: row.native_session_id,
+        nativeSessionPath: row.native_session_path || null,
+        meta: safeParse(row.meta_json, {}),
+        updatedAt: row.updated_at,
+      };
+    }
+    return null;
+  }
+
   listNativePathsForConversation(conversationId) {
     const rows = this.db.prepare(`
-      SELECT DISTINCT native_session_path FROM native_bindings
-      WHERE conversation_id = ? AND native_session_path IS NOT NULL AND native_session_path != ''
+      SELECT native_session_path, meta_json FROM native_bindings
+      WHERE conversation_id = ?
     `).all(conversationId);
-    const out = new Set(rows.map(r => r.native_session_path).filter(Boolean));
+    const out = new Set();
+    for (const r of rows) {
+      if (r.native_session_path) out.add(r.native_session_path);
+      const m = safeParse(r.meta_json, {});
+      if (Array.isArray(m && m.altPaths)) {
+        for (const p of m.altPaths) if (p) out.add(p);
+      }
+    }
     const conv = this.getConversation(conversationId);
     if (conv && conv.sourceKey) {
       const idx = conv.sourceKey.indexOf(':');
@@ -600,13 +669,15 @@ class MasterNotebook {
         if (p) out.add(p);
       }
     }
+    if (conv && conv.meta && conv.meta.sourcePath) out.add(conv.meta.sourcePath);
     return [...out];
   }
 
   getOwnedNativePathMap() {
     const byPath = new Map(); // absPath -> conversationId
     const byV1Key = new Map(); // v1Key -> conversationId
-    const convRows = this.db.prepare('SELECT id, source_key, meta_json FROM conversations WHERE archived = 0').all();
+    // Include archived conversations too so archiving a v2 chat never resurrects its raw native file.
+    const convRows = this.db.prepare('SELECT id, source_key, meta_json FROM conversations').all();
     for (const c of convRows) {
       if (c.source_key) {
         const idx = c.source_key.indexOf(':');
@@ -616,14 +687,18 @@ class MasterNotebook {
         }
       }
       const meta = safeParse(c.meta_json, {});
+      if (meta && meta.sourcePath) byPath.set(meta.sourcePath, c.id);
       if (meta && meta.v1Key) byV1Key.set(meta.v1Key, c.id);
     }
     const bindRows = this.db.prepare(`
-      SELECT conversation_id, native_session_path FROM native_bindings
-      WHERE native_session_path IS NOT NULL AND native_session_path != ''
+      SELECT conversation_id, native_session_path, meta_json FROM native_bindings
     `).all();
     for (const b of bindRows) {
       if (b.native_session_path) byPath.set(b.native_session_path, b.conversation_id);
+      const m = safeParse(b.meta_json, {});
+      if (Array.isArray(m && m.altPaths)) {
+        for (const p of m.altPaths) if (p) byPath.set(p, b.conversation_id);
+      }
     }
     return { byPath, byV1Key };
   }
@@ -871,10 +946,14 @@ class MasterNotebook {
   // Import parsed session (preserving branching trees for Pi!) into Master Notebook.
   importParsedConversation(entry, parsed, { ownerId = '', ownerAccount = '' } = {}) {
     const existing = this.getConversationBySourceKey(entry.sourceKey);
-    if (existing) return existing;
+    if (existing) {
+      this.syncParsedConversationDelta(existing.id, entry, parsed, { ownerAccount });
+      return this.getConversation(existing.id);
+    }
 
     const cwd = (parsed.meta && parsed.meta.cwd) || entry.cwd || '';
     const projectId = entry.projectId || (cwd ? path.basename(cwd) : '');
+    const accountId = entry.accountId || (parsed.meta && parsed.meta.accountId) || 'default';
     const conv = this.createConversation({
       title: entry.title || (parsed.meta && parsed.meta.title) || 'Imported conversation',
       cwd,
@@ -883,7 +962,13 @@ class MasterNotebook {
       sourceKey: entry.sourceKey,
       ownerId,
       ownerAccount,
-      meta: { importedFrom: entry.harness, sourcePath: entry.sourcePath, v1Key: entry.v1Key || null },
+      meta: {
+        importedFrom: entry.harness,
+        sourcePath: entry.sourcePath,
+        v1Key: entry.v1Key || null,
+        accountId,
+        syncedMtimeMs: Number(entry.mtimeMs || 0),
+      },
     });
 
     let headNodeId = null;
@@ -898,11 +983,12 @@ class MasterNotebook {
           status: 'completed',
           author: m.role === 'user' ? 'user' : entry.harness,
           agentId: m.role === 'assistant' ? entry.harness : null,
-          accountId: m.role === 'assistant' ? 'default' : null,
+          accountId: m.role === 'assistant' ? accountId : null,
           modelId: m.modelId || null,
           modelLabel: m.modelId || entry.harness,
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          nativeBookmark: m.entryId ? { entryId: m.entryId, sessionPath: entry.sourcePath } : null,
           setHead: false,
           silent: true,
         });
@@ -917,7 +1003,9 @@ class MasterNotebook {
       }
     } else {
       let parentId = null;
-      for (const m of parsed.messages || []) {
+      const list = parsed.messages || [];
+      for (let idx = 0; idx < list.length; idx++) {
+        const m = list[idx];
         const node = this.createNode({
           conversationId: conv.id,
           parentId,
@@ -925,11 +1013,12 @@ class MasterNotebook {
           status: 'completed',
           author: m.role === 'user' ? 'user' : entry.harness,
           agentId: m.role === 'assistant' ? entry.harness : null,
-          accountId: m.role === 'assistant' ? 'default' : null,
+          accountId: m.role === 'assistant' ? accountId : null,
           modelId: m.modelId || null,
           modelLabel: m.modelId || entry.harness,
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          nativeBookmark: { nativeIdx: idx, sessionPath: entry.sourcePath },
           setHead: true,
           silent: true,
         });
@@ -942,15 +1031,140 @@ class MasterNotebook {
       this.setNativeBinding({
         conversationId: conv.id,
         agentId: entry.harness,
-        accountId: 'default',
+        accountId,
+        osAccount: ownerAccount || '',
         syncedNodeId: headNodeId,
         nativeSessionId: parsed.meta.sessionId,
         nativeSessionPath: entry.sourcePath,
-        meta: { imported: true },
+        meta: { imported: true, altPaths: entry.altPaths || [] },
       });
     }
 
     return this.getConversation(conv.id);
+  }
+
+  // Delta-sync new turns written to a native session file (e.g. via embedded live terminal or external CLI)
+  // back into an existing MasterNotebook conversation without duplicating turns already in the notebook.
+  syncParsedConversationDelta(conversationId, entry, parsed, { ownerAccount = '' } = {}) {
+    const conv = this.getConversation(conversationId);
+    if (!conv || !parsed) return { added: 0 };
+    const existingNodes = this.getConversationNodes(conversationId);
+    const accountId = entry.accountId || (conv.meta && conv.meta.accountId) || (parsed.meta && parsed.meta.accountId) || 'default';
+    let added = 0;
+    let headNodeId = conv.headNodeId || null;
+
+    if (parsed.isTree && Array.isArray(parsed.nodes)) {
+      const idMap = new Map();
+      for (const n of existingNodes) {
+        if (n.nativeBookmark && n.nativeBookmark.entryId) {
+          idMap.set(n.nativeBookmark.entryId, n.id);
+        }
+      }
+      // Also match existing linear tail by role+text so turns sent from v2 itself aren't re-added!
+      const activePath = headNodeId ? this.getPathToNode(conversationId, headNodeId) : existingNodes;
+      let pathCursor = 0;
+      for (const m of parsed.nodes) {
+        if (m.entryId && idMap.has(m.entryId)) {
+          const matchedId = idMap.get(m.entryId);
+          const idx = activePath.findIndex(x => x.id === matchedId);
+          if (idx >= 0) pathCursor = idx + 1;
+          continue;
+        }
+        const expectedKind = m.role === 'user' ? 'user' : 'assistant';
+        const mClean = String(m.text || '').trim();
+        let matchedExisting = null;
+        for (let i = pathCursor; i < activePath.length; i++) {
+          const cand = activePath[i];
+          if (cand.kind === expectedKind && String(cand.text || '').trim() === mClean) {
+            matchedExisting = cand;
+            pathCursor = i + 1;
+            break;
+          }
+        }
+        if (matchedExisting) {
+          if (m.entryId) idMap.set(m.entryId, matchedExisting.id);
+          continue;
+        }
+        const mappedParent = (m.parentEntryId && idMap.get(m.parentEntryId)) || headNodeId || null;
+        const node = this.createNode({
+          conversationId,
+          parentId: mappedParent,
+          kind: expectedKind,
+          status: 'completed',
+          author: m.role === 'user' ? 'user' : entry.harness,
+          agentId: m.role === 'assistant' ? entry.harness : null,
+          accountId: m.role === 'assistant' ? accountId : null,
+          modelId: m.modelId || null,
+          modelLabel: m.modelId || entry.harness,
+          text: m.text || '',
+          blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          nativeBookmark: m.entryId ? { entryId: m.entryId, sessionPath: entry.sourcePath } : null,
+          setHead: true,
+        });
+        if (m.entryId) idMap.set(m.entryId, node.id);
+        headNodeId = node.id;
+        added++;
+      }
+    } else if (Array.isArray(parsed.messages) && parsed.messages.length) {
+      const activePath = headNodeId ? this.getPathToNode(conversationId, headNodeId) : existingNodes;
+      // Match prefix of parsed.messages against activePath nodes so only truly new tail messages are appended.
+      let pIdx = 0;
+      let aIdx = 0;
+      while (pIdx < parsed.messages.length && aIdx < activePath.length) {
+        const pm = parsed.messages[pIdx];
+        const an = activePath[aIdx];
+        const expectedKind = pm.role === 'user' ? 'user' : 'assistant';
+        if (an.kind === expectedKind) {
+          pIdx++;
+          aIdx++;
+        } else {
+          aIdx++;
+        }
+      }
+      for (; pIdx < parsed.messages.length; pIdx++) {
+        const m = parsed.messages[pIdx];
+        const expectedKind = m.role === 'user' ? 'user' : 'assistant';
+        const lastNode = headNodeId ? this.getNode(headNodeId) : null;
+        if (lastNode && lastNode.kind === expectedKind && String(lastNode.text || '').trim() === String(m.text || '').trim()) {
+          continue;
+        }
+        const node = this.createNode({
+          conversationId,
+          parentId: headNodeId,
+          kind: expectedKind,
+          status: 'completed',
+          author: m.role === 'user' ? 'user' : entry.harness,
+          agentId: m.role === 'assistant' ? entry.harness : null,
+          accountId: m.role === 'assistant' ? accountId : null,
+          modelId: m.modelId || null,
+          modelLabel: m.modelId || entry.harness,
+          text: m.text || '',
+          blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          nativeBookmark: { nativeIdx: pIdx, sessionPath: entry.sourcePath },
+          setHead: true,
+        });
+        headNodeId = node.id;
+        added++;
+      }
+    }
+
+    if (added > 0 && headNodeId && parsed.meta && parsed.meta.sessionId) {
+      this.setNativeBinding({
+        conversationId,
+        agentId: entry.harness,
+        accountId,
+        osAccount: ownerAccount || conv.ownerAccount || '',
+        syncedNodeId: headNodeId,
+        nativeSessionId: parsed.meta.sessionId,
+        nativeSessionPath: entry.sourcePath,
+        meta: { syncedDelta: true, altPaths: entry.altPaths || [] },
+      });
+    }
+    if (entry.mtimeMs) {
+      const nextMeta = { ...(conv.meta || {}), syncedMtimeMs: Number(entry.mtimeMs) };
+      this.updateConversation(conversationId, { meta: nextMeta });
+    }
+    return { added, headNodeId };
   }
 
   // ---- Search (FTS5 across v2 conversations + LIKE across imported v1 index) ----
