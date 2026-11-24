@@ -17,24 +17,24 @@ function buildEmbeddedHtml() {
     <div class="v2-chat-root v2-embedded">
       <div class="app-shell" data-v2="appShell">
         <main class="main-col" data-v2="mainCol">
-          <header class="conv-header" data-v2="convHeader">
+          <header class="conv-header v2-quiet-head" data-v2="convHeader">
             <div class="hdr-left">
-              <input type="text" class="conv-title-input" data-v2="convTitleInput" value="New conversation" aria-label="Conversation title" />
               <span class="folder-badge" data-v2="folderBadge" title="Workspace folder"></span>
+              <input type="text" class="conv-title-input" data-v2="convTitleInput" value="new conversation" aria-label="Conversation title" />
             </div>
             <div class="hdr-right">
-              <span class="conn-pill conn-pill-compact" data-v2="connStatus" title="Live sync status"><span class="dot"></span>Connecting…</span>
-              <button type="button" class="ghost-btn" data-v2="toggleTreeBtn" title="Conversation branches and tree (Shift+T)">⑂ Tree</button>
-              <button type="button" class="ghost-btn" data-v2="toggleFilesBtn" title="Open workspace files beside chat (Ctrl+B)">◫ Files</button>
+              <span class="conn-pill conn-pill-compact" data-v2="connStatus" title="Live sync status" hidden><span class="dot"></span>Connecting…</span>
               <div class="menu-wrap">
-                <button type="button" class="icon-btn" data-v2="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false">⋯</button>
+                <button type="button" class="icon-btn" data-v2="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false" title="Conversation options">⋯</button>
                 <div class="popover-menu" data-v2="moreMenu" hidden>
+                  <button type="button" data-action="open-tree">Conversation tree (Shift+T)</button>
+                  <button type="button" data-action="open-files">Workspace files (Ctrl+B)</button>
                   <button type="button" data-action="git-diff">Inspect git changes</button>
                   <button type="button" data-action="compact-conv">Compact conversation (/compact)</button>
                   <button type="button" data-action="export-md">Copy conversation as Markdown</button>
                   <button type="button" data-action="refresh-agents">Refresh AI models &amp; quotas</button>
                   <hr />
-                  <button type="button" data-action="live-terminal">Open in agent’s own screen (embedded)</button>
+                  <button type="button" data-action="live-terminal">Continue in agent’s own screen</button>
                   <button type="button" data-action="raw-terminal">Fallback: raw terminal command…</button>
                   <button type="button" data-action="delete-conv" class="danger-item">Delete conversation</button>
                 </div>
@@ -46,23 +46,9 @@ function buildEmbeddedHtml() {
 
           <section class="timeline-scroll" data-v2="timelineScroll" aria-label="Conversation timeline">
             <div class="timeline-inner" data-v2="timelineInner">
-              <div class="empty-welcome" data-v2="emptyWelcome">
-                <h1>One chat. Every AI.</h1>
-                <p class="welcome-sub">Start typing below. Pick one AI or check several to compare side by side. Switch models mid-conversation anytime without losing your thread.</p>
-                <div class="welcome-hints">
-                  <div class="hint-card">
-                    <strong>Project memory everywhere</strong>
-                    <span>Pick a project in the sidebar and its memory clips on automatically for any AI — Antigravity, Claude, Codex, Pi, or Muse.</span>
-                  </div>
-                  <div class="hint-card">
-                    <strong>Clickable approvals &amp; own-screen fallback</strong>
-                    <span>Approve Claude Code or Codex right in chat, or pop open any agent’s interactive screen in one click.</span>
-                  </div>
-                  <div class="hint-card">
-                    <strong>Full Chattering workspace</strong>
-                    <span>Prompt modes, dictation, Context Finder, Artifacts, Mermaid, and scientific paper cards all work right here.</span>
-                  </div>
-                </div>
+              <div class="empty-welcome v2-draft-empty" data-v2="emptyWelcome">
+                <div class="v2-draft-title" data-v2="draftTitle">new conversation</div>
+                <p class="v2-draft-sub" data-v2="draftSub">Pick one model below, or check several to compare side by side. Everything stays changeable until you send.</p>
               </div>
               <div class="timeline-list" data-v2="timelineList"></div>
               <div class="queue-area" data-v2="queueArea" hidden></div>
@@ -138,6 +124,8 @@ export function mountV2Chat(rootEl, {
     liveTermDock: q('liveTermDock'),
     timelineScroll: q('timelineScroll'),
     emptyWelcome: q('emptyWelcome'),
+    draftTitle: q('draftTitle'),
+    draftSub: q('draftSub'),
     timelineList: q('timelineList'),
     queueArea: q('queueArea'),
     mainComposerHost: q('mainComposerHost'),
@@ -269,6 +257,18 @@ export function mountV2Chat(rootEl, {
       ? () => v1Bridge.openContext({ key: 'v2:' + (store.activeConvId || 'draft') })
       : null,
     onOpenLiveTerminal: v1Bridge && v1Bridge.liveTerminal ? () => openEmbeddedLiveTerminal() : null,
+    onOpenTree: () => {
+      if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
+      else openRightPanel('tree');
+    },
+    onOpenFiles: () => {
+      if (!els.rightPanel.hidden && rightTab === 'files') closeRightPanel();
+      else openRightPanel('files');
+    },
+    onOpenDiff: () => {
+      if (!els.rightPanel.hidden && rightTab === 'diff') closeRightPanel();
+      else openRightPanel('diff');
+    },
     onInspectPart: part => {
       openModal(`
         <div class="modal-hdr">
@@ -366,14 +366,27 @@ export function mountV2Chat(rootEl, {
 
   function renderHeader() {
     const conv = store.conversation;
-    els.convTitleInput.value = conv ? conv.title : 'New conversation';
+    els.convTitleInput.value = conv ? conv.title : (embedded ? 'new conversation' : 'New conversation');
     els.convTitleInput.disabled = !conv;
     const cwd = (conv && conv.cwd) || store.draftCwd || '';
-    els.folderBadge.textContent = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
+    const shortCwd = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
+    els.folderBadge.textContent = shortCwd;
+    if (els.draftTitle) {
+      const proj = (conv && conv.projectId) || store.selectedProjectId || '';
+      els.draftTitle.textContent = proj ? `new conversation · ${proj}` : 'new conversation';
+    }
+    if (els.draftSub) {
+      els.draftSub.textContent = shortCwd
+        ? `Folder ${shortCwd} · pick one model below, or check several to compare side by side.`
+        : 'Pick one model below, or check several to compare side by side. Everything stays changeable until you send.';
+    }
   }
 
   function renderConnStatus() {
     if (!els.connStatus) return;
+    if (embedded) {
+      els.connStatus.hidden = store.wsState === 'live';
+    }
     els.connStatus.className = (embedded ? 'conn-pill conn-pill-compact ' : 'conn-pill ') + store.wsState;
     els.connStatus.innerHTML = `<span class="dot"></span>${
       store.wsState === 'live' ? (embedded ? 'Live' : 'Live sync connected')
@@ -395,15 +408,15 @@ export function mountV2Chat(rootEl, {
   function openRightPanel(tab) {
     rightTab = tab;
     els.rightPanel.hidden = false;
-    els.toggleTreeBtn.classList.toggle('active', tab === 'tree');
-    els.toggleFilesBtn.classList.toggle('active', tab === 'files' || tab === 'diff');
+    if (els.toggleTreeBtn) els.toggleTreeBtn.classList.toggle('active', tab === 'tree');
+    if (els.toggleFilesBtn) els.toggleFilesBtn.classList.toggle('active', tab === 'files' || tab === 'diff');
     renderRightPanel();
   }
 
   function closeRightPanel() {
     els.rightPanel.hidden = true;
-    els.toggleTreeBtn.classList.remove('active');
-    els.toggleFilesBtn.classList.remove('active');
+    if (els.toggleTreeBtn) els.toggleTreeBtn.classList.remove('active');
+    if (els.toggleFilesBtn) els.toggleFilesBtn.classList.remove('active');
   }
 
   function renderAll(reason) {
@@ -603,14 +616,18 @@ export function mountV2Chat(rootEl, {
     }
   });
 
-  els.toggleTreeBtn.addEventListener('click', () => {
-    if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
-    else openRightPanel('tree');
-  });
-  els.toggleFilesBtn.addEventListener('click', () => {
-    if (!els.rightPanel.hidden && rightTab === 'files') closeRightPanel();
-    else openRightPanel('files');
-  });
+  if (els.toggleTreeBtn) {
+    els.toggleTreeBtn.addEventListener('click', () => {
+      if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
+      else openRightPanel('tree');
+    });
+  }
+  if (els.toggleFilesBtn) {
+    els.toggleFilesBtn.addEventListener('click', () => {
+      if (!els.rightPanel.hidden && rightTab === 'files') closeRightPanel();
+      else openRightPanel('files');
+    });
+  }
   els.closeRightPanelBtn.addEventListener('click', closeRightPanel);
   els.rightPanel.querySelector('.rp-tabs').addEventListener('click', e => {
     const tab = e.target.closest('[data-tab]');
@@ -639,7 +656,11 @@ export function mountV2Chat(rootEl, {
     els.moreMenu.hidden = true;
     const action = btn.dataset.action;
 
-    if (action === 'git-diff') {
+    if (action === 'open-tree') {
+      openRightPanel('tree');
+    } else if (action === 'open-files') {
+      openRightPanel('files');
+    } else if (action === 'git-diff') {
       openRightPanel('diff');
     } else if (action === 'compact-conv') {
       if (!store.activeConvId) return toast('Open a conversation first.');

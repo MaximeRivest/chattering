@@ -499,11 +499,44 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const turn1ElAfter = document.querySelector('[data-node-id="a1"]');
     const detAfter = document.querySelector('[data-node-id="a2"] details');
     const a2Text = document.querySelector('[data-node-id="a2"] .md-body')?.textContent || '';
+    const a1Style = turn1ElAfter ? getComputedStyle(turn1ElAfter) : null;
+    const v2Root = document.querySelector('.v2-chat-root.v2-embedded');
+    const v2Font = v2Root ? getComputedStyle(v2Root).getPropertyValue('--font-sans').trim() : '';
+    const v1Font = getComputedStyle(document.documentElement).getPropertyValue('--font').trim();
+    const a1HasMdClass = Boolean(turn1ElAfter && turn1ElAfter.querySelector('.md.md-body'));
+    const a2HasToolgroup = Boolean(document.querySelector('[data-node-id="a2"] details.toolgroup.v2-steps'));
+
+    // Floating corners (#filesToggle / #sideUnfold) must cover zero clickable v2 controls
+    const checkCornerOverlaps = () => {
+      const floats = [...document.querySelectorAll('#filesToggle, #sideUnfold')]
+        .filter(e => e.checkVisibility()).map(e => e.getBoundingClientRect());
+      const hits = [];
+      for (const el of document.querySelectorAll('.v2-chat-root button, .v2-chat-root input, .v2-chat-root summary')) {
+        if (!el.checkVisibility()) continue;
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        if (floats.some(f => r.left < f.right && r.right > f.left && r.top < f.bottom && r.bottom > f.top)) {
+          hits.push(el.tagName + '.' + el.className);
+        }
+      }
+      return hits;
+    };
+    const overlapsOpen = checkCornerOverlaps();
+    if (typeof setSideFold === 'function') setSideFold(true);
+    const overlapsFolded = checkCornerOverlaps();
+    if (typeof setSideFold === 'function') setSideFold(false);
+
     return {
       hasTable,
       sameTurn1DomNode: turn1ElBefore === turn1ElAfter,
       detailsStayedClosed: detAfter ? detAfter.open === false : false,
       a2Text,
+      singleProseBorderless: a1Style ? a1Style.borderTopWidth === '0px' : false,
+      fontInherited: !v1Font || v2Font.includes(v1Font.split(',')[0].trim()),
+      a1HasMdClass,
+      a2HasToolgroup,
+      overlapsOpen,
+      overlapsFolded,
     };
   })()`);
 
@@ -511,6 +544,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.equal(streamCheck.sameTurn1DomNode, true, 'Turn 1 DOM node is NOT wiped during Turn 2 streaming');
   assert.equal(streamCheck.detailsStayedClosed, true, 'User-collapsed <details> stays closed while streaming');
   assert.match(streamCheck.a2Text, /Hello streaming world!/);
+  assert.equal(streamCheck.singleProseBorderless, true, 'Single assistant reply renders as quiet borderless prose');
+  assert.equal(streamCheck.fontInherited, true, 'Embedded v2 inherits Chattering --font');
+  assert.equal(streamCheck.a1HasMdClass, true, 'Embedded v2 uses v1 .md class for markdown parity');
+  assert.equal(streamCheck.a2HasToolgroup, true, 'Thinking/tool steps group into Classic .toolgroup pill');
+  assert.deepEqual(streamCheck.overlapsOpen, [], 'Floating corner buttons do not cover v2 controls (sidebar open)');
+  assert.deepEqual(streamCheck.overlapsFolded, [], 'Floating corner buttons do not cover v2 controls (sidebar folded)');
 
   // Verify Context Finder API bridge works for v2!
   const ctxBridgeOk = await evalJs(`(() => {

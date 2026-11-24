@@ -1,8 +1,13 @@
-// ONE Reusable ComposerController for Chattering v2.
+// ONE Reusable ComposerController for Chattering v2 — harmonized with
+// Chattering's quiet `design/43` conversation composer:
+//   - Floating rounded surface (`--surface-1`, `--r-composer`)
+//   - Left: `+` options menu (Context, Attach, Prompt mode, Tree, Files, Compact, Own screen) + monochrome Mic
+//   - Center: quiet live usage/token meter
+//   - Right: quiet borderless Access · Thinking · Model chips + primary Send
 //
 // Mounted identically in:
 //   1. Main chat dock
-//   2. Floating Ctrl+K File Ask modal (with `New chat` vs `Add to current chat` toggle)
+//   2. Floating Ctrl+K File Ask modal (with `Current chat` vs `New chat` toggle)
 //
 // Never tears down the textarea when catalogs or run state update.
 
@@ -11,6 +16,21 @@ import { esc } from './markdown.js';
 
 const EFFORT_ORDER = ['quick', 'normal', 'deep', 'max'];
 const EFFORT_LABELS = { quick: 'Quick', normal: 'Normal', deep: 'Deep', max: 'Max' };
+const EFFORT_SHORT = { quick: 'quick', normal: 'normal', deep: 'deep', max: 'max' };
+
+const ACCESS_META = {
+  look: { short: 'look', label: 'Just look', desc: 'Read-only — cannot edit files or change disk' },
+  ask: { short: 'ask', label: 'Ask me first', desc: 'Approve commands and edits in chat' },
+  full: { short: 'full', label: 'Full access', desc: 'Can edit files and run commands directly' },
+};
+
+function fmtCompactTokens(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (num >= 1000) return (num / 1000).toFixed(num >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  return String(Math.round(num));
+}
 
 export class ComposerController {
   constructor(hostEl, store, {
@@ -20,6 +40,9 @@ export class ComposerController {
     onSubmitted = null,
     onOpenContext = null,
     onOpenLiveTerminal = null,
+    onOpenTree = null,
+    onOpenFiles = null,
+    onOpenDiff = null,
     wireSpeech = null,
     initialParts = [],
     allowDestinationToggle = false,
@@ -32,6 +55,9 @@ export class ComposerController {
     this.onSubmitted = onSubmitted || (() => {});
     this.onOpenContext = onOpenContext;
     this.onOpenLiveTerminal = onOpenLiveTerminal;
+    this.onOpenTree = onOpenTree;
+    this.onOpenFiles = onOpenFiles;
+    this.onOpenDiff = onOpenDiff;
     this.wireSpeech = wireSpeech;
     this.allowDestinationToggle = allowDestinationToggle;
 
@@ -40,7 +66,7 @@ export class ComposerController {
     this.branchParentId = null;     // when editing or branching from an earlier node
     this.branchBannerText = '';
     this.askDestMode = store.activeConvId ? 'current' : 'new'; // for compact Ctrl+K modal
-    this.pickerOpen = false;
+    this.openPop = null;            // null | 'picker' | 'effort' | 'access'
     this.pickerFilter = '';
     this.mentionOpen = false;
     this.mentionItems = [];
@@ -70,39 +96,76 @@ export class ComposerController {
         </div>
         <div class="composer-chips" data-chips></div>
         <textarea class="composer-textarea" data-input rows="${this.compact ? 3 : 2}"
-          placeholder="Ask anything…  (@ to clip a file, paste an image, Shift+Tab for thinking depth)"></textarea>
-        <div class="capability-note" data-cap-note hidden></div>
+          placeholder="Write a message… (@ to attach a file, paste an image, Shift+Tab for thinking)"></textarea>
         <div class="composer-controls">
-          <div class="dial-group">
-            <button type="button" class="dial-btn" data-model-btn title="Choose who answers (check 2+ to compare side by side)"></button>
-            <select class="dial-select" data-mode-select hidden aria-label="Prompt mode" title="Prompt mode"></select>
-            <div class="segmented" data-effort-seg role="group" aria-label="How hard it thinks">
-              <button type="button" data-effort="quick">Quick</button>
-              <button type="button" data-effort="normal">Normal</button>
-              <button type="button" data-effort="deep">Deep</button>
-              <button type="button" data-effort="max">Max</button>
-            </div>
-            <div class="segmented" data-access-seg role="group" aria-label="How much freedom">
-              <button type="button" data-access="look">Just look</button>
-              <button type="button" data-access="ask">Ask me first</button>
-              <button type="button" data-access="full">Full access</button>
-            </div>
+          <div class="compose-left">
+            <details class="v2-compose-tools" data-tools-details>
+              <summary aria-label="Attachments and conversation options" title="Attachments and conversation options">+</summary>
+              <div class="v2-tools-menu">
+                <div class="v2-tools-mode-row" data-mode-wrap hidden>
+                  <span>Mode</span>
+                  <select class="v2-tools-select" data-mode-select aria-label="Prompt mode"></select>
+                </div>
+                <button type="button" data-ctx-btn hidden title="Inspect and attach background knowledge">Context</button>
+                <button type="button" data-attach-btn title="Attach an image">Attach image</button>
+                <button type="button" data-tools-tree hidden title="Open the conversation tree (Shift+T)">Conversation tree</button>
+                <button type="button" data-tools-files hidden title="Browse workspace files beside chat (Ctrl+B)">Workspace files</button>
+                <button type="button" data-tools-diff hidden title="Inspect git changes">Git diff</button>
+                <button type="button" data-tools-compact hidden title="Summarize older messages (/compact)">Compact conversation</button>
+                <button type="button" data-tools-live-term hidden title="Open this agent’s interactive screen inside Chattering">Continue in agent’s own screen</button>
+              </div>
+            </details>
+            <input type="file" accept="image/*" multiple hidden data-file-input />
+            <button type="button" class="agent-mic v2-mic-btn" data-mic-btn hidden title="Start / stop dictation" aria-label="Start dictation" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="12" rx="4"></rect><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M8 22h8"></path></svg>
+            </button>
+            <button type="button" class="v2-mode-badge" data-mode-badge hidden title="Active prompt mode — click to change"></button>
           </div>
-          <div class="send-group">
-            <button type="button" class="ghost-btn" data-ctx-btn hidden title="Find and attach past chats, notes, or files">+ Context</button>
-            <button type="button" class="icon-btn" data-mic-btn hidden title="Voice dictation" aria-label="Voice dictation">🎤</button>
-            <label class="icon-btn" title="Attach image" aria-label="Attach image">
-              📎
-              <input type="file" accept="image/*" multiple hidden data-file-input />
-            </label>
+
+          <div class="v2-ctxmeter" data-usage-meter></div>
+
+          <div class="compose-right">
+            <button type="button" class="v2-dial-chip" data-access-btn title="Permission level"></button>
+            <button type="button" class="v2-dial-chip" data-effort-btn title="Thinking depth (Shift+Tab)"></button>
+            <button type="button" class="v2-dial-chip v2-model-chip" data-model-btn title="Choose who answers (check 2+ to compare side by side)"></button>
             <button type="button" class="danger-btn" data-stop-btn hidden>Stop</button>
             <button type="button" class="btn-primary" data-send-btn>Send</button>
           </div>
         </div>
+
+        <div class="v2-mini-pop" data-effort-pop hidden role="menu" aria-label="Thinking depth">
+          <div class="v2-mini-pop-hdr">Thinking depth</div>
+          <div class="v2-mini-pop-list" data-effort-seg>
+            ${EFFORT_ORDER.map(level => `
+              <button type="button" class="v2-mini-row" data-effort="${level}">
+                <span class="v2-mini-check" aria-hidden="true"></span>
+                <span class="v2-mini-lbl">${EFFORT_LABELS[level]}</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="v2-mini-pop-foot">Shift+Tab cycles thinking depth</div>
+        </div>
+
+        <div class="v2-mini-pop v2-access-pop" data-access-pop hidden role="menu" aria-label="Permission level">
+          <div class="v2-mini-pop-hdr">Freedom</div>
+          <div class="v2-mini-pop-list" data-access-seg>
+            ${['look', 'ask', 'full'].map(mode => `
+              <button type="button" class="v2-mini-row v2-access-row" data-access="${mode}">
+                <span class="v2-mini-check" aria-hidden="true"></span>
+                <span class="v2-mini-col">
+                  <span class="v2-mini-lbl">${ACCESS_META[mode].label}</span>
+                  <span class="v2-mini-desc">${ACCESS_META[mode].desc}</span>
+                </span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="v2-mini-pop-foot capability-note" data-cap-note hidden></div>
+        </div>
+
         <div class="picker-popover" data-picker hidden>
           <div class="picker-hdr">
             <input type="search" class="picker-search" data-picker-search placeholder="Filter AI agents or models…" />
-            <div class="picker-hint">Click one model to use it — or check 2+ boxes to ask them side by side.</div>
+            <div class="picker-hint">Click one model — or check 2+ boxes to compare side by side.</div>
           </div>
           <div class="picker-list" data-picker-list></div>
         </div>
@@ -117,16 +180,30 @@ export class ComposerController {
       clearBranch: this.hostEl.querySelector('[data-clear-branch]'),
       chips: this.hostEl.querySelector('[data-chips]'),
       input: this.hostEl.querySelector('[data-input]'),
-      capNote: this.hostEl.querySelector('[data-cap-note]'),
-      modelBtn: this.hostEl.querySelector('[data-model-btn]'),
+      toolsDetails: this.hostEl.querySelector('[data-tools-details]'),
+      modeWrap: this.hostEl.querySelector('[data-mode-wrap]'),
       modeSelect: this.hostEl.querySelector('[data-mode-select]'),
-      effortSeg: this.hostEl.querySelector('[data-effort-seg]'),
-      accessSeg: this.hostEl.querySelector('[data-access-seg]'),
+      modeBadge: this.hostEl.querySelector('[data-mode-badge]'),
       ctxBtn: this.hostEl.querySelector('[data-ctx-btn]'),
-      micBtn: this.hostEl.querySelector('[data-mic-btn]'),
+      attachBtn: this.hostEl.querySelector('[data-attach-btn]'),
+      toolsTree: this.hostEl.querySelector('[data-tools-tree]'),
+      toolsFiles: this.hostEl.querySelector('[data-tools-files]'),
+      toolsDiff: this.hostEl.querySelector('[data-tools-diff]'),
+      toolsCompact: this.hostEl.querySelector('[data-tools-compact]'),
+      toolsLiveTerm: this.hostEl.querySelector('[data-tools-live-term]'),
       fileInput: this.hostEl.querySelector('[data-file-input]'),
+      micBtn: this.hostEl.querySelector('[data-mic-btn]'),
+      usageMeter: this.hostEl.querySelector('[data-usage-meter]'),
+      accessBtn: this.hostEl.querySelector('[data-access-btn]'),
+      effortBtn: this.hostEl.querySelector('[data-effort-btn]'),
+      modelBtn: this.hostEl.querySelector('[data-model-btn]'),
       stopBtn: this.hostEl.querySelector('[data-stop-btn]'),
       sendBtn: this.hostEl.querySelector('[data-send-btn]'),
+      effortPop: this.hostEl.querySelector('[data-effort-pop]'),
+      effortSeg: this.hostEl.querySelector('[data-effort-seg]'),
+      accessPop: this.hostEl.querySelector('[data-access-pop]'),
+      accessSeg: this.hostEl.querySelector('[data-access-seg]'),
+      capNote: this.hostEl.querySelector('[data-cap-note]'),
       picker: this.hostEl.querySelector('[data-picker]'),
       pickerSearch: this.hostEl.querySelector('[data-picker-search]'),
       pickerList: this.hostEl.querySelector('[data-picker-list]'),
@@ -135,11 +212,25 @@ export class ComposerController {
     };
   }
 
+  _setOpenPop(which) {
+    this.openPop = which;
+    this.el.picker.hidden = which !== 'picker';
+    this.el.effortPop.hidden = which !== 'effort';
+    this.el.accessPop.hidden = which !== 'access';
+    if (which && this.el.toolsDetails) this.el.toolsDetails.open = false;
+    if (which === 'picker') {
+      this._renderPicker();
+      this.el.pickerSearch.focus();
+    }
+  }
+
   _bindEvents() {
     this._onDocClick = e => {
-      if (this.pickerOpen && !this.el.box.contains(e.target)) {
-        this.pickerOpen = false;
-        this.el.picker.hidden = true;
+      if (this.openPop && !this.el.box.contains(e.target)) {
+        this._setOpenPop(null);
+      }
+      if (this.el.toolsDetails && this.el.toolsDetails.open && !this.el.toolsDetails.contains(e.target)) {
+        this.el.toolsDetails.open = false;
       }
       if (this.mentionOpen && !this.el.box.contains(e.target)) {
         this._closeMention();
@@ -160,12 +251,23 @@ export class ComposerController {
 
     this.el.modelBtn.addEventListener('click', e => {
       e.stopPropagation();
-      this.pickerOpen = !this.pickerOpen;
-      this.el.picker.hidden = !this.pickerOpen;
-      if (this.pickerOpen) {
-        this._renderPicker();
-        this.el.pickerSearch.focus();
-      }
+      this._setOpenPop(this.openPop === 'picker' ? null : 'picker');
+    });
+
+    this.el.effortBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      this._setOpenPop(this.openPop === 'effort' ? null : 'effort');
+    });
+
+    this.el.accessBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      this._setOpenPop(this.openPop === 'access' ? null : 'access');
+    });
+
+    this.el.modeBadge.addEventListener('click', e => {
+      e.stopPropagation();
+      this._setOpenPop(null);
+      if (this.el.toolsDetails) this.el.toolsDetails.open = !this.el.toolsDetails.open;
     });
 
     this.el.pickerSearch.addEventListener('input', () => {
@@ -184,7 +286,6 @@ export class ComposerController {
         modelLabel: row.dataset.modelLabel,
       };
       if (check) {
-        // Multi-select toggle (side-by-side comparison!)
         const cur = [...(this.store.selectedTargets || [])];
         const idx = cur.findIndex(t => this._sameTarget(t, target));
         if (idx >= 0) {
@@ -194,21 +295,20 @@ export class ComposerController {
         }
         this.store.selectedTargets = cur;
       } else {
-        // Single-click picks just this one model and closes picker
         this.store.selectedTargets = [target];
-        this.pickerOpen = false;
-        this.el.picker.hidden = true;
+        this._setOpenPop(null);
       }
       this.store.savePreferences();
       this._reconcileAccessForTargets();
       this.sync();
-      if (this.pickerOpen) this._renderPicker();
+      if (this.openPop === 'picker') this._renderPicker();
     });
 
     this.el.modeSelect.addEventListener('change', async () => {
       const val = this.el.modeSelect.value || '';
       this.store.selectedModeKey = val;
       this.store.savePreferences();
+      this.sync();
       if (this.store.activeConvId) {
         api(`/api/v2/conversations/${encodeURIComponent(this.store.activeConvId)}/mode`, {
           method: 'POST',
@@ -217,9 +317,63 @@ export class ComposerController {
       }
     });
 
+    this.el.attachBtn.addEventListener('click', () => {
+      if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+      this.el.fileInput.click();
+    });
+
     if (this.onOpenContext) {
       this.el.ctxBtn.hidden = false;
-      this.el.ctxBtn.addEventListener('click', () => this.onOpenContext());
+      this.el.ctxBtn.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenContext();
+      });
+    }
+
+    if (this.onOpenTree && !this.compact) {
+      this.el.toolsTree.hidden = false;
+      this.el.toolsTree.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenTree();
+      });
+    }
+
+    if (this.onOpenFiles && !this.compact) {
+      this.el.toolsFiles.hidden = false;
+      this.el.toolsFiles.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenFiles();
+      });
+    }
+
+    if (this.onOpenDiff && !this.compact) {
+      this.el.toolsDiff.hidden = false;
+      this.el.toolsDiff.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenDiff();
+      });
+    }
+
+    if (!this.compact) {
+      this.el.toolsCompact.addEventListener('click', async () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        if (!this.store.activeConvId) return this.onToast('Open a conversation first.');
+        try {
+          const target = (this.store.selectedTargets && this.store.selectedTargets[0]) || null;
+          await api(`/api/v2/conversations/${encodeURIComponent(this.store.activeConvId)}/compact`, { method: 'POST', body: { target } });
+          this.onToast('Compacting conversation…');
+        } catch (err) {
+          this.onToast(err.message || 'Could not compact conversation.');
+        }
+      });
+    }
+
+    if (this.onOpenLiveTerminal && !this.compact) {
+      this.el.toolsLiveTerm.hidden = false;
+      this.el.toolsLiveTerm.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenLiveTerminal();
+      });
     }
 
     if (typeof this.wireSpeech === 'function') {
@@ -234,6 +388,7 @@ export class ComposerController {
     this.el.capNote.addEventListener('click', e => {
       const btn = e.target.closest('[data-open-live-term]');
       if (btn && this.onOpenLiveTerminal) {
+        this._setOpenPop(null);
         this.onOpenLiveTerminal();
       }
     });
@@ -243,6 +398,7 @@ export class ComposerController {
       if (!btn || btn.disabled) return;
       this.store.selectedEffort = btn.dataset.effort;
       this.store.savePreferences();
+      this._setOpenPop(null);
       this.sync();
     });
 
@@ -255,6 +411,7 @@ export class ComposerController {
       }
       this.store.selectedAccess = btn.dataset.access;
       this.store.savePreferences();
+      this._setOpenPop(null);
       this.sync();
     });
 
@@ -266,7 +423,8 @@ export class ComposerController {
     this.el.input.addEventListener('keydown', e => {
       if (e.isComposing) return;
       if (e.key === 'Escape') {
-        if (this.pickerOpen) { this.pickerOpen = false; this.el.picker.hidden = true; e.preventDefault(); return; }
+        if (this.openPop) { this._setOpenPop(null); e.preventDefault(); return; }
+        if (this.el.toolsDetails && this.el.toolsDetails.open) { this.el.toolsDetails.open = false; e.preventDefault(); return; }
         if (this.mentionOpen) { this._closeMention(); e.preventDefault(); return; }
       }
       if (e.key === 'Tab' && e.shiftKey) {
@@ -380,7 +538,6 @@ export class ComposerController {
   addPart(part) {
     if (!part) return;
     const id = part.id || ('part_' + Math.random().toString(36).slice(2, 9));
-    // Replace existing project memory chip if replacing memory
     if (part.kind === 'project-memory') {
       this.parts = this.parts.filter(p => p.kind !== 'project-memory');
     } else if (this.parts.some(p => p.id === id)) {
@@ -522,7 +679,7 @@ export class ComposerController {
     const html = [];
     for (const p of this.parts) {
       const cls = p.kind === 'project-memory' ? 'ctx-chip memory' : 'ctx-chip';
-      const icon = p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '📄' : p.kind === 'include-all' ? '⑂' : '✎';
+      const icon = p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '▤' : p.kind === 'include-all' ? '⑂' : '✎';
       html.push(`
         <span class="${cls}">
           <span class="ctx-chip-label" data-inspect-part="${esc(p.id)}" title="Click to inspect">${icon} ${esc(p.label)}</span>
@@ -555,10 +712,10 @@ export class ComposerController {
       );
       if (!matching.length) continue;
       const quotaHtml = conn.quota && conn.quota.label ? `<span class="picker-quota">${esc(conn.quota.label)}</span>` : '';
-      const askBadge = conn.capabilities && conn.capabilities.ask && conn.capabilities.ask.state === 'supported' ? 'Ask OK' : '';
+      const askBadge = conn.capabilities && conn.capabilities.ask && conn.capabilities.ask.state === 'supported' ? 'ask' : '';
       parts.push(`<div class="picker-group">
         <div class="picker-group-hdr">
-          <span>${esc(conn.accountLabel)} · ${esc(conn.maker || '')}</span>
+          <span>${esc(conn.accountLabel)}${conn.maker ? ' · ' + esc(conn.maker) : ''}</span>
           ${quotaHtml}
         </div>
         ${matching.slice(0, 28).map(m => {
@@ -575,7 +732,7 @@ export class ComposerController {
                 <span>${esc(m.label)}</span>
               </div>
               <div class="picker-model-badges">
-                ${askBadge ? `<span>${esc(askBadge)}</span>` : ''}
+                ${askBadge ? `<span class="picker-tag">${esc(askBadge)}</span>` : ''}
                 ${m.group && m.group !== conn.name ? `<span>${esc(m.group)}</span>` : ''}
               </div>
             </div>
@@ -585,7 +742,7 @@ export class ComposerController {
     }
 
     if (unavail.length) {
-      parts.push(`<details><summary class="picker-hint">Other agents (${unavail.length} unavailable)</summary>
+      parts.push(`<details class="picker-unavail-wrap"><summary class="picker-hint">Other agents (${unavail.length} unavailable)</summary>
         ${unavail.map(c => `<div class="picker-unavail"><strong>${esc(c.accountLabel)}</strong> — ${esc(c.unavailableReason || 'Unavailable')}</div>`).join('')}
       </details>`);
     }
@@ -593,17 +750,36 @@ export class ComposerController {
     this.el.pickerList.innerHTML = parts.join('') || '<div class="picker-unavail">No matching models found.</div>';
   }
 
+  _computeUsageLabel() {
+    if (this.compact || !this.store.activeConvId) return '';
+    const path = this.store.getActivePath();
+    let lastUsage = null;
+    let totalCost = 0;
+    for (const n of path) {
+      if (n.kind === 'assistant' && n.usage) {
+        lastUsage = n.usage;
+        if (Number(n.usage.cost || 0) > 0) totalCost += Number(n.usage.cost);
+      }
+    }
+    if (!lastUsage) return '';
+    const parts = [];
+    const inp = Number(lastUsage.input || lastUsage.inputTokens || 0);
+    const out = Number(lastUsage.output || lastUsage.outputTokens || 0);
+    if (inp > 0) parts.push(`${fmtCompactTokens(inp)} in`);
+    if (out > 0) parts.push(`${fmtCompactTokens(out)} out`);
+    if (totalCost > 0) parts.push(`$${totalCost.toFixed(3)}`);
+    return parts.join(' · ');
+  }
+
   sync() {
     this._renderChips();
 
-    // Destination toggle (compact Ctrl+K modal)
     if (this.el.askDestSeg) {
       for (const b of this.el.askDestSeg.querySelectorAll('[data-dest]')) {
         b.classList.toggle('active', b.dataset.dest === this.askDestMode);
       }
     }
 
-    // Branch / Edit banner
     if (this.branchParentId !== null) {
       this.el.branchBanner.hidden = false;
       this.el.branchText.textContent = this.branchBannerText || 'Branching from earlier turn';
@@ -611,63 +787,93 @@ export class ComposerController {
       this.el.branchBanner.hidden = true;
     }
 
-    // Model dial label
+    // Model trigger chip (quiet Classic `.model-pick` style)
     const targets = this.store.selectedTargets || [];
     if (!targets.length) {
-      this.el.modelBtn.textContent = 'Choose AI ▾';
+      this.el.modelBtn.innerHTML = `<span class="mname">Choose model</span>`;
       this.el.modelBtn.classList.remove('multi');
     } else if (targets.length === 1) {
       const t = targets[0];
       const conn = this.store.agents.find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
-      const prefix = conn ? conn.accountLabel : t.agentId;
-      this.el.modelBtn.textContent = `${prefix} · ${t.modelLabel} ▾`;
+      const prefix = conn && conn.account && conn.account !== 'default' ? `${conn.accountLabel} · ` : '';
+      this.el.modelBtn.innerHTML = `<span class="mname">${esc(prefix + (t.modelLabel || t.modelId))}</span>`;
+      this.el.modelBtn.title = `${conn ? conn.accountLabel : t.agentId} · ${t.modelLabel || t.modelId}`;
       this.el.modelBtn.classList.remove('multi');
     } else {
-      this.el.modelBtn.textContent = `Compare ${targets.length} AIs side by side ▾`;
+      this.el.modelBtn.innerHTML = `<span class="mname">${targets.length} models</span>`;
+      this.el.modelBtn.title = targets.map(t => t.modelLabel || t.modelId).join(' + ');
       this.el.modelBtn.classList.add('multi');
     }
 
-    // Prompt mode selector (when v1 modes are available)
+    // Prompt mode selector inside `+` menu + quiet active badge when non-default
     const modes = Array.isArray(this.store.modes) ? this.store.modes : [];
     if (modes.length && !this.compact) {
-      this.el.modeSelect.hidden = false;
+      this.el.modeWrap.hidden = false;
       const modeSig = modes.map(m => `${m.key}:${m.label}`).join('|');
       if (this.el.modeSelect.dataset.sig !== modeSig) {
         this.el.modeSelect.dataset.sig = modeSig;
-        this.el.modeSelect.innerHTML = `<option value="">Mode: Default</option>` +
-          modes.map(m => `<option value="${esc(m.key)}">Mode: ${esc(m.label || m.key)}</option>`).join('');
+        this.el.modeSelect.innerHTML = `<option value="">Default</option>` +
+          modes.map(m => `<option value="${esc(m.key)}">${esc(m.label || m.key)}</option>`).join('');
       }
       const curMode = this.store.selectedModeKey || '';
       if (this.el.modeSelect.value !== curMode) this.el.modeSelect.value = curMode;
+      const activeMode = modes.find(m => m.key === curMode);
+      if (activeMode) {
+        this.el.modeBadge.hidden = false;
+        this.el.modeBadge.textContent = activeMode.label || activeMode.key;
+      } else {
+        this.el.modeBadge.hidden = true;
+      }
     } else {
-      this.el.modeSelect.hidden = true;
+      this.el.modeWrap.hidden = true;
+      this.el.modeBadge.hidden = true;
     }
 
-    // Effort dial
+    if (this.el.toolsCompact) {
+      this.el.toolsCompact.hidden = this.compact || !this.store.activeConvId;
+    }
+
+    // Thinking depth chip + popover checkmarks
+    const effort = EFFORT_ORDER.includes(this.store.selectedEffort) ? this.store.selectedEffort : 'normal';
+    this.el.effortBtn.textContent = EFFORT_SHORT[effort];
+    this.el.effortBtn.title = `Thinking: ${EFFORT_LABELS[effort]} (Shift+Tab)`;
     for (const b of this.el.effortSeg.querySelectorAll('[data-effort]')) {
-      b.classList.toggle('active', b.dataset.effort === this.store.selectedEffort);
-      b.title = `Thinking depth: ${EFFORT_LABELS[b.dataset.effort]} (Shift+Tab)`;
+      const on = b.dataset.effort === effort;
+      b.classList.toggle('active', on);
+      const chk = b.querySelector('.v2-mini-check');
+      if (chk) chk.textContent = on ? '✓' : '';
     }
 
-    // Freedom / access dial with honest capability states
+    // Access / Freedom chip + popover items (honest capability note tucked inside popover!)
     const sup = this._accessSupportForTargets();
+    const acc = ACCESS_META[this.store.selectedAccess] ? this.store.selectedAccess : 'full';
+    this.el.accessBtn.textContent = ACCESS_META[acc].short;
+    this.el.accessBtn.title = `${ACCESS_META[acc].label} — ${ACCESS_META[acc].desc}`;
     let note = '';
     for (const b of this.el.accessSeg.querySelectorAll('[data-access]')) {
       const mode = b.dataset.access;
       const ok = sup[mode] ? sup[mode].ok : true;
+      const on = acc === mode;
       b.disabled = !ok;
-      b.classList.toggle('active', this.store.selectedAccess === mode);
-      b.title = ok ? '' : sup[mode].reason;
+      b.classList.toggle('active', on);
+      b.title = ok ? ACCESS_META[mode].desc : sup[mode].reason;
+      const chk = b.querySelector('.v2-mini-check');
+      if (chk) chk.textContent = on ? '✓' : '';
       if (!ok && mode === 'ask') note = sup[mode].reason;
     }
     this.el.capNote.hidden = !note;
     if (note) {
       const liveBtn = this.onOpenLiveTerminal
-        ? ` <button type="button" class="text-btn" data-open-live-term>Open in agent’s own screen →</button>`
+        ? ` <button type="button" class="text-btn" data-open-live-term>Open own screen →</button>`
         : '';
       this.el.capNote.innerHTML = `${esc(note)}${liveBtn}`;
     } else {
       this.el.capNote.innerHTML = '';
+    }
+
+    // Quiet center usage meter
+    if (this.el.usageMeter) {
+      this.el.usageMeter.textContent = this._computeUsageLabel();
     }
 
     // Busy state: Send vs Queue next + Stop button
@@ -676,11 +882,11 @@ export class ComposerController {
     this.el.sendBtn.textContent = this.submitting
       ? 'Sending…'
       : busy && this.branchParentId === null
-        ? 'Queue next'
+        ? 'Queue'
         : this.branchParentId !== null
-          ? 'Branch & send'
+          ? 'Branch'
           : targets.length > 1
-            ? `Ask ${targets.length} AIs`
+            ? `Ask ${targets.length}`
             : 'Send';
     this.el.sendBtn.disabled = this.submitting || !targets.length;
   }
@@ -690,7 +896,6 @@ export class ComposerController {
     const text = this.el.input.value.trim();
     if (!text && !this.parts.length && !this.images.length) return;
 
-    // Built-in `/compact` command works across every AI!
     const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(text);
     if (compactMatch && this.store.activeConvId) {
       this.submitting = true;

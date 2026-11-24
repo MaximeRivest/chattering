@@ -51,7 +51,7 @@ export class WorkspacePanel {
         <div>
           ${entries.map(e => `
             <button type="button" class="file-row" data-ftype="${esc(e.type)}" data-fpath="${esc(e.path)}">
-              <span>${e.type === 'dir' ? '📁 ' : '📄 '}${esc(e.name)}</span>
+              <span>${e.type === 'dir' ? '▸ ' : '· '}${esc(e.name)}${e.type === 'dir' ? '/' : ''}</span>
               <span style="font-size:11.5px;color:var(--text-faint)">${e.type === 'file' ? Math.ceil((e.size || 0) / 1024) + ' KB' : ''}</span>
             </button>
           `).join('') || '<div style="color:var(--text-muted);font-size:13px">Empty folder.</div>'}

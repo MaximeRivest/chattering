@@ -1,17 +1,8 @@
-// ONE Single Timeline Renderer for Chattering v2 — with true in-place DOM
-// reconciliation so streaming updates NEVER wipe earlier messages, never break
-// text selection, never re-render untouched Mermaid diagrams, and preserve
-// user-toggled <details> sections!
-//
-// Features:
-//   - User turns + context chips + Edit & branch / Branch here / sibling switcher
-//   - Single assistant replies, side-by-side multi-model columns, merge cards, compact checkpoints
-//   - Honest handoff receipt banners
-//   - Collapsible thinking & expandable tool cards with inline diffs
-//   - Clickable Approval & Question cards right inside the active reply
-//   - Regenerate answer + "Waiting for first word… · Ask again" stuck-model recovery
-//   - Multi-model actions (Continue from here / Include all / Merge answers)
-//   - Queued follow-ups strictly BELOW the active run
+// ONE Single Timeline Renderer for Chattering v2 — harmonized with Chattering's
+// quiet editorial transcript design (`design/01-tokens.md`, `design/43-conversation-surfaces.md`,
+// `conversation-reader.css`), with true in-place DOM reconciliation so streaming
+// updates NEVER wipe earlier messages, never break text selection, and preserve
+// user-toggled <details> sections.
 
 import { api } from './state.js';
 import { esc, renderMarkdown, renderDiffHtml } from './markdown.js';
@@ -20,14 +11,33 @@ const DEFAULT_ASK_AGAIN_MS = 90 * 1000;
 
 function statusLabel(status) {
   switch (status) {
-    case 'running': return 'Working…';
-    case 'waiting_approval': return 'Waiting for your OK';
+    case 'running': return 'working…';
+    case 'waiting_approval': return 'waiting for your OK';
     case 'completed': return '';
-    case 'cancelled': return 'Stopped';
-    case 'failed': return 'Failed';
-    case 'incomplete': return 'Incomplete';
+    case 'cancelled': return 'stopped';
+    case 'failed': return 'failed';
+    case 'incomplete': return 'incomplete';
     default: return status || '';
   }
+}
+
+function fmtCompactTokens(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (num >= 1000) return (num / 1000).toFixed(num >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  return String(Math.round(num));
+}
+
+function formatUsageMeta(usage) {
+  if (!usage || typeof usage !== 'object') return '';
+  const parts = [];
+  const inp = Number(usage.input || usage.inputTokens || 0);
+  const out = Number(usage.output || usage.outputTokens || 0);
+  if (inp > 0) parts.push(`${fmtCompactTokens(inp)} in`);
+  if (out > 0) parts.push(`${fmtCompactTokens(out)} out`);
+  if (Number(usage.cost || 0) > 0) parts.push(`$${Number(usage.cost).toFixed(3)}`);
+  return parts.join(' · ');
 }
 
 function askAgainThresholdMs() {
@@ -50,6 +60,95 @@ function waitingFirstWordInfo(node) {
   };
 }
 
+function summarizeStepGroup(items, nodeStatus) {
+  const tools = items.filter(it => it.block.kind === 'tool');
+  const thinks = items.filter(it => it.block.kind === 'thinking');
+  const anyRunning = tools.some(it => !it.block.done);
+  const anyErr = tools.some(it => it.block.isError);
+
+  if (!tools.length && thinks.length === 1) {
+    const chars = (thinks[0].block.text || '').length;
+    return {
+      countLabel: nodeStatus === 'running' ? 'thinking…' : 'thinking',
+      detail: `${chars} chars`,
+      anyErr: false,
+      anyRunning: nodeStatus === 'running',
+    };
+  }
+
+  const count = items.length;
+  const countLabel = `${count} ${count === 1 ? 'step' : 'steps'}`;
+  const names = [];
+  if (thinks.length) names.push('thinking');
+  const toolCounts = new Map();
+  for (const t of tools) {
+    const nm = String(t.block.name || 'tool');
+    toolCounts.set(nm, (toolCounts.get(nm) || 0) + 1);
+  }
+  for (const [nm, n] of toolCounts) {
+    names.push(n > 1 ? `${nm} ×${n}` : nm);
+  }
+  if (anyRunning) {
+    const active = tools.find(it => !it.block.done);
+    if (active && active.block.summary) names.push(String(active.block.summary).slice(0, 60));
+  }
+  const detail = names.join(' · ') + (anyErr ? ' · error' : '');
+  return { countLabel, detail, anyErr, anyRunning };
+}
+
+function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
+  const groupKey = `${node.id}:steps:${groupIdx}`;
+  const summary = summarizeStepGroup(items, node.status);
+  const hasPref = openDetailsSet && openDetailsSet.has(groupKey);
+  const isOpen = hasPref
+    ? openDetailsSet.get(groupKey)
+    : (node.status === 'running' || summary.anyErr);
+
+  const innerHtml = items.map(({ block: b, idx }) => {
+    if (b.kind === 'thinking') {
+      return `
+        <div class="v2-step-think">
+          <div class="v2-step-think-lbl">◌ thinking · ${(b.text || '').length} chars</div>
+          <div class="thinking-body">${esc(b.text)}</div>
+        </div>
+      `;
+    }
+    const toolKey = `${node.id}:tool:${b.callId || idx}`;
+    const hasToolPref = openDetailsSet && openDetailsSet.has(toolKey);
+    const toolOpen = hasToolPref ? openDetailsSet.get(toolKey) : (!b.done || !!b.isError);
+    const stateCls = b.isError ? 'tool-state err' : b.done ? 'tool-state ok' : 'tool-state';
+    const stateText = b.done ? (b.isError ? '✗ error' : '✓') : 'running…';
+    const outHtml = b.diff
+      ? `<div class="tool-output">${renderDiffHtml(b.diff)}</div>`
+      : b.output
+        ? `<pre class="tool-output">${esc(b.output)}</pre>`
+        : '';
+    return `
+      <details class="v2-tool-row" data-block-key="${esc(toolKey)}" ${toolOpen ? 'open' : ''}>
+        <summary>
+          <span class="v2-tool-glyph" aria-hidden="true">⚙</span>
+          <span class="tool-name">${esc(b.name || 'tool')}</span>
+          <span class="tool-summary">${esc(b.summary || '')}</span>
+          <span class="${stateCls}">${stateText}</span>
+        </summary>
+        ${outHtml}
+      </details>
+    `;
+  }).join('');
+
+  return `
+    <details class="toolgroup v2-steps${summary.anyErr ? ' has-err' : ''}" data-block-key="${esc(groupKey)}" ${isOpen ? 'open' : ''}>
+      <summary>
+        <span class="tg-label">
+          <span class="tg-count">${esc(summary.countLabel)}</span>
+          ${summary.detail ? `<span class="tg-detail" title="${esc(summary.detail)}">${esc(summary.detail)}</span>` : ''}
+        </span>
+      </summary>
+      <div class="v2-steps-body">${innerHtml}</div>
+    </details>
+  `;
+}
+
 function renderBlocksHtml(node, openDetailsSet) {
   const blocks = Array.isArray(node.blocks) && node.blocks.length
     ? node.blocks
@@ -59,52 +158,38 @@ function renderBlocksHtml(node, openDetailsSet) {
   if (!blocks.length && node.status === 'running') {
     const secLabel = waitInfo && waitInfo.elapsedSec >= 3 ? ` (${waitInfo.elapsedSec}s)` : '';
     return `
-      <div class="md-body waiting-first-word">
-        <span style="color:var(--text-faint)">Waiting for first word…${secLabel}</span>
+      <div class="md md-body waiting-first-word">
+        <span class="v2-wait-text">waiting for first word…${secLabel}</span>
         ${waitInfo && waitInfo.stuck ? `
-          <button type="button" class="turn-action-btn ask-again-btn" data-ask-again="${esc(node.id)}">Ask again</button>
+          <button type="button" class="turn-action-btn ask-again-btn" data-ask-again="${esc(node.id)}">ask again</button>
         ` : ''}
       </div>
     `;
   }
 
   const out = [];
+  let stepRun = [];
+  let stepGroupCount = 0;
+
+  const flushSteps = () => {
+    if (!stepRun.length) return;
+    out.push(renderStepGroupHtml(node, stepRun, stepGroupCount++, openDetailsSet));
+    stepRun = [];
+  };
+
   for (let idx = 0; idx < blocks.length; idx++) {
     const b = blocks[idx];
     if (!b) continue;
-    const blockKey = `${node.id}:${b.kind}:${b.callId || idx}`;
-    const hasPref = openDetailsSet && openDetailsSet.has(blockKey);
-    if (b.kind === 'thinking' && (b.text || '').trim()) {
-      const isOpen = hasPref ? openDetailsSet.get(blockKey) : (node.status === 'running');
-      out.push(`
-        <details class="thinking-box" data-block-key="${esc(blockKey)}" ${isOpen ? 'open' : ''}>
-          <summary>Thinking (${b.text.length} chars)</summary>
-          <div class="thinking-body">${esc(b.text)}</div>
-        </details>
-      `);
+    if (b.kind === 'thinking') {
+      if ((b.text || '').trim()) stepRun.push({ block: b, idx });
     } else if (b.kind === 'tool') {
-      const stateCls = b.isError ? 'tool-state err' : 'tool-state';
-      const stateText = b.done ? (b.isError ? 'error' : 'done') : 'running…';
-      const outHtml = b.diff
-        ? `<div class="tool-output">${renderDiffHtml(b.diff)}</div>`
-        : b.output
-          ? `<pre class="tool-output">${esc(b.output)}</pre>`
-          : '';
-      const isOpen = hasPref ? openDetailsSet.get(blockKey) : (!b.done || !!b.isError);
-      out.push(`
-        <details class="tool-card" data-block-key="${esc(blockKey)}" ${isOpen ? 'open' : ''}>
-          <summary>
-            <span class="tool-name">${esc(b.name || 'tool')}</span>
-            <span class="tool-summary">${esc(b.summary || '')}</span>
-            <span class="${stateCls}">${stateText}</span>
-          </summary>
-          ${outHtml}
-        </details>
-      `);
+      stepRun.push({ block: b, idx });
     } else if (b.kind === 'text' && (b.text || '').trim()) {
-      out.push(`<div class="md-body">${renderMarkdown(b.text)}</div>`);
+      flushSteps();
+      out.push(`<div class="md md-body">${renderMarkdown(b.text)}</div>`);
     }
   }
+  flushSteps();
   return out.join('');
 }
 
@@ -123,7 +208,7 @@ function renderApprovalHtml(apr) {
           }).join('')}
         </div>
       ` : `
-        <div style="font-size:12.5px;color:var(--text-muted)">
+        <div class="approval-resolved-note">
           ${esc(apr.resolution && apr.resolution.label ? `Answered: ${apr.resolution.label}` : `Status: ${apr.state}`)}
         </div>
       `}
@@ -142,12 +227,25 @@ function nodeSignature(node, aprs, extra = '') {
   const aSig = (aprs || []).map(a => `${a.id}:${a.state}:${a.resolvedAt || ''}`).join(',');
   const wait = waitingFirstWordInfo(node);
   const wSig = wait ? `w:${wait.elapsedSec}:${wait.stuck ? 1 : 0}` : '';
-  return `${node.id}|${node.status}|${node.updatedAt || ''}|${(node.text || '').length}|${node.errorText || ''}|${bSig}|${aSig}|${wSig}|${extra}`;
+  const uSig = node.usage ? `${node.usage.input || 0}/${node.usage.output || 0}` : '';
+  return `${node.id}|${node.status}|${node.updatedAt || ''}|${(node.text || '').length}|${node.errorText || ''}|${bSig}|${aSig}|${wSig}|${uSig}|${extra}`;
+}
+
+function modelLabelFor(ans) {
+  const parts = [];
+  if (ans.modelLabel) parts.push(ans.modelLabel);
+  else if (ans.agentId) parts.push(ans.agentId);
+  if (ans.agentId && ans.modelLabel && !ans.modelLabel.toLowerCase().includes(ans.agentId.toLowerCase())) {
+    parts.push(ans.agentId);
+  }
+  if (ans.effort && ans.effort !== 'normal') parts.push(ans.effort);
+  return parts.join(' · ') || 'AI';
 }
 
 function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
   const path = store.getActivePath();
   const rows = [];
+  let lastModelKey = '';
 
   for (let i = 0; i < path.length; i++) {
     const node = path[i];
@@ -177,13 +275,14 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
           ` : '';
 
           return `
-            <article class="turn-user" data-node-id="${esc(node.id)}" data-node-kind="user">
+            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}" data-node-id="${esc(node.id)}" data-node-kind="user" tabindex="0">
               ${partsHtml ? `<div class="turn-user-parts">${partsHtml}</div>` : ''}
               <div class="turn-user-text">${esc(node.text)}</div>
               <div class="turn-actions">
                 ${switcherHtml}
-                <button type="button" class="turn-action-btn" data-edit-node="${esc(node.id)}">Edit &amp; branch</button>
-                <button type="button" class="turn-action-btn" data-branch-node="${esc(node.id)}">Branch here</button>
+                <button type="button" class="turn-action-btn" data-copy-node="${esc(node.id)}" title="Copy message">copy</button>
+                <button type="button" class="turn-action-btn" data-edit-node="${esc(node.id)}" title="Edit and create a sibling branch">edit</button>
+                <button type="button" class="turn-action-btn" data-branch-node="${esc(node.id)}" title="Continue a new branch from here">branch</button>
               </div>
             </article>
           `;
@@ -195,7 +294,22 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
         const answers = store.getChildren(node.id).filter(n => n.kind === 'assistant' || n.kind === 'merge');
         const isMulti = answers.length > 1;
         const completedAssistants = answers.filter(a => a.kind === 'assistant' && a.text && a.text.trim());
-        const groupSig = `${isMulti ? 'M' : 'S'}|sel:${nextOnPath.id}|` + answers.map(a =>
+
+        let showModelBar = false;
+        let barLabel = '';
+        if (!isMulti && answers.length === 1) {
+          const solo = answers[0];
+          const curModelKey = `${solo.agentId || ''}:${solo.modelId || solo.modelLabel || ''}:${solo.effort || ''}`;
+          if (curModelKey && curModelKey !== lastModelKey) {
+            showModelBar = true;
+            barLabel = modelLabelFor(solo);
+          }
+          lastModelKey = curModelKey;
+        } else {
+          lastModelKey = '';
+        }
+
+        const groupSig = `${isMulti ? 'M' : 'S'}|bar:${showModelBar ? barLabel : ''}|sel:${nextOnPath.id}|` + answers.map(a =>
           nodeSignature(a, approvalsByNode.get(a.id) || [], a.id === nextOnPath.id ? 'sel' : '')
         ).join('||');
 
@@ -208,39 +322,53 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
               const isSelected = ans.id === nextOnPath.id;
               const cardCls = [
                 'answer-card',
+                isMulti ? 'multi-col' : 'single-prose',
                 isMulti && isSelected ? 'selected-col' : '',
                 ans.kind === 'merge' ? 'merge-card' : '',
+                ans.status === 'running' ? 'is-running' : '',
               ].filter(Boolean).join(' ');
               const aprs = approvalsByNode.get(ans.id) || [];
               const stText = statusLabel(ans.status);
               const receipt = ans.handoffReceipt && ans.handoffReceipt.summary
-                ? `<div class="handoff-receipt">${esc(ans.handoffReceipt.summary)}</div>`
+                ? `<div class="abortbar handoff-receipt">⇄ ${esc(ans.handoffReceipt.summary)}</div>`
                 : '';
+              const usageStr = formatUsageMeta(ans.usage);
+
+              // Single assistant replies stay quiet and borderless like Classic
+              // Chattering (only showing a subtle status line while active).
+              // Multi-model columns and merge replies show a clean column header.
+              const showCardHdr = isMulti || ans.kind === 'merge';
+              const showLiveStatus = !showCardHdr && stText && ans.status !== 'running';
+              const hdrHtml = showCardHdr ? `
+                <div class="answer-hdr">
+                  <div class="answer-who">
+                    <b>${esc(ans.kind === 'merge' ? 'Merged answer' : (ans.modelLabel || ans.agentId || 'AI'))}</b>
+                    ${ans.agentId ? `<span class="answer-sub">${esc(ans.agentId)}${ans.effort && ans.effort !== 'normal' ? ' · ' + esc(ans.effort) : ''}</span>` : ''}
+                  </div>
+                  ${isMulti && isSelected ? `<span class="answer-current-tag">continues from here</span>` : ''}
+                  ${stText ? `<span class="status-pill ${esc(ans.status)}">${esc(stText)}</span>` : ''}
+                </div>
+              ` : (showLiveStatus ? `<div class="answer-live-status ${esc(ans.status)}">${esc(stText)}</div>` : '');
 
               return `
-                <article class="${cardCls}" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}">
-                  <div class="answer-hdr">
-                    <div class="answer-who">
-                      <span>${esc(ans.modelLabel || ans.agentId || 'AI')}</span>
-                      ${ans.agentId ? `<span class="agent-pill">${esc(ans.agentId)}</span>` : ''}
-                      ${ans.effort ? `<span class="agent-pill">${esc(ans.effort)}</span>` : ''}
-                    </div>
-                    ${stText ? `<span class="status-pill ${esc(ans.status)}">${esc(stText)}</span>` : ''}
-                  </div>
+                <article class="${cardCls}" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}" tabindex="0">
                   ${receipt}
+                  ${hdrHtml}
                   ${renderBlocksHtml(ans, openDetailsSet)}
                   ${aprs.map(renderApprovalHtml).join('')}
                   ${ans.errorText ? `<div class="error-banner">${esc(ans.errorText)}</div>` : ''}
                   <div class="turn-actions">
+                    ${usageStr ? `<span class="turn-usage">${esc(usageStr)}</span>` : ''}
+                    ${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}
                     ${isMulti ? `
                       <button type="button" class="turn-action-btn" data-select-head="${esc(ans.id)}">
-                        ${isSelected ? '✓ Continuing from here' : 'Continue from here'}
+                        ${isSelected ? '✓ continuing here' : 'continue here'}
                       </button>
                     ` : `
-                      <button type="button" class="turn-action-btn" data-branch-node="${esc(ans.id)}">Branch from here</button>
+                      <button type="button" class="turn-action-btn" data-branch-node="${esc(ans.id)}" title="Branch from here">branch</button>
                     `}
                     ${ans.kind === 'assistant' && ans.status !== 'running' ? `
-                      <button type="button" class="turn-action-btn" data-regen-user="${esc(node.id)}" title="Ask again for another reply side by side">Regenerate</button>
+                      <button type="button" class="turn-action-btn" data-regen-user="${esc(node.id)}" title="Ask again for another reply side by side">regenerate</button>
                     ` : ''}
                   </div>
                 </article>
@@ -249,14 +377,19 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
 
             const multiBar = isMulti && completedAssistants.length >= 2 ? `
               <div class="multi-bar">
-                <button type="button" class="ghost-btn" data-include-all="${esc(node.id)}">Include all ${completedAssistants.length} answers in next message</button>
+                <button type="button" class="ghost-btn" data-include-all="${esc(node.id)}">Include all ${completedAssistants.length} answers</button>
                 <button type="button" class="ghost-btn" data-merge-user="${esc(node.id)}">Merge answers into one</button>
               </div>
             ` : '';
 
+            const modelBarHtml = showModelBar
+              ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>`
+              : '';
+
             return `
               <div class="turn-answers-wrap">
-                <div class="turn-answers-grid ${isMulti ? '' : 'single'}">${cardsHtml}</div>
+                ${modelBarHtml}
+                <div class="turn-answers-grid ${isMulti ? 'multi' : 'single'}">${cardsHtml}</div>
                 ${multiBar}
               </div>
             `;
@@ -273,35 +406,35 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
         render: () => {
           const stText = statusLabel(node.status);
           return `
-            <article class="answer-card compact-card" data-node-id="${esc(node.id)}" data-node-kind="compact" data-status="${esc(node.status)}">
-              <div class="answer-hdr">
-                <div class="answer-who">
-                  <span>◈ Compacted summary</span>
-                  ${node.modelLabel ? `<span class="agent-pill">${esc(node.modelLabel)}</span>` : ''}
-                </div>
-                ${stText ? `<span class="status-pill ${esc(node.status)}">${esc(stText)}</span>` : ''}
+            <details class="v2-compact-mark answer-card compact-card" data-node-id="${esc(node.id)}" data-node-kind="compact" data-status="${esc(node.status)}" ${node.status === 'running' ? 'open' : ''}>
+              <summary>▤ compacted${node.modelLabel ? ' · ' + esc(node.modelLabel) : ''}${stText ? ' · ' + esc(stText) : ''} · the model continues from the summary</summary>
+              <div class="v2-compact-body">
+                ${renderBlocksHtml(node, openDetailsSet)}
+                ${node.errorText ? `<div class="error-banner">${esc(node.errorText)}</div>` : ''}
               </div>
-              ${renderBlocksHtml(node, openDetailsSet)}
-              ${node.errorText ? `<div class="error-banner">${esc(node.errorText)}</div>` : ''}
-            </article>
+            </details>
           `;
         },
       });
     } else if (node.kind === 'assistant' || node.kind === 'merge') {
       const aprs = approvalsByNode.get(node.id) || [];
-      const sig = nodeSignature(node, aprs, 'solo');
+      const curModelKey = `${node.agentId || ''}:${node.modelId || node.modelLabel || ''}:${node.effort || ''}`;
+      const showModelBar = curModelKey && curModelKey !== lastModelKey;
+      const barLabel = showModelBar ? modelLabelFor(node) : '';
+      lastModelKey = curModelKey;
+      const sig = nodeSignature(node, aprs, 'solo:' + barLabel);
       rows.push({
         key: `solo:${node.id}`,
         sig,
         isAssistantGroup: true,
         render: () => `
-          <article class="answer-card" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}">
-            <div class="answer-hdr">
-              <div class="answer-who"><span>${esc(node.modelLabel || node.agentId || 'AI')}</span></div>
-            </div>
-            ${renderBlocksHtml(node, openDetailsSet)}
-            ${aprs.map(renderApprovalHtml).join('')}
-          </article>
+          <div class="turn-answers-wrap">
+            ${showModelBar ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>` : ''}
+            <article class="answer-card single-prose" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}" tabindex="0">
+              ${renderBlocksHtml(node, openDetailsSet)}
+              ${aprs.map(renderApprovalHtml).join('')}
+            </article>
+          </div>
         `,
       });
     }
@@ -404,11 +537,11 @@ export function renderTimeline({
         </div>
       ` : '') + store.queue.map(q => `
         <div class="queue-card" data-queue-id="${esc(q.id)}">
-          <div>
-            <div class="queue-label">${q.state === 'held' ? 'Held · paused' : 'Queued · runs next'}</div>
+          <div class="queue-body">
+            <div class="queue-label">${q.state === 'held' ? 'held · paused' : 'queued · runs next'}</div>
             <div class="queue-text">${esc((q.envelope && q.envelope.text) || '')}</div>
           </div>
-          <button type="button" class="ghost-btn" data-cancel-queue="${esc(q.id)}">Cancel</button>
+          <button type="button" class="turn-action-btn" data-cancel-queue="${esc(q.id)}">cancel</button>
         </div>
       `).join('');
     }
@@ -439,13 +572,25 @@ export function bindTimelineEvents(listEl, queueEl) {
     if (!h) return;
     const { store, onEditTurn, onBranchFrom, onIncludeAll, onToast } = h;
 
-    const copyBtn = e.target.closest('[data-copy-code]');
-    if (copyBtn) {
-      const code = copyBtn.parentElement && copyBtn.parentElement.querySelector('code');
+    const copyCodeBtn = e.target.closest('[data-copy-code]');
+    if (copyCodeBtn) {
+      const code = copyCodeBtn.parentElement && copyCodeBtn.parentElement.querySelector('code');
       if (code) {
         navigator.clipboard?.writeText(code.textContent || '').catch(() => {});
-        copyBtn.textContent = 'Copied';
-        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
+        copyCodeBtn.textContent = 'Copied';
+        setTimeout(() => { copyCodeBtn.textContent = 'Copy'; }, 1200);
+      }
+      return;
+    }
+
+    const copyNodeBtn = e.target.closest('[data-copy-node]');
+    if (copyNodeBtn) {
+      const node = store.nodes.get(copyNodeBtn.dataset.copyNode);
+      if (node && node.text) {
+        navigator.clipboard?.writeText(node.text).catch(() => {});
+        const prev = copyNodeBtn.textContent;
+        copyNodeBtn.textContent = 'copied';
+        setTimeout(() => { if (copyNodeBtn.isConnected) copyNodeBtn.textContent = prev; }, 1200);
       }
       return;
     }

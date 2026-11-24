@@ -19,8 +19,9 @@
 <link rel="stylesheet" href="/v2/ui/styles.css">
 <style>
   body.v2-view #view { padding: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; height: 100% !important; max-width: none !important; }
+  body.phone-shell.v2-view #view { padding-bottom: calc(var(--phone-bar-h, 0px) + var(--sai-bottom, 0px)) !important; }
   body.v2-view #view > .v2-chat-root { flex: 1; min-height: 0; }
-  #v2ToggleBtn.on, #sideV2Btn.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  body.zen:not(.home) .v2-chat-root.v2-embedded .conv-header { display: none !important; }
 </style>
 <script src="/document-look.js"></script>
 <script src="/citations.js"></script>
