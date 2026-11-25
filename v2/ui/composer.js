@@ -834,6 +834,24 @@ export class ComposerController {
   }
 
   sync() {
+    const readOnly = !this.compact && !!this.store.activeConvId && this.store.canAct === false;
+    if (this.el.box) this.el.box.hidden = readOnly;
+    let roBar = this.hostEl.querySelector('[data-v2-readonly-bar]');
+    if (readOnly) {
+      if (!roBar) {
+        roBar = document.createElement('div');
+        roBar.className = 'v2-readonly-bar';
+        roBar.dataset.v2ReadonlyBar = '1';
+        roBar.textContent = 'Read only — you can read this conversation, but not write in it.';
+        this.hostEl.appendChild(roBar);
+      }
+      roBar.hidden = false;
+      this.el.input.disabled = true;
+      return;
+    }
+    if (roBar) roBar.hidden = true;
+    this.el.input.disabled = false;
+
     this._renderChips();
 
     if (this.el.askDestSeg) {

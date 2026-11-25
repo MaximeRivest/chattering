@@ -127,7 +127,7 @@ function peopleTyping() {
   clearTimeout(peopleTyping.t);
   peopleTyping.t = setTimeout(() => peopleReportRoute({ kind: 'viewing' }), 6500);
 }
-window.addEventListener('chattering:route', () => { peopleKind = 'viewing'; peoplePosition = null; peopleReportRoute(); peopleFollowRouteChanged(); });
+window.addEventListener('chattering:route', () => { peopleKind = 'viewing'; peoplePosition = null; peopleReportRoute(); peopleFollowRouteChanged(); renderConversationPresence(); refreshShareControl(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { peopleState.lastReport = ''; peopleReportRoute({ position: peoplePosition }); } });
 
 /* ---- where exactly: the position that "take me there" lands on ---- */
@@ -150,6 +150,21 @@ function peopleSetPosition(position, kind) {
 // forced layout again and again while a long conversation was landing) is
 // the fallback only when nothing is hit.
 function peopleReadingEntry() {
+  if (typeof viewKind !== 'undefined' && viewKind === 'v2') {
+    const scroller = document.querySelector('[data-v2="timelineScroll"]');
+    const list = document.querySelector('[data-v2="timelineList"]');
+    if (!scroller || !list) return null;
+    const vr = scroller.getBoundingClientRect(), tr = list.getBoundingClientRect();
+    const x = Math.min(Math.max(tr.left + tr.width / 2, vr.left + 1), vr.right - 1);
+    for (let y = vr.top + 8, n = 0; n < 12 && y < vr.bottom; y += 24, n++) {
+      const hit = document.elementFromPoint(x, y);
+      const node = hit && hit.closest && hit.closest('[data-node-id]');
+      if (node && list.contains(node)) return node.dataset.nodeId;
+    }
+    const line = vr.top + 8;
+    const el = [...list.querySelectorAll('[data-node-id]')].find(e => e.getBoundingClientRect().bottom > line && e.getClientRects().length);
+    return el ? el.dataset.nodeId : null;
+  }
   const view = $('view');
   if (!view || typeof viewKind === 'undefined' || viewKind !== 'conversation') return null;
   const transcript = $('conversationTranscript');
@@ -165,6 +180,20 @@ function peopleReadingEntry() {
   const el = [...transcript.querySelectorAll('.msg[data-eid]')].find(e => e.getBoundingClientRect().bottom > line && e.getClientRects().length);
   return el ? el.dataset.eid : null;
 }
+function peopleAttachV2Scroll(scroller) {
+  if (!scroller || scroller._peopleScrollBound) return;
+  scroller._peopleScrollBound = true;
+  let timer = 0;
+  scroller.addEventListener('scroll', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (typeof viewKind === 'undefined' || viewKind !== 'v2') return;
+      const entry = peopleReadingEntry();
+      if (entry) peopleSetPosition({ entry });
+    }, 180);
+  }, { passive: true });
+}
+window.peopleAttachV2Scroll = peopleAttachV2Scroll;
 function peopleEditorLine() {
   if (typeof fileWs === 'undefined' || !fileWs || !fileWs.editor || !fileWs.editor.selection) return null;
   try { return Number(fileWs.editor.selection().line) || null; } catch { return null; }
@@ -186,7 +215,8 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('input', e => {
     const t = e.target;
     if (!(t instanceof HTMLTextAreaElement)) return;
-    if (t.id === 'agentText' || t.closest('.draft-view, .conversation-draft, .agent-compose')) peopleTyping();
+    const isV2Main = t.matches('.composer-textarea, [data-input]') && !!t.closest('.v2-chat-root') && !t.closest('.modal-backdrop');
+    if (t.id === 'agentText' || isV2Main || t.closest('.draft-view, .conversation-draft, .agent-compose')) peopleTyping();
   }, true);
   // The file editor: the cursor line, and "editing" while keys land.
   const editorEvent = e => { if (e.target && e.target.closest && e.target.closest('#codeEditor, #docEditor')) { if (e.type === 'keydown') peopleEditingUntil = Date.now() + 6000; peopleEditorTick(); } };
@@ -225,10 +255,14 @@ async function composeShareAttach(name, ta) {
   if (!ta || !name || !window.chatteringMe || typeof collabJoin !== 'function') return;
   if (composeShare && composeShare.name === name && composeShare.ta === ta && ta.isConnected) return;
   if (composeShare && composeShare.name !== name) composeShareDetach();
-  const host = ta.closest('.agent-compose') || ta.parentElement;
+  const host = ta.closest('.agent-compose, .composer-box') || ta.parentElement;
   const grow = () => {
     if (typeof autoGrowCompose === 'function') autoGrowCompose();
     if (typeof updateComposeMin === 'function') updateComposeMin();
+    if (ta.classList.contains('composer-textarea')) {
+      ta.style.height = 'auto';
+      ta.style.height = Math.min(220, Math.max(40, ta.scrollHeight)) + 'px';
+    }
     if (composeShare && composeShare.draw) composeShare.draw();
     // A draft keeps its text in this browser too: what others typed must
     // survive a reload here as well.
@@ -267,14 +301,19 @@ function composeShareStrip(c) {
 }
 // Called by the conversation and draft renderers once the composer is on the page.
 function composeShareCheck() {
-  const ta = $('agentText');
   const kind = typeof viewKind !== 'undefined' ? viewKind : '';
+  if (kind === 'v2') {
+    const v2Ta = document.querySelector('.v2-chat-root [data-v2="mainComposerHost"] textarea[data-input]');
+    if (!v2Ta || v2Ta.disabled || !activeRel || activeRel === 'v2:draft') { composeShareDetach(); return; }
+    return composeShareAttach('compose:' + activeRel, v2Ta);
+  }
+  const ta = $('agentText');
   if (!ta) { composeShareDetach(); return; }
   if (kind === 'conversation' && typeof activeRel !== 'undefined' && activeRel) return composeShareAttach('compose:' + activeRel, ta);
   if (kind === 'draft' && typeof draftState !== 'undefined' && draftState) return composeShareAttach('draft:' + draftState.d.id, ta);
   composeShareDetach();
 }
-window.addEventListener('chattering:route', () => { const k = typeof viewKind !== 'undefined' ? viewKind : ''; if (k !== 'conversation' && k !== 'draft') composeShareDetach(); });
+window.addEventListener('chattering:route', () => { const k = typeof viewKind !== 'undefined' ? viewKind : ''; if (k !== 'conversation' && k !== 'draft' && k !== 'v2') composeShareDetach(); });
 document.addEventListener('input', e => { if (e.target && e.target.id === 'agentText') peopleTyping(); });
 
 /* ---- header: me, and the others on this install ---- */
@@ -424,6 +463,15 @@ async function peopleGoTo(p, { byFollow = false } = {}) {
   return false;
 }
 function peopleScrollToEntry(eid) {
+  if (typeof viewKind !== 'undefined' && viewKind === 'v2') {
+    const scroller = document.querySelector('[data-v2="timelineScroll"]');
+    const el = scroller && [...scroller.querySelectorAll(`[data-v2="timelineList"] [data-node-id="${CSS.escape(eid)}"]`)].find(e => e.getClientRects().length);
+    if (!el) return false;
+    scroller.scrollTo({ top: scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12, behavior: 'smooth' });
+    el.classList.add('presence-landing');
+    setTimeout(() => el.classList.remove('presence-landing'), 1600);
+    return true;
+  }
   const view = $('view');
   const el = view && [...view.querySelectorAll(`#conversationTranscript .msg[data-eid="${CSS.escape(eid)}"]`)].find(e => e.getClientRects().length);
   if (!el) return false;
@@ -641,15 +689,18 @@ function renderProjectPeopleActivity() {
 
 // "Lilly is typing…" under the conversation title; bubbles on list rows.
 function renderConversationPresence() {
-  const host = $('convPresence');
-  if (!host) return;
+  const hosts = [$('convPresence'), document.querySelector('[data-v2="convPresence"]')].filter(Boolean);
+  if (!hosts.length) return;
   const route = peopleCurrentRoute();
   const here = peopleVisiblePresence(peopleState.people.filter(p => p.route === route));
-  if (!here.length) { host.hidden = true; host.innerHTML = ''; return; }
-  host.hidden = false;
+  if (!here.length) {
+    for (const host of hosts) { host.hidden = true; host.innerHTML = ''; }
+    return;
+  }
   const typing = here.filter(p => p.kind === 'typing').map(p => p.user.name);
   const label = typing.length ? typing.join(', ') + (typing.length === 1 ? ' is' : ' are') + ' typing…' : here.length === 1 ? here[0].user.name + ' is here too' : here.length + ' others are here';
-  host.innerHTML = here.map(p => userBubble(p.user, p.kind === 'typing' ? 'typing' : '')).join('') + `<span class="presence-label">${esc(label)}</span>`;
+  const html = here.map(p => userBubble(p.user, p.kind === 'typing' ? 'typing' : '')).join('') + `<span class="presence-label">${esc(label)}</span>`;
+  for (const host of hosts) { host.hidden = false; host.innerHTML = html; }
 }
 function renderPresenceMarks() {
   const byKey = new Map(), byFile = new Map();
@@ -715,24 +766,37 @@ function participantsHtml(s) {
 let shareState = null;
 function shareLabel(summary) { return summary === 'everyone on this machine' ? 'shared with everyone here' : 'hidden: ' + summary.replace(/^only /, 'only '); }
 async function refreshShareControl() {
-  const btn = $('shareBtn');
-  if (!btn) return;
+  const classicBtn = $('shareBtn');
+  const v2Btn = document.querySelector('[data-v2="shareBtn"]');
+  const btns = [classicBtn, v2Btn].filter(Boolean);
+  if (!btns.length) return;
+  const hideAll = () => { for (const b of btns) b.hidden = true; };
   // Nothing to ask before the live stream said who we are.
-  if (!peopleState.me) { btn.hidden = true; return; }
+  if (!peopleState.me) { hideAll(); return; }
   const key = typeof activeRel !== 'undefined' && (viewKind === 'conversation' || viewKind === 'v2') && activeRel !== 'v2:draft' ? activeRel : null;
   const m = viewKind === 'project' ? /project=([^&]+)/.exec(currentHash || '') : null;
   const project = m ? decodeURIComponent(m[1]) : null;
-  if (!key && !project) { btn.hidden = true; return; }
+  if (!key && !project) { hideAll(); return; }
   try {
     const d = await (await fetch('/api/access?' + (key ? 'id=' + encodeURIComponent(key) : 'project=' + encodeURIComponent(project)))).json();
-    if (d.error) { btn.hidden = true; return; }
+    if (d.error) { hideAll(); return; }
     shareState = { ...d, key, project };
-    btn.hidden = false;
-    btn.textContent = d.object ? '⊘' : '◎';
-    btn.title = (d.object ? 'Hidden — ' + d.summary : 'Shared with everyone on this machine') + (d.own ? ' · change' : '');
-    btn.classList.toggle('restricted', !!d.object);
-  } catch { btn.hidden = true; }
+    const glyph = d.object ? '⊘' : '◎';
+    const title = (d.object ? 'Hidden — ' + d.summary : 'Shared with everyone on this machine') + (d.own ? ' · change' : '');
+    for (const b of btns) {
+      b.hidden = false;
+      b.textContent = glyph;
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.classList.toggle('restricted', !!d.object);
+    }
+  } catch { hideAll(); }
 }
+window.peopleSyncV2 = function () {
+  renderConversationPresence();
+  refreshShareControl();
+  composeShareCheck();
+};
 async function openShareForKey(key) {
   if (!key) return;
   try {
@@ -774,7 +838,14 @@ function openShareDialog() {
   const close = () => dlg.remove();
   dlg.querySelector('#shareClose').onclick = close;
   const byLink = dlg.querySelector('#shareByLink');
-  if (byLink) byLink.onclick = () => { close(); SharesUI.openConversation(d.key, (typeof current !== 'undefined' && current && current.key === d.key && current.title) || ''); };
+  if (byLink) byLink.onclick = () => {
+    close();
+    const v2Conv = window._v2ChatHandle && window._v2ChatHandle.store && window._v2ChatHandle.store.conversation;
+    const fromV2 = v2Conv && ('v2:' + v2Conv.id) === d.key && v2Conv.title;
+    const fromCurrent = typeof current !== 'undefined' && current && current.key === d.key && current.title;
+    const fromSessions = typeof sessions !== 'undefined' && Array.isArray(sessions) && (sessions.find(s => s && s.key === d.key) || {}).title;
+    SharesUI.openConversation(d.key, fromCurrent || fromV2 || fromSessions || d.title || '');
+  };
   if (!d.key && peopleManages()) bindInviteSection(dlg, d.project);
   dlg.addEventListener('click', e => { if (e.target === dlg) close(); });
   dlg.querySelectorAll('input[name=shareMode]').forEach(r => r.onchange = () => { dlg.querySelector('.share-list').hidden = dlg.querySelector('input[name=shareMode]:checked').value !== 'listed'; });

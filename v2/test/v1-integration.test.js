@@ -237,6 +237,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const unusedCli = path.join(home, 'unused-cli');
   fs.writeFileSync(unusedCli, `#!${process.execPath}\nprocess.exit(1);\n`, { mode: 0o755 });
 
+  const previewPort = await freePort();
   let log = '';
   const child = spawn(process.execPath, ['server.js'], {
     cwd: ROOT,
@@ -244,6 +245,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       ...process.env,
       ...homeEnv(home),
       PORT: String(port),
+      CHATTERING_PREVIEW_PORT: String(previewPort),
       CHATTERING_TLS_PORT: String(tlsPort),
       CHATTERING_NO_WATCH: '1',
       CHATTERING_NO_LEDGER: '1',
@@ -347,17 +349,32 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const lillyCookie = (signIn.headers.get('set-cookie') || '').split(';')[0];
   assert.ok(lillyCookie, 'Lilly received session cookie');
 
-  // Lilly MUST NOT see Owner's unshared private v2 conversation
-  const lillyList = await (await get('/api/v2/conversations', lillyCookie)).json();
-  assert.equal(lillyList.conversations.some(c => c.id === ownerConv.id), false, 'Lilly must not see owner private v2 chats');
-  const lillyPeek = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
-  assert.equal(lillyPeek.status, 403, 'Lilly direct fetch of owner private v2 chat must return 403');
-  const lillyRecords = await (await get('/api/records/search?q=Antigravity', lillyCookie)).json();
-  assert.equal((lillyRecords.hits || []).some(h => h.key === 'v2:' + ownerConv.id), false, 'Lilly /api/records/search must not leak owner private v2 chat');
-  const lillyMoveDenied = await put('/api/conversation/project', { id: 'v2:' + ownerConv.id, project: 'shared-lab' }, lillyCookie);
-  assert.equal(lillyMoveDenied.status, 403, 'Lilly PUT /api/conversation/project must be 403 on owner private v2 chat');
+  // Household sharing model (design/46):
+  //   - Household members on the same machine see & act on unhidden conversations by default.
+  //   - Hiding a conversation (`mode: 'listed', listed: {}`) removes it from lists, search, and direct reads.
+  //   - Explicit `see` -> read-only (`canAct: false`, PATCH 403); `act` -> writable; back to `everyone` -> shared again!
+  //   - Owner always sees every conversation on this machine (even hidden member chats).
+  const lillyDefault = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
+  assert.equal(lillyDefault.status, 200, 'Household member sees unhidden owner v2 chat by default');
+  assert.equal((await lillyDefault.json()).canAct, true, 'Household member can act by default');
 
-  // Explicit sharing via /api/access: Owner grants Lilly read-only ('see'), then read-write ('act')!
+  const hideFromLilly = await put('/api/access', {
+    id: 'v2:' + ownerConv.id,
+    mode: 'listed',
+    listed: {},
+  });
+  assert.equal(hideFromLilly.status, 200, 'Owner hides v2 conversation from household');
+
+  const lillyList = await (await get('/api/v2/conversations', lillyCookie)).json();
+  assert.equal(lillyList.conversations.some(c => c.id === ownerConv.id), false, 'Lilly must not see hidden owner v2 chats');
+  const lillyPeek = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
+  assert.equal(lillyPeek.status, 403, 'Lilly direct fetch of hidden owner v2 chat must return 403');
+  const lillyRecords = await (await get('/api/records/search?q=Antigravity', lillyCookie)).json();
+  assert.equal((lillyRecords.hits || []).some(h => h.key === 'v2:' + ownerConv.id), false, 'Lilly /api/records/search must not leak hidden owner v2 chat');
+  const lillyMoveDenied = await put('/api/conversation/project', { id: 'v2:' + ownerConv.id, project: 'shared-lab' }, lillyCookie);
+  assert.equal(lillyMoveDenied.status, 403, 'Lilly PUT /api/conversation/project must be 403 on hidden owner v2 chat');
+
+  // Explicit sharing via /api/access: Owner grants Lilly read-only ('see'), then read-write ('act'), then 'everyone'!
   const grantSee = await put('/api/access', {
     id: 'v2:' + ownerConv.id,
     mode: 'listed',
@@ -380,21 +397,100 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const lillyMutateOk = await patch(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, { title: 'Shared roadmap (edited)' }, lillyCookie);
   assert.equal(lillyMutateOk.status, 200, 'act-shared v2 chat allows edits');
 
+  // Switching back to "everyone on this machine" must keep it shared with household members (not hide it!)
+  const backToEveryone = await put('/api/access', {
+    id: 'v2:' + ownerConv.id,
+    mode: 'everyone',
+    listed: {},
+  });
+  assert.equal(backToEveryone.status, 200);
+  const lillyAfterEveryone = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, lillyCookie);
+  assert.equal(lillyAfterEveryone.status, 200, 'Switching share rule back to everyone keeps v2 chat visible to household');
+
   // Hub shared project memory loads for Lilly via /api/v2/projects/memory!
   const memRes = await (await get(`/api/v2/projects/memory?cwd=${encodeURIComponent(sharedProjDir)}&projectId=shared-lab`, lillyCookie)).json();
   assert.ok(memRes.memory && memRes.memory.text.includes('Hub shared overview for shared-lab'), 'hub NOTES_DIR project memory loads for Lilly');
   assert.ok(memRes.memory.text.includes('Shared lab local instructions'), 'local AGENTS.md also merged');
 
-  // Lilly creates her own private v2 conversation; Owner MUST NOT see it; /api/search finds it for Lilly!
+  // Lilly creates her own v2 conversation and hides it: Owner ALWAYS sees everything on this machine (design/46),
+  // while another household member (or guest) cannot!
   const lillyConv = (await (await post('/api/v2/conversations', { title: 'Lilly quantum spectroscopy notes', cwd: home }, lillyCookie)).json()).conversation;
   assert.ok(lillyConv && lillyConv.id);
+  const lillyHide = await put('/api/access', { id: 'v2:' + lillyConv.id, mode: 'listed', listed: {} }, lillyCookie);
+  assert.equal(lillyHide.status, 200, 'Lilly can hide her own v2 conversation');
   const ownerList = await (await get('/api/v2/conversations')).json();
-  assert.equal(ownerList.conversations.some(c => c.id === lillyConv.id), false, 'Owner must not see Lilly private v2 chat');
+  assert.equal(ownerList.conversations.some(c => c.id === lillyConv.id), true, 'Owner sees all conversations on this machine');
 
   const lillySearch = await (await get('/api/search?q=spectroscopy', lillyCookie)).json();
   assert.ok(lillySearch.groups.some(g => g.v2 && g.v2Id === lillyConv.id), 'v1 /api/search finds Lilly v2 chat');
-  const ownerSearch = await (await get('/api/search?q=spectroscopy')).json();
-  assert.equal(ownerSearch.groups.some(g => g.v2Id === lillyConv.id), false, 'v1 /api/search respects multi-user isolation');
+
+  // Invited Guest flow (POST /api/invites + /invite/claim):
+  //   - Guest sees ONLY their invited project (`shared-lab`), never unshared conversations
+  //   - Guest GET /api/v2/agents (even with no query params!) and /api/v2/projects/memory succeed (not 403!)
+  //   - Guest reading a shared v2 conversation gets canAct=false on read-only invite
+  const sharedConv = (await (await post('/api/v2/conversations', { title: 'Shared lab kickoff', cwd: sharedProjDir, projectId: 'shared-lab' })).json()).conversation;
+  assert.ok(sharedConv && sharedConv.id);
+  const sharedSend = await post(`/api/v2/conversations/${sharedConv.id}/send`, {
+    text: 'Kickoff note for shared-lab', accessMode: 'full',
+    targets: [{ agentId: 'agy', modelId: 'gemini-4-neon', effort: 'normal' }],
+  });
+  assert.equal(sharedSend.status, 200, await sharedSend.text());
+  await until(async () => {
+    const snap = await (await get(`/api/v2/conversations/${sharedConv.id}`)).json();
+    return snap.nodes.find(n => n.kind === 'assistant' && n.status !== 'running');
+  }, 5000, 'shared-lab kickoff reply');
+  const invRes = await (await post('/api/invites', { project: 'shared-lab', right: 'see', name: 'GuestViewer' })).json();
+  assert.ok(invRes.link, 'project invite link created: ' + JSON.stringify(invRes));
+  const invSecret = new URL(invRes.link).searchParams.get('invite');
+  const claimRes = await fetch(base + '/invite/claim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ invite: invSecret, name: 'GuestViewer' }).toString(),
+    redirect: 'manual',
+  });
+  const guestCookie = (claimRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(guestCookie, 'Guest claimed invite and received session cookie');
+
+  const guestBlockedLoose = await get(`/api/v2/conversations/${encodeURIComponent(ownerConv.id)}`, guestCookie);
+  assert.equal(guestBlockedLoose.status, 403, 'Guest cannot see unshared owner v2 chat');
+  const guestBlockedLilly = await get(`/api/v2/conversations/${encodeURIComponent(lillyConv.id)}`, guestCookie);
+  assert.equal(guestBlockedLilly.status, 403, 'Guest cannot see Lilly v2 chat');
+  const guestSharedSnap = await get(`/api/v2/conversations/${encodeURIComponent(sharedConv.id)}`, guestCookie);
+  assert.equal(guestSharedSnap.status, 200, 'Guest sees v2 chat inside their invited project');
+  assert.equal((await guestSharedSnap.json()).canAct, false, 'Read-only guest gets canAct=false');
+  const guestMutateBlocked = await patch(`/api/v2/conversations/${encodeURIComponent(sharedConv.id)}`, { title: 'Guest hijack' }, guestCookie);
+  assert.equal(guestMutateBlocked.status, 403, 'Read-only guest cannot mutate shared v2 chat');
+  const guestMem = await get(`/api/v2/projects/memory?cwd=${encodeURIComponent(sharedProjDir)}&projectId=shared-lab`, guestCookie);
+  assert.equal(guestMem.status, 200, 'Guest /api/v2/projects/memory returns 200 (not 403)');
+  const guestMemData = await guestMem.json();
+  assert.ok(guestMemData.memory && guestMemData.memory.text.includes('Hub shared overview for shared-lab'), 'Guest loads shared project memory');
+  const guestAgents = await get('/api/v2/agents', guestCookie);
+  assert.equal(guestAgents.status, 200, 'Guest GET /api/v2/agents without query params does not 403');
+  const guestAgentsData = await guestAgents.json();
+  assert.ok((guestAgentsData.connections || []).every(c => c.agentId === 'pi'), 'Guest /api/v2/agents exposes Pi only');
+
+  // Public share-by-link (snapshot & live) works cleanly on a v2 conversation and serves messages to a visitor!
+  const v2ShareSnap = await post('/api/shares', { kind: 'conversation', key: 'v2:' + ownerConv.id, mode: 'snapshot' });
+  assert.equal(v2ShareSnap.status, 200, 'POST /api/shares snapshot works on v2 conversation');
+  const v2ShareData = await v2ShareSnap.json();
+  assert.ok(v2ShareData.share && v2ShareData.share.id, 'v2 share created');
+  const v2Scan = await get('/api/shares/scan?key=' + encodeURIComponent('v2:' + ownerConv.id));
+  assert.equal(v2Scan.status, 200, 'GET /api/shares/scan works on v2 conversation');
+  const localShareLink = (v2ShareData.share.links || []).find(l => l.where === 'local');
+  assert.ok(localShareLink && localShareLink.url, 'v2 share has local link');
+  const shareUrlObj = new URL(localShareLink.url);
+  const shareSecret = shareUrlObj.hash.replace(/^#(k=)?/, '');
+  const shareBase = shareUrlObj.origin + shareUrlObj.pathname.replace(/\/$/, '');
+  const openVisitor = await fetch(shareBase + '/open', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secret: shareSecret }),
+  });
+  assert.equal(openVisitor.status, 200, 'Visitor opens v2 share link');
+  const visitorCookie = (openVisitor.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(visitorCookie, 'Visitor received share session cookie');
+  const visitorSess = await (await fetch(shareBase + '/api/session', { headers: { Cookie: visitorCookie } })).json();
+  assert.ok(Array.isArray(visitorSess.messages) && visitorSess.messages.some(m => /Antigravity environment OK/.test(m.text || '')), 'Visitor reads v2 conversation messages through share link');
 
   // 3. Real Headless Chromium E2E against v1 app.html + v2 Heart Transplant!
   const chrome = findChrome();
@@ -414,7 +510,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 
   t.after(() => {
     try { chromeProc.kill('SIGKILL'); } catch {}
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
   });
 
   const wsUrl = await until(async () => {
@@ -613,6 +709,56 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const row = document.querySelector('#agentsUnread .ag-row[data-key=${JSON.stringify('v2:' + ownerConv.id)}]');
     return Boolean(row && row.classList.contains('current') && !row.classList.contains('unread'));
   })()`), 8000, 'v2 conversation listed & highlighted .current in Left Side Panel without bogus unread dot');
+
+  // Verify v2 header Share button (◎) appears, opens Share dialog, and Share by link shows the real v2 title!
+  await until(() => evalJs(`(() => {
+    const btn = document.querySelector('.v2-chat-root [data-v2="shareBtn"]');
+    return Boolean(btn && !btn.hidden && btn.textContent.trim() === '◎');
+  })()`), 8000, 'v2 header ◎ share button visible');
+  await evalJs(`document.querySelector('.v2-chat-root [data-v2="shareBtn"]').click()`);
+  await until(() => evalJs(`Boolean(document.getElementById('shareByLink'))`), 5000, 'v2 share dialog opens');
+  await evalJs(`document.getElementById('shareByLink').click()`);
+  const shareByLinkHeading = await until(() => evalJs(`(() => {
+    const h = document.querySelector('.sh-ui .dialog h3');
+    return h ? h.textContent : '';
+  })()`), 5000, 'Share by link dialog opens');
+  assert.match(shareByLinkHeading, /Shared roadmap \(edited\)/, 'Share by link dialog carries real v2 conversation title (never blank)');
+  await evalJs(`document.getElementById('shClose')?.click()`);
+
+  // Verify live conversation presence renders inside v2 header (`[data-v2="convPresence"]`)!
+  const presenceOk = await evalJs(`(() => {
+    peopleState.people = [{
+      user: { id: ${JSON.stringify(added.user.id)}, name: 'LillyTest', glyph: 'L', color: '#4a7' },
+      route: ${JSON.stringify('conversation:v2:' + ownerConv.id)},
+      kind: 'typing',
+      at: Date.now(),
+    }];
+    renderConversationPresence();
+    const el = document.querySelector('.v2-chat-root [data-v2="convPresence"]');
+    const out = { visible: Boolean(el && !el.hidden), text: el ? el.textContent : '' };
+    peopleState.people = [];
+    renderConversationPresence();
+    return out;
+  })()`);
+  assert.equal(presenceOk.visible, true, 'v2 header displays live presence indicator');
+  assert.match(presenceOk.text, /LillyTest is typing/, 'v2 header presence shows live typing state');
+
+  // Verify read-only mode (`canAct: false`) shows calm .v2-readonly-bar and disables title edit
+  const roCheck = await evalJs(`(() => {
+    const h = window.__chatteringV2;
+    h.store.canAct = false;
+    h.store.emit('conversation_opened');
+    const bar = document.querySelector('.v2-chat-root .v2-readonly-bar');
+    const box = document.querySelector('.v2-chat-root [data-composer-box]');
+    const title = document.querySelector('.v2-chat-root [data-v2="convTitleInput"]');
+    const out = { barVisible: Boolean(bar && !bar.hidden), boxHidden: Boolean(box && box.hidden), titleDisabled: Boolean(title && title.disabled) };
+    h.store.canAct = true;
+    h.store.emit('conversation_opened');
+    return out;
+  })()`);
+  assert.equal(roCheck.barVisible, true, 'Read-only v2 conversation displays calm .v2-readonly-bar');
+  assert.equal(roCheck.boxHidden, true, 'Read-only v2 conversation hides writable composer');
+  assert.equal(roCheck.titleDisabled, true, 'Read-only v2 conversation locks title editing');
 
   // Trigger a live v2 run and verify Left Side Panel shows live .working typing dots!
   await evalJs(`(() => {

@@ -27765,11 +27765,19 @@ async function handleRequest(req, res) {
       // How a conversation or a project is shared, and whether the asker may change it.
       const key = u.searchParams.get('id') || '';
       const project = u.searchParams.get('project') || '';
+      if (key && key.startsWith('v2:') && !index[key]) {
+        try {
+          const b = getV2Bridge();
+          const snap = b.notebook.getConversationSnapshot(key.slice(3));
+          if (snap) syncV2ConversationToIndex(key.slice(3), snap);
+        } catch {}
+      }
       const target = key ? targetOf(key) : { project, creator: projectCreatorOf(project) };
       if (key && !index[key]) return json(res, 404, { error: 'not found' });
       if (!canDo(identity, 'see', target)) return json(res, 403, { error: 'This is not shared with you.' });
       const eff = accessLib.effectiveRule(accessRules, target);
       json(res, 200, { target: { key: target.key || null, project: target.project || null }, object: eff.object, rule: eff.rule,
+        title: (key && index[key] && (index[key].title || index[key].timelineTitle)) || '',
         own: canDo(identity, 'own', target), seesAll: accessLib.seesAll(identity),
         summary: accessLib.describe(eff.object ? eff.rule : null, { users: publicUsers(), me: identity.user }),
         conversationRule: key ? accessRules.rules['conversation:' + key] || null : null,
@@ -27780,6 +27788,13 @@ async function handleRequest(req, res) {
       try {
         const p = JSON.parse(body || '{}');
         const key = String(p.id || ''), project = String(p.project || '');
+        if (key && key.startsWith('v2:') && !index[key]) {
+          try {
+            const b = getV2Bridge();
+            const snap = b.notebook.getConversationSnapshot(key.slice(3));
+            if (snap) syncV2ConversationToIndex(key.slice(3), snap);
+          } catch {}
+        }
         if (key && !index[key]) return json(res, 404, { error: 'not found' });
         const target = key ? targetOf(key) : { project, creator: projectCreatorOf(project) };
         if (!key && !project) throw new Error('name a conversation or a project');
@@ -29948,12 +29963,23 @@ function getV2Bridge() {
       else delete conversationProjects[key];
       saveConversationProjectsSoon();
     },
+    resolveProjectName: (cwd, key = '') => {
+      const n = projectNameOf(cwd || '', key || '');
+      return n && n !== '?' && n !== LOOSE_PROJECT ? n : '';
+    },
     canAccessConversation: (identity, conv, right = 'see') => {
       if (!identity || !conv) return false;
+      // 0. Owner tier (console, owner, admin) always sees and can access every conversation on this install.
+      if (accessLib.seesAll(identity)) return true;
+
       const v2Key = 'v2:' + conv.id;
       const v1Key = (conv.meta && conv.meta.v1Key) || null;
-      const project = (conv.cwd ? projectNameOf(conv.cwd, v2Key) : '') || conv.projectId || null;
-      const projName = project && project !== '?' && project !== LOOSE_PROJECT ? project : null;
+      const rawProject = projectNameOf(conv.cwd || '', v2Key);
+      const fallbackProj = conv.projectId ? canonicalProjectName(conv.projectId) : '';
+      const project = (rawProject && rawProject !== '?' && rawProject !== LOOSE_PROJECT)
+        ? rawProject
+        : (fallbackProj && fallbackProj !== '?' && fallbackProj !== LOOSE_PROJECT ? fallbackProj : null);
+      const projName = project;
       const creator = conv.ownerId && conv.ownerId !== 'owner'
         ? usersLib.resolveId(roster, conv.ownerId)
         : (usersLib.ownerOf(roster) && usersLib.ownerOf(roster).id) || null;
@@ -29978,10 +30004,16 @@ function getV2Bridge() {
         }
       }
 
-      // 3. Imported v1 conversation visible via v1 rules (for household shared threads).
-      if (v1Key && index[v1Key]) {
-        if (right === 'see') return visibleKeysFor(identity)(targetOf(v1Key));
-        return accessLib.can(accessRules, identity, 'act', targetOf(v1Key));
+      // 3. Same OS account (household default vs guests/walled):
+      //    - Regular household members sharing this machine's account follow accessLib.can
+      //      (shared with everyone on this machine by default unless explicitly hidden).
+      //    - Guests and walled users still get false from accessLib.can unless explicitly listed.
+      //    - Separate Linux OS accounts (design/105) stay private unless explicitly shared above.
+      const viewerFull = identity.user ? usersLib.findUser(roster, identity.user.id) : null;
+      const viewerAcct = ownAccountOf(viewerFull) || '';
+      const convAcct = conv.ownerAccount || '';
+      if (viewerAcct === convAcct) {
+        return accessLib.can(accessRules, identity, right, target);
       }
 
       return false;
@@ -30086,15 +30118,84 @@ function getV2Bridge() {
       const harness = harnessOfSource(entry.source);
       const { sessionPath } = sessionPathsFor(v1Key);
       if (!sessionPath) return null;
+      const ownerRec = usersLib.ownerOf(roster);
+      const ownerId = entry.createdBy
+        ? usersLib.resolveId(roster, entry.createdBy)
+        : (ownerRec && ownerRec.id) || 'owner';
+      const ownerAccount = accountOfSource(entry.source) || '';
+      const proj = projectNameOf(entry.cwd || '', v1Key);
       return {
         sourceKey: `${harness}:${sessionPath}`,
         harness,
         sourcePath: sessionPath,
         title: entry.title || entry.timelineTitle || 'Conversation',
         cwd: entry.cwd || '',
-        projectId: entry.project || '',
+        projectId: proj && proj !== '?' && proj !== LOOSE_PROJECT ? proj : (entry.project || ''),
+        ownerId,
+        ownerAccount,
         mtimeMs: Number(entry.mtimeMs || Date.now()),
       };
+    },
+    parseV1CachedSession: async v1Key => {
+      const entry = index[v1Key];
+      if (!entry) return null;
+      try {
+        const data = JSON.parse(await fsp.readFile(cachePathFor(v1Key), 'utf8')); // hub-own: hub's parsed transcript cache for cross-account/guest v1->v2 open
+        const msgs = [];
+        for (const m of Array.isArray(data && data.messages) ? data.messages : []) {
+          if (!m || m.off) continue;
+          if (m.role === 'user') {
+            msgs.push({ role: 'user', text: String(m.text || ''), ts: m.ts || null });
+          } else if (m.role === 'assistant') {
+            const text = String(m.text || '');
+            const blocks = [];
+            if (m.thinking) blocks.push({ kind: 'thinking', text: String(m.thinking) });
+            if (text) blocks.push({ kind: 'text', text });
+            msgs.push({
+              role: 'assistant',
+              text,
+              modelId: m.model || null,
+              blocks,
+              ts: m.ts || null,
+            });
+          } else if (m.role === 'thinking' && m.text) {
+            const last = msgs[msgs.length - 1];
+            if (last && last.role === 'assistant') {
+              last.blocks = last.blocks || [];
+              last.blocks.push({ kind: 'thinking', text: String(m.text) });
+            }
+          } else if (m.role === 'tool') {
+            const last = msgs[msgs.length - 1];
+            const blk = { kind: 'tool', name: String(m.name || 'tool'), args: m.args || {}, output: '', status: 'done' };
+            if (last && last.role === 'assistant') {
+              last.blocks = last.blocks || [];
+              last.blocks.push(blk);
+            } else {
+              msgs.push({ role: 'assistant', text: '', blocks: [blk], ts: m.ts || null });
+            }
+          } else if (m.role === 'toolresult') {
+            const last = msgs[msgs.length - 1];
+            if (last && last.role === 'assistant' && Array.isArray(last.blocks)) {
+              const lastTool = [...last.blocks].reverse().find(b => b.kind === 'tool');
+              if (lastTool) {
+                lastTool.output = String(m.text || '');
+                if (m.error) lastTool.status = 'error';
+              }
+            }
+          }
+        }
+        return {
+          meta: {
+            sessionId: entry.sessionId || null,
+            cwd: entry.cwd || '',
+            title: entry.title || entry.timelineTitle || 'Conversation',
+          },
+          isTree: false,
+          messages: msgs,
+        };
+      } catch {
+        return null;
+      }
     },
     startLiveTerminalForV2: async (identity, { conv, agentId, accountId, nativeSessionId, nativeSessionPath }) => {
       const lt = liveTerminals();
@@ -30458,8 +30559,28 @@ const SHARE_KEY = 'shared';
 const shareSnapshotFile = id => path.join(DATA_DIR, 'share-snapshots', id + '.json');
 const SHARE_ENTRY_DROP = ['relPath', 'notePath', 'notedAt', 'delegationParentPath', 'artifacts', 'memoryHash', 'timelineTitleHash'];
 async function conversationRaw(key) {
+  if (!index[key] && typeof key === 'string' && key.startsWith('v2:')) {
+    try {
+      const snap = getV2Bridge().notebook.getConversationSnapshot(key.slice(3));
+      if (snap) syncV2ConversationToIndex(key.slice(3), snap);
+    } catch {}
+  }
   if (!index[key]) throw Object.assign(new Error('This conversation was removed.'), { status: 410 });
-  const data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'));
+  let data;
+  try {
+    data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8')); // hub-own: hub's parsed transcript cache
+  } catch (e) {
+    if (typeof key === 'string' && key.startsWith('v2:')) {
+      const snap = getV2Bridge().notebook.getConversationSnapshot(key.slice(3));
+      if (!snap) throw Object.assign(new Error('This conversation was removed.'), { status: 410 });
+      const nodes = Array.isArray(snap.nodes) ? snap.nodes : [];
+      const entryParents = {};
+      for (const n of nodes) if (n && n.id) entryParents[n.id] = n.parentId || null;
+      data = { key, relPath: key.slice(3), ...index[key], messages: v2SnapshotToMessages(snap), entryParents };
+    } else {
+      throw e;
+    }
+  }
   const participants = (index[key].participants || []).map(p => userById(usersLib.resolveId(roster, p.id)) || p);
   const users = participants.map(p => p && p.id ? { id: p.id, name: p.name, glyph: p.glyph, color: p.color } : null).filter(Boolean);
   const payload = { ...data, mirror: null, canAct: false, participants: users, project: projectNameOf(index[key].cwd, key), importCopyOf: null,
@@ -31052,6 +31173,12 @@ async function sharesApi(identity, req, u) {
   }
   if (at === '/api/shares' && body.kind === 'conversation') {
     const key = String(body.key || '');
+    if (key.startsWith('v2:') && !index[key]) {
+      try {
+        const snap = getV2Bridge().notebook.getConversationSnapshot(key.slice(3));
+        if (snap) syncV2ConversationToIndex(key.slice(3), snap);
+      } catch {}
+    }
     if (!index[key]) throw Object.assign(new Error('No such conversation.'), { status: 404 });
     assertCan(identity, 'see', targetOf(key), 'this conversation');
     const mode = body.mode === 'snapshot' ? 'snapshot' : 'live';

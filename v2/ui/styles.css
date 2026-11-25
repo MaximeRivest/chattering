@@ -400,6 +400,51 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-changes-btn:hover { background: var(--surface-2); border-color: var(--border-strong); }
 .v2-changes-btn[hidden] { display: none; }
 
+.v2-share-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim, var(--text-muted));
+  font-size: 13px;
+  line-height: 1;
+}
+.v2-share-btn:hover { color: var(--accent); background: transparent; }
+.v2-share-btn.restricted { color: var(--accent); }
+.v2-share-btn[hidden] { display: none; }
+
+.v2-conv-presence {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-meta, 12px);
+  color: var(--text-dim, var(--text-muted));
+  white-space: nowrap;
+}
+.v2-conv-presence[hidden] { display: none; }
+.v2-conv-presence .user-bubble { width: 18px; height: 18px; font-size: 10px; }
+
+.v2-readonly-bar {
+  margin: 0 auto;
+  max-width: var(--measure, 740px);
+  padding: 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-composer, 14px);
+  background: var(--surface-1, var(--surface));
+  color: var(--text-dim, var(--text-muted));
+  font-size: var(--fs-label, 13px);
+  text-align: center;
+}
+.v2-readonly-bar[hidden] { display: none; }
+
 .menu-wrap { position: relative; }
 .popover-menu {
   position: absolute; right: 0; top: calc(100% + 6px); min-width: 230px; z-index: 60;

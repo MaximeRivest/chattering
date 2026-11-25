@@ -22,6 +22,8 @@ function buildEmbeddedHtml() {
             <div class="hdr-left">
               <button type="button" class="folder-badge folder-picker-btn" data-v2="folderBadge" title="Choose workspace folder or project"></button>
               <input type="text" class="conv-title-input" data-v2="convTitleInput" value="new conversation" aria-label="Conversation title" />
+              <button type="button" class="v2-share-btn" data-v2="shareBtn" hidden title="Who can see this" aria-label="Who can see this">◎</button>
+              <span class="v2-conv-presence" data-v2="convPresence" hidden></span>
               <button type="button" class="v2-changes-btn" data-v2="changesBtn" hidden title="Review every change this conversation and its sub-agents made">± changes</button>
             </div>
             <div class="hdr-right">
@@ -37,7 +39,7 @@ function buildEmbeddedHtml() {
                   <button type="button" data-action="v1-artifacts" data-v1-only>Artifacts</button>
                   <button type="button" data-action="v1-share" data-v1-only>Share / Who can see this…</button>
                   <button type="button" data-action="v1-move-project" data-v1-only>Move to another project…</button>
-                  <button type="button" data-action="v1-open-project" data-v1-only>Open project</button>
+                  <button type="button" data-action="v1-open-project" data-v1-only>Project overview &amp; invite…</button>
                   <hr />
                   <button type="button" data-action="compact-conv">Compact conversation (/compact)</button>
                   <button type="button" data-action="export-md">Copy conversation as Markdown</button>
@@ -139,6 +141,8 @@ export function mountV2Chat(rootEl, {
     rescanImportedBtn: q('rescanImportedBtn'),
     connStatus: q('connStatus'),
     convTitleInput: q('convTitleInput'),
+    shareBtn: q('shareBtn'),
+    convPresence: q('convPresence'),
     folderBadge: q('folderBadge'),
     changesBtn: q('changesBtn'),
     toggleTreeBtn: q('toggleTreeBtn'),
@@ -625,8 +629,16 @@ export function mountV2Chat(rootEl, {
 
   function renderHeader() {
     const conv = store.conversation;
+    const readOnly = Boolean(conv) && store.canAct === false;
     els.convTitleInput.value = conv ? conv.title : (embedded ? 'new conversation' : 'New conversation');
-    els.convTitleInput.disabled = !conv;
+    els.convTitleInput.disabled = !conv || readOnly;
+    if (els.shareBtn && !conv) els.shareBtn.hidden = true;
+    if (els.moreMenu) {
+      for (const act of ['pick-folder', 'v1-move-project', 'compact-conv', 'live-terminal', 'delete-conv']) {
+        const item = els.moreMenu.querySelector(`[data-action="${act}"]`);
+        if (item) item.hidden = readOnly;
+      }
+    }
     const cwd = (conv && conv.cwd) || store.draftCwd || '';
     const shortCwd = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
     const projLabel = (conv && conv.projectId) || store.selectedProjectId || (cwd ? cwd.split('/').filter(Boolean).pop() : '');
@@ -1082,6 +1094,16 @@ export function mountV2Chat(rootEl, {
     openRightPanel(tab.dataset.tab);
   });
 
+  if (els.shareBtn) {
+    els.shareBtn.addEventListener('click', () => {
+      if (!store.activeConvId) return;
+      if (v1Bridge && typeof v1Bridge.openShare === 'function') v1Bridge.openShare('v2:' + store.activeConvId);
+    });
+  }
+  if (els.timelineScroll && v1Bridge && typeof v1Bridge.onV2Scroll === 'function') {
+    v1Bridge.onV2Scroll(els.timelineScroll);
+  }
+
   els.moreMenuBtn.addEventListener('click', e => {
     e.stopPropagation();
     const next = els.moreMenu.hidden;
@@ -1230,6 +1252,7 @@ export function mountV2Chat(rootEl, {
       mainComposer.clearBranchMode();
       mainComposer.setProjectMemory(null);
       if (typeof onConvChanged === 'function') onConvChanged(id, (snap && snap.conversation && snap.conversation.meta && snap.conversation.meta.v1Key) || null);
+      if (v1Bridge && typeof v1Bridge.syncPeople === 'function') v1Bridge.syncPeople();
       return snap;
     },
     async openV1Key(key, { scroll = null, query = '' } = {}) {
@@ -1241,6 +1264,7 @@ export function mountV2Chat(rootEl, {
       if (snap && snap.conversation && typeof onConvChanged === 'function') {
         onConvChanged(snap.conversation.id, key);
       }
+      if (v1Bridge && typeof v1Bridge.syncPeople === 'function') v1Bridge.syncPeople();
       return snap;
     },
     async startDraft({ cwd = '', projectId = '', text = '', parts = [], images = [], group = '', createdSetup: setupInfo = null } = {}) {
@@ -1253,6 +1277,7 @@ export function mountV2Chat(rootEl, {
       mainComposer.clearBranchMode();
       mainComposer.clearAttachments();
       if (typeof onConvChanged === 'function') onConvChanged(null, null);
+      if (v1Bridge && typeof v1Bridge.syncPeople === 'function') v1Bridge.syncPeople();
       await clipProjectMemoryForCwd(cwd, projectId);
       if (Array.isArray(parts)) {
         for (const p of parts) mainComposer.addPart(p);
@@ -1289,7 +1314,7 @@ export function mountV2Chat(rootEl, {
 
   window.__chatteringV2 = handle;
 
-  const ready = store.bootstrap().then(async () => {
+  const ready = store.bootstrap({ cwd: draftCwd, projectId: draftProjectId }).then(async () => {
     if (destroyed) return;
     if (v1Key) {
       await handle.openV1Key(v1Key, { scroll: scrollTarget, query: highlightQuery }).catch(err => toast(err.message));

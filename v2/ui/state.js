@@ -47,6 +47,7 @@ export class Store {
     // Active conversation state (ONE timeline)
     this.activeConvId = null;
     this.conversation = null;
+    this.canAct = true;
     this.nodes = new Map();       // nodeId -> node
     this.approvals = new Map();   // approvalId -> approval
     this.queue = [];
@@ -100,10 +101,14 @@ export class Store {
     }
   }
 
-  async bootstrap() {
+  async bootstrap({ cwd = '', projectId = '' } = {}) {
     this.connectWs();
+    const agentQs = new URLSearchParams();
+    if (cwd) agentQs.set('cwd', cwd);
+    if (projectId) agentQs.set('projectId', projectId);
+    const agentUrl = agentQs.toString() ? `/api/v2/agents?${agentQs.toString()}` : '/api/v2/agents';
     const [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes] = await Promise.all([
-      api('/api/v2/agents').catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
+      api(agentUrl).catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
       api('/api/v2/projects').catch(() => ({ projects: [] })),
       this.embedded ? Promise.resolve({ conversations: [] }) : api('/api/v2/conversations').catch(() => ({ conversations: [] })),
       this.embedded ? Promise.resolve({ items: [] }) : api('/api/v2/imported').catch(() => ({ items: [] })),
@@ -120,13 +125,34 @@ export class Store {
     this.modes = modesRes.modes || [];
     this.planLimits = limitsRes.planLimits || null;
 
+    // Guests only have access inside their shared project(s): if the initial agent
+    // discovery returned empty before a project was known, retry with the first shared project.
+    if (!this.agents.length && this.projects.length) {
+      const p0 = this.projects[0];
+      if (p0 && (p0.path || p0.id || p0.name)) {
+        const retryQs = new URLSearchParams({ refresh: '0' });
+        if (p0.path) retryQs.set('cwd', p0.path);
+        if (p0.name || p0.id) retryQs.set('projectId', p0.name || p0.id);
+        const retry = await api(`/api/v2/agents?${retryQs.toString()}`).catch(() => null);
+        if (retry && Array.isArray(retry.connections) && retry.connections.length) {
+          this.agents = retry.connections;
+          if (retry.accessModes) this.accessModes = retry.accessModes;
+          if (retry.effortLevels) this.effortLevels = retry.effortLevels;
+        }
+      }
+    }
+
     this._ensureValidTargets();
     this.emit('bootstrap');
   }
 
   async refreshAgents(refresh = true) {
     const cwd = (this.conversation && this.conversation.cwd) || this.draftCwd || '';
-    const res = await api(`/api/v2/agents?refresh=${refresh ? '1' : '0'}&cwd=${encodeURIComponent(cwd)}`);
+    const projectId = (this.conversation && this.conversation.projectId) || this.selectedProjectId || '';
+    const qs = new URLSearchParams({ refresh: refresh ? '1' : '0' });
+    if (cwd) qs.set('cwd', cwd);
+    if (projectId) qs.set('projectId', projectId);
+    const res = await api(`/api/v2/agents?${qs.toString()}`);
     this.agents = res.connections || [];
     this._ensureValidTargets();
     this.emit('agents');
@@ -166,6 +192,7 @@ export class Store {
     const snap = await api(`/api/v2/conversations/${encodeURIComponent(convId)}`);
     this.activeConvId = convId;
     this.conversation = snap.conversation;
+    this.canAct = snap.canAct !== false;
     if (snap.conversation && snap.conversation.modeKey !== undefined) {
       this.selectedModeKey = snap.conversation.modeKey || '';
     }
@@ -173,6 +200,9 @@ export class Store {
     this.approvals = new Map((snap.approvals || []).map(a => [a.id, a]));
     this.queue = snap.queue || [];
     this.latestSeq = Number(snap.latestSeq || 0);
+    if (!this.agents.length && this.canAct) {
+      this.refreshAgents(false).catch(() => {});
+    }
     this._syncSelectionFromConversation();
     this._subscribeWsToActive();
     this.emit('conversation_opened');
@@ -221,6 +251,7 @@ export class Store {
   startBlankDraft({ cwd = '', projectId = '' } = {}) {
     this.activeConvId = null;
     this.conversation = null;
+    this.canAct = true;
     this.nodes = new Map();
     this.approvals = new Map();
     this.queue = [];

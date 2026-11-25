@@ -19193,6 +19193,7 @@ function activateV2SidebarKey(id, fromV1Key = null, { selectScope = false } = {}
   if (prevRel !== activeRel) {
     window.dispatchEvent(new Event('chattering:route'));
   }
+  if (typeof window.peopleSyncV2 === 'function') window.peopleSyncV2();
   if (window.Artifacts && typeof Artifacts.onConversation === 'function') {
     const artSession = sessions.find(s => s.key === key) || navSession;
     const synthMessages = Array.isArray(artSession && artSession.artifacts)
@@ -19394,6 +19395,8 @@ async function showV2Chat({
         readAloud: (btn, node, cid) => readAloudV2Node(btn, node, cid),
         resumePrompt: () => (typeof appSettingsData !== 'undefined' && appSettingsData && appSettingsData.resumePrompt) || '',
         openShare: key => typeof window.openShareForKey === 'function' ? window.openShareForKey(key) : null,
+        syncPeople: () => typeof window.peopleSyncV2 === 'function' ? window.peopleSyncV2() : null,
+        onV2Scroll: el => typeof window.peopleAttachV2Scroll === 'function' ? window.peopleAttachV2Scroll(el) : null,
         moveProject: key => openProjectPicker(key),
         openProject: proj => showProjectOverview(proj),
         openMade: () => window.Made && typeof Made.open === 'function' ? Made.open() : null,

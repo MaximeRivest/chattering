@@ -1,6 +1,6 @@
 {
  "about": "design/106: places in the hub that touch files or start programs directly. May only go down. Update: node scripts/disk-ratchet.js --update",
- "total": 1184,
+ "total": 1183,
  "places": {
   "access.js › loadRules": 1,
   "access.js › saveRules": 2,
@@ -276,7 +276,6 @@
   "server.js › conversationDiffs": 1,
   "server.js › conversationFileContext": 2,
   "server.js › conversationFileEventResponse": 3,
-  "server.js › conversationRaw": 1,
   "server.js › conversationSnapshotMatches": 1,
   "server.js › createArea": 3,
   "server.js › createProject": 7,
