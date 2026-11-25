@@ -330,7 +330,7 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           const result = await coordinator.sendMessage(convId, body);
           return sendJson(res, 200, result, cookieHeaders);
         }
-        if (sub === 'stop' && method === 'POST') {
+        if ((sub === 'stop' || sub === 'cancel') && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await coordinator.stopConversation(convId, body.nodeId || null);
           return sendJson(res, 200, result, cookieHeaders);

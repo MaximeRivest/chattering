@@ -288,7 +288,7 @@ export class LiveStripController {
       this.el.abort.disabled = true;
       this.el.abort.textContent = 'aborting…';
       try {
-        await api(`/api/v2/conversations/${encodeURIComponent(convId)}/cancel`, { method: 'POST', body: {} });
+        await api(`/api/v2/conversations/${encodeURIComponent(convId)}/stop`, { method: 'POST', body: {} });
       } catch (err) {
         this.onToast(err && err.message ? err.message : 'Could not stop run.');
       } finally {

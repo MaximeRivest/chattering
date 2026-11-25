@@ -944,11 +944,30 @@ function createV2Bridge({
           });
           return sendJson(res, 200, result);
         }
-        if (sub === 'stop' && method === 'POST') {
-          const pool = await needPool();
+        if ((sub === 'stop' || sub === 'cancel') && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = await pool.coordinator.stopConversation(convId, body.nodeId || null);
-          return sendJson(res, 200, result);
+          const targetNodeId = body.nodeId || null;
+          let stopped = 0;
+          for (const p of pools.values()) {
+            const r = await p.coordinator.stopConversation(convId, targetNodeId);
+            stopped += Number((r && r.stopped) || 0);
+          }
+          // If no in-memory run matched (e.g. orphaned running node after worker crash),
+          // still honor the user's abort so the timeline never stays stuck in "working…".
+          if (stopped === 0) {
+            const nodes = notebook.getConversationNodes(convId);
+            for (const n of nodes) {
+              if (!n || (n.status !== 'running' && n.status !== 'waiting_approval')) continue;
+              if (targetNodeId && n.id !== targetNodeId) continue;
+              notebook.updateNode(n.id, { status: 'cancelled', errorText: n.errorText || 'Stopped by user.' });
+              stopped++;
+            }
+            if (stopped > 0) {
+              notebook.holdQueue(convId);
+              notifySynced(convId);
+            }
+          }
+          return sendJson(res, 200, { stopped });
         }
         if (sub === 'head' && method === 'POST') {
           const pool = await needPool();

@@ -238,14 +238,19 @@ function peopleEditorTick() {
 // shared text, and the carets of others are drawn over it. Without a
 // live stream identity or a reachable shared document the box stays a
 // plain textarea: nothing is lost, only the sharing.
-let composeShare = null; // { name, s, binding, ta, draw, unsub, poll, strip }
+let composeShare = null; // { name, s, binding, ta, host, draw, unsub, poll, strip, onScroll }
+let composeShareJoining = null; // { name, ta, seq }
+let composeShareSeq = 0;
 function composeShareDetach() {
+  ++composeShareSeq;
+  composeShareJoining = null;
   if (!composeShare) return;
   const c = composeShare;
   composeShare = null;
   clearInterval(c.poll);
   try { c.binding.unbind(); } catch {}
   try { c.unsub(); } catch {}
+  if (c.onScroll && c.ta) try { c.ta.removeEventListener('scroll', c.onScroll); } catch {}
   if (c.strip && c.strip.isConnected) c.strip.remove();
   const layer = c.host && c.host.querySelector('.collab-carets');
   if (layer) layer.remove();
@@ -254,6 +259,7 @@ function composeShareDetach() {
 async function composeShareAttach(name, ta) {
   if (!ta || !name || !window.chatteringMe || typeof collabJoin !== 'function') return;
   if (composeShare && composeShare.name === name && composeShare.ta === ta && ta.isConnected) return;
+  if (composeShareJoining && composeShareJoining.name === name && composeShareJoining.ta === ta && ta.isConnected) return;
   if (composeShare && composeShare.name !== name) composeShareDetach();
   const host = ta.closest('.agent-compose, .composer-box') || ta.parentElement;
   const grow = () => {
@@ -272,22 +278,33 @@ async function composeShareAttach(name, ta) {
     // The composer re-rendered: same document, new textarea.
     const c = composeShare;
     try { c.binding.unbind(); } catch {}
+    if (c.onScroll && c.ta) try { c.ta.removeEventListener('scroll', c.onScroll); } catch {}
     c.ta = ta; c.host = host;
     c.binding = collabBindTextarea(ta, c.s, { onRemoteChange: grow });
     c.draw = collabTextareaCursors(ta, host, c.s);
+    c.onScroll = () => c.draw();
+    ta.addEventListener('scroll', c.onScroll);
     composeShareStrip(c);
     c.draw();
     return;
   }
+  const seq = ++composeShareSeq;
+  composeShareJoining = { name, ta, seq };
   let s;
-  try { s = await collabJoin(name); } catch (e) { return; }
-  if (!ta.isConnected || (composeShare && composeShare.name !== name)) { collabLeave(s); return; }
-  const c = { name, s, ta, host, binding: null, draw: null, unsub: null, poll: 0, strip: null };
+  try { s = await collabJoin(name); }
+  catch (e) {
+    if (composeShareJoining && composeShareJoining.seq === seq) composeShareJoining = null;
+    return;
+  }
+  if (composeShareJoining && composeShareJoining.seq === seq) composeShareJoining = null;
+  if (seq !== composeShareSeq || !ta.isConnected || composeShare) { collabLeave(s); return; }
+  const c = { name, s, ta, host, binding: null, draw: null, unsub: null, poll: 0, strip: null, onScroll: null };
   c.binding = collabBindTextarea(ta, s, { onRemoteChange: grow });
   c.draw = collabTextareaCursors(ta, host, s);
   c.unsub = collabOnPeople(s, () => { composeShareStrip(c); c.draw(); });
   c.poll = setInterval(() => { if (!ta.isConnected) return; c.binding.sync(); c.draw(); }, 700);
-  ta.addEventListener('scroll', () => c.draw());
+  c.onScroll = () => c.draw();
+  ta.addEventListener('scroll', c.onScroll);
   composeShare = c;
   composeShareStrip(c);
   c.draw();

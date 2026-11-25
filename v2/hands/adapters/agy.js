@@ -899,9 +899,14 @@ function runTurn(req, emit) {
         try { p.resolve({ decision: 'deny', reason: 'Stopped by user.' }); } catch {}
       }
       pendingApprovals.clear();
-      if (child && !child.killed) {
+      if (child && child.exitCode === null && child.signalCode === null) {
         try { child.kill('SIGINT'); } catch {}
-        setTimeout(() => { try { if (child && !child.killed) child.kill('SIGTERM'); } catch {} }, 1000).unref();
+        setTimeout(() => {
+          try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); } catch {}
+        }, 1000).unref();
+        setTimeout(() => {
+          try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {}
+        }, 3000).unref();
       }
     },
     respondApproval(nativeRequestId, choiceId, extra = {}) {

@@ -743,6 +743,32 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.equal(presenceOk.visible, true, 'v2 header displays live presence indicator');
   assert.match(presenceOk.text, /LillyTest is typing/, 'v2 header presence shows live typing state');
 
+  // Regression: concurrent composeShareCheck() calls must NEVER double-bind collabBindTextarea (no tripled keystrokes!)
+  const typedText = await evalJs(`(async () => {
+    composeShareDetach();
+    // Fire 3 concurrent attaches while collabJoin is in flight
+    window.peopleSyncV2();
+    window.peopleSyncV2();
+    window.peopleSyncV2();
+    await new Promise(r => setTimeout(r, 400));
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.focus();
+    ta.value = '';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    for (const ch of 'hello') {
+      ta.value += ch;
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 40));
+    }
+    await new Promise(r => setTimeout(r, 300));
+    const finalVal = ta.value;
+    ta.value = '';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return finalVal;
+  })()`);
+  assert.equal(typedText, 'hello', 'Concurrent peopleSyncV2 calls must not duplicate keystrokes in v2 composer');
+
   // Verify read-only mode (`canAct: false`) shows calm .v2-readonly-bar and disables title edit
   const roCheck = await evalJs(`(() => {
     const h = window.__chatteringV2;
@@ -813,6 +839,31 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.match(crossSurfaceCheck.titleDesc.title, /Shared roadmap \(edited\)/);
   assert.ok(crossSurfaceCheck.helpSections.includes('conversation'), 'helpNow() includes conversation shortcuts on v2');
   assert.equal(crossSurfaceCheck.readOpen, true, 'openReadingView() opens last v2 reply');
+
+  // Click the Live Strip `abort` button during an active run and verify it stops cleanly (no 404 /cancel toast)!
+  await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.value = 'SLOW_SIDEBAR_RUN';
+    ta.dispatchEvent(new Event('input'));
+    document.querySelector('.v2-chat-root [data-send-btn]').click();
+  })()`);
+  await until(() => evalJs(`(() => {
+    const btn = document.querySelector('.v2-chat-root [data-v2-ls-abort]');
+    return Boolean(btn && !btn.hidden);
+  })()`), 5000, 'Live Strip abort button visible while running');
+  await evalJs(`document.querySelector('.v2-chat-root [data-v2-ls-abort]').click()`);
+  const abortedNode = await until(async () => {
+    const snap = await (await get(`/api/v2/conversations/${ownerConv.id}`)).json();
+    const last = snap.nodes[snap.nodes.length - 1];
+    return last && last.status !== 'running' ? last : null;
+  }, 8000, 'aborted v2 run settles');
+  assert.equal(abortedNode.status, 'cancelled', 'Clicking Live Strip abort transitions active run to cancelled');
+  await until(() => evalJs(`(() => {
+    const row = document.querySelector('#agentsUnread .ag-row[data-key=${JSON.stringify('v2:' + ownerConv.id)}]');
+    return Boolean(row && !row.classList.contains('working'));
+  })()`), 8000, 'Left Side Panel clears .working once aborted v2 run stops');
+  const unknownToast = await evalJs(`(document.getElementById('toast')?.textContent || '').includes('Unknown v2 route')`);
+  assert.equal(unknownToast, false, 'Clicking Live Strip abort produces no Unknown v2 route error');
 
   await evalJs(`showV2Chat({})`);
   await until(() => evalJs(`!activeRel && viewKind === 'v2' && !!document.querySelector('[data-v2="folderBadge"]')`), 5000, 'v2 blank draft opened');
