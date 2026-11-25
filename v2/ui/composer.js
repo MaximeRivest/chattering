@@ -15,8 +15,8 @@ import { api } from './state.js';
 import { esc } from './markdown.js';
 
 const EFFORT_ORDER = ['quick', 'normal', 'deep', 'max'];
-const EFFORT_LABELS = { quick: 'Quick', normal: 'Normal', deep: 'Deep', max: 'Max' };
-const EFFORT_SHORT = { quick: 'quick', normal: 'normal', deep: 'deep', max: 'max' };
+const EFFORT_LABELS = { quick: 'Quick (low)', normal: 'Normal (medium)', deep: 'Deep (high)', max: 'Max' };
+const EFFORT_SHORT = { quick: 'low', normal: 'medium', deep: 'high', max: 'max' };
 
 const ACCESS_META = {
   look: { short: 'look', label: 'Just look', desc: 'Read-only — cannot edit files or change disk' },
@@ -24,12 +24,30 @@ const ACCESS_META = {
   full: { short: 'full', label: 'Full access', desc: 'Can edit files and run commands directly' },
 };
 
-function fmtCompactTokens(n) {
+function fmtCompactTokens(n, upper = false) {
   const num = Number(n || 0);
   if (!Number.isFinite(num) || num <= 0) return '';
   if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
-  if (num >= 1000) return (num / 1000).toFixed(num >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  if (num >= 1000) return (num / 1000).toFixed(num >= 100000 ? 0 : 1).replace(/\.0$/, '') + (upper ? 'K' : 'k');
   return String(Math.round(num));
+}
+
+function inferContextWindow(store, modelId) {
+  const targets = store.selectedTargets || [];
+  const t = targets[0];
+  const want = String(modelId || (t && t.modelId) || '').toLowerCase();
+  if (t) {
+    const conn = (store.agents || []).find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
+    const m = conn && Array.isArray(conn.models)
+      ? conn.models.find(x => x.id === t.modelId || x.modelId === t.modelId)
+      : null;
+    if (m && Number(m.contextWindow) > 0) return Number(m.contextWindow);
+  }
+  if (/gemini/.test(want)) return 1_000_000;
+  if (/gpt-5|codex/.test(want)) return 272_000;
+  if (/claude|opus|sonnet|haiku/.test(want)) return 200_000;
+  if (/o1|o3|o4/.test(want)) return 200_000;
+  return 0;
 }
 
 export class ComposerController {
@@ -46,10 +64,12 @@ export class ComposerController {
     wireSpeech = null,
     initialParts = [],
     allowDestinationToggle = false,
+    hasLiveStrip = false,
   } = {}) {
     this.hostEl = hostEl;
     this.store = store;
     this.compact = compact;
+    this.hasLiveStrip = !!hasLiveStrip;
     this.onInspectPart = onInspectPart;
     this.onToast = onToast || (() => {});
     this.onSubmitted = onSubmitted || (() => {});
@@ -95,8 +115,8 @@ export class ComposerController {
           <button type="button" class="text-btn" data-clear-branch>Cancel</button>
         </div>
         <div class="composer-chips" data-chips></div>
-        <textarea class="composer-textarea" data-input rows="${this.compact ? 3 : 2}"
-          placeholder="Write a message… (@ to attach a file, paste an image, Shift+Tab for thinking)"></textarea>
+        <textarea class="composer-textarea" data-input rows="${this.compact ? 3 : 1}"
+          placeholder="say the word…" title="Write a message (@ to attach a file, paste an image, Shift+Tab for thinking)"></textarea>
         <div class="composer-controls">
           <div class="compose-left">
             <details class="v2-compose-tools" data-tools-details>
@@ -781,25 +801,36 @@ export class ComposerController {
     this.el.pickerList.innerHTML = parts.join('') || '<div class="picker-unavail">No matching models found.</div>';
   }
 
-  _computeUsageLabel() {
-    if (this.compact || !this.store.activeConvId) return '';
+  _computeUsageInfo() {
+    if (this.compact || !this.store.activeConvId) return { text: '', warn: false };
     const path = this.store.getActivePath();
     let lastUsage = null;
+    let lastModelId = '';
     let totalCost = 0;
     for (const n of path) {
       if (n.kind === 'assistant' && n.usage) {
         lastUsage = n.usage;
+        if (n.modelId || n.modelLabel) lastModelId = n.modelId || n.modelLabel;
         if (Number(n.usage.cost || 0) > 0) totalCost += Number(n.usage.cost);
       }
     }
-    if (!lastUsage) return '';
-    const parts = [];
+    if (!lastUsage) return { text: '', warn: false };
     const inp = Number(lastUsage.input || lastUsage.inputTokens || 0);
     const out = Number(lastUsage.output || lastUsage.outputTokens || 0);
-    if (inp > 0) parts.push(`${fmtCompactTokens(inp)} in`);
-    if (out > 0) parts.push(`${fmtCompactTokens(out)} out`);
-    if (totalCost > 0) parts.push(`$${totalCost.toFixed(3)}`);
-    return parts.join(' · ');
+    const used = inp > 0 ? inp : out;
+    const win = inferContextWindow(this.store, lastModelId);
+    const parts = [];
+    let warn = false;
+    if (used > 0 && win > 0) {
+      const pct = Math.min(100, Math.round((used / win) * 100));
+      warn = pct >= 80;
+      parts.push(`~${fmtCompactTokens(used, true)}/${fmtCompactTokens(win, true)} used (${pct}%)`);
+    } else {
+      if (inp > 0) parts.push(`${fmtCompactTokens(inp, true)} in`);
+      if (out > 0) parts.push(`${fmtCompactTokens(out, true)} out`);
+    }
+    if (totalCost > 0) parts.push(`est. $${totalCost.toFixed(2)}`);
+    return { text: parts.join(' · '), warn };
   }
 
   sync() {
@@ -818,26 +849,31 @@ export class ComposerController {
       this.el.branchBanner.hidden = true;
     }
 
-    // Model trigger chip (quiet Classic `.model-pick` style)
+    // Model trigger chip (quiet Classic `.model-pick` style with ◇ and ▾)
     const targets = this.store.selectedTargets || [];
     if (!targets.length) {
-      this.el.modelBtn.innerHTML = `<span class="mname">Choose model</span>`;
+      this.el.modelBtn.innerHTML = `◇ <span class="mname">choose model</span> ▾`;
       this.el.modelBtn.classList.remove('multi');
     } else if (targets.length === 1) {
       const t = targets[0];
       const conn = this.store.agents.find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
       const prefix = conn && conn.account && conn.account !== 'default' ? `${conn.accountLabel} · ` : '';
-      this.el.modelBtn.innerHTML = `<span class="mname">${esc(prefix + (t.modelLabel || t.modelId))}</span>`;
-      this.el.modelBtn.title = `${conn ? conn.accountLabel : t.agentId} · ${t.modelLabel || t.modelId}`;
+      const rawName = t.modelLabel || t.modelId || '';
+      const shortName = rawName.includes('/') ? rawName.slice(rawName.indexOf('/') + 1) : rawName;
+      this.el.modelBtn.innerHTML = `◇ <span class="mname">${esc(prefix + shortName)}</span> ▾`;
+      this.el.modelBtn.title = `${conn ? conn.accountLabel : t.agentId} · ${rawName}`;
       this.el.modelBtn.classList.remove('multi');
     } else {
-      this.el.modelBtn.innerHTML = `<span class="mname">${targets.length} models</span>`;
+      const firstRaw = targets[0].modelLabel || targets[0].modelId || '';
+      const firstShort = firstRaw.includes('/') ? firstRaw.slice(firstRaw.indexOf('/') + 1) : firstRaw;
+      this.el.modelBtn.innerHTML = `◇ <span class="mname">${esc(firstShort)}</span> <span class="mmore">+${targets.length - 1}</span> ▾`;
       this.el.modelBtn.title = targets.map(t => t.modelLabel || t.modelId).join(' + ');
       this.el.modelBtn.classList.add('multi');
     }
 
-    // Prompt mode selector inside `+` menu + quiet active badge when non-default
+    // Prompt mode selector inside `+` menu + quiet active badge (`▣ pi-orchestrator`) when non-default
     const modes = Array.isArray(this.store.modes) ? this.store.modes : [];
+    const curMode = this.store.selectedModeKey || '';
     if (modes.length && !this.compact) {
       this.el.modeWrap.hidden = false;
       const modeSig = modes.map(m => `${m.key}:${m.label}`).join('|');
@@ -846,17 +882,15 @@ export class ComposerController {
         this.el.modeSelect.innerHTML = `<option value="">Default</option>` +
           modes.map(m => `<option value="${esc(m.key)}">${esc(m.label || m.key)}</option>`).join('');
       }
-      const curMode = this.store.selectedModeKey || '';
       if (this.el.modeSelect.value !== curMode) this.el.modeSelect.value = curMode;
-      const activeMode = modes.find(m => m.key === curMode);
-      if (activeMode) {
-        this.el.modeBadge.hidden = false;
-        this.el.modeBadge.textContent = activeMode.label || activeMode.key;
-      } else {
-        this.el.modeBadge.hidden = true;
-      }
     } else {
       this.el.modeWrap.hidden = true;
+    }
+    if (!this.compact && curMode) {
+      const activeMode = modes.find(m => m.key === curMode);
+      this.el.modeBadge.hidden = false;
+      this.el.modeBadge.textContent = '▣ ' + ((activeMode && activeMode.label) || curMode);
+    } else {
       this.el.modeBadge.hidden = true;
     }
 
@@ -864,9 +898,9 @@ export class ComposerController {
       this.el.toolsCompact.hidden = this.compact || !this.store.activeConvId;
     }
 
-    // Thinking depth chip + popover checkmarks
+    // Thinking depth chip (`∴ high ▾`) + popover checkmarks
     const effort = EFFORT_ORDER.includes(this.store.selectedEffort) ? this.store.selectedEffort : 'normal';
-    this.el.effortBtn.textContent = EFFORT_SHORT[effort];
+    this.el.effortBtn.textContent = `∴ ${EFFORT_SHORT[effort]} ▾`;
     this.el.effortBtn.title = `Thinking: ${EFFORT_LABELS[effort]} (Shift+Tab)`;
     for (const b of this.el.effortSeg.querySelectorAll('[data-effort]')) {
       const on = b.dataset.effort === effort;
@@ -878,7 +912,7 @@ export class ComposerController {
     // Access / Freedom chip + popover items (honest capability note tucked inside popover!)
     const sup = this._accessSupportForTargets();
     const acc = ACCESS_META[this.store.selectedAccess] ? this.store.selectedAccess : 'full';
-    this.el.accessBtn.textContent = ACCESS_META[acc].short;
+    this.el.accessBtn.textContent = `${ACCESS_META[acc].short} ▾`;
     this.el.accessBtn.title = `${ACCESS_META[acc].label} — ${ACCESS_META[acc].desc}`;
     let note = '';
     for (const b of this.el.accessSeg.querySelectorAll('[data-access]')) {
@@ -902,14 +936,18 @@ export class ComposerController {
       this.el.capNote.innerHTML = '';
     }
 
-    // Quiet center usage meter
+    // Quiet center context-window meter (`~53.5K/200K used (27%) · est. $0.29`)
     if (this.el.usageMeter) {
-      this.el.usageMeter.textContent = this._computeUsageLabel();
+      const u = this._computeUsageInfo();
+      this.el.usageMeter.textContent = u.text;
+      this.el.usageMeter.classList.toggle('warn', !!u.warn);
     }
 
-    // Busy state: Send vs Queue next + Stop button
+    // Busy state: Send vs Queue next. When the Bottom Live Strip is mounted
+    // directly above the composer, its `abort` button owns stopping the run so
+    // the right-hand send row stays uncluttered.
     const busy = !this.compact && this.store.isActiveBusy();
-    this.el.stopBtn.hidden = !busy;
+    this.el.stopBtn.hidden = !busy || this.hasLiveStrip;
     this.el.sendBtn.textContent = this.submitting
       ? 'Sending…'
       : busy && this.branchParentId === null
@@ -917,8 +955,8 @@ export class ComposerController {
         : this.branchParentId !== null
           ? 'Branch'
           : targets.length > 1
-            ? `Ask ${targets.length}`
-            : 'Send';
+            ? `send ×${targets.length}`
+            : 'send';
     this.el.sendBtn.disabled = this.submitting || !targets.length;
   }
 

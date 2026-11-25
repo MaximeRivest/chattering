@@ -65,11 +65,12 @@ function summarizeStepGroup(items, nodeStatus) {
   const thinks = items.filter(it => it.block.kind === 'thinking');
   const anyRunning = tools.some(it => !it.block.done);
   const anyErr = tools.some(it => it.block.isError);
+  const live = anyRunning || (nodeStatus === 'running' && !tools.length);
 
   if (!tools.length && thinks.length === 1) {
     const chars = (thinks[0].block.text || '').length;
     return {
-      countLabel: nodeStatus === 'running' ? 'thinking…' : 'thinking',
+      countLabel: nodeStatus === 'running' ? '◌ thinking…' : 'thinking',
       detail: `${chars} chars`,
       anyErr: false,
       anyRunning: nodeStatus === 'running',
@@ -77,29 +78,165 @@ function summarizeStepGroup(items, nodeStatus) {
   }
 
   const count = items.length;
-  const countLabel = `${count} ${count === 1 ? 'step' : 'steps'}`;
+  const countLabel = `${live ? '◌ ' : ''}${count} ${count === 1 ? 'step' : 'steps'}`;
   const names = [];
   if (thinks.length) names.push('thinking');
   const toolCounts = new Map();
   for (const t of tools) {
-    const nm = String(t.block.name || 'tool');
+    const nm = String(t.block.name || 'tool').replace(/^mcp__chattering__/, '');
     toolCounts.set(nm, (toolCounts.get(nm) || 0) + 1);
   }
   for (const [nm, n] of toolCounts) {
     names.push(n > 1 ? `${nm} ×${n}` : nm);
   }
-  if (anyRunning) {
-    const active = tools.find(it => !it.block.done);
-    if (active && active.block.summary) names.push(String(active.block.summary).slice(0, 60));
-  }
   const detail = names.join(' · ') + (anyErr ? ' · error' : '');
-  return { countLabel, detail, anyErr, anyRunning };
+  return { countLabel, detail, anyErr, anyRunning: live };
 }
 
 function extractToolPath(b) {
   const args = (b && b.args && typeof b.args === 'object') ? b.args : {};
   const p = args.file_path || args.notebook_path || args.path || args.Path || args.TargetFile || '';
   return typeof p === 'string' && p.trim() ? p.trim() : '';
+}
+
+function isFileWriteToolName(name) {
+  const nm = String(name || '').toLowerCase();
+  return nm === 'edit' || nm === 'write' || nm === 'edit_file' || nm === 'write_file' || nm === 'replace' || nm === 'apply_patch' || nm === 'create_file';
+}
+
+function isDelegateToolName(name) {
+  const nm = String(name || '').toLowerCase();
+  return nm === 'delegate' || nm === 'invoke_subagent' || nm === 'subagent';
+}
+
+function delegateTaskIdFromBlock(b) {
+  const out = String((b && b.output) || '');
+  const m = /"id"\s*:\s*"([0-9a-f-]{36})"/i.exec(out);
+  if (m) return m[1];
+  if (Array.isArray(b && b.subagents) && b.subagents[0] && /^[0-9a-f-]{36}$/i.test(String(b.subagents[0].id || ''))) {
+    return String(b.subagents[0].id);
+  }
+  return '';
+}
+
+function delegateTitleFromBlock(b) {
+  const a = (b && b.args && typeof b.args === 'object') ? b.args : {};
+  const raw = a.title || a.Role || a.role || a.task || a.prompt || (b && b.summary) || 'delegated work';
+  return String(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+function computeStepFileChanges(items, cwd) {
+  const byPath = new Map();
+  const cleanCwd = cwd ? String(cwd).replace(/\/+$/, '') : '';
+  for (const { block: b } of items) {
+    if (!b || b.kind !== 'tool' || b.isError || !isFileWriteToolName(b.name)) continue;
+    const rawPath = extractToolPath(b);
+    if (!rawPath) continue;
+    const nm = String(b.name || '').toLowerCase();
+    const isWrite = nm === 'write' || nm === 'write_file' || nm === 'create_file';
+    const a = (b.args && typeof b.args === 'object') ? b.args : {};
+    const oldStr = a.old_string ?? a.oldText ?? a.Target ?? null;
+    const newStr = a.new_string ?? a.newText ?? a.Replacement ?? a.content ?? a.Content ?? null;
+    let add = 0;
+    let del = 0;
+    let diff = b.diff || '';
+    if (diff) {
+      for (const ln of String(diff).split('\n')) {
+        if (ln.startsWith('+') && !ln.startsWith('+++')) add++;
+        else if (ln.startsWith('-') && !ln.startsWith('---')) del++;
+      }
+    } else if (typeof oldStr === 'string' && typeof newStr === 'string') {
+      const oldLines = oldStr.split('\n');
+      const newLines = newStr.split('\n');
+      // Trim shared prefix/suffix lines so counts reflect real changed lines
+      let p = 0;
+      while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
+      let oEnd = oldLines.length - 1;
+      let nEnd = newLines.length - 1;
+      while (oEnd >= p && nEnd >= p && oldLines[oEnd] === newLines[nEnd]) { oEnd--; nEnd--; }
+      del = Math.max(0, oEnd - p + 1);
+      add = Math.max(0, nEnd - p + 1);
+      diff = [
+        ...oldLines.slice(p, oEnd + 1).slice(0, 80).map(l => '-' + l),
+        ...newLines.slice(p, nEnd + 1).slice(0, 80).map(l => '+' + l),
+      ].join('\n');
+    } else if (isWrite && typeof newStr === 'string') {
+      const lines = newStr.split('\n');
+      add = lines.length;
+      diff = lines.slice(0, 80).map(l => '+' + l).join('\n');
+    }
+
+    let rel = rawPath;
+    if (cleanCwd && rel.startsWith(cleanCwd + '/')) rel = rel.slice(cleanCwd.length + 1);
+    else rel = rel.replace(/^\/home\/[^/]+/, '~');
+    const slash = rel.lastIndexOf('/');
+    const base = slash >= 0 ? rel.slice(slash + 1) : rel;
+    const dir = slash >= 0 ? rel.slice(0, slash + 1) : '';
+
+    const prev = byPath.get(rawPath);
+    if (prev) {
+      prev.add += add;
+      prev.del += del;
+      prev.steps += 1;
+      if (diff) prev.diff = prev.diff ? prev.diff + '\n' + diff : diff;
+    } else {
+      byPath.set(rawPath, {
+        path: rawPath,
+        rel,
+        base,
+        dir,
+        kind: isWrite ? 'added' : 'modified',
+        add,
+        del,
+        steps: 1,
+        diff,
+      });
+    }
+  }
+  return [...byPath.values()];
+}
+
+function renderStepChangesStripHtml(nodeId, groupIdx, items, cwd, openDetailsSet) {
+  const files = computeStepFileChanges(items, cwd);
+  if (!files.length) return '';
+  const rowsHtml = files.map((f, idx) => {
+    const key = `${nodeId}:sc:${groupIdx}:${idx}`;
+    const isOpen = openDetailsSet && openDetailsSet.get(key) === true;
+    const letter = f.kind === 'added' ? 'A' : 'M';
+    const counts = f.kind === 'added'
+      ? `<span class="sc-n"><span class="sc-add">+${f.add}</span></span>`
+      : `<span class="sc-n"><span class="sc-add">+${f.add}</span><span class="sc-del">−${f.del}</span></span>`;
+    const stepsTag = f.steps > 1 ? `<span class="sc-tag sc-quiet">${f.steps} steps</span>` : '';
+    const diffBody = f.diff
+      ? `<div class="v2-sc-diff">${renderDiffHtml(f.diff)}</div>`
+      : `<div class="v2-sc-empty">File updated on disk. <button type="button" class="text-btn" data-transcript-path="${esc(f.path)}">Open file</button></div>`;
+    return `
+      <details class="v2-sc-item" data-block-key="${esc(key)}" ${isOpen ? 'open' : ''}>
+        <summary class="v2-sc-row" title="${esc(f.path)}">
+          <span class="v2-sc-caret" aria-hidden="true"></span>
+          <span class="sc-kind" data-kind="${esc(f.kind)}">${letter}</span>
+          <span class="v2-sc-name">${esc(f.base)}</span>
+          ${f.dir ? `<span class="v2-sc-dir">${esc(f.dir)}</span>` : ''}
+          ${stepsTag}
+          ${counts}
+        </summary>
+        ${diffBody}
+      </details>
+    `;
+  }).join('');
+  return `<div class="v2-sc-strip">${rowsHtml}</div>`;
+}
+
+function renderDelegationCardsHtml(node, items, dgConvKey) {
+  const launches = items.filter(it => it.block && it.block.kind === 'tool' && it.block.name === 'delegate');
+  if (!launches.length || !dgConvKey) return '';
+  return `<div class="dg-cards">` + launches.map((it, ordinal) => {
+    const b = it.block;
+    const taskId = delegateTaskIdFromBlock(b);
+    const title = delegateTitleFromBlock(b);
+    const eid = b._entryId || (node.nativeBookmark && node.nativeBookmark.entryId) || node.id || '';
+    return `<div class="dg-card" data-dg-key="${esc(dgConvKey)}" data-dg-eid="${esc(eid)}" data-dg-call="${esc(b.callId || '')}" data-dg-id="${esc(taskId)}" data-dg-title="${esc(title)}" data-dg-ordinal="${ordinal}"></div>`;
+  }).join('') + `</div>`;
 }
 
 function synthesizeEditDiff(b) {
@@ -110,10 +247,17 @@ function synthesizeEditDiff(b) {
   const oldStr = a.old_string ?? a.oldText ?? a.Target ?? null;
   const newStr = a.new_string ?? a.newText ?? a.Replacement ?? null;
   if (typeof oldStr !== 'string' || typeof newStr !== 'string' || oldStr === newStr) return '';
-  const p = extractToolPath(b) || 'file';
-  const oldLines = oldStr.split('\n').slice(0, 80).map(l => '-' + l);
-  const newLines = newStr.split('\n').slice(0, 80).map(l => '+' + l);
-  return [`--- a/${p}`, `+++ b/${p}`, '@@ @@', ...oldLines, ...newLines].join('\n');
+  const oldLines = oldStr.split('\n');
+  const newLines = newStr.split('\n');
+  let p = 0;
+  while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
+  let oEnd = oldLines.length - 1;
+  let nEnd = newLines.length - 1;
+  while (oEnd >= p && nEnd >= p && oldLines[oEnd] === newLines[nEnd]) { oEnd--; nEnd--; }
+  return [
+    ...oldLines.slice(p, oEnd + 1).slice(0, 80).map(l => '-' + l),
+    ...newLines.slice(p, nEnd + 1).slice(0, 80).map(l => '+' + l),
+  ].join('\n');
 }
 
 function renderSubagentsHtml(nodeId, subagents, openDetailsSet) {
@@ -157,22 +301,20 @@ function renderSubagentsHtml(nodeId, subagents, openDetailsSet) {
   }).join('') + `</div>`;
 }
 
-function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
+function renderStepGroupHtml(node, items, groupIdx, openDetailsSet, { cwd = '', dgConvKey = '' } = {}) {
   const groupKey = `${node.id}:steps:${groupIdx}`;
   const summary = summarizeStepGroup(items, node.status);
   const hasPref = openDetailsSet && openDetailsSet.has(groupKey);
+  // Calm by construction (Classic Chattering): live steps stay folded in a single
+  // pill while the Bottom Live Strip carries progress, unless the reader opens the
+  // box or a tool errors.
   const isOpen = hasPref
     ? openDetailsSet.get(groupKey)
-    : (node.status === 'running' || summary.anyErr);
+    : Boolean(summary.anyErr);
 
   const innerHtml = items.map(({ block: b, idx }) => {
     if (b.kind === 'thinking') {
-      return `
-        <div class="v2-step-think">
-          <div class="v2-step-think-lbl">◌ thinking · ${(b.text || '').length} chars</div>
-          <div class="thinking-body">${esc(b.text)}</div>
-        </div>
-      `;
+      return `<div class="v2-step-think"><div class="v2-step-think-lbl">◌ thinking · ${(b.text || '').length} chars</div><div class="thinking-body">${esc(b.text)}</div></div>`;
     }
     const toolKey = `${node.id}:tool:${b.callId || idx}`;
     const hasSubs = Array.isArray(b.subagents) && b.subagents.length > 0;
@@ -196,50 +338,25 @@ function renderStepGroupHtml(node, items, groupIdx, openDetailsSet) {
         : (b.output && hasSubs && (!b.subagents[0] || !b.subagents[0].summary))
           ? `<pre class="tool-output">${esc(b.output)}</pre>`
           : '';
-    return `
-      <details class="v2-tool-row${hasSubs ? ' has-subagents' : ''}" data-block-key="${esc(toolKey)}" ${toolOpen ? 'open' : ''}>
-        <summary>
-          <span class="v2-tool-glyph" aria-hidden="true">${hasSubs ? '⇄' : '⚙'}</span>
-          <span class="tool-name">${esc(String(b.name || 'tool').replace(/^mcp__chattering__/, ''))}</span>
-          ${pathChipHtml}
-          ${summaryRest ? `<span class="tool-summary">${esc(summaryRest)}</span>` : ''}
-          <span class="${stateCls}">${stateText}</span>
-        </summary>
-        ${subagentsHtml}
-        ${outHtml}
-      </details>
-    `;
+    return `<details class="v2-tool-row${hasSubs ? ' has-subagents' : ''}" data-block-key="${esc(toolKey)}" ${toolOpen ? 'open' : ''}><summary><span class="v2-tool-glyph" aria-hidden="true">${hasSubs ? '⇄' : '⚙'}</span><span class="tool-name">${esc(String(b.name || 'tool').replace(/^mcp__chattering__/, ''))}</span>${pathChipHtml}${summaryRest ? `<span class="tool-summary">${esc(summaryRest)}</span>` : ''}<span class="${stateCls}">${stateText}</span></summary>${subagentsHtml}${outHtml}</details>`;
   }).join('');
 
-  return `
-    <details class="toolgroup v2-steps${summary.anyErr ? ' has-err' : ''}" data-block-key="${esc(groupKey)}" ${isOpen ? 'open' : ''}>
-      <summary>
-        <span class="tg-label">
-          <span class="tg-count">${esc(summary.countLabel)}</span>
-          ${summary.detail ? `<span class="tg-detail" title="${esc(summary.detail)}">${esc(summary.detail)}</span>` : ''}
-        </span>
-      </summary>
-      <div class="v2-steps-body">${innerHtml}</div>
-    </details>
-  `;
+  const changesHtml = renderStepChangesStripHtml(node.id, groupIdx, items, cwd, openDetailsSet);
+  const dgHtml = renderDelegationCardsHtml(node, items, dgConvKey);
+
+  return `<details class="toolgroup v2-steps${summary.anyErr ? ' has-err' : ''}${summary.anyRunning ? ' is-live' : ''}" data-block-key="${esc(groupKey)}" ${isOpen ? 'open' : ''}><summary><span class="tg-label"><span class="tg-count">${esc(summary.countLabel)}</span>${summary.detail ? `<span class="tg-detail" title="${esc(summary.detail)}">${esc(summary.detail)}</span>` : ''}</span></summary><div class="v2-steps-body">${innerHtml}</div></details>${changesHtml}${dgHtml}`;
 }
 
-function renderBlocksHtml(node, openDetailsSet) {
+function renderBlocksHtml(node, openDetailsSet, { cwd = '', dgConvKey = '', inlineWait = false } = {}) {
   const blocks = Array.isArray(node.blocks) && node.blocks.length
     ? node.blocks
     : (node.text ? [{ kind: 'text', text: node.text }] : []);
 
   const waitInfo = waitingFirstWordInfo(node);
   if (!blocks.length && node.status === 'running') {
+    if (!inlineWait) return '';
     const secLabel = waitInfo && waitInfo.elapsedSec >= 3 ? ` (${waitInfo.elapsedSec}s)` : '';
-    return `
-      <div class="md md-body waiting-first-word">
-        <span class="v2-wait-text">waiting for first word…${secLabel}</span>
-        ${waitInfo && waitInfo.stuck ? `
-          <button type="button" class="turn-action-btn ask-again-btn" data-ask-again="${esc(node.id)}">ask again</button>
-        ` : ''}
-      </div>
-    `;
+    return `<div class="md md-body waiting-first-word"><span class="v2-wait-text">waiting for first word…${secLabel}</span>${waitInfo && waitInfo.stuck ? `<button type="button" class="turn-action-btn ask-again-btn" data-ask-again="${esc(node.id)}">ask again</button>` : ''}</div>`;
   }
 
   const out = [];
@@ -248,7 +365,7 @@ function renderBlocksHtml(node, openDetailsSet) {
 
   const flushSteps = () => {
     if (!stepRun.length) return;
-    out.push(renderStepGroupHtml(node, stepRun, stepGroupCount++, openDetailsSet));
+    out.push(renderStepGroupHtml(node, stepRun, stepGroupCount++, openDetailsSet, { cwd, dgConvKey }));
     stepRun = [];
   };
 
@@ -318,19 +435,57 @@ function nodeSignature(node, aprs, extra = '') {
 
 function modelLabelFor(ans) {
   const parts = [];
-  if (ans.modelLabel) parts.push(ans.modelLabel);
+  const raw = ans.modelLabel || ans.modelId || '';
+  const short = raw.includes('/') ? raw.slice(raw.indexOf('/') + 1) : raw;
+  if (short) parts.push(short);
   else if (ans.agentId) parts.push(ans.agentId);
-  if (ans.agentId && ans.modelLabel && !ans.modelLabel.toLowerCase().includes(ans.agentId.toLowerCase())) {
+  if (ans.agentId && short && !short.toLowerCase().includes(ans.agentId.toLowerCase())) {
     parts.push(ans.agentId);
   }
   if (ans.effort && ans.effort !== 'normal') parts.push(ans.effort);
   return parts.join(' · ') || 'AI';
 }
 
+function coalesceAssistantChain(chain) {
+  if (chain.length === 1) return chain[0];
+  const last = chain[chain.length - 1];
+  const blocks = [];
+  let totalCost = 0;
+  let lastUsage = null;
+  let text = '';
+  for (const n of chain) {
+    const eid = (n.nativeBookmark && n.nativeBookmark.entryId) || n.id;
+    const nBlocks = Array.isArray(n.blocks) && n.blocks.length
+      ? n.blocks
+      : (n.text ? [{ kind: 'text', text: n.text }] : []);
+    for (const b of nBlocks) {
+      blocks.push(b && typeof b === 'object' ? { ...b, _entryId: b._entryId || eid } : b);
+    }
+    if (n.text && n.text.trim()) text = text ? `${text}\n\n${n.text}` : n.text;
+    if (n.usage) {
+      lastUsage = n.usage;
+      if (Number(n.usage.cost || 0) > 0) totalCost += Number(n.usage.cost);
+    }
+  }
+  const usage = lastUsage
+    ? { ...lastUsage, ...(totalCost > 0 ? { cost: totalCost } : {}) }
+    : null;
+  return {
+    ...last,
+    blocks,
+    text: text || last.text || '',
+    usage,
+    _coalescedIds: chain.map(n => n.id),
+  };
+}
+
 function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
   const path = store.getActivePath();
   const rows = [];
   let lastModelKey = '';
+  const cwd = (store.conversation && store.conversation.cwd) || store.draftCwd || '';
+  const dgConvKey = (store.conversation && store.conversation.meta && store.conversation.meta.v1Key)
+    || (store.activeConvId ? 'v2:' + store.activeConvId : '');
 
   for (let i = 0; i < path.length; i++) {
     const node = path[i];
@@ -376,36 +531,73 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
 
       const nextOnPath = path[i + 1];
       if (nextOnPath && (nextOnPath.kind === 'assistant' || nextOnPath.kind === 'merge')) {
-        const answers = store.getChildren(node.id).filter(n => n.kind === 'assistant' || n.kind === 'merge');
+        let answers = store.getChildren(node.id).filter(n => n.kind === 'assistant' || n.kind === 'merge');
         const isMulti = answers.length > 1;
+        let consumed = 1;
+        let mergedNodes = answers;
+
+        // Coalesce linear multi-step assistant turns (e.g., imported Pi JSONL
+        // where tool-call steps and the final answer are sequential assistant entries)
+        // into one cohesive turn so steps fold into a single `N steps` pill.
+        if (!isMulti && answers.length === 1 && answers[0].kind === 'assistant') {
+          const chain = [answers[0]];
+          while (i + 1 + consumed < path.length) {
+            const prev = chain[chain.length - 1];
+            const cand = path[i + 1 + consumed];
+            if (!cand || cand.kind !== 'assistant') break;
+            if (store.getChildren(prev.id).length > 1) break;
+            if (prev.agentId !== cand.agentId || (prev.modelId || prev.modelLabel) !== (cand.modelId || cand.modelLabel)) break;
+            chain.push(cand);
+            consumed++;
+          }
+          if (chain.length > 1) {
+            answers = [coalesceAssistantChain(chain)];
+            mergedNodes = chain;
+          }
+        }
+
+        const activeAnswerId = isMulti ? nextOnPath.id : answers[0].id;
         const completedAssistants = answers.filter(a => a.kind === 'assistant' && a.text && a.text.trim());
 
         let showModelBar = false;
         let barLabel = '';
         if (!isMulti && answers.length === 1) {
           const solo = answers[0];
-          const curModelKey = `${solo.agentId || ''}:${solo.modelId || solo.modelLabel || ''}:${solo.effort || ''}`;
-          if (curModelKey && curModelKey !== lastModelKey) {
+          const curModelKey = `${solo.agentId || ''}:${solo.modelId || solo.modelLabel || ''}`;
+          // Only show the quiet `model → ...` divider when the model actually changes mid-conversation.
+          if (curModelKey && lastModelKey && curModelKey !== lastModelKey) {
             showModelBar = true;
-            barLabel = modelLabelFor(solo);
+            barLabel = 'model → ' + modelLabelFor(solo);
           }
-          lastModelKey = curModelKey;
+          if (curModelKey) lastModelKey = curModelKey;
         } else {
           lastModelKey = '';
         }
 
-        const groupSig = `${isMulti ? 'M' : 'S'}|bar:${showModelBar ? barLabel : ''}|sel:${nextOnPath.id}|` + answers.map(a =>
-          nodeSignature(a, approvalsByNode.get(a.id) || [], a.id === nextOnPath.id ? 'sel' : '')
+        const collectAprs = ans => {
+          if (Array.isArray(ans._coalescedIds)) {
+            const all = [];
+            for (const cid of ans._coalescedIds) {
+              const list = approvalsByNode.get(cid);
+              if (list) all.push(...list);
+            }
+            return all;
+          }
+          return approvalsByNode.get(ans.id) || [];
+        };
+
+        const groupSig = `${isMulti ? 'M' : 'S'}|bar:${showModelBar ? barLabel : ''}|sel:${activeAnswerId}|` + answers.map(a =>
+          nodeSignature(a, collectAprs(a), a.id === activeAnswerId ? 'sel' : '')
         ).join('||');
 
         rows.push({
           key: `answers:${node.id}`,
           sig: groupSig,
           isAssistantGroup: true,
-          nodes: answers,
+          nodes: mergedNodes,
           render: () => {
             const cardsHtml = answers.map(ans => {
-              const isSelected = ans.id === nextOnPath.id;
+              const isSelected = ans.id === activeAnswerId;
               const cardCls = [
                 'answer-card',
                 isMulti ? 'multi-col' : 'single-prose',
@@ -413,7 +605,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
                 ans.kind === 'merge' ? 'merge-card' : '',
                 ans.status === 'running' ? 'is-running' : '',
               ].filter(Boolean).join(' ');
-              const aprs = approvalsByNode.get(ans.id) || [];
+              const aprs = collectAprs(ans);
               const stText = statusLabel(ans.status);
               const receiptIcon = ans.handoffReceipt && ans.handoffReceipt.nativeFork ? '⑂' : '⇄';
               const receipt = ans.handoffReceipt && ans.handoffReceipt.summary
@@ -422,7 +614,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
               const usageStr = formatUsageMeta(ans.usage);
 
               // Single assistant replies stay quiet and borderless like Classic
-              // Chattering (only showing a subtle status line while active).
+              // Chattering (live progress lives in the Bottom Live Strip).
               // Multi-model columns and merge replies show a clean column header.
               const showCardHdr = isMulti || ans.kind === 'merge';
               const showLiveStatus = !showCardHdr && stText && ans.status !== 'running';
@@ -437,38 +629,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
                 </div>
               ` : (showLiveStatus ? `<div class="answer-live-status ${esc(ans.status)}">${esc(stText)}</div>` : '');
 
-              return `
-                <article class="${cardCls} msg assistant" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}">
-                  ${receipt}
-                  ${hdrHtml}
-                  ${renderBlocksHtml(ans, openDetailsSet)}
-                  <div class="v2-art-slot" data-v2-art-node="${esc(ans.id)}"></div>
-                  ${aprs.map(renderApprovalHtml).join('')}
-                  ${ans.errorText ? `
-                    <div class="error-banner">
-                      <span class="error-banner-text">${esc(ans.errorText)}</span>
-                      ${ans.status === 'incomplete' || ans.status === 'failed'
-                        ? `<button type="button" class="v2-resume-btn" data-resume-node="${esc(ans.id)}" title="${ans.status === 'incomplete' ? 'Continue this interrupted reply with the same model' : 'Retry this reply with the same model'}">${ans.status === 'incomplete' ? 'Resume' : 'Retry'}</button>`
-                        : ''}
-                    </div>
-                  ` : ''}
-                  <div class="turn-actions">
-                    ${usageStr ? `<span class="turn-usage">${esc(usageStr)}</span>` : ''}
-                    ${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}
-                    ${ans.text ? `<button type="button" class="turn-action-btn msg-read v2-msg-read" data-read-node="${esc(ans.id)}" title="Read aloud">read</button>` : ''}
-                    ${isMulti ? `
-                      <button type="button" class="turn-action-btn" data-select-head="${esc(ans.id)}">
-                        ${isSelected ? '✓ continuing here' : 'continue here'}
-                      </button>
-                    ` : `
-                      <button type="button" class="turn-action-btn" data-branch-node="${esc(ans.id)}" title="Branch from here">branch</button>
-                    `}
-                    ${ans.kind === 'assistant' && ans.status !== 'running' ? `
-                      <button type="button" class="turn-action-btn" data-regen-user="${esc(node.id)}" title="Ask again for another reply side by side">regenerate</button>
-                    ` : ''}
-                  </div>
-                </article>
-              `;
+              return `<article class="${cardCls} msg assistant" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}">${receipt}${hdrHtml}${renderBlocksHtml(ans, openDetailsSet, { cwd, dgConvKey, inlineWait: isMulti })}<div class="v2-art-slot" data-v2-art-node="${esc(ans.id)}"></div>${aprs.map(renderApprovalHtml).join('')}${ans.errorText ? `<div class="error-banner"><span class="error-banner-text">${esc(ans.errorText)}</span>${ans.status === 'incomplete' || ans.status === 'failed' ? `<button type="button" class="v2-resume-btn" data-resume-node="${esc(ans.id)}" title="${ans.status === 'incomplete' ? 'Continue this interrupted reply with the same model' : 'Retry this reply with the same model'}">${ans.status === 'incomplete' ? 'Resume' : 'Retry'}</button>` : ''}</div>` : ''}<div class="turn-actions">${usageStr ? `<span class="turn-usage">${esc(usageStr)}</span>` : ''}${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}${ans.text ? `<button type="button" class="turn-action-btn msg-read v2-msg-read" data-read-node="${esc(ans.id)}" title="Read aloud">read</button>` : ''}${isMulti ? `<button type="button" class="turn-action-btn" data-select-head="${esc(ans.id)}">${isSelected ? '✓ continuing here' : 'continue here'}</button>` : `<button type="button" class="turn-action-btn" data-branch-node="${esc(ans.id)}" title="Branch from here">branch</button>`}${ans.kind === 'assistant' && ans.status !== 'running' ? `<button type="button" class="turn-action-btn" data-regen-user="${esc(node.id)}" title="Ask again for another reply side by side">regenerate</button>` : ''}</div></article>`;
             }).join('');
 
             const multiBar = isMulti && completedAssistants.length >= 2 ? `
@@ -482,16 +643,10 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
               ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>`
               : '';
 
-            return `
-              <div class="turn-answers-wrap">
-                ${modelBarHtml}
-                <div class="turn-answers-grid ${isMulti ? 'multi' : 'single'}">${cardsHtml}</div>
-                ${multiBar}
-              </div>
-            `;
+            return `<div class="turn-answers-wrap">${modelBarHtml}<div class="turn-answers-grid ${isMulti ? 'multi' : 'single'}">${cardsHtml}</div>${multiBar}</div>`;
           },
         });
-        i++; // consumed nextOnPath
+        i += consumed;
       }
     } else if (node.kind === 'compact') {
       const sig = nodeSignature(node, null, 'compact');
@@ -501,39 +656,22 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
         isAssistantGroup: true,
         render: () => {
           const stText = statusLabel(node.status);
-          return `
-            <details class="v2-compact-mark answer-card compact-card" data-node-id="${esc(node.id)}" data-node-kind="compact" data-status="${esc(node.status)}" ${node.status === 'running' ? 'open' : ''}>
-              <summary>▤ compacted${node.modelLabel ? ' · ' + esc(node.modelLabel) : ''}${stText ? ' · ' + esc(stText) : ''} · the model continues from the summary</summary>
-              <div class="v2-compact-body">
-                ${renderBlocksHtml(node, openDetailsSet)}
-                ${node.errorText ? `<div class="error-banner">${esc(node.errorText)}</div>` : ''}
-              </div>
-            </details>
-          `;
+          return `<details class="v2-compact-mark answer-card compact-card" data-node-id="${esc(node.id)}" data-node-kind="compact" data-status="${esc(node.status)}" ${node.status === 'running' ? 'open' : ''}><summary>▤ compacted${node.modelLabel ? ' · ' + esc(node.modelLabel) : ''}${stText ? ' · ' + esc(stText) : ''} · the model continues from the summary</summary><div class="v2-compact-body">${renderBlocksHtml(node, openDetailsSet, { cwd, dgConvKey })}${node.errorText ? `<div class="error-banner">${esc(node.errorText)}</div>` : ''}</div></details>`;
         },
       });
     } else if (node.kind === 'assistant' || node.kind === 'merge') {
       const aprs = approvalsByNode.get(node.id) || [];
-      const curModelKey = `${node.agentId || ''}:${node.modelId || node.modelLabel || ''}:${node.effort || ''}`;
-      const showModelBar = curModelKey && curModelKey !== lastModelKey;
-      const barLabel = showModelBar ? modelLabelFor(node) : '';
-      lastModelKey = curModelKey;
+      const curModelKey = `${node.agentId || ''}:${node.modelId || node.modelLabel || ''}`;
+      const showModelBar = curModelKey && lastModelKey && curModelKey !== lastModelKey;
+      const barLabel = showModelBar ? ('model → ' + modelLabelFor(node)) : '';
+      if (curModelKey) lastModelKey = curModelKey;
       const sig = nodeSignature(node, aprs, 'solo:' + barLabel);
       rows.push({
         key: `solo:${node.id}`,
         sig,
         isAssistantGroup: true,
         nodes: [node],
-        render: () => `
-          <div class="turn-answers-wrap">
-            ${showModelBar ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>` : ''}
-            <article class="answer-card single-prose msg assistant" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}">
-              ${renderBlocksHtml(node, openDetailsSet)}
-              <div class="v2-art-slot" data-v2-art-node="${esc(node.id)}"></div>
-              ${aprs.map(renderApprovalHtml).join('')}
-            </article>
-          </div>
-        `,
+        render: () => `<div class="turn-answers-wrap">${showModelBar ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>` : ''}<article class="answer-card single-prose msg assistant" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}">${renderBlocksHtml(node, openDetailsSet, { cwd, dgConvKey })}<div class="v2-art-slot" data-v2-art-node="${esc(node.id)}"></div>${aprs.map(renderApprovalHtml).join('')}</article></div>`,
       });
     }
   }

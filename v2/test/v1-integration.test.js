@@ -499,24 +499,38 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const det = document.querySelector('[data-node-id="a2"] details');
     if (det) det.open = false; // user collapses thinking mid-stream!
 
-    // Simulate streaming chunk on a2:
+    // Simulate streaming chunk on a2 (including an edit tool and a delegate tool):
     s.nodes.set('a2', {
       id: 'a2', parentId: 'u2', kind: 'assistant', status: 'running', agentId: 'agy', modelLabel: 'Gemini 4 Neon',
       text: 'Hello streaming world!',
-      blocks: [{ kind: 'thinking', text: 'Deep thought' }, { kind: 'text', text: 'Hello streaming world!' }],
+      blocks: [
+        { kind: 'thinking', text: 'Deep thought' },
+        { kind: 'tool', callId: 't_ed1', name: 'edit', args: { path: '/tmp/demo/app.js', oldText: 'const a = 1;', newText: 'const a = 2;\\nconst b = 3;' }, output: 'ok', done: true },
+        { kind: 'tool', callId: 't_dg1', name: 'delegate', args: { title: 'Parallel worker' }, output: '{"id":"11111111-1111-4111-8111-111111111111"}', done: true },
+        { kind: 'text', text: 'Hello streaming world!' },
+      ],
       updatedAt: '2026-11-23T10:00:04Z',
     });
     s.emit('timeline');
 
     const turn1ElAfter = document.querySelector('[data-node-id="a1"]');
-    const detAfter = document.querySelector('[data-node-id="a2"] details');
+    const detAfter = document.querySelector('[data-node-id="a2"] details.toolgroup.v2-steps');
     const a2Text = document.querySelector('[data-node-id="a2"] .md-body')?.textContent || '';
     const a1Style = turn1ElAfter ? getComputedStyle(turn1ElAfter) : null;
     const v2Root = document.querySelector('.v2-chat-root.v2-embedded');
     const v2Font = v2Root ? getComputedStyle(v2Root).getPropertyValue('--font-sans').trim() : '';
     const v1Font = getComputedStyle(document.documentElement).getPropertyValue('--font').trim();
     const a1HasMdClass = Boolean(turn1ElAfter && turn1ElAfter.querySelector('.md.md-body'));
-    const a2HasToolgroup = Boolean(document.querySelector('[data-node-id="a2"] details.toolgroup.v2-steps'));
+    const a2HasToolgroup = Boolean(detAfter);
+    const a2HasStepChanges = Boolean(document.querySelector('[data-node-id="a2"] .v2-sc-strip .v2-sc-row'));
+    const a2HasDelegateCard = Boolean(document.querySelector('[data-node-id="a2"] .dg-cards .dg-card[data-dg-id="11111111-1111-4111-8111-111111111111"]'));
+    const liveStripEl = document.querySelector('.v2-chat-root [data-v2-live-strip]');
+    const liveStripVisible = Boolean(liveStripEl && !liveStripEl.hidden);
+    const lsLine = document.querySelector('.v2-chat-root [data-v2-ls-line]');
+    if (lsLine) lsLine.click();
+    const glassWallEl = document.querySelector('.v2-chat-root [data-v2-ls-full]');
+    const glassWallOpened = Boolean(glassWallEl && !glassWallEl.hidden && glassWallEl.textContent.includes('Deep thought'));
+    if (lsLine) lsLine.click();
 
     // Floating corners (#filesToggle / #sideUnfold) must cover zero clickable v2 controls
     const checkCornerOverlaps = () => {
@@ -544,9 +558,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       detailsStayedClosed: detAfter ? detAfter.open === false : false,
       a2Text,
       singleProseBorderless: a1Style ? a1Style.borderTopWidth === '0px' : false,
+      answerWhiteSpaceNormal: a1Style ? a1Style.whiteSpace === 'normal' : false,
       fontInherited: !v1Font || v2Font.includes(v1Font.split(',')[0].trim()),
       a1HasMdClass,
       a2HasToolgroup,
+      a2HasStepChanges,
+      a2HasDelegateCard,
+      liveStripVisible,
+      glassWallOpened,
       overlapsOpen,
       overlapsFolded,
     };
@@ -554,12 +573,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 
   assert.equal(streamCheck.hasTable, true, 'v1 mdRender renders tables inside v2');
   assert.equal(streamCheck.sameTurn1DomNode, true, 'Turn 1 DOM node is NOT wiped during Turn 2 streaming');
-  assert.equal(streamCheck.detailsStayedClosed, true, 'User-collapsed <details> stays closed while streaming');
+  assert.equal(streamCheck.detailsStayedClosed, true, 'Live steps stay calmly folded while streaming');
   assert.match(streamCheck.a2Text, /Hello streaming world!/);
   assert.equal(streamCheck.singleProseBorderless, true, 'Single assistant reply renders as quiet borderless prose');
+  assert.equal(streamCheck.answerWhiteSpaceNormal, true, '.answer-card overrides global .msg pre-wrap to prevent whitespace leaks');
   assert.equal(streamCheck.fontInherited, true, 'Embedded v2 inherits Chattering --font');
   assert.equal(streamCheck.a1HasMdClass, true, 'Embedded v2 uses v1 .md class for markdown parity');
   assert.equal(streamCheck.a2HasToolgroup, true, 'Thinking/tool steps group into Classic .toolgroup pill');
+  assert.equal(streamCheck.a2HasStepChanges, true, 'Edited files render inline StepChanges strip below the step pill');
+  assert.equal(streamCheck.a2HasDelegateCard, true, 'delegate tool calls pop out as inline .dg-card rows below the step pill');
+  assert.equal(streamCheck.liveStripVisible, true, 'Bottom Live Strip appears while a turn is running');
+  assert.equal(streamCheck.glassWallOpened, true, 'Clicking the Bottom Live Strip opens the append-only Glass Wall');
   assert.deepEqual(streamCheck.overlapsOpen, [], 'Floating corner buttons do not cover v2 controls (sidebar open)');
   assert.deepEqual(streamCheck.overlapsFolded, [], 'Floating corner buttons do not cover v2 controls (sidebar folded)');
 

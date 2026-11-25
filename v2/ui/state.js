@@ -167,15 +167,46 @@ export class Store {
     this.activeConvId = convId;
     this.conversation = snap.conversation;
     if (snap.conversation && snap.conversation.modeKey !== undefined) {
-      this.selectedModeKey = snap.conversation.modeKey || this.selectedModeKey;
+      this.selectedModeKey = snap.conversation.modeKey || '';
     }
     this.nodes = new Map((snap.nodes || []).map(n => [n.id, n]));
     this.approvals = new Map((snap.approvals || []).map(a => [a.id, a]));
     this.queue = snap.queue || [];
     this.latestSeq = Number(snap.latestSeq || 0);
+    this._syncSelectionFromConversation();
     this._subscribeWsToActive();
     this.emit('conversation_opened');
     return snap;
+  }
+
+  _syncSelectionFromConversation() {
+    const path = this.getActivePath();
+    let lastAsst = null;
+    for (let i = path.length - 1; i >= 0; i--) {
+      if (path[i] && path[i].kind === 'assistant' && (path[i].modelId || path[i].agentId)) {
+        lastAsst = path[i];
+        break;
+      }
+    }
+    if (!lastAsst) return;
+    if (lastAsst.effort && ['quick', 'normal', 'deep', 'max'].includes(lastAsst.effort)) {
+      this.selectedEffort = lastAsst.effort;
+    }
+    if (lastAsst.agentId && (lastAsst.modelId || lastAsst.modelLabel)) {
+      const acct = lastAsst.accountId || 'default';
+      const conn = this.agents.find(c => c.agentId === lastAsst.agentId && (c.account || 'default') === acct);
+      const rawId = lastAsst.modelId || lastAsst.modelLabel;
+      const short = String(rawId).includes('/') ? String(rawId).slice(String(rawId).indexOf('/') + 1) : String(rawId);
+      const matched = conn && Array.isArray(conn.models)
+        ? conn.models.find(m => m.id === rawId || m.modelId === rawId || m.modelId === short || m.label === short)
+        : null;
+      this.selectedTargets = [{
+        agentId: lastAsst.agentId,
+        accountId: acct,
+        modelId: matched ? matched.id : rawId,
+        modelLabel: matched ? matched.label : (lastAsst.modelLabel || short),
+      }];
+    }
   }
 
   async openV1Key(v1Key) {

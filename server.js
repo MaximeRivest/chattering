@@ -24668,6 +24668,7 @@ const APP_FILES = {
     '/v2/ui/app.js': { file: 'v2/ui/app.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/state.js': { file: 'v2/ui/state.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/composer.js': { file: 'v2/ui/composer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/live-strip.js': { file: 'v2/ui/live-strip.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/timeline.js': { file: 'v2/ui/timeline.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/markdown.js': { file: 'v2/ui/markdown.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/tree-drawer.js': { file: 'v2/ui/tree-drawer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },

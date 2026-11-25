@@ -6,6 +6,7 @@
 import { Store, api } from './state.js';
 import { esc, setMarkdownRenderer } from './markdown.js';
 import { ComposerController } from './composer.js';
+import { LiveStripController } from './live-strip.js';
 import { renderTimeline, bindTimelineEvents } from './timeline.js';
 import { renderTreePanel } from './tree-drawer.js';
 import { WorkspacePanel } from './workspace-panel.js';
@@ -21,6 +22,7 @@ function buildEmbeddedHtml() {
             <div class="hdr-left">
               <button type="button" class="folder-badge folder-picker-btn" data-v2="folderBadge" title="Choose workspace folder or project"></button>
               <input type="text" class="conv-title-input" data-v2="convTitleInput" value="new conversation" aria-label="Conversation title" />
+              <button type="button" class="v2-changes-btn" data-v2="changesBtn" hidden title="Review every change this conversation and its sub-agents made">± changes</button>
             </div>
             <div class="hdr-right">
               <span class="conn-pill conn-pill-compact" data-v2="connStatus" title="Live sync status" hidden><span class="dot"></span>Connecting…</span>
@@ -66,7 +68,10 @@ function buildEmbeddedHtml() {
             </div>
           </section>
 
-          <div class="composer-dock" data-v2="mainComposerHost"></div>
+          <div class="composer-dock" data-v2="composerDock">
+            <div class="v2-live-strip-host" data-v2="liveStripHost"></div>
+            <div data-v2="mainComposerHost"></div>
+          </div>
         </main>
 
         <aside class="right-panel" data-v2="rightPanel" hidden aria-label="Workspace and tree panel">
@@ -135,6 +140,7 @@ export function mountV2Chat(rootEl, {
     connStatus: q('connStatus'),
     convTitleInput: q('convTitleInput'),
     folderBadge: q('folderBadge'),
+    changesBtn: q('changesBtn'),
     toggleTreeBtn: q('toggleTreeBtn'),
     toggleFilesBtn: q('toggleFilesBtn'),
     moreMenuBtn: q('moreMenuBtn'),
@@ -148,6 +154,7 @@ export function mountV2Chat(rootEl, {
     draftSub: q('draftSub'),
     timelineList: q('timelineList'),
     queueArea: q('queueArea'),
+    liveStripHost: q('liveStripHost'),
     mainComposerHost: q('mainComposerHost'),
     rightPanel: q('rightPanel'),
     rpBody: q('rpBody'),
@@ -417,7 +424,36 @@ export function mountV2Chat(rootEl, {
     });
   }
 
+  // Ensure a live-strip host exists right above the composer in standalone mode too.
+  if (!els.liveStripHost && els.mainComposerHost && els.mainComposerHost.parentNode) {
+    const lsHost = document.createElement('div');
+    lsHost.className = 'v2-live-strip-host';
+    els.mainComposerHost.parentNode.insertBefore(lsHost, els.mainComposerHost);
+    els.liveStripHost = lsHost;
+  }
+
+  const liveStrip = els.liveStripHost ? new LiveStripController(els.liveStripHost, store, {
+    onToast: toast,
+    getDelegations: () => {
+      if (!v1Bridge || typeof v1Bridge.delegationSummary !== 'function' || !store.activeConvId) return null;
+      const keys = ['v2:' + store.activeConvId];
+      const v1k = store.conversation && store.conversation.meta && store.conversation.meta.v1Key;
+      if (v1k) keys.push(v1k);
+      const taskIds = [];
+      for (const el of els.timelineList.querySelectorAll('.dg-card[data-dg-id]')) {
+        if (el.dataset.dgId) taskIds.push(el.dataset.dgId);
+      }
+      return v1Bridge.delegationSummary(keys, taskIds);
+    },
+    onJumpToDelegation: () => {
+      const cards = [...els.timelineList.querySelectorAll('.dg-card')].filter(c => c.querySelector('.dg-state[data-tone="live"]'));
+      const target = cards[cards.length - 1] || els.timelineList.querySelector('.dg-card');
+      if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    },
+  }) : null;
+
   const mainComposer = new ComposerController(els.mainComposerHost, store, {
+    hasLiveStrip: Boolean(liveStrip),
     onToast: toast,
     wireSpeech: v1Bridge && v1Bridge.wireSpeech ? v1Bridge.wireSpeech : null,
     onOpenContext: v1Bridge && v1Bridge.openContext
@@ -578,11 +614,24 @@ export function mountV2Chat(rootEl, {
     els.convTitleInput.disabled = !conv;
     const cwd = (conv && conv.cwd) || store.draftCwd || '';
     const shortCwd = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
+    const projLabel = (conv && conv.projectId) || store.selectedProjectId || (cwd ? cwd.split('/').filter(Boolean).pop() : '');
     if (els.folderBadge) {
-      els.folderBadge.textContent = shortCwd || (conv ? 'loose' : '+ folder');
+      els.folderBadge.textContent = embedded ? (projLabel || (conv ? 'loose' : '+ folder')) : (shortCwd || (conv ? 'loose' : '+ folder'));
       els.folderBadge.title = shortCwd
         ? `Folder: ${cwd} (click to change)`
         : 'Choose workspace folder or project';
+    }
+    if (els.changesBtn) {
+      let hasToolCalls = false;
+      if (conv) {
+        for (const n of store.nodes.values()) {
+          if (n && Array.isArray(n.blocks) && n.blocks.some(b => b && b.kind === 'tool')) {
+            hasToolCalls = true;
+            break;
+          }
+        }
+      }
+      els.changesBtn.hidden = !hasToolCalls;
     }
     if (els.draftTitle) {
       const proj = (conv && conv.projectId) || store.selectedProjectId || '';
@@ -806,6 +855,7 @@ export function mountV2Chat(rootEl, {
     });
 
     mainComposer.sync();
+    if (liveStrip) liveStrip.sync({ force: reason === 'conversation_opened' || reason === 'timeline' || reason === 'delegations' });
 
     if (rightTab === 'tree' && !els.rightPanel.hidden) {
       renderTreePanel(els.rpBody, store, { onToast: toast });
@@ -830,16 +880,19 @@ export function mountV2Chat(rootEl, {
     renderAll(reason);
   });
 
-  // Lightweight 1s tick ONLY while waiting for first word so elapsed time & "Ask again" update smoothly.
+  // Lightweight 1s tick while any turn is running so Live Strip elapsed times
+  // (`⚙ bash · 6s`, `waiting for the model · 2m05s`) & `ask again` update smoothly.
   const waitTimer = setInterval(() => {
     if (destroyed) return;
+    let hasRunning = false;
     let hasWaiting = false;
     for (const n of store.nodes.values()) {
-      if (n.status === 'running' && !n.text && (!n.blocks || !n.blocks.length)) {
-        hasWaiting = true;
-        break;
+      if (n.status === 'running') {
+        hasRunning = true;
+        if (!n.text && (!n.blocks || !n.blocks.length)) hasWaiting = true;
       }
     }
+    if (liveStrip && hasRunning) liveStrip.sync();
     if (hasWaiting) renderAll('wait_tick');
   }, 1000);
 
@@ -964,6 +1017,17 @@ export function mountV2Chat(rootEl, {
 
   if (els.folderBadge) {
     els.folderBadge.addEventListener('click', () => openFolderPickerModal());
+  }
+  if (els.changesBtn) {
+    els.changesBtn.addEventListener('click', () => {
+      if (!store.activeConvId) return;
+      const v1k = (store.conversation && store.conversation.meta && store.conversation.meta.v1Key) || ('v2:' + store.activeConvId);
+      if (v1Bridge && typeof v1Bridge.openChanges === 'function') {
+        v1Bridge.openChanges(v1k);
+      } else {
+        openRightPanel('diff');
+      }
+    });
   }
   if (els.draftFolderBtn) {
     els.draftFolderBtn.addEventListener('click', () => openFolderPickerModal());
@@ -1124,6 +1188,8 @@ export function mountV2Chat(rootEl, {
   const handle = {
     store,
     mainComposer,
+    liveStrip,
+    syncLiveStrip: () => { if (liveStrip) liveStrip.sync({ force: true }); },
     openRightPanel,
     openFolderPickerModal,
     stepSearchHit,

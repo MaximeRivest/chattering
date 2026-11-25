@@ -294,11 +294,23 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
   return { entries, scanned: entries.length + unchanged, changed: entries.length, unchanged };
 }
 
+function piThinkingToEffort(lvl) {
+  const s = String(lvl || '').toLowerCase().trim();
+  if (!s) return null;
+  if (s === 'off' || s === 'minimal' || s === 'low') return 'quick';
+  if (s === 'medium') return 'normal';
+  if (s === 'high' || s === 'xhigh') return 'deep';
+  if (s === 'max') return 'max';
+  return null;
+}
+
 // Branch-preserving Pi JSONL tree parser: keeps every edit, branch, and
 // parallel multi-model reply intact instead of flattening into a straight line.
 async function parsePiFullTree(file) {
   const raw = await fsp.readFile(file, 'utf8');
   let cwd = '', sessionId = path.basename(file, '.jsonl');
+  let currentThinking = null;
+  let currentModeKey = '';
   const rawParentById = new Map();
   const keptById = new Map();
   const nodes = [];
@@ -329,6 +341,18 @@ async function parsePiFullTree(file) {
     const hasExplicitParent = Object.prototype.hasOwnProperty.call(rec, 'parentId');
     rawParentById.set(entryId, hasExplicitParent ? (rec.parentId || null) : lastKeptEntryId);
 
+    if (rec.type === 'thinking_level_change' && rec.thinkingLevel) {
+      currentThinking = piThinkingToEffort(rec.thinkingLevel);
+      continue;
+    }
+    if (rec.type === 'custom') {
+      if (rec.customType === 'mode-switch') {
+        const modeName = (rec.data && (rec.data.mode || rec.data.key)) || '';
+        if (modeName) currentModeKey = String(modeName);
+      }
+      continue;
+    }
+
     if (rec.type !== 'message' || !rec.message) continue;
     const m = rec.message;
     const parentEntryId = hasExplicitParent ? resolveParentMessage(rec.parentId) : lastKeptEntryId;
@@ -355,6 +379,13 @@ async function parsePiFullTree(file) {
         }
       }
       if (fullText || blocks.length) {
+        let usage = null;
+        if (m.usage && typeof m.usage === 'object') {
+          const inp = Number(m.usage.input || m.usage.inputTokens || 0) + Number(m.usage.cacheRead || 0) + Number(m.usage.cacheWrite || 0);
+          const out = Number(m.usage.output || m.usage.outputTokens || 0);
+          const cost = Number((m.usage.cost && typeof m.usage.cost === 'object' ? m.usage.cost.total : m.usage.cost) || 0);
+          if (inp > 0 || out > 0 || cost > 0) usage = { input: inp, output: out, ...(cost > 0 ? { cost } : {}) };
+        }
         const node = {
           entryId,
           parentEntryId,
@@ -362,6 +393,8 @@ async function parsePiFullTree(file) {
           text: fullText,
           blocks,
           modelId: m.provider && m.model ? `${m.provider}/${m.model}` : m.model || null,
+          ...(currentThinking ? { effort: currentThinking } : {}),
+          ...(usage ? { usage } : {}),
         };
         nodes.push(node);
         keptById.set(entryId, node);
@@ -384,7 +417,13 @@ async function parsePiFullTree(file) {
   }
 
   return {
-    meta: { cwd, sessionId, headEntryId: lastKeptEntryId },
+    meta: {
+      cwd,
+      sessionId,
+      headEntryId: lastKeptEntryId,
+      ...(currentModeKey ? { modeKey: currentModeKey } : {}),
+      ...(currentThinking ? { effort: currentThinking } : {}),
+    },
     isTree: true,
     nodes,
     messages: nodes,

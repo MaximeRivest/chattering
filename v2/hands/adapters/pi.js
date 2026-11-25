@@ -56,6 +56,17 @@ function resolvePiCommand(env = process.env) {
   return null;
 }
 
+function parseContextTokens(str) {
+  const m = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/.exec(String(str || '').trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = (m[2] || '').toLowerCase();
+  if (unit === 'm') return Math.round(n * 1_000_000);
+  if (unit === 'k') return Math.round(n * 1000);
+  return Math.round(n);
+}
+
 function parsePiListModels(stdout) {
   const models = [];
   const seen = new Set();
@@ -70,6 +81,7 @@ function parsePiListModels(stdout) {
     const fullId = `${provider}/${modelId}`;
     if (seen.has(fullId)) continue;
     seen.add(fullId);
+    const contextWindow = parseContextTokens(parts[2]);
     const thinkingCol = parts[4] || '';
     const imagesCol = parts[5] || '';
     const supportsThinking = !/^(no|false|-)$/i.test(thinkingCol);
@@ -80,6 +92,7 @@ function parsePiListModels(stdout) {
       modelId,
       label: `${modelId}`,
       group: provider,
+      ...(contextWindow ? { contextWindow } : {}),
       efforts: supportsThinking ? ['low', 'medium', 'high', 'xhigh', 'max'] : [],
       supportsImages,
     });

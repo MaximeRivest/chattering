@@ -1019,10 +1019,16 @@ class MasterNotebook {
     const cwd = (parsed.meta && parsed.meta.cwd) || entry.cwd || '';
     const projectId = entry.projectId || (cwd ? path.basename(cwd) : '');
     const accountId = entry.accountId || (parsed.meta && parsed.meta.accountId) || 'default';
+    const shortModel = id => {
+      const s = String(id || '').trim();
+      const slash = s.indexOf('/');
+      return slash > 0 ? s.slice(slash + 1) : s;
+    };
     const conv = this.createConversation({
       title: entry.title || (parsed.meta && parsed.meta.title) || 'Imported conversation',
       cwd,
       projectId,
+      modeKey: (parsed.meta && parsed.meta.modeKey) || '',
       sourceOrigin: `imported:${entry.harness}`,
       sourceKey: entry.sourceKey,
       ownerId,
@@ -1050,9 +1056,11 @@ class MasterNotebook {
           agentId: m.role === 'assistant' ? entry.harness : null,
           accountId: m.role === 'assistant' ? accountId : null,
           modelId: m.modelId || null,
-          modelLabel: m.modelId || entry.harness,
+          modelLabel: shortModel(m.modelId) || entry.harness,
+          effort: m.effort || (parsed.meta && parsed.meta.effort) || 'normal',
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          usage: m.usage || null,
           nativeBookmark: m.entryId
             ? { sessionId: (parsed.meta && parsed.meta.sessionId) || path.basename(entry.sourcePath || '', '.jsonl') || null, entryId: m.entryId, sessionPath: entry.sourcePath }
             : null,
@@ -1082,9 +1090,11 @@ class MasterNotebook {
           agentId: m.role === 'assistant' ? entry.harness : null,
           accountId: m.role === 'assistant' ? accountId : null,
           modelId: m.modelId || null,
-          modelLabel: m.modelId || entry.harness,
+          modelLabel: shortModel(m.modelId) || entry.harness,
+          effort: m.effort || (parsed.meta && parsed.meta.effort) || 'normal',
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          usage: m.usage || null,
           nativeBookmark: { nativeIdx: idx, sessionPath: entry.sourcePath },
           setHead: true,
           silent: true,

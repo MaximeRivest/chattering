@@ -4406,7 +4406,15 @@ const delegationUI = DelegationUI.createController({
     const m = picked && picked[0];
     onPick(m ? m.provider + '/' + m.modelId : null);
   }),
-  onSnapshot: () => { updateActiveBtn(); renderAgentsPopSoon(); paintTreeDelegations(); renderRunCards(); },
+  onSnapshot: () => {
+    updateActiveBtn();
+    renderAgentsPopSoon();
+    paintTreeDelegations();
+    renderRunCards();
+    if (window._v2ChatHandle && typeof window._v2ChatHandle.syncLiveStrip === 'function') {
+      try { window._v2ChatHandle.syncLiveStrip(); } catch {}
+    }
+  },
 });
 // Delegation shows where it happens. A delegated conversation carries one
 // origin line at its top; a parent transcript carries one card per
@@ -11026,7 +11034,7 @@ function wireCodeCopyButtons(root = $('conversationTranscript')) {
 // Every bash fence in a reply gets a ▶ run button: the block executes in
 // the conversation's cwd on this machine, and the output lands in a capped
 // box under it — "you tell me to run it, I press run".
-function wireRunButtons(root = $('view')) {
+function wireRunButtons(root = $('view'), overrideCwd = '') {
   for (const pre of qsaIn(root, 'pre.md-code[data-lang]')) {
     if (!/^(bash|sh|shell|zsh)$/i.test(pre.dataset.lang || '')) continue;
     if (pre.querySelector('.md-run')) continue;
@@ -11035,7 +11043,8 @@ function wireRunButtons(root = $('view')) {
     btn.textContent = '▶ run';
     const sourceKey = pre.closest('[data-msg-key]')?.dataset.msgKey;
     const source = sourceKey && sourceKey !== current?.key ? readerSessions.get(sourceKey) : current;
-    btn.title = 'Run this block in bash · cwd: ' + (source?.cwd || '~');
+    const runCwd = overrideCwd || (source && source.cwd) || '';
+    btn.title = 'Run this block in bash · cwd: ' + (runCwd || '~');
     btn.onclick = async () => {
       const code = pre.querySelector('code');
       const cmd = code ? code.textContent : '';
@@ -11051,7 +11060,7 @@ function wireRunButtons(root = $('view')) {
       try {
         const r = await (await fetch('/api/exec', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cmd, cwd: source && source.cwd }),
+          body: JSON.stringify({ cmd, cwd: runCwd || undefined }),
         })).json();
         if (r.error) throw new Error(r.error);
         box.textContent = (r.out || '(no output)') + '\n— exit ' + r.code + ' · ' + (Math.round(r.ms / 100) / 10) + 's';
@@ -15984,16 +15993,11 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
   if (!classic && !isSharedView && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
     const frogKey = window._frogKey || (typeof frogTalk !== 'undefined' && frogTalk ? frogTalk.key : null) || null;
     if (!frogKey || rel !== frogKey) {
-      activeRel = rel;
-      openAgentConversation(rel);
-      markAgentRead(rel);
       const navSession = sessions.find(s => s.key === rel);
       const navProject = navSession ? projectOf(navSession) : undefined;
       if (navProject && navProject !== '?') {
         lastNavProject = navProject;
-        lastNavConversation.set(navProject, rel);
       }
-      if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
       return showV2Chat({
         v1Key: rel,
         scrollTarget: scroll || null,
@@ -19157,6 +19161,18 @@ function activateV2SidebarKey(id, fromV1Key = null, { selectScope = false } = {}
   const v2StoreConv = window._v2ChatHandle?.store?.conversation;
   const v1FallbackKey = fromV1Key || (v2StoreConv && v2StoreConv.meta && v2StoreConv.meta.v1Key) || null;
   if (v1FallbackKey && v1FallbackKey !== fromV1Key) migrateV1SidebarMarks(v1FallbackKey, key);
+  // Keep one truth in `sessions` immediately when a Classic session migrates to `v2:<id>`
+  // so the left sidebar never briefly displays both the raw v1 key and the v2 key.
+  if (v1FallbackKey && Array.isArray(sessions)) {
+    const existingV2Idx = sessions.findIndex(s => s && s.key === key);
+    const oldV1Idx = sessions.findIndex(s => s && s.key === v1FallbackKey);
+    if (existingV2Idx >= 0 && oldV1Idx >= 0) {
+      if (!sessions[existingV2Idx].v1Key) sessions[existingV2Idx].v1Key = v1FallbackKey;
+      sessions.splice(oldV1Idx, 1);
+    } else if (existingV2Idx < 0 && oldV1Idx >= 0) {
+      sessions[oldV1Idx] = { ...sessions[oldV1Idx], key, v1Key: v1FallbackKey };
+    }
+  }
   activeRel = key;
   openAgentConversation(key);
   markAgentRead(key);
@@ -19379,6 +19395,18 @@ async function showV2Chat({
         moveProject: key => openProjectPicker(key),
         openProject: proj => showProjectOverview(proj),
         openMade: () => window.Made && typeof Made.open === 'function' ? Made.open() : null,
+        openChanges: key => typeof openConversationReview === 'function' ? openConversationReview(key) : null,
+        delegationSummary: (keys, taskIds = []) => {
+          if (typeof delegationUI === 'undefined' || typeof DelegationUI === 'undefined') return null;
+          const keySet = new Set((keys || []).filter(Boolean));
+          const idSet = new Set((taskIds || []).filter(Boolean));
+          if (!keySet.size && !idSet.size) return null;
+          const tasks = (delegationUI.index().tasks || []).filter(t => t && ((t.parentKey && keySet.has(t.parentKey)) || (t.id && idSet.has(t.id))));
+          if (!tasks.length) return null;
+          const live = tasks.filter(DelegationUI.isLive).length;
+          const done = tasks.length - live;
+          return { live, done, total: tasks.length };
+        },
         openArtifacts: () => typeof Beside !== 'undefined' && typeof Beside.showLists === 'function' ? Beside.showLists('artifacts') : null,
         joinGroup: (key, gid) => typeof ListGroups !== 'undefined' && typeof ListGroups.move === 'function' ? ListGroups.move([key], gid) : null,
         undoProjectSetup: async made => {
@@ -19407,6 +19435,18 @@ async function showV2Chat({
           }
           if (window.Artifacts && typeof Artifacts.wire === 'function') {
             try { Artifacts.wire(el); } catch {}
+          }
+          if (typeof wireCodeCopyButtons === 'function') {
+            try { wireCodeCopyButtons(el); } catch {}
+          }
+          if (typeof wireRunButtons === 'function') {
+            try { wireRunButtons(el, cwd || ''); } catch {}
+          }
+          if (typeof delegationUI !== 'undefined' && el.querySelector('.dg-card')) {
+            try {
+              delegationUI.attachCards(el);
+              if (!delegationUI.state().loaded) delegationUI.refresh();
+            } catch {}
           }
           for (const btn of el.querySelectorAll('[data-transcript-path], [data-file-diff]')) {
             if (!btn._v2PathWired) {
