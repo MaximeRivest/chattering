@@ -199,7 +199,12 @@ export class LiveStripController {
     this.hostEl.innerHTML = `
       <div class="live-strip v2-live-strip" data-v2-live-strip hidden>
         <div class="ls-full v2-ls-full" data-v2-ls-full hidden>
-          <div class="ls-blocks ls-flow v2-ls-blocks" data-v2-ls-blocks></div>
+          <div class="ls-blocks ls-flow v2-ls-blocks" data-v2-ls-blocks>
+            <button type="button" class="v2-ls-wall-hdr" data-v2-ls-wall-hdr hidden title="Close the live stream">
+              <span class="tg-count" data-v2-ls-wall-count></span>
+              <span class="tg-detail" data-v2-ls-wall-detail></span>
+            </button>
+          </div>
           <button type="button" class="ls-livechip v2-ls-livechip" data-v2-ls-chip hidden>⤓ live</button>
         </div>
         <div class="ls-row v2-ls-row">
@@ -215,6 +220,9 @@ export class LiveStripController {
       root: this.hostEl.querySelector('[data-v2-live-strip]'),
       full: this.hostEl.querySelector('[data-v2-ls-full]'),
       blocks: this.hostEl.querySelector('[data-v2-ls-blocks]'),
+      wallHdr: this.hostEl.querySelector('[data-v2-ls-wall-hdr]'),
+      wallCount: this.hostEl.querySelector('[data-v2-ls-wall-count]'),
+      wallDetail: this.hostEl.querySelector('[data-v2-ls-wall-detail]'),
       chip: this.hostEl.querySelector('[data-v2-ls-chip]'),
       line: this.hostEl.querySelector('[data-v2-ls-line]'),
       sum: this.hostEl.querySelector('[data-v2-ls-sum]'),
@@ -232,6 +240,13 @@ export class LiveStripController {
       this.el.blocks.scrollTop = this.el.blocks.scrollHeight;
       this.el.chip.hidden = true;
     });
+    if (this.el.wallHdr) {
+      this.el.wallHdr.addEventListener('click', () => {
+        this.open = false;
+        this.frozenNodeId = null;
+        this.sync({ force: true });
+      });
+    }
     this.el.line.addEventListener('click', () => {
       if (this._mode === 'delegated') {
         if (typeof this.onJumpToDelegation === 'function') this.onJumpToDelegation();
@@ -306,7 +321,9 @@ export class LiveStripController {
   _renderGlassWall(node, now) {
     const host = this.el.blocks;
     if (host._nodeId !== node.id) {
-      host.replaceChildren();
+      for (const child of Array.from(host.children)) {
+        if (child !== this.el.wallHdr) child.remove();
+      }
       host._nodeId = node.id;
       host.scrollTop = 0;
       this.el.chip.hidden = true;
@@ -314,6 +331,21 @@ export class LiveStripController {
     const blocks = Array.isArray(node.blocks) && node.blocks.length
       ? node.blocks
       : (node.text ? [{ kind: 'text', text: node.text }] : []);
+
+    // Sticky Classic step-group header at the top of the Glass Wall (`⌄ ◌ 4 steps · thinking · read · edit · bash`)
+    const workBlocks = blocks.filter(b => b && (b.kind === 'tool' || (b.kind === 'thinking' && b.text)));
+    if (this.el.wallHdr) {
+      if (workBlocks.length) {
+        const names = [...new Set(workBlocks.map(b => b.kind === 'tool' ? String(b.name || 'tool').replace(/^mcp__chattering__/, '') : 'thinking'))];
+        const working = node.status === 'running' && workBlocks.some(b => b.kind === 'tool' ? !b.done : true);
+        this.el.wallHdr.hidden = false;
+        setLiveText(this.el.wallCount, `${working ? '◌ ' : ''}${workBlocks.length} ${workBlocks.length === 1 ? 'step' : 'steps'}`);
+        setLiveText(this.el.wallDetail, names.join(' · '));
+      } else {
+        this.el.wallHdr.hidden = true;
+      }
+    }
+
     const pin = host.scrollHeight - host.scrollTop - host.clientHeight < 44;
 
     const wantedIds = new Set();
@@ -391,6 +423,7 @@ export class LiveStripController {
     }
 
     for (const child of Array.from(host.children)) {
+      if (child === this.el.wallHdr) continue;
       if (!wantedIds.has(child.dataset.blk)) child.remove();
     }
     if (pin) host.scrollTop = host.scrollHeight;

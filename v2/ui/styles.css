@@ -310,6 +310,7 @@ html:has(> body.v2-standalone), body.v2-standalone {
 
 /* ---- Main Column ---- */
 .main-col {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -333,16 +334,16 @@ html:has(> body.v2-standalone), body.v2-standalone {
   background: transparent;
   border-bottom: 0;
   min-height: 36px;
-  padding: 8px max(20px, var(--corner-r, 0px)) 2px max(20px, var(--corner-l, 0px));
+  padding: 8px max(20px, var(--corner-r, 0px)) 6px max(20px, var(--corner-l, 0px));
 }
 .conv-header.v2-quiet-head .conv-title-input {
   font-size: var(--fs-meta, 12px);
   font-weight: 400;
-  color: var(--text-muted);
+  color: var(--text-dim, var(--text-muted));
   height: 26px;
-  padding: 0 6px;
+  padding: 0 4px;
   min-width: 100px;
-  max-width: 520px;
+  max-width: 560px;
   border-radius: var(--radius-xs);
 }
 .conv-header.v2-quiet-head .conv-title-input:hover,
@@ -358,13 +359,14 @@ html:has(> body.v2-standalone), body.v2-standalone {
   border-radius: 0;
   color: var(--text-faint);
   font-size: var(--fs-meta, 12px);
-  max-width: 240px;
+  max-width: 220px;
 }
+.conv-header.v2-quiet-head .folder-badge[hidden] { display: none; }
 .conv-header.v2-quiet-head .icon-btn {
-  font-size: 16px;
-  color: var(--text-muted);
+  font-size: 15px;
+  color: var(--text-dim, var(--text-muted));
 }
-.conv-header.v2-quiet-head .folder-badge:not(:empty)::after {
+.conv-header.v2-quiet-head .folder-badge:not(:empty):not([hidden])::after {
   content: " ·";
   color: var(--text-faint);
   margin-left: 2px;
@@ -413,12 +415,12 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .popover-menu hr { border: none; border-top: 1px solid var(--border); margin: 4px 0; }
 .popover-menu .danger-item { color: var(--danger); }
 
-/* ---- Single Editorial Timeline ---- */
+/* ---- Single Editorial Timeline (full-height scroller breathing behind the floating composer!) ---- */
 .timeline-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 16px 24px;
+  padding: 12px 16px calc(var(--v2-compose-h, 132px) + 28px);
 }
 .timeline-inner {
   width: 100%;
@@ -463,14 +465,14 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .timeline-list { display: flex; flex-direction: column; gap: 4px; }
 .timeline-row { display: flex; flex-direction: column; }
 
-/* ---- User message (matches Classic .msg.user: quiet surface-1 block, 10% inset left, hover actions below) ---- */
+/* ---- User message (matches Classic .msg.user: quiet surface-1 block, 10% inset left, 44px bottom air) ---- */
 .turn-user {
   position: relative;
   background: var(--surface);
   border: 0;
   border-radius: var(--radius-sm);
-  padding: 15px 16px;
-  margin: 10px 0 36px 10%;
+  padding: 16px 14px;
+  margin: 8px 0 44px 10%;
   font-size: 15px;
   line-height: 1.65;
   color: var(--text);
@@ -584,7 +586,7 @@ html:has(> body.v2-standalone), body.v2-standalone {
   background: transparent;
   border: 0;
   border-radius: 0;
-  padding: 10px 14px 4px;
+  padding: 12px 14px 6px;
   margin-right: 10%;
 }
 .answer-card.single-prose.is-running {
@@ -671,19 +673,19 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-steps > summary {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   width: fit-content;
   max-width: 100%;
   cursor: pointer;
   list-style: none;
   user-select: none;
-  padding: 5px 12px;
-  min-height: 30px;
+  padding: 7px 12px;
+  min-height: 34px;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--surface);
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-dim, var(--text-muted));
   text-align: left;
 }
 .v2-steps > summary::-webkit-details-marker { display: none; }
@@ -713,42 +715,45 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-steps.has-err > summary { border-color: var(--danger); }
 .v2-steps.is-live > summary .tg-count { color: var(--accent); }
 
-/* Inline StepChanges file strip right below a step group (matching Classic design/88) */
+/* Inline StepChanges file strip right below a step group (matches Classic step-changes.css pixel-for-pixel) */
 .v2-sc-strip {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin: 2px 0 6px;
-}
-.v2-sc-item {
+  margin: 2px 0 14px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
+  border-radius: var(--radius);
+  background: var(--bg);
   overflow: hidden;
 }
-.v2-sc-item[open] {
-  border-radius: var(--radius-sm);
+.v2-sc-item {
+  border: 0;
+  background: transparent;
+}
+.v2-sc-item + .v2-sc-item {
+  border-top: 1px solid var(--border);
 }
 .v2-sc-row {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding: 6px 12px;
-  min-height: 32px;
+  padding: 7px 12px;
+  min-height: 34px;
   cursor: pointer;
   list-style: none;
   user-select: none;
-  font-size: 12px;
-  color: var(--text-muted);
+  font-size: var(--fs-body, 13px);
+  color: var(--text);
+  background: transparent;
 }
 .v2-sc-row::-webkit-details-marker { display: none; }
-.v2-sc-row:hover { background: var(--surface-2); color: var(--text); }
+.v2-sc-row:hover,
+.v2-sc-item[open] > .v2-sc-row { background: var(--surface); }
 .v2-sc-caret {
-  width: 5px;
-  height: 5px;
+  width: 7px;
+  height: 7px;
   flex: 0 0 auto;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
+  border-right: 1.5px solid var(--text-faint);
+  border-bottom: 1.5px solid var(--text-faint);
   transform: rotate(-45deg);
   margin-right: 2px;
   align-self: center;
@@ -758,6 +763,8 @@ html:has(> body.v2-standalone), body.v2-standalone {
   font-family: var(--font-mono);
   font-weight: 700;
   font-size: 11px;
+  width: 14px;
+  text-align: center;
   flex: 0 0 auto;
 }
 .v2-sc-row .sc-kind[data-kind="added"] { color: var(--ok); }
@@ -766,7 +773,7 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-sc-name { font-weight: 600; color: var(--text); flex: 0 0 auto; }
 .v2-sc-dir {
   color: var(--text-faint);
-  font-size: 11px;
+  font-size: var(--fs-micro, 11px);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -776,6 +783,7 @@ html:has(> body.v2-standalone), body.v2-standalone {
   margin-left: auto;
   display: inline-flex;
   gap: 6px;
+  padding-left: 8px;
   flex: 0 0 auto;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -786,7 +794,7 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-sc-diff {
   border-top: 1px solid var(--border);
   padding: 8px 12px;
-  background: var(--code-bg);
+  background: var(--bg);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
@@ -1061,17 +1069,18 @@ html:has(> body.v2-standalone), body.v2-standalone {
   width: 100%;
   max-width: var(--read-w, 1080px);
   margin: 0 auto;
+  pointer-events: auto;
 }
 .v2-live-strip {
-  background: var(--bg);
-  margin-bottom: 4px;
+  background: transparent;
+  margin-bottom: 3px;
 }
 .v2-live-strip[hidden] { display: none; }
 .v2-ls-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 2px 3px;
+  padding: 3px 0 2px;
 }
 .v2-ls-line {
   flex: 1;
@@ -1080,10 +1089,10 @@ html:has(> body.v2-standalone), body.v2-standalone {
   border: 0;
   border-radius: var(--radius-xs);
   background: transparent;
-  height: 24px;
+  height: 22px;
   padding: 0 6px;
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-dim, var(--text-muted));
   cursor: pointer;
   text-align: left;
 }
@@ -1093,7 +1102,7 @@ html:has(> body.v2-standalone), body.v2-standalone {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  line-height: 24px;
+  line-height: 22px;
 }
 .v2-ls-line:hover { background: var(--surface-2); color: var(--text); }
 .v2-live-strip.work .v2-ls-line {
@@ -1105,12 +1114,12 @@ html:has(> body.v2-standalone), body.v2-standalone {
   50% { opacity: 0.62; }
 }
 .v2-ls-abort {
-  height: 22px;
-  min-height: 22px;
-  padding: 0 9px;
-  font-size: 11px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0 8px;
+  font-size: 10px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-faint);
   flex-shrink: 0;
@@ -1132,11 +1141,47 @@ html:has(> body.v2-standalone), body.v2-standalone {
   max-height: 65vh;
   min-height: 120px;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 12px;
+  scroll-padding-top: 44px;
   font-size: 12px;
   line-height: 1.6;
   overscroll-behavior: contain;
 }
+/* Sticky step-group header inside the Glass Wall (matches Classic .ls-blocks .toolgroup[open] > summary) */
+.v2-ls-wall-hdr {
+  position: sticky;
+  top: -12px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: calc(100% + 24px);
+  margin: -12px -12px 12px;
+  padding: 8px 12px;
+  min-height: 34px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text-dim, var(--text-muted));
+  text-align: left;
+  cursor: pointer;
+}
+.v2-ls-wall-hdr::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex: 0 0 auto;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  margin-right: 2px;
+}
+.v2-ls-wall-hdr:hover { background: var(--surface-2); color: var(--text); }
+.v2-ls-wall-hdr .tg-count { font-weight: 600; color: var(--text); flex: 0 0 auto; }
+.v2-ls-wall-hdr .tg-detail { font-size: 11px; color: var(--text-dim, var(--text-muted)); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-ls-wall-hdr[hidden] { display: none; }
 .v2-ls-blocks .ls-b { margin: 0 0 16px; min-width: 0; overflow-wrap: anywhere; }
 .v2-ls-blocks .ls-b:last-child { margin-bottom: 0; }
 .v2-ls-blocks .ls-b-head { font-size: 11px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px; }
@@ -1172,28 +1217,39 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-ls-livechip:hover { color: var(--text); }
 .v2-ls-livechip[hidden] { display: none; }
 
-/* ---- ONE Reusable Composer (harmonized with Classic design/43) ---- */
+/* ---- ONE Reusable Floating Composer (matches Classic design/43 floating over full-height scroll) ---- */
 .composer-dock {
-  position: static !important;
-  left: auto !important;
-  right: auto !important;
-  bottom: auto !important;
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
   width: 100% !important;
   max-width: none !important;
   margin: 0 !important;
-  flex: 0 0 auto;
+  z-index: 35;
+  pointer-events: none;
   border-top: 0;
-  background: transparent;
-  padding: 6px 14px 12px;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--bg) 82%, transparent) 22px,
+    var(--bg) 42px
+  );
+  padding: 16px 14px 10px;
+}
+[data-theme="eink"] .v2-chat-root .composer-dock,
+:root[data-theme-mode="binary"] .v2-chat-root .composer-dock {
+  background: var(--bg);
 }
 .composer-box {
+  pointer-events: auto;
   width: 100%;
   max-width: var(--read-w, 1080px);
   margin: 0 auto;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-composer);
-  padding: 10px 12px 8px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1271,14 +1327,14 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-ctxmeter.warn { color: var(--text); font-weight: 700; }
 .v2-ctxmeter:empty { display: none; }
 
-/* `+` options menu (matching Classic .compose-tools) */
+/* `+` options menu (matching Classic .compose-tools: 34×34, 22px) */
 .v2-compose-tools { position: relative; flex: 0 0 auto; }
 .v2-compose-tools > summary {
   display: flex; align-items: center; justify-content: center;
-  width: 32px; height: 32px; min-height: 32px;
+  width: 34px; height: 34px; min-height: 34px;
   list-style: none; cursor: pointer;
-  font-size: 20px; line-height: 1;
-  color: var(--text-muted);
+  font-size: 22px; line-height: 1;
+  color: var(--text-dim, var(--text-muted));
   border-radius: var(--radius-sm);
 }
 .v2-compose-tools > summary::-webkit-details-marker { display: none; }
@@ -1327,12 +1383,12 @@ html:has(> body.v2-standalone), body.v2-standalone {
 }
 .v2-mode-badge:hover { color: var(--text); border-color: var(--border-strong); }
 
-/* Quiet borderless right-hand dial chips (matching Classic .think-pick + .model-pick) */
+/* Quiet borderless right-hand dial chips (matches Classic .think-pick + .model-pick: 13px crisp ink) */
 .v2-dial-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  border: 0; background: transparent; color: var(--text-muted);
-  font-size: var(--fs-label, 12px); font-weight: 400;
-  padding: 4px 7px; min-height: 30px; height: 30px;
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 0; background: transparent; color: var(--text);
+  font-size: var(--fs-body, 13px); font-weight: 400;
+  padding: 0 9px; min-height: 28px; height: 28px;
   border-radius: var(--radius-sm); white-space: nowrap; flex: 0 0 auto;
 }
 .v2-dial-chip:hover { background: var(--surface-2); color: var(--text); }
@@ -1340,9 +1396,10 @@ html:has(> body.v2-standalone), body.v2-standalone {
   color: var(--text);
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 220px;
+  max-width: 240px;
 }
 .v2-model-chip .mname { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-model-chip .mmore { color: var(--text-dim, var(--text-muted)); font-size: var(--fs-micro, 11px); flex-shrink: 0; }
 .v2-model-chip.multi { color: var(--accent); font-weight: 600; }
 
 /* Compact popovers for Thinking & Freedom (matching Classic .thinking-picker) */

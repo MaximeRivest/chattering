@@ -476,9 +476,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const hasInnerSidebar = await evalJs(`Boolean(document.querySelector('.v2-chat-root.v2-embedded .sidebar'))`);
   assert.equal(hasInnerSidebar, false, 'Embedded v2 must NOT render a duplicate inner sidebar');
 
-  // Verify v2 composer is NOT hijacked by v1's fixed-position composer-dock!
-  const compPos = await evalJs(`getComputedStyle(document.querySelector('.v2-chat-root .composer-dock')).position`);
-  assert.equal(compPos, 'static', 'v2 composer-dock stays static inside v1 shell');
+  // Verify v2 composer floats scoped inside .main-col and is NOT hijacked by v1's fixed-position composer-dock!
+  const compGeo = await evalJs(`(() => {
+    const dock = document.querySelector('.v2-chat-root .composer-dock');
+    const col = document.querySelector('.v2-chat-root .main-col');
+    const dr = dock.getBoundingClientRect();
+    const cr = col.getBoundingClientRect();
+    return { pos: getComputedStyle(dock).position, inside: dr.left >= cr.left - 1 && dr.right <= cr.right + 1 };
+  })()`);
+  assert.equal(compGeo.pos, 'absolute', 'v2 composer-dock floats absolutely inside .main-col (not fixed)');
+  assert.equal(compGeo.inside, true, 'v2 composer-dock stays bounded within .main-col');
 
   // Verify rich v1 markdown (tables + code) AND zero-wipe in-place streaming reconciliation!
   const streamCheck = await evalJs(`(async () => {

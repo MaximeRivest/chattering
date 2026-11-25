@@ -154,6 +154,7 @@ export function mountV2Chat(rootEl, {
     draftSub: q('draftSub'),
     timelineList: q('timelineList'),
     queueArea: q('queueArea'),
+    composerDock: q('composerDock'),
     liveStripHost: q('liveStripHost'),
     mainComposerHost: q('mainComposerHost'),
     rightPanel: q('rightPanel'),
@@ -432,6 +433,20 @@ export function mountV2Chat(rootEl, {
     els.liveStripHost = lsHost;
   }
 
+  // Keep `.timeline-scroll`'s bottom padding synced to the floating composer dock's
+  // actual height (so growing textareas or opening the Glass Wall never cover prose).
+  const dockEl = els.composerDock || (els.mainComposerHost && els.mainComposerHost.closest('.composer-dock')) || els.mainComposerHost;
+  let dockObserver = null;
+  if (dockEl && typeof ResizeObserver !== 'undefined') {
+    const syncDockHeight = () => {
+      const h = Math.round(dockEl.getBoundingClientRect().height || 0);
+      if (h > 40 && scopeEl) scopeEl.style.setProperty('--v2-compose-h', `${h}px`);
+    };
+    dockObserver = new ResizeObserver(syncDockHeight);
+    dockObserver.observe(dockEl);
+    requestAnimationFrame(syncDockHeight);
+  }
+
   const liveStrip = els.liveStripHost ? new LiveStripController(els.liveStripHost, store, {
     onToast: toast,
     getDelegations: () => {
@@ -616,6 +631,10 @@ export function mountV2Chat(rootEl, {
     const shortCwd = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
     const projLabel = (conv && conv.projectId) || store.selectedProjectId || (cwd ? cwd.split('/').filter(Boolean).pop() : '');
     if (els.folderBadge) {
+      // In embedded mode, match Classic #floatHead: active conversations show only
+      // the calm title + `± changes` (sidebar already names the project), while blank
+      // drafts keep the clickable `+ folder` badge.
+      els.folderBadge.hidden = embedded && Boolean(conv);
       els.folderBadge.textContent = embedded ? (projLabel || (conv ? 'loose' : '+ folder')) : (shortCwd || (conv ? 'loose' : '+ folder'));
       els.folderBadge.title = shortCwd
         ? `Folder: ${cwd} (click to change)`
@@ -1249,6 +1268,7 @@ export function mountV2Chat(rootEl, {
       destroyed = true;
       clearInterval(waitTimer);
       clearTimeout(searchTimer);
+      if (dockObserver) { try { dockObserver.disconnect(); } catch {} dockObserver = null; }
       closeModal();
       closeEmbeddedLiveTerminal();
       document.removeEventListener('click', onDocClick);
