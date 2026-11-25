@@ -692,8 +692,15 @@ function runTurn(req, emit) {
               const out = String(it.visibleOutput || it.failureReason || rec.output || '');
               const isErr = it.status === 'failed' || it.status === 'rejected' || !!it.failureReason;
               const diff = formatPatchSummaryDiff(it.patchSummary);
+              let parsedArgs = null;
+              if (it.args) {
+                try {
+                  const pArgs = typeof it.args === 'string' ? JSON.parse(it.args) : it.args;
+                  if (pArgs && typeof pArgs === 'object') parsedArgs = pArgs;
+                } catch {}
+              }
               openToolIds.delete(callId);
-              emit({ kind: 'tool_end', callId, name, output: out, isError: isErr, diff });
+              emit({ kind: 'tool_end', callId, name, ...(parsedArgs ? { args: parsedArgs } : {}), output: out, isError: isErr, diff });
             } else if (it.kind === 'subagent' || it.kind === 'workflow') {
               const callId = rec.callId || it.subagentId || it.itemId;
               const resText = (it.result && (it.result.summary || it.result.text)) || it.finalSummary || it.message || it.failureReason || '';

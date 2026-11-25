@@ -19242,7 +19242,9 @@ function v2BlocksForArtifacts(blocks, nodeId = '') {
       }
     } else if (name === 'call_mcp_tool' && args && args.ServerName === 'chattering' && args.ToolName) {
       name = String(args.ToolName);
-      args = (args.Arguments && typeof args.Arguments === 'object') ? { ...args.Arguments } : {};
+      let inner = args.Arguments;
+      if (typeof inner === 'string') { try { inner = JSON.parse(inner); } catch { inner = {}; } }
+      args = (inner && typeof inner === 'object') ? { ...inner } : {};
       if (name === 'show' && !args.html) argsTruncated = true;
     } else if ((name === 'write_file' || name === 'edit_file') && args) {
       name = name === 'write_file' ? 'write' : 'edit';
@@ -19437,10 +19439,21 @@ async function showV2Chat({
             for (const n of nodes) {
               const slot = n && n.id ? el.querySelector(`[data-v2-art-node="${CSS.escape(n.id)}"]`) : null;
               if (!slot) continue;
-              const prev = slot.querySelector('[data-live-arts]');
-              const strip = Artifacts.liveStrip(prev, convKey, v2BlocksForArtifacts(n.blocks, n.id));
+              const artBlocks = v2BlocksForArtifacts(n.blocks, n.id);
+              let prev = slot.querySelector('[data-live-arts]');
+              let createdHost = false;
+              // Keep the strip connected before liveStrip calls wire() so Element.moveBefore()
+              // can atomically adopt salvaged widget iframes without throwing HierarchyRequestError.
+              if (!prev && artBlocks.length) {
+                prev = document.createElement('div');
+                prev.className = 'art-live';
+                prev.setAttribute('data-live-arts', '');
+                slot.appendChild(prev);
+                createdHost = true;
+              }
+              const strip = Artifacts.liveStrip(prev, convKey, artBlocks);
               if (strip && strip !== prev) slot.replaceChildren(strip);
-              else if (!strip && prev) prev.remove();
+              else if (!strip && (prev || createdHost)) prev.remove();
             }
           }
           if (window.Artifacts && typeof Artifacts.wire === 'function') {

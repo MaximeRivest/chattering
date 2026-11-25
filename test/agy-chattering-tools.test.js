@@ -68,9 +68,10 @@ test('its conversation read back: file tools link their files; Chattering\u2019s
     assert.equal(tools.c5.text, 'Chart', 'the transcript keeps the title, not the page');
     assert.equal(tools.c6.name, 'call_mcp_tool', 'another server\u2019s tool stays as it was');
     assert.equal(tools.c6.artifact, undefined);
-    // The widget's page, whole, by its step or by its call alone.
+    // The widget's page, whole, by its step or by its call alone (including v2's synthetic agy_s<idx> callId).
     assert.deepEqual(agy.agyToolArgs(file, tools.c5.eid, 'c5'), { server: 'chattering', tool: 'show', args: { html: page, title: 'Chart' } });
     assert.equal(agy.agyToolArgs(file, '', 'c5').args.html, page);
+    assert.deepEqual(agy.agyToolArgs(file, '', 'agy_' + tools.c5.eid), { server: 'chattering', tool: 'show', args: { html: page, title: 'Chart' } });
     assert.equal(agy.agyToolArgs(file, '', 'nope'), null);
     assert.equal(agy.agyToolArgs(path.join(dir, 'missing.db'), '', 'c5'), null);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

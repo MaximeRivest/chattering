@@ -1235,6 +1235,9 @@ function createV2Bridge({
   }
 
   function getWidgetHtml(convId, callId) {
+    const conv = notebook.getConversation(convId);
+    const ownedPaths = conv && conv.meta && Array.isArray(conv.meta.ownedNativePaths) ? conv.meta.ownedNativePaths : [];
+    const fallbackNativePath = ownedPaths.length ? ownedPaths[ownedPaths.length - 1] : '';
     const nodes = notebook.getConversationNodes(convId);
     for (const n of nodes) {
       const list = n.blocks || [];
@@ -1245,13 +1248,26 @@ function createV2Bridge({
         if (bid !== callId) continue;
         const toolName = String(b.name || '').replace(/^mcp__chattering__/, '');
         const args = b.args || {};
-        const mcpShow = toolName === 'call_mcp_tool' && args.ServerName === 'chattering' && args.ToolName === 'show'
-          ? (args.Arguments || {})
-          : null;
-        const showArgs = toolName === 'show' ? args : mcpShow;
-        if (showArgs && typeof showArgs.html === 'string') {
-          return { html: showArgs.html, title: String(showArgs.title || '') };
+        let mcpShow = null;
+        if (toolName === 'call_mcp_tool' && args.ServerName === 'chattering' && args.ToolName === 'show') {
+          let inner = args.Arguments;
+          if (typeof inner === 'string') { try { inner = JSON.parse(inner); } catch { inner = {}; } }
+          mcpShow = (inner && typeof inner === 'object') ? inner : {};
         }
+        const showArgs = toolName === 'show' ? args : mcpShow;
+        const isWidget = !!showArgs || (b.artifact && b.artifact.kind === 'widget');
+        if (!isWidget) continue;
+        const title = String((showArgs && showArgs.title) || (b.artifact && b.artifact.title) || '');
+        const nativeSessionPath = (n.nativeBookmark && n.nativeBookmark.sessionPath) || fallbackNativePath || '';
+        if (showArgs && typeof showArgs.html === 'string') {
+          const html = showArgs.html;
+          const looksTruncated = html.endsWith('…') && (
+            (n.agentId === 'agy' && html.length <= 520)
+            || !/<\/(?:html|body|svg|div|section|main|article|table|script|style)\s*>/i.test(html)
+          );
+          return { html, title, looksTruncated, agentId: n.agentId || '', nativeSessionPath };
+        }
+        return { html: null, title, looksTruncated: true, agentId: n.agentId || '', nativeSessionPath };
       }
     }
     return null;

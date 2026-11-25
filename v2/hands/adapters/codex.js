@@ -466,7 +466,9 @@ function runTurn(req, emit) {
                 sessionId: item.receiverThreadId || null,
               });
             } else if (item.type === 'mcpToolCall' || item.type === 'webSearch' || item.type === 'dynamicToolCall') {
-              emit({ kind: 'tool_start', callId: item.id, name: item.tool || item.type, args: item.arguments || { query: item.query || '' }, summary: String(item.query || item.tool || '').slice(0, 160) });
+              let parsedArgs = item.arguments;
+              if (typeof parsedArgs === 'string') { try { parsedArgs = JSON.parse(parsedArgs); } catch {} }
+              emit({ kind: 'tool_start', callId: item.id, name: item.tool || item.type, args: (parsedArgs && typeof parsedArgs === 'object') ? parsedArgs : { query: item.query || '' }, summary: String(item.query || item.tool || '').slice(0, 160) });
             }
             break;
           }
@@ -493,10 +495,17 @@ function runTurn(req, emit) {
                   ? (item.changes || []).map(c => c.diff || c.path).join('\n')
                   : String((item.result && typeof item.result === 'string' ? item.result : JSON.stringify(item.result || '')) || '');
               const isError = item.status === 'failed' || item.status === 'declined' || (typeof item.exitCode === 'number' && item.exitCode !== 0) || !!item.error;
+              let doneArgs = null;
+              if (item.arguments != null) {
+                let parsed = item.arguments;
+                if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed); } catch {} }
+                if (parsed && typeof parsed === 'object') doneArgs = parsed;
+              }
               emit({
                 kind: 'tool_end',
                 callId: item.id,
                 name: item.type === 'commandExecution' ? 'shell' : item.type === 'fileChange' ? 'apply_patch' : (item.tool || item.type),
+                ...(doneArgs ? { args: doneArgs } : {}),
                 output: out,
                 isError,
                 diff: item.type === 'fileChange' ? out : null,

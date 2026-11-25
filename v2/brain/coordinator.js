@@ -547,6 +547,9 @@ class AgentCoordinator {
       if (ev.kind === 'tool_end') {
         const idx = toolIndexById.get(ev.callId);
         if (idx != null && blocks[idx]) {
+          if (ev.args && typeof ev.args === 'object' && Object.keys(ev.args).length > 0) {
+            blocks[idx].args = ev.args;
+          }
           blocks[idx].output = String(ev.output || blocks[idx].output || '').slice(-16000);
           blocks[idx].isError = !!ev.isError;
           if (ev.diff) blocks[idx].diff = ev.diff;
@@ -556,7 +559,7 @@ class AgentCoordinator {
             kind: 'tool',
             callId: ev.callId || makeId('tc'),
             name: ev.name || 'tool',
-            args: {},
+            args: (ev.args && typeof ev.args === 'object') ? ev.args : {},
             summary: '',
             output: String(ev.output || '').slice(-16000),
             isError: !!ev.isError,

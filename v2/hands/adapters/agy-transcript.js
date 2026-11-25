@@ -444,7 +444,8 @@ function agyImageAt(absPath, entry, index) {
 // ("s<idx>"), when known; `callId`: the call. For call_mcp_tool, the
 // arguments given to the server's tool. null when there is no such call.
 function agyToolArgs(absPath, entry, callId) {
-  const m = /^s(\d+)$/.exec(String(entry || ''));
+  const synthM = /^agy_s(\d+)$/.exec(String(callId || ''));
+  const m = /^s(\d+)$/.exec(String(entry || '')) || synthM;
   let db;
   try {
     db = openDb(absPath);
@@ -454,7 +455,8 @@ function agyToolArgs(absPath, entry, callId) {
       if (!row.step_payload) continue;
       const f = fields(Buffer.from(row.step_payload));
       const calls = [callOf(one(msg(one(f, 5)), 4)), ...all(msg(one(f, 20)), 7).map(callOf)];
-      const call = calls.find(c => c.id && c.id === String(callId));
+      const call = calls.find(c => c.id && c.id === String(callId))
+        || (synthM ? calls.find(c => c.name) : null);
       if (!call) continue;
       const args = parseJson(call.args) || {};
       const mcp = call.name === 'call_mcp_tool' ? mcpCallOf(args) : null;

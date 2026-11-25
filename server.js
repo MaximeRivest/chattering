@@ -2111,12 +2111,40 @@ async function artifactWidget(identity, params) {
   if (!callId) throw Object.assign(new Error('Which widget?'), { status: 400 });
   if (key.startsWith('v2:')) {
     const w = getV2Bridge().getWidgetHtml(key.slice(3), callId);
-    if (w && typeof w.html === 'string') {
+    if (w && typeof w.html === 'string' && !w.looksTruncated) {
       return { html: w.html.slice(0, WIDGET_MAX), title: String(w.title || '').slice(0, 120), truncated: w.html.length > WIDGET_MAX };
+    }
+    const nativePath = (w && w.nativeSessionPath) || '';
+    if (nativePath && /\.db$/i.test(nativePath)) {
+      try {
+        const call = await actorForPath(nativePath).op('agent.toolArgs', 'agy', nativePath, entryId, callId);
+        const args = call && call.server === 'chattering' && call.tool === 'show' ? call.args : null;
+        if (args && typeof args.html === 'string') {
+          return { html: args.html.slice(0, WIDGET_MAX), title: String(args.title || (w && w.title) || '').slice(0, 120), truncated: args.html.length > WIDGET_MAX };
+        }
+      } catch {}
     }
     const backingKey = (index[key] && (index[key].v1Key || index[key].v2NativeKey)) || '';
     if (backingKey && index[backingKey] && !backingKey.startsWith('v2:')) {
       return artifactWidget(identity, { ...params, id: backingKey, entry: '' });
+    }
+    if (nativePath && /\.jsonl$/i.test(nativePath)) {
+      try {
+        const raw = Buffer.from(await actorForPath(nativePath).io.readFile(nativePath)).toString('utf8');
+        for (const line of raw.split('\n')) {
+          if (!line.includes(callId)) continue;
+          let d; try { d = JSON.parse(line); } catch { continue; }
+          const content = d.message && Array.isArray(d.message.content) ? d.message.content : [];
+          const call = content.find(b => b && (b.type === 'toolCall' || b.type === 'tool_use') && b.id === callId);
+          const args = call && (call.arguments || call.input);
+          if (args && typeof args.html === 'string') {
+            return { html: args.html.slice(0, WIDGET_MAX), title: String(args.title || (w && w.title) || '').slice(0, 120), truncated: args.html.length > WIDGET_MAX };
+          }
+        }
+      } catch {}
+    }
+    if (w && typeof w.html === 'string') {
+      return { html: w.html.slice(0, WIDGET_MAX), title: String(w.title || '').slice(0, 120), truncated: w.html.length > WIDGET_MAX };
     }
     throw Object.assign(new Error('That widget is not in this conversation.'), { status: 404 });
   }

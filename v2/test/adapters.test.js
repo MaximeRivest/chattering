@@ -581,3 +581,41 @@ test('Real Muse binary MSP integration (echo provider): durable start, warm resu
   assert.match(tFork.text, /echo:[\s\S]*branched from turn 1/);
   assert.equal(fs.existsSync(tFork.nativeSessionPath), true);
 });
+
+test('Agy hydrateAgyToolEvent recovers full untruncated show widget HTML from native SQLite DB', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-widget-'));
+  try {
+    const dbFile = path.join(tmp, 'conv.db');
+    const db = new DatabaseSync(dbFile);
+    db.exec('create table steps (idx integer primary key, step_type integer, status integer, step_payload blob)');
+    const encVarint = n => { const out = []; let v = BigInt(n); do { let b = Number(v & 0x7fn); v >>= 7n; if (v) b |= 0x80; out.push(b); } while (v); return Buffer.from(out); };
+    const encField = (num, buf) => Buffer.concat([encVarint((num << 3) | 2), encVarint(buf.length), buf]);
+    const encStr = (num, s) => encField(num, Buffer.from(String(s), 'utf8'));
+    const fullHtml = '<!doctype html><html><head><style>' + '/* padding */\n'.repeat(60) + '</style></head><body><h1>Full Widget</h1></body></html>';
+    const rawCallArgs = JSON.stringify({ ServerName: 'chattering', ToolName: 'show', Arguments: { title: 'Tracker Comparison', html: fullHtml } });
+    const callBuf = Buffer.concat([encStr(1, 'call_999'), encStr(2, 'call_mcp_tool'), encStr(3, rawCallArgs)]);
+    const mdBuf = encField(4, callBuf);
+    const stepPayload = encField(5, mdBuf);
+    db.prepare('insert into steps (idx, step_type, status, step_payload) values (?, ?, ?, ?)').run(7, 25, 3, stepPayload);
+    db.close();
+
+    const truncatedHtml = fullHtml.slice(0, 512) + '…';
+    const ev = {
+      kind: 'tool_end',
+      callId: 'agy_s7',
+      name: 'call_mcp_tool',
+      args: { ServerName: 'chattering', ToolName: 'show', Arguments: { title: 'Tracker Comparison', html: truncatedHtml } },
+      output: 'shown',
+      isError: false,
+    };
+    const hydrated = agy.hydrateAgyToolEvent(ev, dbFile);
+    assert.equal(hydrated.args.ServerName, 'chattering');
+    assert.equal(hydrated.args.ToolName, 'show');
+    assert.equal(hydrated.args.Arguments.title, 'Tracker Comparison');
+    assert.equal(hydrated.args.Arguments.html, fullHtml);
+    assert.ok(hydrated.args.Arguments.html.length > 800);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

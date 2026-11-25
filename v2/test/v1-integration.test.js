@@ -222,6 +222,27 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const msg = JSON.parse(line);
   assert.equal(msg.event, 'user');
   const txt = JSON.stringify(msg);
+  if (txt.includes('SHOW_WIDGET_TRUNCATED')) {
+    const fs = require('node:fs'), path = require('node:path');
+    const { DatabaseSync } = require('node:sqlite');
+    const convDir = path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    const cid = 'fixture-agy-widget';
+    const db = new DatabaseSync(path.join(convDir, cid + '.db'));
+    db.exec('create table if not exists steps (idx integer primary key, step_type integer, status integer, step_payload blob)');
+    const encVarint = n => { const out = []; let v = BigInt(n); do { let b = Number(v & 0x7fn); v >>= 7n; if (v) b |= 0x80; out.push(b); } while (v); return Buffer.from(out); };
+    const encField = (num, buf) => Buffer.concat([encVarint((num << 3) | 2), encVarint(buf.length), buf]);
+    const encStr = (num, s) => encField(num, Buffer.from(String(s), 'utf8'));
+    const fullHtml = '<!doctype html><html><head><style>' + '/* css-pad */\\n'.repeat(60) + '</style></head><body><h1 id="ok">Widget Rendered Full</h1></body></html>';
+    const callBuf = Buffer.concat([encStr(1, 'call_w_99'), encStr(2, 'call_mcp_tool'), encStr(3, JSON.stringify({ ServerName: 'chattering', ToolName: 'show', Arguments: { title: 'Live Widget', html: fullHtml } }))]);
+    db.prepare('insert or replace into steps (idx, step_type, status, step_payload) values (?, ?, ?, ?)').run(2, 25, 3, encField(5, encField(4, callBuf)));
+    db.close();
+    console.log(JSON.stringify({event:'init',conversation_id:cid}));
+    console.log(JSON.stringify({event:'step_update',step_update:{step_index:2,tool_info:{name:'call_mcp_tool',parameters:{ServerName:'chattering',ToolName:'show',Arguments:{title:'Live Widget',html:fullHtml.slice(0,512)+'…'}}},state:'DONE'}}));
+    console.log(JSON.stringify({event:'step_update',step_update:{step_index:3,text_delta:'Here is your widget!',state:'DONE'}}));
+    console.log(JSON.stringify({event:'result',result:{conversation_id:cid,status:'SUCCESS'}}));
+    return;
+  }
   console.log(JSON.stringify({event:'init',conversation_id:'fixture-agy-env'}));
   if (txt.includes('SLOW_SIDEBAR_RUN')) {
     setTimeout(() => {
@@ -979,6 +1000,38 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   await until(() => evalJs(`!!document.querySelector('.v2-chat-root .art-card .art-open')`), 6000, 'v2 assistant turn renders inline .art-card');
   await evalJs(`document.querySelector('.v2-chat-root .art-card .art-open').click()`);
   await until(() => evalJs(`document.body.classList.contains('artifact-open') && !!document.getElementById('artifactPane')`), 8000, 'clicking .art-open opens #artifactPane Beside v2 conversation');
+
+  // Verify Antigravity stream-json 512-char truncation is hydrated with full HTML from native .db,
+  // serves full HTML via /api/artifacts/widget, renders the widget iframe, and preserves the iframe via moveBefore on re-render!
+  const wConvRes = await (await post('/api/v2/conversations', { cwd: secondProjDir, projectId: 'second-proj', title: 'Widget Recovery Test' })).json();
+  const wConv = wConvRes.conversation;
+  const wSend = await post(`/api/v2/conversations/${wConv.id}/send`, {
+    text: 'SHOW_WIDGET_TRUNCATED',
+    targets: [{ agentId: 'agy', accountId: 'default', modelId: 'gemini-4-neon-high', modelLabel: 'Gemini 4 Neon', effort: 'high' }],
+    accessMode: 'full',
+  });
+  assert.equal(wSend.status, 200);
+  await until(async () => {
+    const snap = await (await get(`/api/v2/conversations/${wConv.id}`)).json();
+    return snap.nodes.some(n => n.kind === 'assistant' && n.status === 'completed');
+  }, 8000, 'widget conversation settled');
+  const wApi = await (await get(`/api/artifacts/widget?id=${encodeURIComponent('v2:' + wConv.id)}&call=agy_s2`)).json();
+  assert.equal(wApi.title, 'Live Widget');
+  assert.match(wApi.html || '', /Widget Rendered Full/, 'widget API returns full untruncated HTML from native DB');
+
+  await evalJs(`load().then(() => openPanelConversation(${JSON.stringify('v2:' + wConv.id)}))`);
+  await until(() => evalJs(`!!document.querySelector('.v2-chat-root .art-widget[data-loaded="1"] iframe.art-frame')`), 8000, 'widget mounts and loads iframe in Chromium');
+  const survivedMoveBefore = await evalJs(`(() => {
+    window.__wFrame0 = document.querySelector('.v2-chat-root .art-widget[data-loaded="1"] iframe.art-frame');
+    const st = window.__chatteringV2.store;
+    const lastAsst = [...st.nodes.values()].reverse().find(n => n.kind === 'assistant');
+    lastAsst.text = (lastAsst.text || '') + ' (streamed update)';
+    lastAsst.updatedAt = new Date().toISOString();
+    st.emit('node_updated');
+    const f1 = document.querySelector('.v2-chat-root .art-widget[data-loaded="1"] iframe.art-frame');
+    return !!window.__wFrame0 && f1 === window.__wFrame0;
+  })()`);
+  assert.equal(survivedMoveBefore, true, 'loaded widget iframe survives live row re-render via atomic moveBefore without reloading');
 
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();

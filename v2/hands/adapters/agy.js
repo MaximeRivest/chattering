@@ -399,6 +399,7 @@ function createAgyStreamMerger(emit) {
             kind: 'tool_end',
             callId,
             name: cur.name,
+            args: cur.args,
             output: finalOut,
             isError,
           });
@@ -418,7 +419,7 @@ function createAgyStreamMerger(emit) {
         emit({ kind: 'text_delta', delta: rec.response.replace(/\n+$/, '') });
       }
       for (const [callId, t] of openTools) {
-        emit({ kind: 'tool_end', callId, name: t.name, output: t.output || '', isError: !!error });
+        emit({ kind: 'tool_end', callId, name: t.name, args: t.args, output: t.output || '', isError: !!error });
       }
       openTools.clear();
       return {
@@ -467,6 +468,36 @@ function createAgyStreamMerger(emit) {
   }
 
   return { feedStreamLine, feedWalSnapshot };
+}
+
+// Antigravity's stream-json `step_update` truncates every string parameter in
+// `tool_info.parameters` at 512 chars + `…`, which cuts Chattering's `show`
+// widget HTML right inside `<head><style>`. Read the full, untruncated
+// arguments back from Antigravity's native SQLite `.db` for Chattering MCP tools.
+function hydrateAgyToolEvent(ev, dbFile) {
+  if (!ev || (ev.kind !== 'tool_start' && ev.kind !== 'tool_end') || !ev.callId || !dbFile) return ev;
+  const nm = String(ev.name || '');
+  const isChatteringMcp = nm === 'call_mcp_tool'
+    || nm === 'show'
+    || nm === 'mcp__chattering__show'
+    || nm === 'artifact'
+    || nm === 'mcp__chattering__artifact';
+  if (!isChatteringMcp) return ev;
+  if (!fs.existsSync(dbFile)) return ev;
+  const full = agyTranscript.agyToolArgs(dbFile, '', ev.callId);
+  if (!full || !full.args || typeof full.args !== 'object') return ev;
+  if (nm === 'call_mcp_tool') {
+    if (full.server !== 'chattering') return ev;
+    return {
+      ...ev,
+      args: {
+        ServerName: full.server,
+        ToolName: full.tool,
+        Arguments: full.args,
+      },
+    };
+  }
+  return { ...ev, args: full.args };
 }
 
 // Build a private per-run copy of `~/.gemini/config` so Chattering's hooks
@@ -869,6 +900,10 @@ function runTurn(req, emit) {
           emit({ ...ev, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
           return;
         }
+        if ((ev.kind === 'tool_start' || ev.kind === 'tool_end') && conversationId) {
+          const dbFile = path.join(convDir, `${conversationId}.db`);
+          ev = hydrateAgyToolEvent(ev, dbFile);
+        }
         emit(ev);
       });
 
@@ -1094,5 +1129,6 @@ module.exports = {
   groupAgyModels,
   resolveConcreteModel,
   createAgyStreamMerger,
+  hydrateAgyToolEvent,
   createPrivateGeminiConfigOverlay,
 };
