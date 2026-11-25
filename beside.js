@@ -46,6 +46,7 @@
   let activeId = null;
   let hidden = false;     // the person put Beside away; its tabs stay
   let placePrefs = {};    // { [placeKey]: { hidden: boolean, activeId: string|null, at: number } }
+  let loadedFromStore = false;
   let quiet = false;      // a floating window was closed: nothing else pops up until the middle moves
   let afterMove = null;   // { spec, opts }: opens beside the place the middle is about to go to
   let place = null;       // the main place on screen
@@ -178,6 +179,7 @@
     let d = null;
     try { d = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch {}
     if (!d || !Array.isArray(d.tabs)) return;
+    loadedFromStore = true;
     tabs = d.tabs.map(t => ({ id: String(t.id || 't' + (++seq)), spec: normalize(t.spec), pinned: !!t.pinned, owner: t.owner || null, lists: !!t.lists,
       back: (Array.isArray(t.back) ? t.back : []).map(normalize).filter(Boolean), at: Number(t.at) || 0 }))
       .filter(t => t.spec && LASTING.has(t.spec.kind));
@@ -287,6 +289,7 @@
     spec = normalize(spec);
     if (!spec) return null;
     if (place == null) place = placeNow();
+    else if (place !== placeNow()) placeChanged();
     const fromPane = opts.origin === 'beside' || (opts.origin == null && touchedPane());
     const vis = visible();
     let a = active();
@@ -353,6 +356,7 @@
       const next = vis.find(t => tabs.indexOf(t) >= i) || vis[vis.length - 1] || null;
       activeId = next ? next.id : null;
       if (next) next.at = now();
+      else hidden = true;
       recordPlacePref(place);
     }
     save();
@@ -594,6 +598,8 @@
   }
   /** The lists (Made, Files, Artifacts, Programs): one tab, pinned by default (it was always the column's). */
   function showLists(view, { focus = true } = {}) {
+    if (place == null) place = placeNow();
+    else if (place !== placeNow()) placeChanged();
     view = LIST_NAMES[view] ? view : (typeof rightFilesView !== 'undefined' ? rightFilesView : 'files');
     if (typeof rightFilesView !== 'undefined' && rightFilesView !== view && typeof setRightViewQuiet === 'function') setRightViewQuiet(view);
     // The lists' tab, even if a file opened from them shows in it now: the
@@ -611,7 +617,7 @@
   }
   /** At start: the lists were open in the old right column; they become a pinned tab. */
   function adoptLists(view) {
-    if (tabs.some(t => t.lists)) return;
+    if (loadedFromStore || tabs.some(t => t.lists)) return;
     const t = add({ kind: 'lists', view: LIST_NAMES[view] ? view : 'files' }, { pinned: true });
     t.lists = true;
     save();
@@ -693,7 +699,6 @@
         if (pref.activeId && vis.some(t => t.id === pref.activeId)) activeId = pref.activeId;
         else if (own.length) activeId = own[0].id;
       } else if (own.length) {
-        hidden = false;
         activeId = own[0].id;
       }
     }

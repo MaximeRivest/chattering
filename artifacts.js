@@ -298,7 +298,7 @@
   // last time, or null) brought up to `blocks`; null when there is none.
   // Elements already drawn stay (a loaded widget keeps its page). A call the
   // saved conversation already shows is not drawn twice.
-  function liveStrip(prev, key, blocks) {
+  function liveStrip(prev, key, blocks, { notify = true } = {}) {
     const calls = [];
     for (const b of blocks) { const a = liveArtifact(key, b); if (a) calls.push({ role: 'tool', id: b.callId, eid: '', artifact: a }); }
     const transcript = document.getElementById('conversationTranscript');
@@ -323,7 +323,12 @@
       if (c.parentNode === strip) c.remove();
     }
     wire(strip);
-    noticeLive(key, want);
+    if (notify) noticeLive(key, want);
+    else if (key) {
+      let known = seenArtifacts.get(key);
+      if (!known) { known = new Set(); seenArtifacts.set(key, known); }
+      for (const m of want) known.add(m.id);
+    }
     return strip;
   }
 

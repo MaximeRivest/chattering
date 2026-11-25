@@ -19148,12 +19148,18 @@ function migrateV1SidebarMarks(v1Key, v2Key) {
 }
 
 let _v2PendingSelectScope = false;
+const _v2LiveRunningNodes = new Set();
 
 function activateV2SidebarKey(id, fromV1Key = null, { selectScope = false } = {}) {
   const prevRel = activeRel;
   if (!id) {
     activeRel = null;
-    if (prevRel !== activeRel) window.dispatchEvent(new Event('chattering:route'));
+    if (prevRel !== activeRel) {
+      window.dispatchEvent(new Event('chattering:route'));
+      if (window.Beside && typeof Beside.placeChanged === 'function') {
+        try { Beside.placeChanged(); } catch {}
+      }
+    }
     if (typeof renderRightFiles === 'function') renderRightFiles();
     if (typeof renderAgentsPopSoon === 'function') renderAgentsPopSoon();
     return;
@@ -19197,6 +19203,9 @@ function activateV2SidebarKey(id, fromV1Key = null, { selectScope = false } = {}
   }
   if (prevRel !== activeRel) {
     window.dispatchEvent(new Event('chattering:route'));
+    if (window.Beside && typeof Beside.placeChanged === 'function') {
+      try { Beside.placeChanged(); } catch {}
+    }
   }
   if (typeof window.peopleSyncV2 === 'function') window.peopleSyncV2();
   if (window.Artifacts && typeof Artifacts.onConversation === 'function') {
@@ -19437,6 +19446,7 @@ async function showV2Chat({
           const convKey = cid ? 'v2:' + cid : (activeRel || '');
           if (window.Artifacts && typeof Artifacts.liveStrip === 'function' && Array.isArray(nodes) && convKey) {
             for (const n of nodes) {
+              if (n && n.id && n.status === 'running') _v2LiveRunningNodes.add(n.id);
               const slot = n && n.id ? el.querySelector(`[data-v2-art-node="${CSS.escape(n.id)}"]`) : null;
               if (!slot) continue;
               const artBlocks = v2BlocksForArtifacts(n.blocks, n.id);
@@ -19451,7 +19461,8 @@ async function showV2Chat({
                 slot.appendChild(prev);
                 createdHost = true;
               }
-              const strip = Artifacts.liveStrip(prev, convKey, artBlocks);
+              const isLiveNode = !!(n && (n.status === 'running' || (n.id && _v2LiveRunningNodes.has(n.id))));
+              const strip = Artifacts.liveStrip(prev, convKey, artBlocks, { notify: isLiveNode });
               if (strip && strip !== prev) slot.replaceChildren(strip);
               else if (!strip && (prev || createdHost)) prev.remove();
             }

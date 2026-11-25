@@ -830,10 +830,34 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   // Returning to sharedConv must keep Beside closed as remembered!
   await evalJs(`open(${JSON.stringify('v2:' + sharedConv.id)})`);
   await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + sharedConv.id)} && Beside.hidden() === true && !Beside.shown()`), 5000, 'Returning to sharedConv keeps Beside closed');
+  // Closing the last visible tab via ✕ (Beside.close) must also remember closed even if a pinned lists tab is later opened elsewhere!
+  await evalJs(`Beside.toggle(); Beside.close();`);
+  await until(() => evalJs(`Beside.hidden() === true && !Beside.shown()`), 5000, 'Beside.close() on last tab marks place closed');
+  await evalJs(`open(${JSON.stringify('v2:' + ownerConv.id)})`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + ownerConv.id)} && Beside.shown()`), 5000, 'ownerConv still opens Beside');
+  await evalJs(`Beside.showLists('artifacts');`);
+  await evalJs(`open(${JSON.stringify('v2:' + sharedConv.id)})`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + sharedConv.id)} && Beside.hidden() === true && !Beside.shown()`), 5000, 'sharedConv stays closed even with pinned lists tab open on ownerConv');
+  // Rendering a historical completed file artifact on a closed conversation must NOT auto-pop Beside open!
+  await evalJs(`(() => {
+    const st = window.__chatteringV2.store;
+    const lastAsst = [...st.nodes.values()].reverse().find(n => n.kind === 'assistant');
+    if (lastAsst) {
+      lastAsst.status = 'completed';
+      lastAsst.blocks = [
+        { kind: 'tool', callId: 'call_hist_art_1', name: 'artifact', args: { path: ${JSON.stringify(besideFile)}, title: 'Historical Plan', type: 'markdown' }, done: true },
+        ...(lastAsst.blocks || []),
+      ];
+      lastAsst.updatedAt = new Date().toISOString();
+      st.emit('node_updated');
+    }
+  })()`);
+  await until(() => evalJs(`!!document.querySelector('.v2-chat-root .art-card[data-art-call="call_hist_art_1"]')`), 5000, 'historical artifact card rendered inline');
+  assert.equal(await evalJs(`Beside.shown()`), false, 'historical artifact must not pop Beside open on revisit');
   // Clean up back to ownerConv for remaining assertions
-  await evalJs(`Beside.toggle(); Beside.close(); open(${JSON.stringify('v2:' + ownerConv.id)});`);
+  await evalJs(`open(${JSON.stringify('v2:' + ownerConv.id)});`);
   await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + ownerConv.id)}`), 5000, 'back on ownerConv');
-  await evalJs(`if (Beside.shown()) Beside.close();`);
+  await evalJs(`while (Beside.shown()) Beside.close();`);
 
   // Trigger a live v2 run and verify Left Side Panel shows live .working typing dots!
   await evalJs(`(() => {
