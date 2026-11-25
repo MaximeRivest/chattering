@@ -301,6 +301,65 @@ function renderSubagentsHtml(nodeId, subagents, openDetailsSet) {
   }).join('') + `</div>`;
 }
 
+function renderSubagentPopoutCardsHtml(node, items, openDetailsSet) {
+  const subs = [];
+  for (const it of items) {
+    const b = it && it.block;
+    if (!b || b.kind !== 'tool' || b.name === 'delegate' || !Array.isArray(b.subagents) || !b.subagents.length) continue;
+    for (const s of b.subagents) {
+      if (s) subs.push({ s, b });
+    }
+  }
+  if (!subs.length) return '';
+  return `<div class="v2-sub-popouts">` + subs.map(({ s, b }, idx) => {
+    const popKey = `${node.id}:subpop:${s.id || idx}`;
+    const isRunning = s.status === 'running';
+    const isErr = s.status === 'failed';
+    const hasPref = openDetailsSet && openDetailsSet.has(popKey);
+    const isOpen = hasPref ? openDetailsSet.get(popKey) : false;
+    const tone = isRunning ? 'live' : (isErr ? 'bad' : 'ok');
+    const stGlyph = isRunning ? '●' : (isErr ? '✗' : '✓');
+    const stWord = isRunning ? 'running' : (isErr ? 'failed' : 'done');
+    const sc = Number(s.stepCount || (Array.isArray(s.steps) ? s.steps.length : 0));
+    const metaParts = [];
+    if (s.model) metaParts.push(s.model);
+    if (s.role && s.title && !s.title.toLowerCase().includes(s.role.toLowerCase())) metaParts.push(s.role);
+    if (sc > 0) metaParts.push(`${sc} ${sc === 1 ? 'step' : 'steps'}`);
+    const latestStep = Array.isArray(s.steps) && s.steps.length ? s.steps[s.steps.length - 1] : '';
+    const snippet = String(s.summary || s.text || latestStep || '').replace(/\s+/g, ' ').trim();
+    const agentId = node.agentId || (b.name === 'invoke_subagent' ? 'agy' : '');
+    const openBtn = s.sessionId && agentId === 'agy'
+      ? `<button type="button" class="v2-sub-open-btn" data-open-subagent-id="${esc(s.sessionId)}" data-open-subagent-agent="agy" data-open-subagent-title="${esc(s.title || s.role || 'Subagent')}" title="Open this subagent conversation in Chattering">Open ↗</button>`
+      : '';
+    const stepsHtml = Array.isArray(s.steps) && s.steps.length
+      ? `<div class="v2-subagent-steps">${s.steps.map(st => `<div class="v2-subagent-step">⚙ ${esc(st)}</div>`).join('')}</div>`
+      : '';
+    const thinkHtml = s.thinking
+      ? `<div class="v2-step-think"><div class="v2-step-think-lbl">◌ helper thinking · ${s.thinking.length} chars</div><div class="thinking-body">${esc(s.thinking)}</div></div>`
+      : '';
+    const bodyText = s.text || s.summary || '';
+    const textHtml = bodyText
+      ? `<pre class="tool-output v2-subagent-out">${esc(bodyText)}</pre>`
+      : (!stepsHtml && !thinkHtml ? `<div class="v2-sub-empty">${isRunning ? 'Working in background…' : 'Finished.'}</div>` : '');
+    return `
+      <details class="v2-sub-popout" data-block-key="${esc(popKey)}" data-tone="${tone}" ${isOpen ? 'open' : ''}>
+        <summary class="v2-sub-popout-sum">
+          <span class="dg-state" data-tone="${tone}">${stGlyph} ${stWord}</span>
+          <span class="v2-sub-popout-title">${esc(s.title || s.role || 'Subagent')}</span>
+          ${metaParts.length ? `<span class="v2-sub-popout-meta">${esc(metaParts.join(' · '))}</span>` : ''}
+          ${snippet ? `<span class="v2-sub-popout-snip">${esc(snippet.slice(0, 100))}</span>` : ''}
+          ${openBtn}
+        </summary>
+        <div class="v2-sub-popout-body">
+          ${stepsHtml}
+          ${thinkHtml}
+          ${textHtml}
+        </div>
+      </details>
+    `;
+  }).join('') + `</div>`;
+}
+
 function renderStepGroupHtml(node, items, groupIdx, openDetailsSet, { cwd = '', dgConvKey = '' } = {}) {
   const groupKey = `${node.id}:steps:${groupIdx}`;
   const summary = summarizeStepGroup(items, node.status);
@@ -343,8 +402,9 @@ function renderStepGroupHtml(node, items, groupIdx, openDetailsSet, { cwd = '', 
 
   const changesHtml = renderStepChangesStripHtml(node.id, groupIdx, items, cwd, openDetailsSet);
   const dgHtml = renderDelegationCardsHtml(node, items, dgConvKey);
+  const subPopHtml = renderSubagentPopoutCardsHtml(node, items, openDetailsSet);
 
-  return `<details class="toolgroup v2-steps${summary.anyErr ? ' has-err' : ''}${summary.anyRunning ? ' is-live' : ''}" data-block-key="${esc(groupKey)}" ${isOpen ? 'open' : ''}><summary><span class="tg-label"><span class="tg-count">${esc(summary.countLabel)}</span>${summary.detail ? `<span class="tg-detail" title="${esc(summary.detail)}">${esc(summary.detail)}</span>` : ''}</span></summary><div class="v2-steps-body">${innerHtml}</div></details>${changesHtml}${dgHtml}`;
+  return `<details class="toolgroup v2-steps${summary.anyErr ? ' has-err' : ''}${summary.anyRunning ? ' is-live' : ''}" data-block-key="${esc(groupKey)}" ${isOpen ? 'open' : ''}><summary><span class="tg-label"><span class="tg-count">${esc(summary.countLabel)}</span>${summary.detail ? `<span class="tg-detail" title="${esc(summary.detail)}">${esc(summary.detail)}</span>` : ''}</span></summary><div class="v2-steps-body">${innerHtml}</div></details>${changesHtml}${dgHtml}${subPopHtml}`;
 }
 
 function renderBlocksHtml(node, openDetailsSet, { cwd = '', dgConvKey = '', inlineWait = false } = {}) {
@@ -422,7 +482,7 @@ function nodeSignature(node, aprs, extra = '') {
     const b = blocks[i];
     if (!b) continue;
     const subSig = Array.isArray(b.subagents) && b.subagents.length
-      ? b.subagents.map(s => `${s.id}:${s.status}:${(s.thinking || '').length}:${(s.text || '').length}:${(s.steps || []).length}:${(s.summary || '').length}`).join(',')
+      ? b.subagents.map(s => `${s.id}:${s.status}:${s.sessionId || ''}:${s.stepCount || 0}:${(s.thinking || '').length}:${(s.text || '').length}:${(s.steps || []).length}:${(s.summary || '').length}`).join(',')
       : '';
     bSig += `${b.kind}:${(b.text || '').length}:${(b.output || '').length}:${b.done ? 1 : 0}:${b.isError ? 1 : 0}:${subSig};`;
   }
@@ -840,6 +900,35 @@ export function bindTimelineEvents(listEl, queueEl) {
     const h = listEl._handlers;
     if (!h) return;
     const { store, onEditTurn, onBranchFrom, onIncludeAll, onToast } = h;
+
+    const openSubBtn = e.target.closest('[data-open-subagent-id]');
+    if (openSubBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const sessionId = openSubBtn.dataset.openSubagentId;
+      const agentId = openSubBtn.dataset.openSubagentAgent || 'agy';
+      const title = openSubBtn.dataset.openSubagentTitle || 'Subagent';
+      if (sessionId && h.onOpenSubagent) {
+        openSubBtn.disabled = true;
+        try { await h.onOpenSubagent({ agentId, sessionId, title }); }
+        catch (err) { onToast(err && err.message ? err.message : 'Could not open subagent conversation.'); }
+        finally { openSubBtn.disabled = false; }
+      }
+      return;
+    }
+
+    const convLink = e.target.closest('a[href^="conversation://"]');
+    if (convLink) {
+      e.preventDefault();
+      const rawHref = convLink.getAttribute('href') || '';
+      const sessionId = rawHref.replace(/^conversation:\/\//i, '').replace(/\/.*$/, '').trim();
+      const title = (convLink.textContent || '').trim() || 'Subagent';
+      if (sessionId && h.onOpenSubagent) {
+        try { await h.onOpenSubagent({ agentId: 'agy', sessionId, title }); }
+        catch (err) { onToast(err && err.message ? err.message : 'Could not open conversation.'); }
+      }
+      return;
+    }
 
     const copyCodeBtn = e.target.closest('[data-copy-code]');
     if (copyCodeBtn) {

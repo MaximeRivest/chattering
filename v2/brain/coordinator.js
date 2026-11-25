@@ -600,10 +600,12 @@ class AgentCoordinator {
             id: subId,
             title: ev.title || ev.role || 'Subagent',
             role: ev.role || '',
+            model: ev.model || '',
             status: ev.status || 'running',
             thinking: '',
             text: '',
             steps: [],
+            stepCount: Number.isFinite(ev.stepCount) ? ev.stepCount : 0,
             summary: '',
             sessionId: ev.sessionId || null,
           };
@@ -611,8 +613,10 @@ class AgentCoordinator {
         }
         if (ev.title) sub.title = ev.title;
         if (ev.role) sub.role = ev.role;
+        if (ev.model) sub.model = ev.model;
         if (ev.status) sub.status = ev.status;
         if (ev.sessionId) sub.sessionId = ev.sessionId;
+        if (Number.isFinite(ev.stepCount)) sub.stepCount = Math.max(Number(sub.stepCount || 0), ev.stepCount);
         if (ev.thinkingDelta) sub.thinking = (sub.thinking + ev.thinkingDelta).slice(-6000);
         if (ev.textDelta) sub.text = (sub.text + ev.textDelta).slice(-8000);
         if (ev.toolSummary && (!sub.steps.length || sub.steps[sub.steps.length - 1] !== ev.toolSummary)) {
@@ -671,6 +675,15 @@ class AgentCoordinator {
       if (!blocks.some(b => b.kind === 'text') && finalCleanText) {
         blocks.push({ kind: 'text', text: finalCleanText });
       }
+      for (const b of blocks) {
+        if (b && Array.isArray(b.subagents)) {
+          for (const s of b.subagents) {
+            if (s && s.status === 'running') {
+              s.status = finalStatus === 'completed' ? 'completed' : 'failed';
+            }
+          }
+        }
+      }
 
       this.notebook.updateNode(node.id, {
         status: finalStatus,
@@ -718,6 +731,13 @@ class AgentCoordinator {
       this.notebook.cancelPendingApprovalsForRun(runId);
 
       const errMsg = runState.aborted ? 'Stopped by you.' : String((err && err.message) || err || 'Run failed');
+      for (const b of blocks) {
+        if (b && Array.isArray(b.subagents)) {
+          for (const s of b.subagents) {
+            if (s && s.status === 'running') s.status = 'failed';
+          }
+        }
+      }
       this.notebook.updateNode(node.id, {
         status: runState.aborted ? 'cancelled' : 'failed',
         text: fullText.replace(/\n+$/, ''),

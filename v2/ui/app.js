@@ -828,6 +828,23 @@ export function mountV2Chat(rootEl, {
           v1Bridge.readAloud(btn, node, store.activeConvId);
         }
       },
+      onOpenSubagent: async ({ agentId = 'agy', sessionId, title = 'Subagent' } = {}) => {
+        if (!sessionId) return;
+        const conv = store.conversation;
+        const res = await api('/api/v2/open-subagent', {
+          method: 'POST',
+          body: {
+            agentId,
+            sessionId,
+            title,
+            cwd: (conv && conv.cwd) || store.draftCwd || '',
+            projectId: (conv && conv.projectId) || store.selectedProjectId || '',
+          },
+        });
+        if (res && res.conversation && res.conversation.id) {
+          await handle.openConversation(res.conversation.id);
+        }
+      },
       onResumeNode: async node => {
         if (!store.activeConvId || !node) return;
         const convId = store.activeConvId;

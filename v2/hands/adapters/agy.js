@@ -277,8 +277,11 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
 }
 
 function extractSubagentIdFromText(text) {
-  const m = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f-]{27})"/i.exec(String(text || ''));
-  return m ? m[1] : null;
+  const s = String(text || '');
+  const m1 = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(s);
+  if (m1) return m1[1];
+  const m2 = /conversation:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(s);
+  return m2 ? m2[1] : null;
 }
 
 // High-water-marked dual-stream translator (pure, unit-testable!).
@@ -356,6 +359,7 @@ function createAgyStreamMerger(emit) {
               parentCallId: callId,
               title: String(args.Role || args.TypeName || 'Subagent').slice(0, 120),
               role: String(args.TypeName || 'subagent').slice(0, 80),
+              model: String(args.Model || '').slice(0, 80),
               status: 'running',
               summary: String(args.Prompt || '').slice(0, 300),
             });
@@ -377,14 +381,17 @@ function createAgyStreamMerger(emit) {
           const isError = status === 'ERROR' || status === 'FAILED' || !!toolError || !!rec.is_error;
           if (cur.name === 'invoke_subagent') {
             const childId = extractSubagentIdFromText(finalOut);
+            // invoke_subagent is asynchronous: tool_end only means the subagent launched,
+            // NOT that it finished. Keep status 'running' while its background DB runs.
             emit({
               kind: 'subagent_event',
               subagentId: callId,
               parentCallId: callId,
               title: String((cur.args && (cur.args.Role || cur.args.TypeName)) || 'Subagent').slice(0, 120),
               role: String((cur.args && cur.args.TypeName) || 'subagent').slice(0, 80),
-              status: isError ? 'failed' : 'completed',
-              summary: finalOut.slice(0, 1000),
+              model: String((cur.args && cur.args.Model) || '').slice(0, 80),
+              status: isError ? 'failed' : 'running',
+              summary: isError ? finalOut.slice(0, 1000) : '',
               sessionId: childId,
             });
           }
@@ -721,8 +728,141 @@ function runTurn(req, emit) {
         return resolveRealAndAlt(path.join(convDir, `${cid}.db`));
       };
 
+      const trackedSubagents = new Map(); // callId -> { callId, title, role, model, childId, lastStepCount, lastTool, lastSummary, failed }
+      const knownChildIds = new Set();
+
+      const bindChildIdIfUnassigned = cid => {
+        if (!cid || knownChildIds.has(cid)) return;
+        for (const sub of trackedSubagents.values()) {
+          if (!sub.childId && !sub.failed) {
+            sub.childId = cid;
+            knownChildIds.add(cid);
+            emit({
+              kind: 'subagent_event',
+              subagentId: sub.callId,
+              parentCallId: sub.callId,
+              title: sub.title,
+              role: sub.role,
+              model: sub.model,
+              sessionId: cid,
+              status: 'running',
+            });
+            return;
+          }
+        }
+      };
+
+      const discoverMissingChildIdsFromParentDb = () => {
+        if (!conversationId) return;
+        let needAny = false;
+        for (const sub of trackedSubagents.values()) {
+          if (!sub.childId && !sub.failed) { needAny = true; break; }
+        }
+        if (!needAny) return;
+        const parentDb = path.join(convDir, `${conversationId}.db`);
+        if (!fs.existsSync(parentDb)) return;
+        try {
+          const parsed = agyTranscript.parseAgyConversation(parentDb);
+          const msgs = (parsed && parsed.messages) || [];
+          for (let i = 0; i < msgs.length; i++) {
+            const m = msgs[i];
+            if (!m) continue;
+            if (m.role === 'tool' && m.name === 'invoke_subagent') {
+              const next = msgs[i + 1];
+              const cid = extractSubagentIdFromText(next && next.text);
+              if (cid) bindChildIdIfUnassigned(cid);
+            } else if (m.role === 'assistant' && m.text) {
+              const cid = extractSubagentIdFromText(m.text);
+              if (cid) bindChildIdIfUnassigned(cid);
+            }
+          }
+        } catch {}
+      };
+
+      const pollSubagents = ({ finalize = false, finalStatus = 'completed' } = {}) => {
+        if (!trackedSubagents.size) return;
+        discoverMissingChildIdsFromParentDb();
+        for (const sub of trackedSubagents.values()) {
+          if (sub.failed) continue;
+          let stepCount = sub.lastStepCount || 0;
+          let lastTool = sub.lastTool || '';
+          let lastSummary = sub.lastSummary || '';
+          if (sub.childId) {
+            const childDb = path.join(convDir, `${sub.childId}.db`);
+            if (fs.existsSync(childDb)) {
+              try {
+                const live = agyTranscript.liveStep(childDb);
+                if (live && Number.isFinite(live.steps)) stepCount = Math.max(stepCount, live.steps);
+                const parsed = agyTranscript.parseAgyConversation(childDb);
+                const msgs = (parsed && parsed.messages) || [];
+                let toolSteps = 0;
+                for (const m of msgs) {
+                  if (!m) continue;
+                  if (m.role === 'tool') {
+                    toolSteps++;
+                    const nm = String(m.name || 'tool').replace(/^mcp__chattering__/, '');
+                    const brief = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+                    lastTool = brief ? `${nm}: ${brief}` : nm;
+                  } else if (m.role === 'assistant' && m.text && String(m.text).trim()) {
+                    lastSummary = String(m.text).replace(/\s+/g, ' ').trim().slice(0, 500);
+                  }
+                }
+                if (toolSteps > stepCount) stepCount = toolSteps;
+              } catch {}
+            }
+          }
+          const changed = finalize
+            || stepCount !== sub.lastStepCount
+            || lastTool !== sub.lastTool
+            || lastSummary !== sub.lastSummary;
+          if (changed) {
+            sub.lastStepCount = stepCount;
+            sub.lastTool = lastTool;
+            sub.lastSummary = lastSummary;
+            emit({
+              kind: 'subagent_event',
+              subagentId: sub.callId,
+              parentCallId: sub.callId,
+              title: sub.title,
+              role: sub.role,
+              model: sub.model,
+              sessionId: sub.childId || null,
+              stepCount: stepCount || undefined,
+              toolSummary: lastTool || undefined,
+              summary: lastSummary || undefined,
+              status: finalize ? finalStatus : 'running',
+            });
+          }
+        }
+      };
+
       const merger = createAgyStreamMerger(ev => {
-        if (ev.kind === 'text_delta') finalText += ev.delta;
+        if (ev.kind === 'text_delta') {
+          finalText += ev.delta;
+          if (trackedSubagents.size) {
+            const cid = extractSubagentIdFromText(finalText);
+            if (cid) bindChildIdIfUnassigned(cid);
+          }
+        }
+        if (ev.kind === 'subagent_event' && ev.subagentId) {
+          const prev = trackedSubagents.get(ev.subagentId) || {
+            callId: ev.subagentId,
+            title: ev.title || 'Subagent',
+            role: ev.role || 'subagent',
+            model: ev.model || '',
+            childId: null,
+            lastStepCount: 0,
+            lastTool: '',
+            lastSummary: '',
+            failed: false,
+          };
+          if (ev.title) prev.title = ev.title;
+          if (ev.role) prev.role = ev.role;
+          if (ev.model) prev.model = ev.model;
+          if (ev.sessionId) { prev.childId = ev.sessionId; knownChildIds.add(ev.sessionId); }
+          if (ev.status === 'failed') prev.failed = true;
+          trackedSubagents.set(ev.subagentId, prev);
+        }
         if (ev.kind === 'native_session' && ev.sessionId) {
           conversationId = ev.sessionId;
           const rp = resolveAgyPaths(conversationId);
@@ -732,14 +872,20 @@ function runTurn(req, emit) {
         emit(ev);
       });
 
+      let walTick = 0;
       walTimer = setInterval(() => {
         if (!conversationId || settled) return;
+        walTick++;
         const dbFile = path.join(convDir, `${conversationId}.db`);
-        if (!fs.existsSync(dbFile)) return;
-        try {
-          const snap = agyTranscript.liveStep(dbFile);
-          if (snap) merger.feedWalSnapshot(snap);
-        } catch {}
+        if (fs.existsSync(dbFile)) {
+          try {
+            const snap = agyTranscript.liveStep(dbFile);
+            if (snap) merger.feedWalSnapshot(snap);
+          } catch {}
+        }
+        if (trackedSubagents.size && (walTick === 1 || walTick % 8 === 0)) {
+          pollSubagents();
+        }
       }, 150);
       if (walTimer.unref) walTimer.unref();
 
@@ -778,6 +924,8 @@ function runTurn(req, emit) {
 
       child.on('close', code => {
         if (buf.trim()) feedLine(buf);
+        const failedOrAborted = aborted || !!resultError || code !== 0;
+        pollSubagents({ finalize: true, finalStatus: failedOrAborted ? 'failed' : 'completed' });
         if (aborted) {
           const rp = resolveAgyPaths(conversationId);
           return finish({

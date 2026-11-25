@@ -801,6 +801,37 @@ function createV2Bridge({
         return sendJson(res, 200, { conversation: conv });
       }
 
+      if (method === 'POST' && pathname === '/api/v2/open-subagent') {
+        if (isGuest(identity)) return sendJson(res, 403, { error: 'Not available to guests.' });
+        const pool = await getPool(identity);
+        const body = await readJsonBody(req);
+        const agentId = String(body.agentId || 'agy');
+        const sessionId = String(body.sessionId || '').trim();
+        if (!sessionId) return sendJson(res, 400, { error: 'Missing subagent sessionId.' });
+        const found = await pool.hands.call('resolveSubagentSession', [agentId, sessionId]);
+        if (!found || !found.sourcePath) {
+          return sendJson(res, 404, { error: 'Subagent conversation file not found yet.' });
+        }
+        const existing = notebook.getConversationBySourceKey(found.sourceKey, uid)
+          || notebook.getConversationBySourceKey(found.sourceKey, null);
+        if (existing && canSeeConversation(identity, existing)) {
+          await syncNativeForConversation(identity, existing, { force: true });
+          return sendJson(res, 200, { conversation: notebook.getConversation(existing.id) });
+        }
+        const parsed = await pool.hands.call('parseExternalSession', [found.harness, found.sourcePath, { mtimeMs: found.mtimeMs, accountId: found.accountId }]);
+        const title = String(body.title || (parsed && parsed.meta && parsed.meta.title) || 'Subagent').slice(0, 140);
+        const cwd = (parsed && parsed.meta && parsed.meta.cwd) || String(body.cwd || '');
+        const projectId = syncProjectName(cwd, body.projectId || '');
+        const conv = notebook.importParsedConversation({
+          ...found,
+          title,
+          cwd,
+          projectId,
+        }, parsed, { ownerId: uid, ownerAccount: pool.accountName });
+        notifySynced(conv.id);
+        return sendJson(res, 200, { conversation: conv });
+      }
+
       // Open/import any v1 conversation key directly into v2 (preserving full Pi tree + syncing external turns!)
       if (method === 'POST' && pathname === '/api/v2/open-v1') {
         const body = await readJsonBody(req);

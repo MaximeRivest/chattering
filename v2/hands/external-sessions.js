@@ -649,10 +649,44 @@ async function parseExternalSessionFile(harness, sourcePath, { mtimeMs = null } 
   throw Object.assign(new Error(`Unsupported import harness: ${harness}`), { status: 400 });
 }
 
+async function resolveSubagentSessionFile(agentId, sessionId, env = process.env) {
+  const harness = String(agentId || 'agy').toLowerCase();
+  const cleanId = String(sessionId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(cleanId)) return null;
+  const h = homeDir(env);
+  if (harness === 'agy') {
+    const roots = [{ accountId: 'default', dir: path.join(h, '.gemini', 'antigravity-cli', 'conversations') }];
+    try {
+      for (const d of fs.readdirSync(path.join(h, '.gemini-accounts'), { withFileTypes: true })) {
+        if (d.isDirectory() && !d.name.startsWith('.')) {
+          roots.push({ accountId: d.name, dir: path.join(h, '.gemini-accounts', d.name, 'conversations') });
+        }
+      }
+    } catch {}
+    for (const r of roots) {
+      const full = path.join(r.dir, `${cleanId}.db`);
+      try {
+        const st = await fsp.stat(full);
+        if (st.isFile()) {
+          return {
+            sourceKey: `agy:${full}`,
+            harness: 'agy',
+            accountId: r.accountId,
+            sourcePath: full,
+            mtimeMs: st.mtimeMs,
+          };
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
 module.exports = {
   scanExternalFiles,
   statExternalFile,
   parseExternalSessionFile,
+  resolveSubagentSessionFile,
   parsePiFullTree,
   projectNameOf,
   cleanTitle,

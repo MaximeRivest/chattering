@@ -73,6 +73,32 @@ test('Antigravity handles a final result without a trailing newline, including f
   await assert.rejects(agy.runTurn({ ...req, env: { ...req.env, FIXTURE_FAIL: '1' } }, () => {}).done, /Service unavailable/);
 });
 
+test('Antigravity invoke_subagent stays running after async launch and extracts conversationId', () => {
+  const events = [];
+  const merger = agy.createAgyStreamMerger(ev => events.push(ev));
+  merger.feedStreamLine(JSON.stringify({
+    event: 'step_update',
+    step_index: 10,
+    state: 'RUNNING',
+    tool_name: 'invoke_subagent',
+    call_id: 'agy_s10',
+    tool_args: { Role: 'PR Loop Maintainer', TypeName: 'self', Model: 'flash', Prompt: 'Watch PR #2899' },
+  }));
+  merger.feedStreamLine(JSON.stringify({
+    event: 'step_update',
+    step_index: 10,
+    state: 'DONE',
+    tool_name: 'invoke_subagent',
+    call_id: 'agy_s10',
+    tool_output: 'Created the following subagent:\n{"conversationId":"3373bc87-46a8-46a0-b48c-b656e70ca4e3"}',
+  }));
+  const subEvents = events.filter(e => e.kind === 'subagent_event');
+  assert.equal(subEvents.length, 2);
+  assert.equal(subEvents[1].status, 'running', 'async invoke_subagent launch must stay running, never premature completed');
+  assert.equal(subEvents[1].sessionId, '3373bc87-46a8-46a0-b48c-b656e70ca4e3');
+  assert.equal(subEvents[1].model, 'flash');
+});
+
 test('Antigravity high-water-mark merger blocks lagging WAL snapshots from emitting earlier steps out of order', () => {
   const events = [];
   const merger = agy.createAgyStreamMerger(e => events.push(e));

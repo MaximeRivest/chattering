@@ -45,6 +45,7 @@
   let tabs = [];          // { id, spec, pinned, owner, back: [spec], at }
   let activeId = null;
   let hidden = false;     // the person put Beside away; its tabs stay
+  let placePrefs = {};    // { [placeKey]: { hidden: boolean, activeId: string|null, at: number } }
   let quiet = false;      // a floating window was closed: nothing else pops up until the middle moves
   let afterMove = null;   // { spec, opts }: opens beside the place the middle is about to go to
   let place = null;       // the main place on screen
@@ -157,10 +158,20 @@
 
   // ---- the desk, kept per device ---------------------------------------------------------
 
+  const MAX_PLACE_PREFS = 120;
+  function recordPlacePref(p = place) {
+    if (!p) return;
+    placePrefs[p] = { hidden: !!hidden, activeId: activeId || null, at: now() };
+  }
   function save() {
     try {
       const keep = tabs.filter(t => LASTING.has(t.spec.kind)).map(t => ({ ...t, back: t.back.filter(b => LASTING.has(b.kind)) }));
-      localStorage.setItem(STORE, JSON.stringify({ tabs: keep, activeId, hidden }));
+      const prefEntries = Object.entries(placePrefs)
+        .filter(([k, v]) => k && v && typeof v === 'object')
+        .sort((a, b) => (Number(b[1].at) || 0) - (Number(a[1].at) || 0))
+        .slice(0, MAX_PLACE_PREFS);
+      placePrefs = Object.fromEntries(prefEntries);
+      localStorage.setItem(STORE, JSON.stringify({ tabs: keep, activeId, hidden, placePrefs }));
     } catch {}
   }
   function load() {
@@ -172,6 +183,13 @@
       .filter(t => t.spec && LASTING.has(t.spec.kind));
     activeId = d.activeId || null;
     hidden = !!d.hidden;
+    placePrefs = {};
+    if (d.placePrefs && typeof d.placePrefs === 'object') {
+      for (const [k, v] of Object.entries(d.placePrefs)) {
+        if (!k || !v || typeof v !== 'object') continue;
+        placePrefs[k] = { hidden: !!v.hidden, activeId: v.activeId ? String(v.activeId) : null, at: Number(v.at) || 0 };
+      }
+    }
     for (const t of tabs) { const n = Number(String(t.id).slice(1)); if (n > seq) seq = n; }
   }
 
@@ -306,6 +324,7 @@
     tab.at = now();
     activeId = tab.id;
     if (!tab.pinned && !here(tab)) tab.owner = ownerFor(tab.spec);
+    recordPlacePref(place);
     save();
     holdFiles();
     render({ focus });
@@ -334,6 +353,7 @@
       const next = vis.find(t => tabs.indexOf(t) >= i) || vis[vis.length - 1] || null;
       activeId = next ? next.id : null;
       if (next) next.at = now();
+      recordPlacePref(place);
     }
     save();
     holdFiles();
@@ -664,6 +684,19 @@
     place = next;
     if (moved) quiet = false;
     if (moved) adoptLegacy(place);
+    if (moved) {
+      const pref = placePrefs[place];
+      const vis = visible();
+      const own = vis.filter(t => !t.pinned && t.owner === place).sort((x, y) => y.at - x.at);
+      if (pref) {
+        hidden = !!pref.hidden;
+        if (pref.activeId && vis.some(t => t.id === pref.activeId)) activeId = pref.activeId;
+        else if (own.length) activeId = own[0].id;
+      } else if (own.length) {
+        hidden = false;
+        activeId = own[0].id;
+      }
+    }
     const a = active();
     // A file being edited beside is with the conversation on screen now
     // (its ask box sends there; the pair's ☷ names it), or with none.
@@ -707,6 +740,11 @@
         touched = true;
       }
     }
+    if (placePrefs[oldKey] && !placePrefs[newKey]) {
+      placePrefs[newKey] = { ...placePrefs[oldKey] };
+      delete placePrefs[oldKey];
+      touched = true;
+    }
     if (touched) {
       save();
       if (placeNow() === newKey) { place = null; placeChanged(); }
@@ -728,11 +766,17 @@
   function rekey(key) {
     const a = active();
     if (!a || !key) return;
+    const prevPlace = place;
     if (!a.pinned) a.owner = key;
     if (a.spec.kind === 'document' || a.spec.kind === 'files') a.spec = { ...a.spec, key };
     // The new conversation comes on screen right after: it is the place then.
     place = key;
     activeId = a.id;
+    if (prevPlace && placePrefs[prevPlace] && !placePrefs[key]) {
+      placePrefs[key] = { ...placePrefs[prevPlace], activeId: a.id, at: now() };
+    } else {
+      recordPlacePref(key);
+    }
     save();
     paintStrip();
   }
@@ -786,7 +830,7 @@
   function toggle() {
     if (shown()) {
       if (window.Pair && Pair.overlay()) { Pair.stepAside(); paintToggle(); return; }
-      hidden = true; save(); render();
+      hidden = true; recordPlacePref(place); save(); render();
       return;
     }
     hidden = false; quiet = false;

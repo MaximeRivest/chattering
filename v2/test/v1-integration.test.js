@@ -556,6 +556,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 
   await sendCdp('Runtime.enable');
   await sendCdp('Page.enable');
+  await sendCdp('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
   await sendCdp('Page.navigate', { url: base + '/?token=test-tok' });
 
   // Wait for v1 app.html to finish initial boot & route dispatch
@@ -610,6 +611,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         { kind: 'thinking', text: 'Deep thought' },
         { kind: 'tool', callId: 't_ed1', name: 'edit', args: { path: '/tmp/demo/app.js', oldText: 'const a = 1;', newText: 'const a = 2;\\nconst b = 3;' }, output: 'ok', done: true },
         { kind: 'tool', callId: 't_dg1', name: 'delegate', args: { title: 'Parallel worker' }, output: '{"id":"11111111-1111-4111-8111-111111111111"}', done: true },
+        { kind: 'tool', callId: 't_sub1', name: 'invoke_subagent', args: { Role: 'PR Loop Maintainer', TypeName: 'self', Model: 'flash' }, output: '', done: true, subagents: [{ id: 't_sub1', title: 'PR Loop Maintainer', role: 'self', model: 'flash', status: 'running', stepCount: 52, summary: 'Polling PR #2899 checks…', steps: ['schedule: Poll PR #2899'], sessionId: '3373bc87-46a8-46a0-b48c-b656e70ca4e3' }] },
         { kind: 'text', text: 'Hello streaming world!' },
       ],
       updatedAt: '2026-11-23T10:00:04Z',
@@ -627,8 +629,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const a2HasToolgroup = Boolean(detAfter);
     const a2HasStepChanges = Boolean(document.querySelector('[data-node-id="a2"] .v2-sc-strip .v2-sc-row'));
     const a2HasDelegateCard = Boolean(document.querySelector('[data-node-id="a2"] .dg-cards .dg-card[data-dg-id="11111111-1111-4111-8111-111111111111"]'));
+    const a2SubPopoutEl = document.querySelector('[data-node-id="a2"] .v2-sub-popouts .v2-sub-popout');
+    const a2HasSubagentPopout = Boolean(a2SubPopoutEl && a2SubPopoutEl.dataset.tone === 'live' && a2SubPopoutEl.querySelector('[data-open-subagent-id="3373bc87-46a8-46a0-b48c-b656e70ca4e3"]') && a2SubPopoutEl.textContent.includes('52 steps'));
     const liveStripEl = document.querySelector('.v2-chat-root [data-v2-live-strip]');
     const liveStripVisible = Boolean(liveStripEl && !liveStripEl.hidden);
+    const liveStripText = liveStripEl ? (liveStripEl.querySelector('[data-v2-ls-sum]')?.textContent || '') : '';
     const lsLine = document.querySelector('.v2-chat-root [data-v2-ls-line]');
     if (lsLine) lsLine.click();
     const glassWallEl = document.querySelector('.v2-chat-root [data-v2-ls-full]');
@@ -667,7 +672,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       a2HasToolgroup,
       a2HasStepChanges,
       a2HasDelegateCard,
+      a2HasSubagentPopout,
       liveStripVisible,
+      liveStripText,
       glassWallOpened,
       overlapsOpen,
       overlapsFolded,
@@ -685,7 +692,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.equal(streamCheck.a2HasToolgroup, true, 'Thinking/tool steps group into Classic .toolgroup pill');
   assert.equal(streamCheck.a2HasStepChanges, true, 'Edited files render inline StepChanges strip below the step pill');
   assert.equal(streamCheck.a2HasDelegateCard, true, 'delegate tool calls pop out as inline .dg-card rows below the step pill');
+  assert.equal(streamCheck.a2HasSubagentPopout, true, 'Antigravity invoke_subagent pops out as live .v2-sub-popout card with step count and Open button');
   assert.equal(streamCheck.liveStripVisible, true, 'Bottom Live Strip appears while a turn is running');
+  assert.match(streamCheck.liveStripText, /PR Loop Maintainer.*52 steps/, 'Bottom Live Strip surfaces live subagent progress');
   assert.equal(streamCheck.glassWallOpened, true, 'Clicking the Bottom Live Strip opens the append-only Glass Wall');
   assert.deepEqual(streamCheck.overlapsOpen, [], 'Floating corner buttons do not cover v2 controls (sidebar open)');
   assert.deepEqual(streamCheck.overlapsFolded, [], 'Floating corner buttons do not cover v2 controls (sidebar folded)');
@@ -785,6 +794,25 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.equal(roCheck.barVisible, true, 'Read-only v2 conversation displays calm .v2-readonly-bar');
   assert.equal(roCheck.boxHidden, true, 'Read-only v2 conversation hides writable composer');
   assert.equal(roCheck.titleDisabled, true, 'Read-only v2 conversation locks title editing');
+
+  // Verify Beside / Artifacts remembers what is open (or closed) per conversation!
+  const besideFile = path.join(sharedProjDir, 'AGENTS.md');
+  await evalJs(`Beside.open({ kind: 'files', key: ${JSON.stringify('v2:' + ownerConv.id)}, path: ${JSON.stringify(besideFile)}, title: 'Owner Artifact', type: 'markdown' }, { origin: 'middle' })`);
+  await until(() => evalJs(`Beside.shown() && Beside.active()?.spec?.title === 'Owner Artifact'`), 5000, 'Owner artifact opened beside ownerConv');
+  await evalJs(`open(${JSON.stringify('v2:' + sharedConv.id)})`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + sharedConv.id)}`), 5000, 'switched to sharedConv');
+  await evalJs(`Beside.showLists('artifacts'); Beside.toggle();`);
+  await until(() => evalJs(`Beside.hidden() === true && !Beside.shown()`), 5000, 'Beside explicitly closed on sharedConv');
+  // Returning to ownerConv must automatically bring ownerConv's artifact back open!
+  await evalJs(`open(${JSON.stringify('v2:' + ownerConv.id)})`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + ownerConv.id)} && Beside.shown() && Beside.active()?.spec?.title === 'Owner Artifact'`), 5000, 'Returning to ownerConv restores its open artifact');
+  // Returning to sharedConv must keep Beside closed as remembered!
+  await evalJs(`open(${JSON.stringify('v2:' + sharedConv.id)})`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + sharedConv.id)} && Beside.hidden() === true && !Beside.shown()`), 5000, 'Returning to sharedConv keeps Beside closed');
+  // Clean up back to ownerConv for remaining assertions
+  await evalJs(`Beside.toggle(); Beside.close(); open(${JSON.stringify('v2:' + ownerConv.id)});`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + ownerConv.id)}`), 5000, 'back on ownerConv');
+  await evalJs(`if (Beside.shown()) Beside.close();`);
 
   // Trigger a live v2 run and verify Left Side Panel shows live .working typing dots!
   await evalJs(`(() => {

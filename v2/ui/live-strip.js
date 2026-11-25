@@ -65,6 +65,7 @@ function summarizeRunningNode(node, now, toolStartMap) {
 
   let doneSteps = 0;
   let activeTool = null;
+  let activeSubagent = null;
   let lastThink = null;
   let lastText = null;
   for (const b of blocks) {
@@ -72,6 +73,11 @@ function summarizeRunningNode(node, now, toolStartMap) {
     if (b.kind === 'tool') {
       if (b.done) doneSteps++;
       else activeTool = b;
+      if (Array.isArray(b.subagents)) {
+        for (const s of b.subagents) {
+          if (s && s.status === 'running') activeSubagent = s;
+        }
+      }
     } else if (b.kind === 'thinking' && b.text) {
       lastThink = b;
     } else if (b.kind === 'text' && b.text) {
@@ -94,6 +100,15 @@ function summarizeRunningNode(node, now, toolStartMap) {
     const nm = String(activeTool.name || 'tool').replace(/^mcp__chattering__/, '');
     nowStr = `⚙ ${nm} · ${elap}`;
     water = activeTool.output || activeTool.summary || extractRawArgs(activeTool);
+  } else if (activeSubagent) {
+    const sc = Number(activeSubagent.stepCount || (Array.isArray(activeSubagent.steps) ? activeSubagent.steps.length : 0));
+    const stepPart = sc > 0 ? ` · ${sc} ${sc === 1 ? 'step' : 'steps'}` : '';
+    const modelPart = activeSubagent.model ? ` (${activeSubagent.model})` : '';
+    nowStr = `⇄ ${activeSubagent.title || activeSubagent.role || 'Subagent'}${modelPart}${stepPart}`;
+    const latestStep = Array.isArray(activeSubagent.steps) && activeSubagent.steps.length
+      ? activeSubagent.steps[activeSubagent.steps.length - 1]
+      : '';
+    water = String(activeSubagent.summary || activeSubagent.text || latestStep || 'running in background…');
   } else if (lastText && lastText.text && lastText.text.trim()) {
     nowStr = `█ writing · ${lastText.text.length} chars`;
     water = lastText.text;

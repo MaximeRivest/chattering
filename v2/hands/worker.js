@@ -91,6 +91,10 @@ const OPS = {
     return externalSessions.parseExternalSessionFile(harness, sourcePath, opts || {});
   },
 
+  async resolveSubagentSession(agentId, sessionId) {
+    return externalSessions.resolveSubagentSessionFile(agentId, sessionId, process.env);
+  },
+
   // Start an AI turn via the requested adapter and stream canonical events back.
   async runStart(spec) {
     const adapter = registry.getAdapter(spec.agentId);

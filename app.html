@@ -19159,6 +19159,11 @@ function activateV2SidebarKey(id, fromV1Key = null, { selectScope = false } = {}
     return;
   }
   const key = 'v2:' + id;
+  if (!prevRel || prevRel === 'v2:draft') {
+    if (window.Beside && typeof Beside.migrateOwner === 'function') {
+      try { Beside.migrateOwner('v2:draft', key); } catch {}
+    }
+  }
   if (fromV1Key) migrateV1SidebarMarks(fromV1Key, key);
   const v2StoreConv = window._v2ChatHandle?.store?.conversation;
   const v1FallbackKey = fromV1Key || (v2StoreConv && v2StoreConv.meta && v2StoreConv.meta.v1Key) || null;
