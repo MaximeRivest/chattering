@@ -11,7 +11,22 @@ owns the editing surface.
 
 ## Current artifact
 
-- Version: 0.25.0 (entry `src/document-entry.js`, global `mrmdDocument`)
+- Version: 0.26.1 (entry `src/document-entry.js`, global `mrmdDocument`)
+- 0.26.1: keep wide Markdown tables inside the reading column: `.cm-content.cm-lineWrapping`
+  gets `min-width: 0` so flex `.cm-scroller` can shrink wrapped content beside
+  gutters (without affecting unwrapped code editors), `.cm-table-widget` gets
+  `max-width: 100%; overflow-x: auto` at all viewport widths, and `.cm-table th, td`
+  wrap cleanly on word boundaries (`white-space: normal; word-break: normal;
+  overflow-wrap: break-word`) instead of `white-space: nowrap` or inheriting
+  `.cm-lineWrapping`'s `overflow-wrap: anywhere`.
+- 0.26.0: portable Markdown comments (`<!--! @author [on "quote"]: text !-->`,
+  `document-comments.js`) with quoted-span anchoring, floating selection
+  Comment pill, adaptive Tufte right-margin rail (wide) / click popover
+  (narrow/paired/phone/e-ink), jumpable drawer (`editor.comments`), and
+  server-backed mutation hooks (`onAdd`, `onReply`, `onDelete`, `onResolve`)
+  for `comment`-role shared links; generalized relative HTML embeds
+  (`<iframe src="relative.html">`) rendered via sandboxed `EmbedWidget` with
+  opt-in `mrmd-embed-height` postMessage auto-resize.
 - 0.25.0: change listeners are told who changed the text. `onChange(fn)`
   calls `fn({userEdit})` in both editors: true when a person changed it in
   this editor (a CodeMirror user event: typing, paste, delete, undo, an
@@ -187,12 +202,11 @@ owns the editing surface.
   editor follows light, dark, custom, and binary e-ink themes.
 - Source: `/home/maxime/Projects/mrmd-packages/mrmd-editor`
 - Source commit: `fc5cc02` ("document entry 0.25.0").
-- SHA-256: `83b82bd8e1c4177ee2efbc25ce353bbf5e3b53326946f07e21cb3a25b62f6a3c`
+- SHA-256: `0d06d056bd3e7f92b4ef29c6aa8d5ade1a1b56ab3c315907e6218f1e604a457d`
 - License: MIT (see `0.13.0/LICENSE`)
 - Deployment: restart the server **after active runs finish**, then reload
   clients. Until the new static route is available, the loader falls back to
-  0.21.0 (everything but accepting or rejecting one change by voice: "all"
-  still works). Keep that artifact and route while the fallback exists.
+  0.26.0. Keep that artifact and route while the fallback exists.
   0.20.0 and older are no longer loaded; delete their folders and routes
   once 0.22.0 has run for a few days.
 
