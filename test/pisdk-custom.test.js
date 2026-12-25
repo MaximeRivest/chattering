@@ -60,3 +60,17 @@ test('Pi 0.87 shape: structured per-run prompt options, prepared like prompt() d
   assert.equal(sent[1].prepared.appendSystemPrompt, 'mode for answers');
   assert.deepEqual(sent[1].prepared.selectedTools, ['read', 'bash'], 'the live tool loadout is kept unless a handler changed it');
 });
+
+test('Pi 1.8+ shape: delegates custom turn preparation natively to SDK _startRun/_prepareRun', async () => {
+  const sent = [];
+  let manualEmitCalls = 0;
+  const session = { isIdle: true, _runSystemPromptOptions: undefined, _baseSystemPromptOptions: { cwd: '/fixture', selectedTools: ['read'] },
+    _startRun: async () => {}, _prepareRun: async () => [],
+    extensionRunner: { emitBeforeAgentStart: async () => { manualEmitCalls++; throw new Error('should not be called directly'); } },
+    async sendCustomMessage(message, options) { sent.push({ message, options }); },
+  };
+  installCustomPromptPreparation(session);
+  await session.sendCustomMessage({ customType: 'callback', content: 'done' }, { triggerTurn: true });
+  assert.equal(manualEmitCalls, 0);
+  assert.deepEqual(sent.map(s => s.message.customType), ['callback']);
+});

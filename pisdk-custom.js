@@ -19,7 +19,11 @@ function installCustomPromptPreparation(session, { begin = () => () => false, en
     let running;
     const ready = preparation.then(async () => {
       if (cancelled()) throw new Error('Custom turn cancelled before start');
-      if (session.isIdle && session.extensionRunner && '_runSystemPromptOptions' in session && session._baseSystemPromptOptions) {
+      if (typeof session._startRun === 'function' && typeof session._prepareRun === 'function') {
+        // Pi ≥ 1.8: sendCustomMessage(triggerTurn) natively runs _startRun -> _prepareRun,
+        // emitting before_agent_start with the (trigger, systemPromptOptions) signature and
+        // applying tool loadout + handler messages itself. Keep only the preflight/cancel guard.
+      } else if (session.isIdle && session.extensionRunner && '_runSystemPromptOptions' in session && session._baseSystemPromptOptions) {
         // Pi ≥ 0.87: the prompt is built per turn from structured options.
         // Prepare them exactly as prompt() does; the SDK's own next-turn hook
         // then applies the tool loadout and the system sections, and clears
