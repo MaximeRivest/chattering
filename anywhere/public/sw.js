@@ -14,7 +14,8 @@
    shell holds), which hands it to the shell, which carries it through the
    tunnel to the computer's preview server. It never shows the shell. */
 'use strict';
-const VERSION = 'anywhere-18';
+const VERSION = 'anywhere-19';
+const HEAD_TIMEOUT_MS = 50000;
 const PREVIEW = location.hostname.startsWith('previews.');
 const SHELL_CACHE = (PREVIEW ? 'anywhere-carrier-' : 'anywhere-shell-') + VERSION;
 const SHELL_FILES = PREVIEW ? ['/_anywhere/carrier.html', '/_anywhere/carrier.js']
@@ -64,13 +65,17 @@ async function shellFile(req) {
 // Which shell carries the request: every top-level page of this site is
 // one, all connected to the same computer. The one in front first.
 // On the preview address: a carrier, the one in the tab on screen first.
-async function pickShell() {
+async function pickShell(e) {
   const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
   if (PREVIEW) {
     const carriers = all.filter(c => new URL(c.url).pathname === '/_anywhere/carrier.html');
     return carriers.find(c => c.visibilityState === 'visible') || carriers[0] || null;
   }
   const tops = all.filter(c => c.frameType === 'top-level');
+  if (e && e.clientId) {
+    const own = tops.find(c => c.id === e.clientId);
+    if (own) return own;
+  }
   return tops.find(c => c.focused) || tops.find(c => c.visibilityState === 'visible') || tops[0] || null;
 }
 
@@ -87,7 +92,7 @@ async function throughTunnel(e) {
   // Previews are read-only on the computer: a form that posts gets a plain answer.
   if (PREVIEW && req.method !== 'GET' && req.method !== 'HEAD') return new Response('Previews are read-only.', { status: 405, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
   if (req.mode === 'navigate' && req.method !== 'GET' && req.method !== 'HEAD') return new Response('Forms that leave the page are not carried to your computer.', { status: 405 });
-  const shell = await pickShell();
+  const shell = await pickShell(e);
   if (!shell) return new Response(PREVIEW ? PREVIEW_NOT_CONNECTED : NOT_CONNECTED, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
   const url = new URL(req.url);
   const headers = {};
@@ -100,21 +105,32 @@ async function throughTunnel(e) {
     let answered = false, ended = false, failed = null, notify = null;
     const queue = [];
     const wake = () => { const n = notify; notify = null; if (n) n(); };
+    const unavailable = () => req.mode === 'navigate'
+      ? new Response(PREVIEW ? PREVIEW_NOT_CONNECTED : NOT_CONNECTED, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      : Response.error();
+    const headTimer = setTimeout(() => {
+      if (answered) return;
+      answered = true;
+      try { port1.postMessage({ type: 'cancel' }); } catch {}
+      try { port1.close(); } catch {}
+      resolve(unavailable());
+    }, HEAD_TIMEOUT_MS);
     // Pulled as the page reads: each chunk taken tells the shell, which
     // tells the home it may send more.
     const stream = new ReadableStream({
       async pull(c) {
         while (!queue.length && !ended && !failed) await new Promise(r => { notify = r; });
-        if (queue.length) { c.enqueue(queue.shift()); port1.postMessage({ type: 'pull' }); }
+        if (queue.length) { c.enqueue(queue.shift()); try { port1.postMessage({ type: 'pull' }); } catch {} }
         else if (failed) c.error(failed);
         else c.close();
       },
-      cancel() { port1.postMessage({ type: 'cancel' }); },
+      cancel() { clearTimeout(headTimer); try { port1.postMessage({ type: 'cancel' }); } catch {} },
     }, new CountQueuingStrategy({ highWaterMark: 4 }));
     port1.onmessage = ev => {
       const m = ev.data || {};
       if (m.type === 'head' && !answered) {
         answered = true;
+        clearTimeout(headTimer);
         const status = m.status;
         const loc = m.headers && m.headers.location;
         if (status >= 300 && status < 400 && loc && req.mode === 'navigate') { try { return resolve(Response.redirect(new URL(loc, location.origin).href, status === 301 || status === 302 || status === 303 || status === 307 || status === 308 ? status : 302)); } catch {} }
@@ -126,7 +142,8 @@ async function throughTunnel(e) {
       } else if (m.type === 'chunk') { queue.push(new Uint8Array(m.bytes)); wake(); }
       else if (m.type === 'end') { ended = true; wake(); }
       else if (m.type === 'error') {
-        if (!answered) { answered = true; resolve(req.mode === 'navigate' ? new Response(PREVIEW ? PREVIEW_NOT_CONNECTED : NOT_CONNECTED, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }) : Response.error()); }
+        clearTimeout(headTimer);
+        if (!answered) { answered = true; resolve(unavailable()); }
         else { failed = new TypeError(m.message || 'the connection to your computer broke'); wake(); }
       }
     };

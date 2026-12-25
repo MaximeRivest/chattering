@@ -48,9 +48,21 @@ function askPrefs() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(ASK_PREFS_KEY) || 'null'); } catch {}
   const inc = (raw && raw.include) || {};
+  const v2Raw = raw && raw.v2Target && typeof raw.v2Target === 'object' ? raw.v2Target : null;
+  const v2Target = v2Raw && typeof v2Raw.harness === 'string' && typeof v2Raw.model === 'string' && v2Raw.model
+    ? {
+        harness: v2Raw.harness,
+        account: typeof v2Raw.account === 'string' && v2Raw.account ? v2Raw.account : 'default',
+        provider: typeof v2Raw.provider === 'string' ? v2Raw.provider : '',
+        model: v2Raw.model,
+        label: typeof v2Raw.label === 'string' && v2Raw.label ? v2Raw.label : v2Raw.model,
+      }
+    : null;
   return {
     model: raw && typeof raw.model === 'string' && raw.model.includes('/') ? raw.model : null,
     thinking: raw && THINKING_LEVELS.includes(raw.thinking) ? raw.thinking : null,
+    // Unified harness+model choice when chatV2 routes the ask (supports Pi, Antigravity, Claude Code, Codex, Muse).
+    v2Target,
     // Codex's and Antigravity's own choices, kept apart: a Pi model never answers their asks.
     codexModel: raw && typeof raw.codexModel === 'string' && /^[\w.:-]{1,80}$/.test(raw.codexModel) ? raw.codexModel : null,
     codexEffort: raw && typeof raw.codexEffort === 'string' && /^[a-z]{1,16}$/.test(raw.codexEffort) ? raw.codexEffort : null,
@@ -239,18 +251,34 @@ function askBubbleWire(b) {
   q('[data-ask="open"]').textContent = 'Open the conversation’s own page';
   q('[data-ask="own-model"]').onclick = () => menu(() => {
     const h = askBubbleHarness();
-    saveAskPrefs(h === 'codex' ? { codexModel: null } : h === 'agy' ? { agyModel: null } : { model: null });
+    saveAskPrefs(h === 'codex' ? { codexModel: null, v2Target: null } : h === 'agy' ? { agyModel: null, v2Target: null } : { model: null, v2Target: null });
     askBubblePaintControls(); ta.focus();
   });
   q('.ask-files').onchange = e => { askBubbleAddImages(e.target.files); e.target.value = ''; };
 
   q('.ask-model').onclick = e => {
+    const key = askBubbleTargetKey();
+    const isV2Route = Boolean(b.info && b.info.chatV2 && (!key || String(key).startsWith('v2:'))) && b.target.value !== 'new-codex' && b.target.value !== 'new-agy';
+    if (isV2Route && typeof openHarnessModelPicker === 'function') {
+      const prefs = askPrefs();
+      const selected = prefs.v2Target || (prefs.model ? { harness: 'pi', account: 'default', provider: askModelOf(prefs.model).provider, model: askModelOf(prefs.model).modelId } : {});
+      return openHarnessModelPicker(e.currentTarget, { harnesses: ['agy', 'claude', 'codex', 'pi', 'muse'], selected }, m => {
+        if (!m) return;
+        const v2Target = { harness: m.harness, account: m.account || 'default', provider: m.provider || '', model: m.model, label: m.label || m.model };
+        saveAskPrefs({
+          v2Target,
+          ...(m.harness === 'pi' && m.provider ? { model: m.provider + '/' + m.model } : {}),
+        });
+        askBubblePaintControls();
+        ta.focus();
+      });
+    }
     const h = askBubbleHarness();
     if (h === 'codex') return askBubbleCodexPick(e.currentTarget, 'model');
     if (h === 'agy') return askBubbleAgyPick(e.currentTarget, 'model');
     const prefs = askPrefs();
     openModelPicker(e.currentTarget, { multi: false, selected: new Set(prefs.model ? [prefs.model] : []) }, picked => {
-      if (picked[0]) saveAskPrefs({ model: picked[0].provider + '/' + picked[0].modelId });
+      if (picked[0]) saveAskPrefs({ model: picked[0].provider + '/' + picked[0].modelId, v2Target: null });
       askBubblePaintControls();
       ta.focus();
     });
@@ -615,6 +643,20 @@ function askBubblePaintControls() {
   const key = askBubbleTargetKey();
   const candidate = key ? (info.candidates || []).find(c => c.key === key) : null;
   const h = askBubbleHarness();
+  const isV2Route = Boolean(info.chatV2 && (!key || String(key).startsWith('v2:'))) && b.target.value !== 'new-codex' && b.target.value !== 'new-agy';
+  if (isV2Route && prefs.v2Target && prefs.v2Target.harness !== 'pi') {
+    const t = prefs.v2Target;
+    const hName = typeof harnessDisplayName === 'function' ? harnessDisplayName(t.harness, t.account) : t.harness;
+    const model = b.root.querySelector('.ask-model');
+    model.classList.add('ask-codex');
+    model.innerHTML = `◇ <span class="mharness">${esc(hName)} ·</span> <span class="mname">${esc(t.label || t.model)}</span> ▾`;
+    model.title = `${hName} · ${t.model} answers asks from this box. Click to choose (Alt+M).`;
+    const think = b.root.querySelector('.ask-think');
+    think.textContent = '∴ ' + (prefs.thinking || 'default') + ' ▾';
+    think.title = (prefs.thinking ? 'Reasoning for asks from this box: ' + prefs.thinking + '.' : 'Reasoning: default.') + ' Click to choose (Shift+Tab).';
+    b.root.querySelector('[data-ask="own-model"]').hidden = false;
+    return askBubblePaintCommon(b, prefs, key, `${hName} · ${t.label || t.model}`);
+  }
   if (h === 'codex') return askBubblePaintCodex(b, prefs);
   if (h === 'agy') return askBubblePaintAgy(b, prefs);
   b.root.querySelector('.ask-model').classList.remove('ask-codex');
@@ -760,9 +802,20 @@ async function askSubmit(ws, { prompt, images = [], target = 'auto' }) {
   };
   if (target === 'new-codex') body.harness = 'codex';
   if (target === 'new-agy') body.harness = 'agy';
+  // Unified harness+model pair (e.g. Antigravity + Gemini 4 Neon, Claude Code, Codex, Muse, or Pi).
+  if (!body.harness && prefs.v2Target && (target === 'new' || target === 'auto' || String(target).startsWith('v2:'))) {
+    body.harness = prefs.v2Target.harness;
+    if (prefs.v2Target.account && prefs.v2Target.account !== 'default') body.account = prefs.v2Target.account;
+    if (prefs.v2Target.harness === 'pi' && prefs.v2Target.provider) {
+      body.models = [{ provider: prefs.v2Target.provider, modelId: prefs.v2Target.model }];
+    } else {
+      body.model = prefs.v2Target.model;
+      if (prefs.v2Target.label) body.modelLabel = prefs.v2Target.label;
+    }
+  }
   // Each agent's choices go: the server applies the answering agent's own
   // (a target of 'auto' is resolved there).
-  if (prefs.model) body.models = [askModelOf(prefs.model)];
+  if (!body.models && prefs.model) body.models = [askModelOf(prefs.model)];
   if (prefs.thinking) body.thinking = prefs.thinking;
   if (prefs.codexModel) body.codexModel = prefs.codexModel;
   if (prefs.codexEffort) body.codexEffort = prefs.codexEffort;

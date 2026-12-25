@@ -18,20 +18,86 @@ const {
   makeAdapterDescriptor,
   capabilitySupported,
   mapEffortToNative,
+  normalizeUsage,
+  providerErrorText,
 } = require('../../protocol/schema.js');
 const { buildPiImportLines } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
 const {
   summarizeArgs,
   resolveRealAndAlt,
+  chatteringMcpEnv,
   chatteringPiExtensionArgs,
   chatteringAskPiExtensionPath,
+  USE_PROCESS_GROUP,
+  isProcessGroupAlive,
+  terminateProcessTree,
+  createAbortEscalator,
 } = require('./base.js');
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const PI_DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
 const MODEL_CACHE_MS = 5 * 60 * 1000;
 let cachedCatalog = null;
+let catalogInflight = null;
+
+function readConfiguredPiContextWindow(modelId, env = process.env) {
+  if (!modelId) return 0;
+  try {
+    const agentDir = (env && env.PI_CODING_AGENT_DIR) || path.join(homeDir(env), '.pi', 'agent');
+    const modelsPath = path.join(agentDir, 'models.json');
+    if (!fs.existsSync(modelsPath)) return 0;
+    const raw = JSON.parse(fs.readFileSync(modelsPath, 'utf8'));
+    const providers = raw && raw.providers && typeof raw.providers === 'object' ? raw.providers : null;
+    if (!providers) return 0;
+    const full = String(modelId);
+    const slash = full.indexOf('/');
+    const wantProv = slash > 0 ? full.slice(0, slash) : null;
+    const wantId = slash > 0 ? full.slice(slash + 1) : full;
+    const checkProvider = p => {
+      if (!p || typeof p !== 'object') return 0;
+      const ov = p.modelOverrides && p.modelOverrides[wantId];
+      if (ov && Number(ov.contextWindow) > 0) return Math.round(Number(ov.contextWindow));
+      if (Array.isArray(p.models)) {
+        const hit = p.models.find(m => m && m.id === wantId && Number(m.contextWindow) > 0);
+        if (hit) return Math.round(Number(hit.contextWindow));
+      }
+      return 0;
+    };
+    if (wantProv) return checkProvider(providers[wantProv]);
+    for (const p of Object.values(providers)) {
+      const cw = checkProvider(p);
+      if (cw > 0) return cw;
+    }
+  } catch {}
+  return 0;
+}
+
+function fmtCompactTok(n) {
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}K`;
+  return String(Math.round(n));
+}
+
+function formatLengthStopError({ hasText, lastOutputTokens, usage, knownWin }) {
+  const ctx = usage && Number(usage.contextTokens) > 0 ? Number(usage.contextTokens) : 0;
+  const win = (usage && Number(usage.contextWindow) > 0 ? Number(usage.contextWindow) : 0) || knownWin || 0;
+  const bits = [];
+  if (Number.isFinite(lastOutputTokens) && lastOutputTokens > 0) {
+    bits.push(`${lastOutputTokens} output tokens`);
+  }
+  if (ctx > 0 && win > 0) {
+    bits.push(`${fmtCompactTok(ctx)}/${fmtCompactTok(win)} context`);
+  } else if (ctx > 0) {
+    bits.push(`${fmtCompactTok(ctx)} context`);
+  }
+  const detail = bits.length ? ` (${bits.join(' at ')})` : '';
+  if (hasText) {
+    return `Response was cut off by the output token limit${detail}.`;
+  }
+  return `Response hit the output token limit before producing any text${detail}. If context is near the configured window, raise contextWindow in ~/.pi/agent/models.json, compact, or switch models.`;
+}
 
 function resolvePiCommand(env = process.env) {
   const override = env.CHATTERING_PI || process.env.CHATTERING_PI;
@@ -121,19 +187,36 @@ async function discover({ env = process.env, refresh = false } = {}) {
     })];
   }
 
+  const fetchCatalog = () => {
+    if (catalogInflight) return catalogInflight;
+    const p = (async () => {
+      const at = Date.now();
+      try {
+        const [verOut, listOut] = await Promise.all([
+          execPi(cmd.file, [...cmd.prefixArgs, '--version'], env, 8000).catch(() => ''),
+          execPi(cmd.file, [...cmd.prefixArgs, '--list-models'], env, 15000).catch(() => ''),
+        ]);
+        const version = String(verOut).trim().split('\n')[0] || null;
+        const models = parsePiListModels(listOut);
+        cachedCatalog = { at, version, models, error: null };
+      } catch (e) {
+        cachedCatalog = (cachedCatalog && cachedCatalog.models && cachedCatalog.models.length)
+          ? { ...cachedCatalog, at }
+          : { at, version: null, models: [], error: e.message };
+      }
+      return cachedCatalog;
+    })().finally(() => {
+      if (catalogInflight === p) catalogInflight = null;
+    });
+    catalogInflight = p;
+    return p;
+  };
+
   const now = Date.now();
-  if (!cachedCatalog || refresh || now - cachedCatalog.at > MODEL_CACHE_MS) {
-    try {
-      const [verOut, listOut] = await Promise.all([
-        execPi(cmd.file, [...cmd.prefixArgs, '--version'], env, 8000).catch(() => ''),
-        execPi(cmd.file, [...cmd.prefixArgs, '--list-models'], env, 15000).catch(() => ''),
-      ]);
-      const version = String(verOut).trim().split('\n')[0] || null;
-      const models = parsePiListModels(listOut);
-      cachedCatalog = { at: now, version, models, error: null };
-    } catch (e) {
-      cachedCatalog = { at: now, version: null, models: [], error: e.message };
-    }
+  if (refresh || !cachedCatalog) {
+    await fetchCatalog();
+  } else if (now - cachedCatalog.at > MODEL_CACHE_MS) {
+    fetchCatalog().catch(() => {});
   }
 
   const hasBwrap = !!findBwrap(env);
@@ -155,6 +238,7 @@ async function discover({ env = process.env, refresh = false } = {}) {
       full: capabilitySupported('pi-rpc'),
       nativeContinue: capabilitySupported('pi-jsonl'),
       nativeFork: capabilitySupported('pi-jsonl-fork'),
+      steer: capabilitySupported('pi-rpc-steer'),
     },
   })];
 }
@@ -170,17 +254,21 @@ function readPiFilePosition(filePath) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return { nativeLineCount: null, nativeEntryId: null };
     const lines = fs.readFileSync(filePath, 'utf8').split('\n').filter(l => l.trim());
-    let lastEntryId = null;
+    let lastMsgEntryId = null;
+    let lastAnyEntryId = null;
     for (let i = lines.length - 1; i >= 0; i--) {
       try {
         const rec = JSON.parse(lines[i]);
         if (rec && rec.id && rec.type !== 'session') {
-          lastEntryId = rec.id;
-          break;
+          if (!lastAnyEntryId) lastAnyEntryId = rec.id;
+          if (rec.type === 'message' && rec.message && (rec.message.role === 'assistant' || rec.message.role === 'user')) {
+            lastMsgEntryId = rec.id;
+            break;
+          }
         }
       } catch {}
     }
-    return { nativeLineCount: lines.length, nativeEntryId: lastEntryId };
+    return { nativeLineCount: lines.length, nativeEntryId: lastMsgEntryId || lastAnyEntryId };
   } catch {
     return { nativeLineCount: null, nativeEntryId: null };
   }
@@ -339,17 +427,35 @@ function runTurn(req, emit) {
 
   let child = null;
   let aborted = false;
+  let settled = false;
+  let forceCancel = null;
   const pendingDialogs = new Map(); // nativeRequestId -> rec
+  const aborter = createAbortEscalator({
+    getChild: () => child,
+    isSettled: () => settled,
+    onGraceful: () => {
+      if (child && child.stdin && child.stdin.writable) {
+        try { child.stdin.write(JSON.stringify({ type: 'abort', id: 'abort' }) + '\n'); } catch {}
+      }
+    },
+    signals: [
+      { signal: 'SIGTERM', delayMs: 600 },
+      { signal: 'SIGKILL', delayMs: 2500 },
+    ],
+    forceSettleDelayMs: 3500,
+    onForceSettle: () => { if (forceCancel) forceCancel(); },
+  });
 
   const done = new Promise((resolve, reject) => {
     try {
       child = spawn(launch.file, launch.args, {
         cwd,
         env: cleanChildEnv(env, {
-          CHATTERING_SESSION: req.chatteringKey || canonicalSessionPath,
+          ...chatteringMcpEnv(req, env, canonicalSessionPath),
           ...(req.accessMode === 'ask' ? { CHATTERING_PI_ASK: '1' } : {}),
         }),
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: USE_PROCESS_GROUP,
       });
     } catch (e) {
       return reject(e);
@@ -359,18 +465,33 @@ function runTurn(req, emit) {
 
     let buf = '';
     let stderr = '';
-    let settled = false;
     let finalText = '';
     let usage = null;
+    let totalTurnCost = 0;
+    let totalTurnOut = 0;
+    let prevCallCtx = 0;
+    const callTrail = [];
+    let sawCompaction = false;
     let sawAssistantError = null;
+    let attemptTextStart = 0;
+    let attemptThinkingChars = 0;
+    let lastAssistantStopReason = null;
+    let lastAssistantOutputTokens = 0;
     const openTools = new Map();
+    const knownWin = (() => {
+      const configured = readConfiguredPiContextWindow(req.modelId, env);
+      if (configured > 0) return configured;
+      if (!cachedCatalog || !Array.isArray(cachedCatalog.models) || !req.modelId) return 0;
+      const hit = cachedCatalog.models.find(m => m && (m.id === req.modelId || m.modelId === req.modelId));
+      return hit && Number(hit.contextWindow) > 0 ? Number(hit.contextWindow) : 0;
+    })();
 
     const writeRpc = obj => {
       if (!child || child.killed || !child.stdin.writable) return false;
       try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
     };
 
-    const buildOutcome = status => {
+    const buildOutcome = (status, errorText = null) => {
       const pos = readPiFilePosition(canonicalSessionPath);
       return {
         status,
@@ -381,23 +502,57 @@ function runTurn(req, emit) {
         altPaths,
         text: finalText.trimEnd(),
         usage,
+        ...(errorText ? { errorText } : {}),
       };
+    };
+
+    const settleTurn = () => {
+      if (aborted) return finish(buildOutcome('cancelled'));
+      if (sawAssistantError) return finish(null, new Error(sawAssistantError));
+      if (lastAssistantStopReason === 'length') {
+        const hasText = finalText.trim().length > 0;
+        const msg = formatLengthStopError({
+          hasText,
+          lastOutputTokens: lastAssistantOutputTokens,
+          usage,
+          knownWin,
+        });
+        if (!hasText) return finish(null, new Error(msg));
+        return finish(buildOutcome('incomplete', msg));
+      }
+      return finish(buildOutcome('completed'));
     };
 
     const finish = (outcome, err) => {
       if (settled) return;
       settled = true;
-      try { if (child && !child.killed) child.kill('SIGTERM'); } catch {}
+      aborter.cancel();
+      if (child && isProcessGroupAlive(child)) {
+        terminateProcessTree(child, {
+          isSettled: () => !isProcessGroupAlive(child),
+          signals: [
+            { signal: 'SIGTERM', delayMs: 0 },
+            { signal: 'SIGKILL', delayMs: 2000 },
+          ],
+          forceSettleDelayMs: 0,
+        });
+      }
       if (err) reject(err);
       else resolve(outcome);
     };
 
+    forceCancel = () => finish(buildOutcome('cancelled'));
+
     child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
-    child.on('error', err => finish(null, err));
-    child.on('exit', code => {
+    child.on('error', err => { if (aborted) forceCancel(); else finish(null, err); });
+    child.on('close', code => {
+      if (buf.trim()) {
+        try { handleRecord(JSON.parse(buf)); } catch {}
+        buf = '';
+      }
       if (!settled) {
         if (aborted) finish(buildOutcome('cancelled'));
-        else if (code === 0) finish(buildOutcome('completed'));
+        else if (code === 0) settleTurn();
         else finish(null, new Error(`Pi exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`));
       }
     });
@@ -410,24 +565,81 @@ function runTurn(req, emit) {
         }
         return;
       }
+      if (rec.type === 'message_start' && rec.message?.role === 'assistant') {
+        attemptTextStart = finalText.length;
+        attemptThinkingChars = 0;
+        return;
+      }
+      if (rec.type === 'auto_retry_start') {
+        // Pi retries only the failed model call, not earlier tool work.
+        emit({ kind: 'retry', attempt: rec.attempt, maxAttempts: rec.maxAttempts,
+          reason: providerErrorText(rec.errorMessage).slice(0, 160),
+          textChars: finalText.length - attemptTextStart, thinkingChars: attemptThinkingChars });
+        finalText = finalText.slice(0, attemptTextStart);
+        attemptThinkingChars = 0;
+        return;
+      }
       if (rec.type === 'message_update' && rec.assistantMessageEvent) {
         const ae = rec.assistantMessageEvent;
         if (ae.type === 'text_delta' && ae.delta) {
           finalText += ae.delta;
           emit({ kind: 'text_delta', delta: ae.delta });
         } else if (ae.type === 'thinking_delta' && ae.delta) {
+          attemptThinkingChars += ae.delta.length;
           emit({ kind: 'thinking_delta', delta: ae.delta });
         }
         return;
       }
       if (rec.type === 'message_end' && rec.message && rec.message.role === 'assistant') {
         if (rec.message.usage) {
-          usage = rec.message.usage;
-          emit({ kind: 'usage', usage });
+          const norm = normalizeUsage(rec.message.usage, {
+            agentId: 'pi',
+            modelId: (rec.message.provider && rec.message.model ? `${rec.message.provider}/${rec.message.model}` : rec.message.model) || req.modelId,
+            contextWindow: knownWin,
+            prevContextTokens: prevCallCtx > 0 ? prevCallCtx : null,
+            source: 'pi-rpc',
+          });
+          if (norm) {
+            totalTurnCost += Number(norm.cost || 0);
+            totalTurnOut += Number(norm.output || 0);
+            if (norm.contextTokens > 0) {
+              callTrail.push({
+                idx: callTrail.length,
+                contextTokens: norm.contextTokens,
+                inputNew: norm.inputNew,
+                cacheRead: norm.cacheRead,
+                cacheWrite: norm.cacheWrite,
+                output: norm.output,
+                ...(norm.contextDelta != null ? { delta: norm.contextDelta } : {}),
+              });
+              prevCallCtx = norm.contextTokens;
+            }
+            usage = {
+              ...norm,
+              output: totalTurnOut || norm.output,
+              ...(totalTurnCost > 0 ? { cost: Math.round(totalTurnCost * 1e6) / 1e6 } : {}),
+              ...(sawCompaction ? { compacted: true } : {}),
+              ...(callTrail.length ? { calls: callTrail.slice(-40) } : {}),
+            };
+            emit({ kind: 'usage', usage });
+          }
         }
-        if (rec.message.stopReason === 'error' && rec.message.errorMessage) {
-          sawAssistantError = rec.message.errorMessage;
-        }
+        lastAssistantStopReason = rec.message.stopReason || null;
+        lastAssistantOutputTokens = Number((rec.message.usage && (rec.message.usage.output ?? rec.message.usage.output_tokens)) || 0);
+        sawAssistantError = lastAssistantStopReason === 'error'
+          ? providerErrorText(rec.message.errorMessage) || 'Model returned an error.' : null;
+        return;
+      }
+      if (rec.type === 'auto_compaction_end' || rec.type === 'compaction') {
+        sawCompaction = true;
+        const summary = String((rec.result && rec.result.summary) || rec.summary || '').trim();
+        const beforeTokens = Number((rec.result && rec.result.tokensBefore) || rec.tokensBefore || prevCallCtx || 0);
+        emit({
+          kind: 'compaction',
+          summary: summary || 'Pi compacted earlier conversation history.',
+          beforeTokens,
+          source: 'pi-compaction',
+        });
         return;
       }
       if (rec.type === 'tool_execution_start') {
@@ -483,12 +695,16 @@ function runTurn(req, emit) {
             sessionId: taskId,
           });
         }
+        const nativeDiff = rec.result && rec.result.details && typeof rec.result.details.diff === 'string' && rec.result.details.diff
+          ? rec.result.details.diff.slice(0, 16000)
+          : null;
         emit({
           kind: 'tool_end',
           callId,
           name,
           output: outText,
           isError: !!rec.isError,
+          ...(nativeDiff ? { diff: nativeDiff } : {}),
         });
         return;
       }
@@ -532,12 +748,10 @@ function runTurn(req, emit) {
         });
         return;
       }
-      if (rec.type === 'agent_settled' || rec.type === 'agent_end') {
-        if (sawAssistantError) {
-          finish(null, new Error(sawAssistantError));
-        } else {
-          finish(buildOutcome(aborted ? 'cancelled' : 'completed'));
-        }
+      // agent_end ends one attempt. Killing Pi there cancels its backoff,
+      // retries and overflow compaction. Only agent_settled ends the RPC turn.
+      if (rec.type === 'agent_settled') {
+        settleTurn();
       }
     };
 
@@ -569,16 +783,13 @@ function runTurn(req, emit) {
   });
 
   return {
-    abort() {
+    abort(opts = {}) {
       aborted = true;
-      if (child && !child.killed) {
-        try { child.stdin.write(JSON.stringify({ type: 'abort', id: 'abort' }) + '\n'); } catch {}
-        setTimeout(() => { try { if (child && !child.killed) child.kill('SIGTERM'); } catch {} }, 600).unref();
-      }
+      aborter.trigger(opts);
     },
     respondApproval(nativeRequestId, choiceId, extra = {}) {
       const dialog = pendingDialogs.get(nativeRequestId);
-      if (!dialog || !child || child.killed) return false;
+      if (!dialog || aborted || settled || !child || child.killed) return false;
       pendingDialogs.delete(nativeRequestId);
       const resp = { type: 'extension_ui_response', id: dialog.id };
       const freeText = typeof extra.freeText === 'string' && extra.freeText.trim() ? extra.freeText.trim() : null;
@@ -587,6 +798,22 @@ function runTurn(req, emit) {
       else if (dialog.method === 'confirm') resp.confirmed = choiceId === 'confirm';
       else resp.value = extra.value !== undefined ? extra.value : choiceId;
       try { child.stdin.write(JSON.stringify(resp) + '\n'); return true; } catch { return false; }
+    },
+    steer(text, images = []) {
+      if (aborted || settled || !child || child.killed || !child.stdin || !child.stdin.writable) return false;
+      const msg = {
+        type: 'steer',
+        id: 'steer-' + crypto.randomBytes(4).toString('hex'),
+        message: String(text || ''),
+      };
+      if (Array.isArray(images) && images.length) {
+        msg.images = images.map(img => ({
+          type: 'image',
+          data: img.data,
+          mimeType: img.mimeType || 'image/png',
+        }));
+      }
+      try { child.stdin.write(JSON.stringify(msg) + '\n'); return true; } catch { return false; }
     },
     done,
   };

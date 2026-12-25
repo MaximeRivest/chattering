@@ -19,7 +19,7 @@
 <link rel="stylesheet" href="/v2/ui/styles.css">
 <style>
   body.v2-view #view { padding: 0 !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; height: 100% !important; max-width: none !important; }
-  body.phone-shell.v2-view #view { padding-bottom: calc(var(--phone-bar-h, 0px) + var(--sai-bottom, 0px)) !important; }
+  body.phone-shell.v2-view #view { padding-bottom: max(var(--phone-bar-h, 0px), var(--sai-bottom, 0px)) !important; }
   body.v2-view #view > .v2-chat-root { flex: 1; min-height: 0; }
   body.zen:not(.home) .v2-chat-root.v2-embedded .conv-header { display: none !important; }
 </style>
@@ -1355,6 +1355,15 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .mmd { margin: 8px 0; }
 .mmd.ok:not(.show-src) .mmd-src { display: none; }
 .mmd-err { color: var(--danger); font-size: var(--fs-micro); margin-bottom: 4px; }
+/* KaTeX math ($...$ inline, $$...$$ / \[...\] / ```math display) */
+.md-math:not([data-math-done]) { font-family: var(--font-mono); font-size: 0.92em; }
+.md-math-block { display: block; margin: 10px 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; }
+.md-math-block:not([data-math-done]) { white-space: pre-wrap; }
+.md .katex, .md-body .katex { font-size: 1.07em; color: inherit; }
+.md .katex-display, .md-body .katex-display { margin: 0.45em 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: 2px 0; }
+.katex-mathml { position: absolute; clip: rect(1px, 1px, 1px, 1px); padding: 0; border: 0; height: 1px; width: 1px; overflow: hidden; }
+.katex-error { color: var(--danger, currentColor) !important; font-family: var(--font-mono); font-size: 0.92em; }
+:root[data-theme-mode="binary"] .katex-error { color: var(--text) !important; text-decoration: wavy underline; }
 /* transcript reasoning rows (everything view) */
 .msg.thinking { border-left: 2px solid var(--border); padding-left: 14px; }
 .msg.thinking summary { cursor: pointer; list-style: none; color: var(--text-dim); font-size: var(--fs-micro); }
@@ -1685,7 +1694,7 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .msg-media img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .msg-path { border: 0; border-bottom: 1px dotted var(--border-strong); border-radius: 0; background: transparent; color: var(--cyan); padding: 0; height: auto; min-height: 0; font: inherit; text-align: left; }
 .msg-path:hover { background: transparent; color: var(--text); }
-.msg-path code { background: transparent; padding: 0; border-radius: 0; color: inherit; }
+.msg-path code { background: transparent; border: 0; padding: 0; border-radius: 0; color: inherit; }
 #contextPanel { width: min(1100px, 94vw); max-height: 90vh; overflow: auto; background: var(--bg); color: var(--text); border: 1px solid var(--border-strong); padding: 20px; }
 #contextPanel::backdrop { background: var(--overlay); }
 #contextPanel header { display: flex; justify-content: space-between; align-items: center; }
@@ -1711,7 +1720,7 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 .file-completion [aria-selected=true] { background: var(--surface-3); outline: 1px solid currentColor; outline-offset: -1px; }
 .file-completion small { display: block; overflow-wrap: anywhere; opacity: .7; }
 /* A confirmed file mention inside inline code: same flat dotted cue as a path button. */
-.md code[data-transcript-path] { cursor: pointer; color: var(--cyan); background: transparent; padding: 0; border-radius: 0; border-bottom: 1px dotted var(--border-strong); }
+.md code[data-transcript-path] { cursor: pointer; color: var(--cyan); background: transparent; border: 0; padding: 0; border-radius: 0; border-bottom: 1px dotted var(--border-strong); }
 .md code[data-transcript-path]:hover { color: var(--text); }
 /* A markdown link to a file: a link once the server found the file, plain
    words (with the target in the title) when it did not. */
@@ -1801,9 +1810,15 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
 /* rendered markdown inside messages and note panes */
 .md { white-space: normal; }
 .md p { margin: 10px 0; }
-.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 20px 0 8px; font-size: var(--fs-body); font-weight: 700; color: var(--text); }
-.md h1, .md h2 { font-size: var(--fs-title); border-bottom: 1px solid var(--border); padding-bottom: 3px; }
-.md pre { background: var(--surface-2); border: 1px solid var(--border); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; margin: 12px 0; white-space: pre; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 1.35em 0 0.45em; line-height: 1.3; font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
+.md h1 { font-size: 1.38em; border-bottom: 1px solid var(--border); padding-bottom: 0.25em; }
+.md h2 { font-size: 1.24em; border-bottom: 1px solid var(--border); padding-bottom: 0.2em; }
+.md h3 { font-size: 1.12em; margin-top: 1.25em; }
+.md h4 { font-size: 1.02em; margin-top: 1.05em; letter-spacing: 0; }
+.md h5, .md h6 { font-size: 0.94em; color: var(--text-dim); margin-top: 0.9em; letter-spacing: 0; }
+.md hr + h1, .md hr + h2, .md hr + h3, .md hr + h4 { margin-top: 0.6em; }
+.md h1 + h2, .md h2 + h3, .md h3 + h4 { margin-top: 0.5em; }
+.md pre { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px 12px; overflow-x: auto; font-size: 12.5px; line-height: 1.5; margin: 12px 0; white-space: pre; }
 /* Images live in FIXED boxes: a late decode changes nothing above or
    below, so a bottom-bound reload can never surface old messages. */
 .md img { display: block; height: 45vh; max-width: 100%; object-fit: contain; object-position: left top; background: var(--surface-1); }
@@ -1825,17 +1840,23 @@ body:not(.can-read-aloud) .msg .msg-read { display: none; }
   .md pre.md-code:has(.md-copy) { padding-top: 40px; }
 }
 .run-out { background: var(--bg); border-left: 3px solid var(--border-strong); color: var(--text-dim); font-size: 12px; padding: 8px 12px; margin: 4px 0 8px; max-height: 50vh; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-/* inline code: calm upright monospace with a quiet surface tint */
-.md code { background: color-mix(in srgb, var(--surface-2) 75%, transparent); padding: 1px 5px; border-radius: var(--r-sm); font-size: 0.88em; font-style: normal; color: var(--text); }
-:root[data-theme-mode="binary"] .md code { background: transparent; padding: 0 2px; border: 1px solid var(--border); }
-.md pre code { background: none; padding: 0; border-radius: 0; border: 0; font-size: inherit; color: inherit; }
-.md ul, .md ol { margin: 10px 0; padding-left: 22px; }
-/* nested lists sit tight under their parent item */
-.md li > ul, .md li > ol { margin: 2px 0; }
+/* inline code: calm upright monospace with a crisp, borderless tint */
+.md code { background: color-mix(in srgb, var(--text) 6%, transparent); padding: 0.06em 0.3em; border-radius: var(--r-sm); font-size: 0.87em; font-style: normal; font-weight: 450; color: var(--text); }
+.md b code, .md strong code, .md h1 code, .md h2 code, .md h3 code, .md h4 code { font-weight: 600; }
+:root[data-theme-mode="binary"] .md code { background: transparent; padding: 0 2px; border: 1px solid var(--border); font-weight: inherit; }
+.md pre code { background: none; padding: 0; border-radius: 0; border: 0; font-size: inherit; font-weight: inherit; color: inherit; }
+.md ul, .md ol { margin: 10px 0; padding-left: 1.45em; }
+.md > ul > li, .md > ol > li { margin: 8px 0; }
+/* nested lists sit tighter under their parent item */
+.md li > ul, .md li > ol { margin: 4px 0 6px; padding-left: 1.35em; }
+.md li > ul { list-style-type: disc; }
+.md li > ul li > ul { list-style-type: circle; }
+.md li > pre { margin: 8px 0; }
 .md li { margin: 4px 0; }
+.md li::marker { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 .md li input[type=checkbox] { margin-right: 4px; vertical-align: -1px; }
 .md blockquote { border-left: 2px solid var(--border-strong); margin: 8px 0; padding: 1px 10px; color: var(--text-dim); }
-.md hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+.md hr { border: 0; border-top: 1px solid var(--border); margin: 20px 0; }
 .md a { color: var(--cyan); }
 .md s { color: var(--text-faint); }
 .md table { border-collapse: collapse; margin: 8px 0; font-size: var(--fs-meta); }
@@ -2682,6 +2703,8 @@ if (!window.ListGroups) window.ListGroups = (() => {
 <script src="/table-view.js"></script>
 <link rel="stylesheet" href="/table-view.css">
 <script src="/ink-format.js"></script>
+<script src="/ink-changes.js"></script>
+<script src="/ink-live-client.js"></script>
 <script src="/ink-editor.js"></script>
 <script src="/notes.js"></script>
 <link rel="stylesheet" href="/ink-editor.css">
@@ -2708,6 +2731,7 @@ let sessions = [];          // full index list
 // nothing: home must not take it for a new install (through a slow link,
 // design/85, that first moment lasts seconds).
 let sessionsLoaded = false;
+let lastSessionsLoadAt = 0;
 const LOOSE_PROJECT = 'Loose conversations';
 let projectFolds = { map: {}, suggestions: [] }; // raw→canonical project folds + fold suggestions
 let shown = [];             // currently displayed list (index or search results)
@@ -2797,6 +2821,7 @@ function setRouteKind(kind) {
   if (kind !== 'file' && kind !== 'files-project' && !besideFile && typeof fileWs !== 'undefined' && fileWs) closeFileWorkspace();
   if (kind !== 'v2' && typeof unmountV2Chat === 'function') unmountV2Chat();
   const fromConversation = viewKind === 'conversation';
+  const fromV2 = viewKind === 'v2';
   viewKind = kind;
   timelineControls?.setActive(kind === 'home');
   queueMicrotask(() => delegationUI.visibilityChanged());
@@ -2813,8 +2838,10 @@ function setRouteKind(kind) {
   // every case). Scrolling it to its top first made the browser lay out the
   // whole page being left, up to seconds on a slow phone (design/95).
   const viewEl = $('view');
-  if (viewEl && !(kind === 'conversation' && fromConversation && $('conversationTranscript'))) viewEl.scrollTop = 0;
-  window.scrollTo(0, 0);
+  const stayInChat = (kind === 'conversation' && fromConversation && $('conversationTranscript'))
+    || (kind === 'v2' && fromV2 && window._v2ChatHandle);
+  if (viewEl && !stayInChat) viewEl.scrollTop = 0;
+  if (!stayInChat) window.scrollTo(0, 0);
   if (kind !== 'conversation' && $('matchHud')) $('matchHud').remove();
   document.body.classList.toggle('home', kind === 'home');
   document.body.classList.toggle('reading-page', kind === 'reading');
@@ -3780,6 +3807,71 @@ new MutationObserver(() => {
   if (!document.querySelector('.mmd:not([data-done])')) return;
   clearTimeout(mermaidT);
   mermaidT = setTimeout(() => renderMermaids(document), 120);
+}).observe(document.body, { childList: true, subtree: true });
+// ---- KaTeX math ($...$ and $$...$$, everywhere markdown renders) ----
+// Loaded on demand on the first math expression, then synchronous inside
+// mdRender() so streaming updates never flicker between raw TeX and typeset math.
+const KATEX_CSS_SRC = '/vendor/katex/0.19.1/katex.min.css';
+const KATEX_JS_SRC = '/vendor/katex/0.19.1/katex.min.js';
+const KATEX_COPY_SRC = '/vendor/katex/0.19.1/copy-tex.min.js';
+let katexLoad = null;
+function loadKatex() {
+  if (window.__katexReady && window.katex) return Promise.resolve(window.katex);
+  if (!katexLoad) {
+    const cssP = new Promise((ok, bad) => {
+      if (document.querySelector(`link[href="${KATEX_CSS_SRC}"]`)) { ok(); return; }
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = KATEX_CSS_SRC;
+      link.onload = ok;
+      link.onerror = () => bad(new Error('katex.min.css failed to load'));
+      document.head.appendChild(link);
+    });
+    const jsP = window.katex ? Promise.resolve() : new Promise((ok, bad) => {
+      const s = document.createElement('script');
+      s.src = KATEX_JS_SRC;
+      s.onload = ok;
+      s.onerror = () => bad(new Error('katex.min.js failed to load'));
+      document.head.appendChild(s);
+    });
+    const load = Promise.all([cssP, jsP]).then(() => {
+      window.__katexReady = true;
+      if (!document.querySelector(`script[src="${KATEX_COPY_SRC}"]`)) {
+        const c = document.createElement('script');
+        c.src = KATEX_COPY_SRC;
+        c.defer = true;
+        document.head.appendChild(c);
+      }
+      return window.katex;
+    });
+    load.catch(() => { if (katexLoad === load) katexLoad = null; });
+    katexLoad = load;
+  }
+  return katexLoad;
+}
+function renderMaths(root) {
+  const nodes = [...(root || document).querySelectorAll('.md-math:not([data-math-done])')];
+  if (!nodes.length) return;
+  loadKatex().then(kx => {
+    if (!kx) return;
+    for (const el of nodes) {
+      if (el.dataset.mathDone || !el.isConnected) continue;
+      const tex = (el.textContent || '').trim();
+      const displayMode = el.dataset.mathDisplay === '1';
+      el.dataset.mathDone = '1';
+      if (!tex) continue;
+      el.innerHTML = kx.renderToString(tex, { displayMode, throwOnError: false, strict: false });
+    }
+  }).catch(() => {});
+}
+function ensureKatex() {
+  loadKatex().then(() => renderMaths(document)).catch(() => {});
+}
+let katexT = null;
+new MutationObserver(() => {
+  if (!document.querySelector('.md-math:not([data-math-done])')) return;
+  clearTimeout(katexT);
+  katexT = setTimeout(() => renderMaths(document), 16);
 }).observe(document.body, { childList: true, subtree: true });
 // Custom themes: the runtime stylesheet is always loaded; the <select> is
 // painted only while the appearance pane is on screen.
@@ -4771,8 +4863,30 @@ function tinyAge(ms) {
   if (ms < 60000) return Math.max(1, Math.round(ms / 1000)) + 's';
   return ago(ms);
 }
+// Defer sidebar DOM reconciliation while a pointer is pressed inside the side
+// list so an incoming SSE/timer re-render never detaches the row between
+// pointerdown and click (which otherwise silently swallows clicks).
+let agentsPointerDown = false;
+let agentsDeferredRefetch = null; // null | false | true
+function deferAgentsRender(refetch) {
+  agentsDeferredRefetch = agentsDeferredRefetch === true || refetch === true;
+}
+function flushDeferredAgentsRender() {
+  if (agentsPointerDown || agentsDeferredRefetch === null) return;
+  const r = agentsDeferredRefetch;
+  agentsDeferredRefetch = null;
+  renderAgentsPop(r);
+}
+function setCurrentAgentRowImmediate(key) {
+  const pop = $('agentsPop');
+  if (!pop || !key) return;
+  for (const r of pop.querySelectorAll('.ag-row[data-key]')) {
+    r.classList.toggle('current', r.dataset.key === key);
+  }
+}
 function renderAgentsPopSoon() {
   if ($('agentsPop').hidden) return;
+  if (agentsPointerDown) { deferAgentsRender(false); return; }
   clearTimeout(agentsPopT);
   agentsPopT = setTimeout(() => renderAgentsPop(false), 300);
 }
@@ -4864,6 +4978,7 @@ function ensureElapsedTicker() {
 // first line is who (title, time); the second is what — the last thing
 // said, or what the assistant is doing right now, or why it stopped.
 async function renderAgentsPop(refetch) {
+  if (agentsPointerDown) { deferAgentsRender(refetch); return; }
   renderRightFiles();
   const pop = $('agentsPop');
   if (pop.hidden) return;
@@ -4875,6 +4990,7 @@ async function renderAgentsPop(refetch) {
       if (d.recovery) agentsRecovery = d.recovery;
     } catch {}
     if (pop.hidden) return;
+    if (agentsPointerDown) { deferAgentsRender(false); return; }
   }
   updateActiveBtn();
   const now = Date.now();
@@ -5304,6 +5420,38 @@ function openAgentRowMenu(key, x, y, anchor) {
       toast('title saved');
     }],
     ['Move to another project…', () => openProjectPicker(key)],
+    ['Fork conversation', async () => {
+      try {
+        let targetConvId = key.startsWith('v2:') ? key.slice(3) : null;
+        if (!targetConvId && typeof chatV2Enabled === 'function' && chatV2Enabled()) {
+          const imp = await postJson('/api/v2/open-v1', { key });
+          if (imp && imp.error) throw new Error(imp.error);
+          targetConvId = imp && imp.conversation && imp.conversation.id;
+        }
+        if (targetConvId) {
+          const out = await postJson('/api/v2/conversations/' + encodeURIComponent(targetConvId) + '/fork', {});
+          if (!out || out.error || !out.key) throw new Error((out && out.error) || 'Could not fork conversation.');
+          ListGroups.follow(key, out.key);
+          toast('Forked into a separate conversation — original stays untouched.');
+          toggleAgents(false);
+          await open(out.key);
+          void load().catch(() => {});
+          return;
+        }
+        const snap = await fetchSnapshot(key);
+        const last = snap && Array.isArray(snap.messages) ? [...snap.messages].reverse().find(m => m.eid && !m.off) : null;
+        if (!last) throw new Error('Nothing to fork yet.');
+        const out = await postJson('/api/fork', { id: key, node: last.eid });
+        if (!out || out.error || !out.key) throw new Error((out && out.error) || 'Could not fork conversation.');
+        ListGroups.follow(key, out.key);
+        toast('Forked into a separate conversation — original stays untouched.');
+        toggleAgents(false);
+        await open(out.key);
+        void load().catch(() => {});
+      } catch (err) {
+        errToast('fork failed: ' + ((err && err.message) || 'unknown error'));
+      }
+    }, 'Duplicate this conversation into an independent copy to continue separately'],
     ...(typeof window.openShareForKey === 'function' ? [['Share…', () => window.openShareForKey(key)]] : []),
     [group ? 'Move to another group…' : 'Move to a group…', () => ListGroups.picker([key], anchorRow()), 'Group it with others you name; fold a group to set it aside (g)'],
     ...(group ? [['Take out of “' + group.name + '”', () => ListGroups.move([key], null)]] : []),
@@ -5360,6 +5508,18 @@ $('agentsPop').addEventListener('contextmenu', e => {
   e.stopPropagation();
   openAgentRowMenu(row.dataset.key, e.clientX, e.clientY);
 });
+$('agentsPop').addEventListener('pointerdown', () => { agentsPointerDown = true; }, true);
+$('rightFileList').addEventListener('pointerdown', () => { agentsPointerDown = true; }, true);
+const releaseAgentsPointer = () => {
+  if (!agentsPointerDown) return;
+  agentsPointerDown = false;
+  // Let the browser dispatch `click` before any deferred innerHTML patch runs.
+  setTimeout(flushDeferredAgentsRender, 0);
+};
+window.addEventListener('pointerup', releaseAgentsPointer, true);
+window.addEventListener('pointercancel', releaseAgentsPointer, true);
+window.addEventListener('dragend', releaseAgentsPointer, true);
+window.addEventListener('blur', releaseAgentsPointer);
 $('rightFileList').onclick = $('agentsPop').onclick = async e => {
   if (OpenFiles.handleClick(e, () => {
     if (sideLayoutOn()) setAgentsKbd(false); else toggleAgents(false);
@@ -5483,7 +5643,8 @@ $('rightFileList').onclick = $('agentsPop').onclick = async e => {
     setTimeout(() => renderAgentsPop(true), 800);
     return;
   }
-  const row = e.target.closest('.ag-row[data-key]');
+  const row = e.target.closest('.ag-row[data-key]')
+    || e.target.closest('.ag-item[data-item]')?.querySelector(':scope > .ag-row[data-key]');
   if (!row || !row.dataset.key) return;
   toggleAgents(false);
   // An unread reply opens at the start of the answer, ready to read.
@@ -5541,6 +5702,7 @@ async function load() {
   if (!unchanged) sessions = await sessRes.json();
   const firstList = !sessionsLoaded;
   sessionsLoaded = true;
+  lastSessionsLoadAt = Date.now();
   if (!agentReadLoaded) await readReq;
   // Folds: apply now if they already landed, else when they do.
   if (foldsDone) applyProjectFolds(foldsResult);
@@ -7462,10 +7624,10 @@ async function renderReposTab(refresh = false) {
 // provenance ledger (design boundary in vendor/mrmd-document/README.md).
 // The vendored light MRMD bundle owns only the editing surface. Loaded
 // lazily: normal chattering startup never pays for the editor.
-const MRMD_DOC_SRC = '/vendor/mrmd-document/0.25.0/mrmd-document.iife.min.js';
+const MRMD_DOC_SRC = '/vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js';
 // A refreshed page can precede the server restart that adds the new route.
 // Keep documents usable during that window without interrupting active runs.
-const MRMD_DOC_FALLBACK_SRC = '/vendor/mrmd-document/0.21.0/mrmd-document.iife.min.js';
+const MRMD_DOC_FALLBACK_SRC = '/vendor/mrmd-document/0.26.0/mrmd-document.iife.min.js';
 let mrmdDocLoad = null;
 // Warm the HTTP cache with the editor bundle once the app is idle, so the
 // first documents page does not wait on a 1.3 MB download. Fetch only: the
@@ -7624,7 +7786,35 @@ function resumeDocumentEditor(st, ws, scroll = 0) {
   OpenFiles.shown(st);
   // A detached element forgets its scroll offset; put it back once laid out.
   if (scroll) requestAnimationFrame(() => { if (docState === st) { const s = st.body.querySelector('.doc-editor-host'); if (s) s.scrollTop = scroll; } });
+  // Check disk right away when returning to a parked document: for a shared
+  // file this asks the server to reconcile collab with disk immediately
+  // (without waiting for the next poll tick); for a single-player file it
+  // updates a clean editor or warns when unsaved edits exist.
+  docCheckDiskAfterPark(st, ws);
   return true;
+}
+
+async function docCheckDiskAfterPark(st, ws) {
+  if (!st || st.closed || docState !== st || !st.editor) return;
+  if (st.collab) {
+    try { await fetch('/api/file/read?' + new URLSearchParams({ path: st.path, reviewId: st.reviewId || '' }), { cache: 'no-store' }); } catch {}
+    return;
+  }
+  const asked = st.editor.getContent();
+  let d;
+  try { d = await (await fetch('/api/file/read?' + new URLSearchParams({ path: st.path, reviewId: st.reviewId || '' }), { cache: 'no-store' })).json(); } catch { return; }
+  if (docState !== st || st.closed || !st.editor || d.error || d.sha === st.sha) return;
+  const clean = !st.dirty && asked === st.baseText && st.editor.getContent() === asked;
+  if (!clean) {
+    if ($('docReload')) $('docReload').hidden = false;
+    if (fileWs === ws) fileWsBanner(ws, 'The file changed on disk while it was kept open here. Your unsaved edits are still in the editor.', [['Reload disk', () => liveFileReload(ws)]]);
+    return;
+  }
+  if (typeof fileWsShowText === 'function') fileWsShowText(st.editor, d.text);
+  else st.editor.setContent(d.text);
+  st.baseText = d.text; st.sha = d.sha; st.dirty = false;
+  if (fileWs === ws) { ws.sha = d.sha; ws.baseText = d.text; liveFileSaved(ws, d.text, d.sha); }
+  docStatusLine('Updated: it changed on disk while you were away', st);
 }
 
 function docStatusLine(text, st = docState) {
@@ -8755,6 +8945,15 @@ async function mountDocumentEditor(docPath, project = null, { focused = false } 
     ai: docAiOptions(st),
     // Changes proposed in the text (review mode): each decision is kept.
     review: aiReviewHost(d.path),
+    comments: {
+      author: () => (window.chatteringMe && window.chatteringMe.name) || 'Me',
+      canComment: d.canAct !== false,
+      canEdit: d.canAct !== false,
+      canResolve: d.canAct !== false,
+      onThreadsChange: threads => updateDocCommentsBadge(st, threads),
+      onAskAgent: thread => askAgentAboutDocComments(st, [thread]),
+      onAddressAll: threads => askAgentAboutDocComments(st, threads),
+    },
   });
   st.runner = createDocRunner(st, bundle);
   if (st.runner && st.editor.setLanguageServices) st.editor.setLanguageServices(docCompletionService(st));
@@ -8814,6 +9013,40 @@ function wireDocumentChrome(st, text) {
     st.editor.setSourceMode(st.source);
     $('docSource').classList.toggle('on', st.source);
   };
+  if ($('docComments')) $('docComments').onclick = () => st.editor?.comments?.togglePanel();
+  if ($('docCommentsMenu')) $('docCommentsMenu').onclick = e => { e.currentTarget.closest('details')?.removeAttribute('open'); st.editor?.comments?.togglePanel(); };
+  if ($('docAddCommentMenu')) $('docAddCommentMenu').onclick = e => { e.currentTarget.closest('details')?.removeAttribute('open'); st.editor?.comments?.startAtSelection(); };
+  if (st.editor?.comments) updateDocCommentsBadge(st, st.editor.comments.list());
+}
+
+function updateDocCommentsBadge(st, threads) {
+  if (!st || docState !== st) return;
+  const n = Array.isArray(threads) ? threads.length : 0;
+  const btn = $('docComments');
+  if (btn) {
+    btn.hidden = n === 0;
+    btn.textContent = `💬 ${n}`;
+    btn.title = n === 1 ? '1 comment in this document' : `${n} comments in this document`;
+  }
+  const menu = $('docCommentsMenu');
+  if (menu) menu.textContent = n ? `💬 Comments (${n})` : '💬 Comments';
+}
+
+async function askAgentAboutDocComments(st, threads) {
+  if (!st || docState !== st || !Array.isArray(threads) || !threads.length) return;
+  if (typeof askBubbleAvailable !== 'function' || !askBubbleAvailable()) return toast('open the document from Files to ask an agent');
+  if (threads.length === 1 && threads[0].line && st.editor?.gotoLine) {
+    try { st.editor.gotoLine(threads[0].line); } catch {}
+  }
+  const items = threads.map((t, i) => {
+    const hdr = `${i + 1}. Line ${t.line}` + (t.quote ? ` (on “${t.quote}”)` : '');
+    const msgs = (t.messages || []).map(m => `   - ${m.author ? m.author + ': ' : ''}${m.text}`).join('\n');
+    return `${hdr}\n${msgs}`;
+  }).join('\n\n');
+  const brief = threads.length === 1
+    ? `Address this comment in ${st.path} and remove the resolved <!--! ... !--> marker once addressed:\n\n${items}`
+    : `Address these ${threads.length} comments in ${st.path} and remove each resolved <!--! ... !--> marker once addressed:\n\n${items}`;
+  if (await fileWsOpenAsk({ text: brief })) toast('brief ready — read it, edit if you like, then send');
 }
 
 // New document: preserve a Markdown-family extension; default to .md.
@@ -11254,8 +11487,9 @@ function checkChromeRecoverable() {
   requestAnimationFrame(() => {
     chromeCheckQueued = false;
     if (!document.body.classList.contains('chrome-min')) return;
-    const typing = phoneLayout() && document.activeElement === $('agentText');
-    if (chromeAutoHideOn() && (typing || $('view').scrollTop >= CHROME_TOP)) return;
+    const v2Ta = viewKind === 'v2' ? document.querySelector('.v2-chat-root .composer-textarea') : null;
+    const typing = phoneLayout() && (document.activeElement === $('agentText') || (v2Ta && document.activeElement === v2Ta));
+    if (chromeAutoHideOn() && (typing || (viewKind !== 'v2' && $('view').scrollTop >= CHROME_TOP))) return;
     setChromeMin(false, false);
   });
 }
@@ -11489,7 +11723,7 @@ $('view').addEventListener('click', async e => {
   }
   if (!e.target.classList.contains('more')) {
     const msg = e.target.closest('.msg.user, .msg.assistant');
-    if (msg && !e.target.closest('button, a, input, select, textarea, summary, pre')) {
+    if (msg && !msg.closest('.v2-chat-root') && !e.target.closest('button, a, input, select, textarea, summary, pre')) {
       const selection = window.getSelection();
       if (!selection || selection.isCollapsed) {
         document.querySelectorAll('.msg.actions-open').forEach(el => { if (el !== msg) el.classList.remove('actions-open'); });
@@ -11974,6 +12208,220 @@ async function openModelPicker(anchor, opts, onPick) {
     PlanLimits.load(true).catch(() => {});
   }
   paintProvs();
+  apply();
+  filterInput.focus();
+}
+
+// Unified harness + model picker backed by `/api/v2/agents` (Antigravity,
+// Claude Code, Codex, Pi, and optionally Muse — with alternate accounts and
+// live quotas). Falls back to Pi's `modelCatalog()` if `/api/v2/agents` fails.
+// onPick receives `{ harness, account, provider, model, label, efforts, contextWindow }`.
+let harnessCatalogCache = null;
+async function harnessCatalog(force = false) {
+  if (!force && harnessCatalogCache && Date.now() - harnessCatalogCache.at < 60000) return harnessCatalogCache.connections;
+  const r = await fetch('/api/v2/agents' + (force ? '?refresh=1' : ''));
+  if (!r.ok) throw new Error('could not load agents');
+  const data = await r.json();
+  const connections = Array.isArray(data && data.connections) ? data.connections : [];
+  harnessCatalogCache = { at: Date.now(), connections };
+  return connections;
+}
+
+const HARNESS_DISPLAY_NAMES = { agy: 'Antigravity', claude: 'Claude Code', codex: 'Codex', pi: 'Pi', muse: 'Muse' };
+function harnessDisplayName(h, acct) {
+  const base = HARNESS_DISPLAY_NAMES[h] || h || 'Pi';
+  return acct && acct !== 'default' ? `${base} (${acct})` : base;
+}
+
+function modelTargetLabel(t) {
+  if (!t || typeof t !== 'object') return 'not set';
+  const h = t.harness && t.harness !== 'pi' ? t.harness : 'pi';
+  const acct = t.account && t.account !== 'default' ? t.account : 'default';
+  if (h !== 'pi') {
+    if (!t.model) return 'not set';
+    return `${harnessDisplayName(h, acct)} · ${t.model}`;
+  }
+  return t.provider && t.model ? `${t.provider} / ${t.model}` : 'not set';
+}
+
+async function openHarnessModelPicker(anchor, opts, onPick) {
+  document.querySelectorAll('.mpick').forEach(el => el.remove());
+  const allowed = new Set((opts && opts.harnesses) || ['agy', 'claude', 'codex', 'pi']);
+  const cur = (opts && opts.selected) || {};
+  const curH = cur.harness || 'pi';
+  const curAcct = cur.account || 'default';
+  const curKey = curH === 'pi'
+    ? (cur.provider && cur.model ? `pi:${curAcct}:${cur.provider}/${cur.model}` : '')
+    : (cur.model ? `${curH}:${curAcct}:${cur.model}` : '');
+
+  const pop = document.createElement('div');
+  pop.className = 'mpick';
+  const rect = anchor.getBoundingClientRect();
+  pop.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 548)) + 'px';
+  pop.style.top = Math.min(rect.bottom + 4, window.innerHeight - 500) + 'px';
+  pop.innerHTML = '<div class="mp-loading">loading harnesses and models…</div>';
+  document.body.appendChild(pop);
+
+  const loadRows = async (force = false) => {
+    let connections = [];
+    try { connections = await harnessCatalog(force); } catch {}
+    const rows = [];
+    const seenKeys = new Set();
+    for (const c of connections) {
+      if (!c || !c.available || !allowed.has(c.agentId)) continue;
+      const acct = c.account || 'default';
+      const connKey = `${c.agentId}:${acct}`;
+      const connLabel = c.accountLabel || harnessDisplayName(c.agentId, acct);
+      const quotaLabel = c.quota && c.quota.label ? c.quota.label : '';
+      for (const m of c.models || []) {
+        if (!m || !m.id) continue;
+        let provider = '', model = String(m.id);
+        if (c.agentId === 'pi' && model.includes('/')) {
+          const slash = model.indexOf('/');
+          provider = model.slice(0, slash);
+          model = model.slice(slash + 1);
+        }
+        const key = c.agentId === 'pi' ? `pi:${acct}:${provider}/${model}` : `${c.agentId}:${acct}:${model}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        rows.push({
+          key,
+          connKey,
+          connLabel,
+          quotaLabel,
+          harness: c.agentId,
+          account: acct,
+          provider,
+          model,
+          label: m.label || model,
+          group: m.group || connLabel,
+          efforts: Array.isArray(m.efforts) ? m.efforts : [],
+          contextWindow: Number(m.contextWindow) || 0,
+        });
+      }
+    }
+    // Fallback to Pi catalog if `/api/v2/agents` returned no models.
+    if (!rows.length && allowed.has('pi')) {
+      try {
+        const cat = await modelCatalog(force);
+        const ready = new Set(cat.readyProviders || []);
+        for (const m of sortedPickerModels(cat)) {
+          if (m.guest || (!ready.has(m.provider) && m.id !== (cur.provider + '/' + cur.model))) continue;
+          const key = `pi:default:${m.provider}/${m.model}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          rows.push({
+            key, connKey: 'pi:default', connLabel: 'Pi', quotaLabel: '',
+            harness: 'pi', account: 'default', provider: m.provider, model: m.model,
+            label: m.model, group: m.provider, efforts: m.thinking ? THINKING_LEVELS : [],
+            contextWindow: Number(m.context) || 0,
+          });
+        }
+      } catch {}
+    }
+    return rows;
+  };
+
+  let rows;
+  try { rows = await loadRows(false); } catch { rows = []; }
+  if (!pop.isConnected) return;
+  if (!rows.length) {
+    pop.remove();
+    return errToast('no harnesses or models available');
+  }
+
+  let connFilter = '';
+  let hi = -1;
+  pop.innerHTML = `<div class="mp-top"><input type="search" class="mp-filter" placeholder="find a harness or model (e.g. neon, agy, claude, codex)…">` +
+    `<button type="button" class="mp-refresh" title="Refresh harnesses and models">↻</button></div>` +
+    `<div class="mp-provs"></div>` +
+    `<div class="mp-list"></div>`;
+  const filterInput = pop.querySelector('.mp-filter');
+  const provs = pop.querySelector('.mp-provs');
+  const list = pop.querySelector('.mp-list');
+
+  const close = () => { pop.remove(); document.removeEventListener('click', onDoc, true); };
+  const onDoc = e => { if (!pop.contains(e.target) && !(anchor.contains ? anchor.contains(e.target) : e.target === anchor)) close(); };
+  setTimeout(() => document.addEventListener('click', onDoc, true), 0);
+  pop.onkeydown = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+
+  const visibleRows = () => [...list.querySelectorAll('.mp-row')];
+  const setHi = i => {
+    const vis = visibleRows();
+    hi = vis.length ? Math.max(0, Math.min(vis.length - 1, i)) : -1;
+    list.querySelectorAll('.mp-row.hi').forEach(b => b.classList.remove('hi'));
+    if (hi >= 0) { vis[hi].classList.add('hi'); vis[hi].scrollIntoView({ block: 'nearest' }); }
+  };
+
+  const paintConns = () => {
+    const seen = new Map();
+    for (const r of rows) if (!seen.has(r.connKey)) seen.set(r.connKey, r);
+    if (connFilter && !seen.has(connFilter)) connFilter = '';
+    provs.innerHTML = `<button type="button" class="mp-prov${connFilter === '' ? ' on' : ''}" data-conn="">all</button>` +
+      [...seen.values()].map(r => `<button type="button" class="mp-prov${connFilter === r.connKey ? ' on' : ''}" data-conn="${esc(r.connKey)}" title="${esc(r.quotaLabel || r.connLabel)}">${esc(r.connLabel)}</button>`).join('');
+    provs.querySelectorAll('.mp-prov').forEach(b => b.onclick = () => {
+      connFilter = connFilter === b.dataset.conn ? '' : b.dataset.conn;
+      hi = 0;
+      paintConns();
+      apply();
+      filterInput.focus();
+    });
+  };
+
+  const apply = () => {
+    const terms = filterInput.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = rows.filter(r =>
+      (!connFilter || r.connKey === connFilter)
+      && terms.every(t => `${r.harness} ${r.connLabel} ${r.group} ${r.provider} ${r.model} ${r.label}`.toLowerCase().includes(t))
+    );
+    let lastHead = '';
+    list.innerHTML = shown.map(r => {
+      const headText = r.harness === 'pi' && r.provider ? `${r.connLabel} · ${r.provider}` : `${r.connLabel}${r.quotaLabel ? ' · ' + r.quotaLabel : ''}`;
+      const head = headText !== lastHead ? `<div class="mp-provider">${esc(headText)}</div>` : '';
+      lastHead = headText;
+      const isOn = r.key === curKey;
+      const ctxLabel = r.contextWindow ? fmtTokens(r.contextWindow) : '';
+      return head + `<button type="button" class="mp-row${isOn ? ' on' : ''}" data-hkey="${esc(r.key)}" title="${esc(r.connLabel + ' · ' + (r.provider ? r.provider + '/' : '') + r.model)}">` +
+        `<span class="mp-check">${isOn ? '✓' : ''}</span><b>${esc(r.label)}</b>` +
+        `${r.label !== r.model ? `<span class="mp-tag">${esc(r.model)}</span>` : ''}` +
+        `${ctxLabel ? `<span class="mp-ctx">${esc(ctxLabel)}</span>` : ''}` +
+        `</button>`;
+    }).join('') || '<div class="mp-empty">no matching models</div>';
+    const byKey = new Map(shown.map(r => [r.key, r]));
+    list.querySelectorAll('.mp-row').forEach(b => b.onclick = () => {
+      const hit = byKey.get(b.dataset.hkey);
+      if (!hit) return;
+      close();
+      onPick(hit);
+    });
+    setHi(hi);
+  };
+
+  const refreshBtn = pop.querySelector('.mp-refresh');
+  refreshBtn.onclick = async () => {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = '…';
+    try {
+      rows = await loadRows(true);
+      paintConns();
+      apply();
+    } catch { errToast('could not refresh harnesses'); }
+    refreshBtn.disabled = false;
+    refreshBtn.textContent = '↻';
+    filterInput.focus();
+  };
+  filterInput.oninput = () => { hi = 0; apply(); };
+  filterInput.onkeydown = e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); setHi(hi < 0 ? 0 : hi + 1); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); setHi(hi - 1); return; }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const vis = visibleRows();
+      const row = vis[hi >= 0 ? hi : 0];
+      if (row) row.click();
+    }
+  };
+  paintConns();
   apply();
   filterInput.focus();
 }
@@ -13850,13 +14298,33 @@ function snippetTrigger() {
 }
 const SNIP_STOP_RE = /\$\{[^}]*\}|\$(?:\d+|@|ARGUMENTS)(?![\w])/g;
 
-async function loadSnippets(force) {
+function activeSnippetContext(opts) {
+  let id = opts && opts.id !== undefined ? opts.id : '';
+  let cwd = opts && opts.cwd !== undefined ? opts.cwd : '';
+  if (!id && !cwd) {
+    if (viewKind === 'v2' && window._v2ChatHandle && window._v2ChatHandle.store) {
+      const st = window._v2ChatHandle.store;
+      if (st.activeConvId) id = 'v2:' + st.activeConvId;
+      cwd = (st.conversation && st.conversation.cwd) || st.draftCwd || '';
+    } else if (activeRel) {
+      id = activeRel;
+    }
+  }
+  return { id, cwd };
+}
+
+async function loadSnippets(force, opts) {
+  const ctx = activeSnippetContext(opts);
+  const cacheKey = ctx.id + '|' + ctx.cwd;
   const c = window._snipCache;
-  if (!force && c && c.id === activeRel && Date.now() - c.at < 4000) return c.data;
-  const r = await fetch('/api/snippets' + (activeRel ? '?id=' + encodeURIComponent(activeRel) : ''));
+  if (!force && c && c.key === cacheKey && Date.now() - c.at < 4000) return c.data;
+  const qs = new URLSearchParams();
+  if (ctx.id) qs.set('id', ctx.id);
+  if (ctx.cwd) qs.set('cwd', ctx.cwd);
+  const r = await fetch('/api/snippets' + (qs.toString() ? '?' + qs.toString() : ''));
   const data = await r.json();
   if (data.error) throw new Error(data.error);
-  window._snipCache = { id: activeRel, at: Date.now(), data };
+  window._snipCache = { key: cacheKey, at: Date.now(), data };
   return data;
 }
 
@@ -14110,9 +14578,10 @@ function saveSelectionAsSnippet() {
 async function openSnippetForm(seed, onSaved) {
   document.querySelectorAll('.mode-form.snip-form').forEach(el => el.remove());
   const def = { name: '', description: '', body: '', scope: 'global', ...(seed || {}) };
+  const snipCtx = activeSnippetContext({ id: def.id, cwd: def.cwd });
   // The server knows whether this conversation has a project folder.
   let hasProject = false, trusted = false;
-  try { const d = await loadSnippets(); hasProject = !!d.projectDir; trusted = !!d.projectTrusted; } catch {}
+  try { const d = await loadSnippets(false, snipCtx); hasProject = !!d.projectDir; trusted = !!d.projectTrusted; } catch {}
   const ov = document.createElement('div');
   ov.className = 'mode-form snip-form';
   const guess = def.name || (def.body ? def.body.trim().split(/\s+/).slice(0, 3).join('-').toLowerCase().replace(/[^a-z0-9-]+/g, '') : '');
@@ -14148,7 +14617,8 @@ async function openSnippetForm(seed, onSaved) {
   ov.querySelector('.mf-save').onclick = async () => {
     const payload = {
       name: $('sf-name').value.trim(), description: $('sf-desc').value.trim(), body: $('sf-body').value,
-      scope: (ov.querySelector('[name=sf-scope]:checked') || {}).value || 'global', kind: 'snippet', id: activeRel, overwrite,
+      scope: (ov.querySelector('[name=sf-scope]:checked') || {}).value || 'global', kind: 'snippet',
+      id: snipCtx.id, cwd: snipCtx.cwd, overwrite,
     };
     const res = await fetch('/api/snippets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     const out = await res.json();
@@ -14161,6 +14631,9 @@ async function openSnippetForm(seed, onSaved) {
     if (out.error) { err.textContent = out.error; overwrite = false; return; }
     toast('saved snippet: ' + out.name + ' · ' + snippetTrigger() + out.name);
     window._snipCache = null;
+    if (window._v2ChatHandle && window._v2ChatHandle.mainComposer && typeof window._v2ChatHandle.mainComposer.invalidateSnippets === 'function') {
+      window._v2ChatHandle.mainComposer.invalidateSnippets();
+    }
     close();
     if (settingsOpen) renderSettingsSnippets();
     if (onSaved) onSaved(out);
@@ -14350,13 +14823,23 @@ window.chatteringAcceptImage = function (mime, b64, name) {
   try {
     if (!b64) return;
     if (settingsOpen && settingsPane === 'profile') { acceptProfileNativeImage(mime, b64); return; }
+    const kind = mime || 'image/jpeg';
+    const label = (typeof name === 'string' && name) || 'paste.jpg';
+    if (viewKind === 'v2' && window._v2ChatHandle && typeof window._v2ChatHandle.acceptImage === 'function') {
+      window._v2ChatHandle.acceptImage({
+        mimeType: kind,
+        data: b64,
+        label,
+        preview: 'data:' + kind + ';base64,' + b64,
+      });
+      return;
+    }
     window._agentImages = window._agentImages || [];
     if (window._agentImages.length >= 8) { errToast('Up to 8 images per message.'); return; }
-    const kind = mime || 'image/jpeg';
     window._agentImages.push({
       mime: kind,
       data: b64,
-      name: (typeof name === 'string' && name) || 'paste.jpg',
+      name: label,
       preview: 'data:' + kind + ';base64,' + b64,
     });
     renderAgentThumbs();
@@ -14787,18 +15270,24 @@ function wireComposeMin(ta) {
   // viewport grows back and the draft is empty, rest the composer.
   // The keyboard closed: writing is done for now. Rest the composer even
   // when a draft remains — the slim bar keeps the draft visible.
-  if (!window._composeVvBound && window.visualViewport) {
-    window._composeVvBound = true;
-    let lastH = visualViewport.height;
-    visualViewport.addEventListener('resize', () => {
-      const grew = visualViewport.height - lastH;
-      lastH = visualViewport.height;
-      const t = $('agentText');
-      if (grew > 120 && t && document.activeElement === t) t.blur();
-    });
-  }
+  ensureComposeViewportBound();
   observeComposeHeight();
   updateComposeMin();
+}
+
+function ensureComposeViewportBound() {
+  if (window._composeVvBound || !window.visualViewport) return;
+  window._composeVvBound = true;
+  let lastH = visualViewport.height;
+  visualViewport.addEventListener('resize', () => {
+    const grew = visualViewport.height - lastH;
+    lastH = visualViewport.height;
+    if (grew <= 120) return;
+    const t = $('agentText');
+    const v2Ta = viewKind === 'v2' ? document.querySelector('.v2-chat-root .composer-textarea') : null;
+    if (t && document.activeElement === t) t.blur();
+    else if (v2Ta && document.activeElement === v2Ta) v2Ta.blur();
+  });
 }
 
 function wireAgentComposer() {
@@ -15975,6 +16464,7 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
   const v2Query = typeof scroll === 'string' && scroll.startsWith('hit:') ? (transcriptQuery || '') : '';
   if (!isSharedView && typeof rel === 'string' && rel.startsWith('v2:')) {
     activeRel = rel;
+    setCurrentAgentRowImmediate(rel);
     openAgentConversation(rel);
     markAgentRead(rel);
     const navSession = sessions.find(s => s.key === rel);
@@ -15995,6 +16485,7 @@ async function open(rel, scroll, routeHash = null, { fromList = false, classic =
   if (!classic && !isSharedView && typeof chatV2Enabled === 'function' && chatV2Enabled() && rel) {
     const frogKey = window._frogKey || (typeof frogTalk !== 'undefined' && frogTalk ? frogTalk.key : null) || null;
     if (!frogKey || rel !== frogKey) {
+      setCurrentAgentRowImmediate(rel);
       const navSession = sessions.find(s => s.key === rel);
       const navProject = navSession ? projectOf(navSession) : undefined;
       if (navProject && navProject !== '?') {
@@ -16379,16 +16870,151 @@ function mdRender(src, q = '') {
     const cand = relPathCandidate(c);
     return cand ? `<code data-path-candidate="${cand}">${c}</code>` : `<code>${c}</code>`;
   };
-  // Links run last: bold, italic, and code are already tags, so a URL or
-  // link after "<b>" still links and a link's own text is never re-linked.
-  const inlineBase = s => linkify(mark(esc(s))
-    .replace(/`([^`]+)`/g, (_, c) => codeSpan(c))
-    .replace(/\*\*((?:[^*]|\*(?!\*))+?)\*\*/g, '<b>$1</b>')
-    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
-    .replace(/~~([^~]+)~~/g, '<s>$1</s>'));
+  const mathHtml = (tex, displayMode) => {
+    const body = String(tex ?? '').trim();
+    if (!body) return '';
+    if (qr) {
+      qr.lastIndex = 0;
+      const hit = qr.test(body);
+      qr.lastIndex = 0;
+      if (hit) return `<code class="md-math-src">${mark(esc(body))}</code>`;
+    }
+    const cls = displayMode ? 'md-math md-math-block' : 'md-math';
+    const dm = displayMode ? '1' : '0';
+    const kx = typeof window === 'undefined'
+      ? globalThis.katex
+      : (window.__katexReady && window.katex ? window.katex : null);
+    if (kx && typeof kx.renderToString === 'function') {
+      return `<span class="${cls}" data-math-display="${dm}" data-math-done="1">${kx.renderToString(body, { displayMode: !!displayMode, throwOnError: false, strict: false })}</span>`;
+    }
+    if (typeof ensureKatex === 'function') ensureKatex();
+    return `<span class="${cls}" data-math-display="${dm}">${esc(body)}</span>`;
+  };
+  // Protect inline code spans and LaTeX math ($...$, $$...$$, \(...\), \[...\])
+  // before HTML escaping and bold/italic/strike so `<`, `&`, `*`, or `~~`
+  // inside code/math stay intact. Code spans restore before linkify so URLs in
+  // backticks still link; math restores after linkify and citation chips so
+  // KaTeX markup and `[1, 2]` intervals are never re-linked.
+  const renderInlineWith = (s, applyCites) => {
+    const codeSpans = [];
+    const mathSpans = [];
+    let tokens = '';
+    let plainBuf = '';
+    const flushPlain = () => {
+      if (plainBuf) { tokens += mark(esc(plainBuf)); plainBuf = ''; }
+    };
+    let i = 0;
+    while (i < s.length) {
+      // 1. Backtick code span (exact CommonMark matching)
+      if (s[i] === '`') {
+        let t = i;
+        while (t < s.length && s[t] === '`') t++;
+        const ticks = t - i;
+        let k = t, close = -1;
+        while (k < s.length) {
+          if (s[k] === '`') {
+            let e = k;
+            while (e < s.length && s[e] === '`') e++;
+            if (e - k === ticks) { close = k; break; }
+            k = e;
+          } else {
+            k++;
+          }
+        }
+        if (close !== -1 && close > t) {
+          flushPlain();
+          const rawBody = s.slice(t, close);
+          const stripped = (ticks > 1 && rawBody.length >= 2 && rawBody[0] === ' ' && rawBody[rawBody.length - 1] === ' ' && /[^ ]/.test(rawBody))
+            ? rawBody.slice(1, -1)
+            : rawBody;
+          const idx = codeSpans.push(codeSpan(mark(esc(stripped)))) - 1;
+          tokens += `\u0000C${idx}\u0000`;
+          i = close + ticks;
+          continue;
+        }
+        plainBuf += s.slice(i, t);
+        i = t;
+        continue;
+      }
+      // 2. Escaped \$ or LaTeX \(...\) / \[...\]
+      if (s[i] === '\\' && i + 1 < s.length) {
+        if (s[i + 1] === '$') {
+          plainBuf += (i === 0 || !/[:A-Za-z0-9_\\]/.test(s[i - 1])) ? '$' : '\\$';
+          i += 2;
+          continue;
+        }
+        if ((s[i + 1] === '(' || s[i + 1] === '[') && (i === 0 || !/[:A-Za-z0-9_\\]/.test(s[i - 1]))) {
+          const isDisp = s[i + 1] === '[';
+          const closeSeq = isDisp ? '\\]' : '\\)';
+          const closeIdx = s.indexOf(closeSeq, i + 2);
+          if (closeIdx !== -1 && (!isDisp || (s[closeIdx + 2] !== '(' && s[closeIdx + 2] !== '['))) {
+            const body = s.slice(i + 2, closeIdx);
+            if (body.trim()) {
+              flushPlain();
+              const idx = mathSpans.push(mathHtml(body, isDisp)) - 1;
+              tokens += `\u0000M${idx}\u0000`;
+              i = closeIdx + 2;
+              continue;
+            }
+          }
+        }
+      }
+      // 3. Inline $$...$$ display math
+      if (s[i] === '$' && s[i + 1] === '$' && s[i + 2] !== '$' && (i === 0 || s[i - 1] !== '\\')) {
+        let j = i + 2, close = -1;
+        while (j < s.length - 1) {
+          if (s[j] === '\\') { j += 2; continue; }
+          if (s[j] === '$' && s[j + 1] === '$' && s[j + 2] !== '$') { close = j; break; }
+          j++;
+        }
+        if (close !== -1 && s.slice(i + 2, close).trim()) {
+          flushPlain();
+          const idx = mathSpans.push(mathHtml(s.slice(i + 2, close), true)) - 1;
+          tokens += `\u0000M${idx}\u0000`;
+          i = close + 2;
+          continue;
+        }
+      }
+      // 4. Inline $...$ math (Pandoc / GFM currency-safe delimiters)
+      if (s[i] === '$' && s[i + 1] !== '$' && (i === 0 || !/[A-Za-z0-9_\\$]/.test(s[i - 1])) && i + 1 < s.length && !/\s/.test(s[i + 1])) {
+        let j = i + 1, nextDollar = -1;
+        while (j < s.length) {
+          if (s[j] === '\\') { j += 2; continue; }
+          if (s[j] === '$') { nextDollar = j; break; }
+          j++;
+        }
+        if (
+          nextDollar > i + 1 &&
+          s[nextDollar + 1] !== '$' &&
+          !/[\s(\[{]/.test(s[nextDollar - 1]) &&
+          (nextDollar + 1 >= s.length || !/[A-Za-z0-9_$\\]/.test(s[nextDollar + 1]))
+        ) {
+          flushPlain();
+          const idx = mathSpans.push(mathHtml(s.slice(i + 1, nextDollar), false)) - 1;
+          tokens += `\u0000M${idx}\u0000`;
+          i = nextDollar + 1;
+          continue;
+        }
+      }
+      plainBuf += s[i];
+      i++;
+    }
+    flushPlain();
+    const styled = tokens
+      .replace(/\*\*((?:[^*]|\*(?!\*))+?)\*\*/g, '<b>$1</b>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>')
+      .replace(/~~([^~]+)~~/g, '<s>$1</s>')
+      .replace(/\u0000C(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)]);
+    const linked = linkify(styled);
+    const chipped = (applyCites && cites) ? cites.chips(linked) : linked;
+    return mathSpans.length
+      ? chipped.replace(/\u0000M(\d+)\u0000/g, (_, idx) => mathSpans[Number(idx)])
+      : chipped;
+  };
+  const inlineBase = s => renderInlineWith(s, false);
   // [n] markers whose numbers the message's reference list defines become
   // buttons for the paper card (citations.js); others stay text.
-  const inline = s => cites ? cites.chips(inlineBase(s)) : inlineBase(s);
+  const inline = s => renderInlineWith(s, true);
   const out = [];
   // lists is a stack of open lists: nesting follows the source indentation.
   let lists = [], quote = [], table = [];
@@ -16410,11 +17036,69 @@ function mdRender(src, q = '') {
     out.push(`<li>${html}`);
     top.liOpen = true;
   };
+  // Split a GFM table row on `|` while keeping `|` inside backtick code spans,
+  // `$...$` math (`$\|x\|_2$`, `$P(A | B)$`), or escaped `\|` intact.
+  const splitTableCells = row => {
+    const s = row.replace(/^\s*\||\|\s*$/g, '');
+    const res = [];
+    let cur = '', i = 0;
+    while (i < s.length) {
+      if (s[i] === '\\' && i + 1 < s.length) {
+        if (s[i + 1] === '|') { cur += '|'; i += 2; continue; }
+        cur += s[i] + s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (s[i] === '`') {
+        let t = i;
+        while (t < s.length && s[t] === '`') t++;
+        const ticks = t - i;
+        let k = t, close = -1;
+        while (k < s.length) {
+          if (s[k] === '`') {
+            let e = k;
+            while (e < s.length && s[e] === '`') e++;
+            if (e - k === ticks) { close = e; break; }
+            k = e;
+          } else k++;
+        }
+        if (close !== -1) { cur += s.slice(i, close); i = close; continue; }
+      }
+      if (s[i] === '$' && s[i + 1] !== '$' && (i === 0 || !/[A-Za-z0-9_\\$]/.test(s[i - 1])) && i + 1 < s.length && !/\s/.test(s[i + 1])) {
+        let j = i + 1, nextDollar = -1;
+        while (j < s.length) {
+          if (s[j] === '\\') { j += 2; continue; }
+          if (s[j] === '$') { nextDollar = j; break; }
+          j++;
+        }
+        if (
+          nextDollar > i + 1 &&
+          s[nextDollar + 1] !== '$' &&
+          !/[\s(\[{]/.test(s[nextDollar - 1]) &&
+          (nextDollar + 1 >= s.length || !/[A-Za-z0-9_$\\]/.test(s[nextDollar + 1]))
+        ) {
+          cur += s.slice(i, nextDollar + 1);
+          i = nextDollar + 1;
+          continue;
+        }
+      }
+      if (s[i] === '|') {
+        res.push(cur.trim());
+        cur = '';
+        i++;
+        continue;
+      }
+      cur += s[i];
+      i++;
+    }
+    res.push(cur.trim());
+    return res;
+  };
   // flushQT closes an open blockquote or table but keeps lists open.
   const flushQT = () => {
     if (quote.length) { out.push(`<blockquote>${quote.join('')}</blockquote>`); quote = []; }
     if (table.length) {
-      const cells = row => row.replace(/^\s*\||\|\s*$/g, '').split('|').map(c => c.trim());
+      const cells = splitTableCells;
       const sep = table[1] && cells(table[1]).every(c => /^:?-{2,}:?$/.test(c));
       const head = sep ? cells(table[0]) : null;
       const body = table.slice(sep ? 2 : 0).map(cells);
@@ -16437,6 +17121,16 @@ function mdRender(src, q = '') {
     return inline(s);
   };
   const indentOf = s => s.replace(/\t/g, '    ').length;
+  const dedentLine = (cl, cols) => {
+    if (cols <= 0) return cl;
+    let c = 0, cut = 0;
+    while (cut < cl.length && c < cols) {
+      if (cl[cut] === ' ') { c++; cut++; }
+      else if (cl[cut] === '\t') { c += 4; cut++; }
+      else break;
+    }
+    return cl.slice(cut);
+  };
   const renderText = part => {
     for (const line of part.split('\n')) {
       let m;
@@ -16462,24 +17156,113 @@ function mdRender(src, q = '') {
       out.push(`<p>${inline(line)}</p>`);
     }
   };
-  const parts = src.split(/^(```.*)$/m);
-  for (let i = 0; i < parts.length; i++) {
-    if (/^```/.test(parts[i])) { i += 2; continue; }
-    if (cites !== false) proseParts.push(parts[i]);
+  // Split fenced code blocks and display math blocks ($$...$$, \[...\],
+  // including blocks indented inside list items).
+  // CommonMark: backtick fence info strings cannot contain backticks.
+  const splitFences = text => {
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    const segs = [];
+    let buf = [];
+    const flushBuf = () => {
+      if (buf.length) { segs.push({ type: 'text', text: buf.join('\n') }); buf = []; }
+    };
+    let i = 0;
+    while (i < lines.length) {
+      const m = /^([ \t]*)(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+      if (m && (m[2][0] !== '`' || !m[3].includes('`'))) {
+        flushBuf();
+        const fenceIndent = indentOf(m[1]);
+        const ch = m[2][0];
+        const len = m[2].length;
+        const spec = m[3].trim();
+        const closeRe = new RegExp(`^[ \\t]*${ch}{${len},}[ \\t]*$`);
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !closeRe.test(lines[i])) {
+          codeLines.push(dedentLine(lines[i], fenceIndent));
+          i++;
+        }
+        if (i < lines.length) i++;
+        segs.push({ type: 'fence', indent: fenceIndent, spec, body: codeLines.join('\n') });
+        continue;
+      }
+      // Single-line $$...$$ or \[...\] display math block
+      const sm = /^([ \t]*)\$\$(?!\$)[ \t]*(.+?)[ \t]*\$\$[ \t]*$/.exec(lines[i]);
+      if (sm && !sm[2].includes('$$')) {
+        flushBuf();
+        segs.push({ type: 'math', indent: indentOf(sm[1]), body: sm[2] });
+        i++;
+        continue;
+      }
+      const sb = /^([ \t]*)\\\[[ \t]*(.+?)[ \t]*\\\][ \t]*$/.exec(lines[i]);
+      if (sb && !sb[2].includes('\\]')) {
+        flushBuf();
+        segs.push({ type: 'math', indent: indentOf(sb[1]), body: sb[2] });
+        i++;
+        continue;
+      }
+      // Multi-line $$...$$ or \[...\] display math block (matched only once closed
+      // so half-streamed equations never flash partial parse errors).
+      const mm = /^([ \t]*)(?:\$\$(?!\$)|\\\[)[ \t]*(.*)$/.exec(lines[i]);
+      if (mm) {
+        const isBracket = lines[i].trimStart().startsWith('\\[');
+        const closeRe = isBracket ? /^(.*)\\\][ \t]*$/ : /^(.*?)(?<!\\)\$\$[ \t]*$/;
+        let closeIdx = -1;
+        for (let k = i + 1; k < lines.length; k++) {
+          if (/^[ \t]*(`{3,}|~{3,})/.test(lines[k])) break;
+          if (closeRe.test(lines[k])) { closeIdx = k; break; }
+        }
+        if (closeIdx !== -1) {
+          flushBuf();
+          const mathIndent = indentOf(mm[1]);
+          const mathLines = [];
+          if (mm[2].trim()) mathLines.push(mm[2]);
+          for (let k = i + 1; k < closeIdx; k++) mathLines.push(dedentLine(lines[k], mathIndent));
+          const tailMatch = closeRe.exec(lines[closeIdx]);
+          if (tailMatch && tailMatch[1].trim()) mathLines.push(dedentLine(tailMatch[1], mathIndent));
+          segs.push({ type: 'math', indent: mathIndent, body: mathLines.join('\n') });
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      buf.push(lines[i]);
+      i++;
+    }
+    flushBuf();
+    return segs;
+  };
+  const segs = splitFences(src);
+  for (const seg of segs) {
+    if (seg.type === 'text' && cites !== false) proseParts.push(seg.text);
   }
   if (proseParts.length) cites = Citations.scan(proseParts);
-  for (let i = 0; i < parts.length; i++) {
-    if (/^```/.test(parts[i])) {
-      closeBlocks();
-      const spec = parts[i].slice(3).trim();
+  for (const seg of segs) {
+    if (seg.type === 'math') {
+      flushQT();
+      flushRefs();
+      while (lists.length && seg.indent <= lists[lists.length - 1].indent) closeList();
+      out.push(mathHtml(seg.body, true));
+      continue;
+    }
+    if (seg.type === 'fence') {
+      flushQT();
+      flushRefs();
+      // Keep an indented fence nested inside its enclosing list item; close
+      // lists whose indentation is at or deeper than the fence.
+      while (lists.length && seg.indent <= lists[lists.length - 1].indent) closeList();
+      const spec = seg.spec;
       const lang = fenceLang(spec);
       const label = spec.split(/\s+/)[0] || '';
-      const body = (parts[i + 1] || '').replace(/^\n|\n$/g, '');
+      const body = seg.body;
       // ```mermaid renders as a diagram (lazy-loaded, local vendor bundle).
+      // ```math renders as display math via KaTeX.
       // While a search highlights terms, the source stays visible as code.
       if (label === 'mermaid' && !qr) {
         out.push(`<div class="mmd"><pre class="md-code mmd-src" data-lang="mermaid"><code>${esc(body)}</code></pre></div>`);
-        i += 2;
+        continue;
+      }
+      if (label === 'math' && !qr) {
+        out.push(mathHtml(body, true));
         continue;
       }
       let html;
@@ -16489,10 +17272,9 @@ function mdRender(src, q = '') {
         html = body.split('\n').map(line => line.length > 4000 ? esc(line) : highlightCodeLine(line, lang, state)).join('\n');
       }
       out.push(`<pre class="md-code"${label ? ` data-lang="${esc(label)}"` : ''}><code class="lang-${esc(label || 'txt')}">${html}</code></pre>`);
-      i += 2; // skip the fence body and the closing fence
       continue;
     }
-    renderText(parts[i]);
+    renderText(seg.text);
   }
   closeBlocks();
   return out.join('\n');
@@ -16651,6 +17433,11 @@ function collapseFanoutTree(raw, typedGroups = []) {
 }
 
 async function showTree(key, opts = {}) {
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    await open(key);
+    window._v2ChatHandle?.openRightPanel?.('tree');
+    return;
+  }
   activeRel = key;
   const session = sessions.find(s => s.key === key);
   setRoute('tree', 'tree=' + encodeURIComponent(key), { project: session ? projectOf(session) : undefined });
@@ -17945,11 +18732,19 @@ function settingsThinkingOptions(current, supportsThinking) {
 }
 
 function currentSettingsModel() {
+  const s = settingsOf();
   const resolved = settingsState && settingsState.resolved || {};
-  return { provider: resolved.provider || '', model: resolved.model || '', usePiDefault: !!settingsOf().usePiDefault };
+  return {
+    harness: resolved.harness || s.harness || 'pi',
+    account: resolved.account || s.account || 'default',
+    provider: resolved.provider || '',
+    model: resolved.model || '',
+    usePiDefault: !!s.usePiDefault,
+  };
 }
 
-function modelSupportsThinking(provider, model) {
+function modelSupportsThinking(provider, model, harness = 'pi') {
+  if (harness && harness !== 'pi') return true;
   const hit = modelsState && modelsState.models && modelsState.models.find(item => item.provider === provider && item.model === model);
   return !hit || hit.thinking;
 }
@@ -18005,25 +18800,29 @@ function paneModel() {
   const resolved = (settingsState && settingsState.resolved) || {};
   const piDefault = (settingsState && settingsState.piDefault) || (modelsState && modelsState.piDefault) || {};
   const current = currentSettingsModel();
-  const hit = modelsState && modelsState.models && modelsState.models.find(m => m.provider === current.provider && m.model === current.model);
-  const meta = [fmtTokens(resolved.contextTokens), hit && hit.thinking ? 'thinking' : ''].filter(Boolean).join(' · ');
-  const picker = `<button type="button" class="set-picker" id="setModelPick" title="Choose a model from pi's catalog">
-      <span class="set-picker-main"><b>${esc(modelLabelOf(s.provider, s.model))}</b><span class="meta">${esc(current.usePiDefault ? '' : meta)}</span></span>
+  const isNonPi = current.harness && current.harness !== 'pi';
+  const hit = !isNonPi && modelsState && modelsState.models && modelsState.models.find(m => m.provider === current.provider && m.model === current.model);
+  const meta = [fmtTokens(resolved.contextTokens), (isNonPi || (hit && hit.thinking)) ? 'thinking' : ''].filter(Boolean).join(' · ');
+  const fixedLabel = modelTargetLabel({ harness: s.harness, account: s.account, provider: s.provider, model: s.model });
+  const picker = `<button type="button" class="set-picker" id="setModelPick" title="Choose a harness and model (Antigravity, Claude Code, Codex, or Pi)">
+      <span class="set-picker-main"><b>${esc(fixedLabel)}</b><span class="meta">${esc(current.usePiDefault ? '' : meta)}</span></span>
       <span class="set-picker-act">change ▾</span>
     </button>`;
   const defaultLabel = modelLabelOf(piDefault.provider, piDefault.model);
+  const supportsThink = modelSupportsThinking(current.provider, current.model, current.harness);
   return `<h2>model</h2>
-    <p class="lead">This model writes notes, evidence, epics, titles, and project memory. Conversations pick their own model in the composer. A change applies to the next call.</p>
+    <p class="lead">This harness and model writes notes, evidence, epics, titles, project memory, AI commands, and derived notebooks. Conversations pick their own in the composer. A change applies to the next call.</p>
     ${setOptionsHtml('setModelSource', [
       { value: 'pi', name: 'pi’s default', desc: 'Follow pi’s own settings. Now: ' + defaultLabel + '.' },
-      { value: 'fixed', name: 'a fixed model', desc: 'Always this one, whatever pi’s default is.', child: picker },
+      { value: 'fixed', name: 'a fixed harness & model', desc: 'Always this one (Pi, Antigravity, Claude Code, or Codex), whatever pi’s default is.', child: picker },
     ], current.usePiDefault ? 'pi' : 'fixed')}
     <div class="set-field">
       <label for="setThinking">thinking</label>
-      <select id="setThinking">${settingsThinkingOptions(resolved.thinking || 'off', modelSupportsThinking(current.provider, current.model))}</select>
-      <div class="set-help">${modelSupportsThinking(current.provider, current.model) ? 'How much the model reasons before it answers. Higher is slower and costs more.' : 'This model does not support thinking.'}</div>
+      <select id="setThinking">${settingsThinkingOptions(resolved.thinking || 'off', supportsThink)}</select>
+      <div class="set-help">${supportsThink ? (isNonPi ? 'Effort level for this harness (off/minimal maps to low on Antigravity, Claude Code, and Codex; unsupported levels pick the nearest).' : 'How much the model reasons before it answers. Higher is slower and costs more.') : 'This model does not support thinking.'}</div>
     </div>
     ${backgroundAiSectionHtml()}
+    ${aiCommandsSectionHtml()}
     <h3>artifacts</h3>
     <label class="set-check"><input id="setArtifactLibraries" type="checkbox"${s.artifactNetwork === 'libraries' ? ' checked' : ''}> limit artifact pages to the public library sites</label>
     <div class="set-help">Pages, apps, slides and widgets that agents make run on a separate preview address, never on Chattering's own. By default they may load and call anything, like any website. Checked: their scripts, styles, fonts and network calls may only come from jsDelivr, unpkg, esm.sh, cdnjs and Google Fonts (what Claude and ChatGPT allow). Pictures may still come from anywhere.</div>
@@ -18060,13 +18859,64 @@ function paneModel() {
     </div>`;
 }
 
+// Inline AI commands in documents/notebooks/code (ai-commands.js) and deriving
+// notebooks from answers (notebook-derive.js).
+function aiCommandsSectionHtml() {
+  const s = settingsOf(), p = s.aiCommands || {};
+  const own = Boolean((p.harness && p.harness !== 'pi' && p.model) || (p.provider && p.model));
+  const resolved = (settingsState && settingsState.resolved) || {};
+  const thinkVal = p.thinking || '';
+  const picker = `<button type="button" class="set-picker" id="setAiCmdPick" title="Choose a harness and model for AI commands and derived notebooks">
+      <span class="set-picker-main"><b>${esc(modelTargetLabel(p))}</b></span>
+      <span class="set-picker-act">change ▾</span>
+    </button>
+    <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label for="setAiCmdThinking" style="font-size:12px;color:var(--muted)">thinking</label>
+      <select id="setAiCmdThinking">
+        <option value=""${!thinkVal ? ' selected' : ''}>command default</option>
+        ${THINKING_LEVELS.map(l => `<option value="${l}"${l === thinkVal ? ' selected' : ''}>${l}</option>`).join('')}
+      </select>
+    </div>`;
+  return `<h3>AI commands &amp; notebooks</h3>
+    <div class="set-help">Inline AI commands in documents, rat notebooks, and code files (fix grammar, finish line/cell, document code, change it), and turning an answer into a self-standing rat notebook. Choose any harness and model (e.g. Antigravity · Gemini 4 Neon) — separate from background titles and project memory if you like.</div>
+    <div class="set-field">
+      <label>harness &amp; model that answers</label>
+      ${setOptionsHtml('setAiCmdSource', [
+        { value: 'same', name: 'the model above', desc: 'Now: ' + (resolved.label || 'pi’s default') + '.' },
+        { value: 'own', name: 'a dedicated harness & model', desc: 'Use this pair for AI commands and notebook derivation (e.g. Antigravity + Gemini 4 Neon).', child: picker },
+      ], own ? 'own' : 'same')}
+    </div>`;
+}
+
+function bindAiCommands(root) {
+  const p = () => settingsOf().aiCommands || { provider: '', model: '' };
+  const pickFor = anchor => openHarnessModelPicker(anchor, { harnesses: ['agy', 'claude', 'codex', 'pi'], selected: p() }, m => {
+    if (!m) return;
+    const next = m.harness === 'pi'
+      ? { harness: 'pi', provider: m.provider, model: m.model, ...(p().thinking ? { thinking: p().thinking } : {}) }
+      : { harness: m.harness, ...(m.account !== 'default' ? { account: m.account } : {}), provider: '', model: m.model, ...(p().thinking ? { thinking: p().thinking } : {}) };
+    saveSettings({ aiCommands: next }, 'AI commands & notebooks: ' + modelTargetLabel(next));
+  });
+  if ($('setAiCmdPick')) $('setAiCmdPick').onclick = () => pickFor($('setAiCmdPick'));
+  if ($('setAiCmdThinking')) $('setAiCmdThinking').onchange = () => {
+    const val = $('setAiCmdThinking').value;
+    saveSettings({ aiCommands: { ...p(), thinking: val } }, 'AI commands thinking: ' + (val || 'command default'));
+  };
+  bindOptions(root, 'setAiCmdSource', v => {
+    if (v === 'same') return saveSettings({ aiCommands: { provider: '', model: '' } }, 'AI commands & notebooks: the model above');
+    renderSettings();
+    const option = document.querySelector('input[name=setAiCmdSource][value="own"]');
+    pickFor(option ? option.closest('label') : document.body);
+  });
+}
+
 // Work steps in plain words (plain-steps.js, plain-steps-ui.js).
 function plainStepsSectionHtml() {
   const s = settingsOf(), p = s.plainSteps || {};
-  const own = !!(p.provider && p.model);
+  const own = Boolean((p.harness && p.harness !== 'pi' && p.model) || (p.provider && p.model));
   const resolved = (settingsState && settingsState.resolved) || {};
-  const picker = `<button type="button" class="set-picker" id="setPlainStepsPick" title="Choose a model from pi's catalog">
-      <span class="set-picker-main"><b>${esc(modelLabelOf(p.provider, p.model))}</b></span>
+  const picker = `<button type="button" class="set-picker" id="setPlainStepsPick" title="Choose a harness and model">
+      <span class="set-picker-main"><b>${esc(modelTargetLabel(p))}</b></span>
       <span class="set-picker-act">change ▾</span>
     </button>`;
   return `<h3>work steps in plain words</h3>
@@ -18085,10 +18935,10 @@ function plainStepsSectionHtml() {
 // attached to another one (the context finder's "Summary").
 function contextSummarySectionHtml() {
   const s = settingsOf(), p = s.contextSummary || {};
-  const own = !!(p.provider && p.model);
+  const own = Boolean((p.harness && p.harness !== 'pi' && p.model) || (p.provider && p.model));
   const resolved = (settingsState && settingsState.resolved) || {};
-  const picker = `<button type="button" class="set-picker" id="setCtxSumPick" title="Choose a model from pi's catalog">
-      <span class="set-picker-main"><b>${esc(modelLabelOf(p.provider, p.model))}</b></span>
+  const picker = `<button type="button" class="set-picker" id="setCtxSumPick" title="Choose a harness and model">
+      <span class="set-picker-main"><b>${esc(modelTargetLabel(p))}</b></span>
       <span class="set-picker-act">change ▾</span>
     </button>`;
   return `<h3>summaries of attached conversations</h3>
@@ -18103,8 +18953,12 @@ function contextSummarySectionHtml() {
 }
 function bindContextSummary(root) {
   const p = () => settingsOf().contextSummary || { provider: '', model: '' };
-  const pickFor = anchor => openModelPicker(anchor, { selected: p().provider ? [p().provider + '/' + p().model] : [] }, ([m]) => {
-    if (m) saveSettings({ contextSummary: { provider: m.provider, model: m.modelId } }, 'context summaries: ' + modelLabelOf(m.provider, m.modelId));
+  const pickFor = anchor => openHarnessModelPicker(anchor, { harnesses: ['agy', 'claude', 'codex', 'pi'], selected: p() }, m => {
+    if (!m) return;
+    const next = m.harness === 'pi'
+      ? { harness: 'pi', provider: m.provider, model: m.model }
+      : { harness: m.harness, ...(m.account !== 'default' ? { account: m.account } : {}), provider: '', model: m.model };
+    saveSettings({ contextSummary: next }, 'context summaries: ' + modelTargetLabel(next));
   });
   if ($('setCtxSumPick')) $('setCtxSumPick').onclick = () => pickFor($('setCtxSumPick'));
   bindOptions(root, 'setCtxSumSource', v => {
@@ -18117,8 +18971,12 @@ function bindContextSummary(root) {
 
 function bindPlainSteps(root) {
   const p = () => settingsOf().plainSteps || { on: false, provider: '', model: '' };
-  const pickFor = anchor => openModelPicker(anchor, { selected: p().provider ? [p().provider + '/' + p().model] : [] }, ([m]) => {
-    if (m) saveSettings({ plainSteps: { ...p(), provider: m.provider, model: m.modelId } }, 'plain-words steps: ' + modelLabelOf(m.provider, m.modelId));
+  const pickFor = anchor => openHarnessModelPicker(anchor, { harnesses: ['agy', 'claude', 'codex', 'pi'], selected: p() }, m => {
+    if (!m) return;
+    const next = m.harness === 'pi'
+      ? { on: p().on, harness: 'pi', provider: m.provider, model: m.model }
+      : { on: p().on, harness: m.harness, ...(m.account !== 'default' ? { account: m.account } : {}), provider: '', model: m.model };
+    saveSettings({ plainSteps: next }, 'plain-words steps: ' + modelTargetLabel(next));
   });
   $('setPlainSteps').onchange = async () => {
     await saveSettings({ plainSteps: { ...p(), on: $('setPlainSteps').checked } }, $('setPlainSteps').checked ? 'work steps: in plain words' : 'work steps: technical');
@@ -18126,7 +18984,7 @@ function bindPlainSteps(root) {
   };
   if ($('setPlainStepsPick')) $('setPlainStepsPick').onclick = () => pickFor($('setPlainStepsPick'));
   bindOptions(root, 'setPlainStepsSource', v => {
-    if (v === 'same') return saveSettings({ plainSteps: { ...p(), provider: '', model: '' } }, 'plain-words steps: the model above');
+    if (v === 'same') return saveSettings({ plainSteps: { on: p().on, provider: '', model: '' } }, 'plain-words steps: the model above');
     // Nothing changes until a model is picked: the choice shown stays the saved one.
     renderSettings();
     const option = document.querySelector('input[name=setPlainStepsSource][value="own"]');
@@ -18192,24 +19050,46 @@ function bindPaneModel(root) {
   window.ReadingFocus?.bindSettings();
   if ($('setVoiceGateModel')) $('setVoiceGateModel').onchange = () => saveSettings({ voiceGateModel: $('setVoiceGateModel').checked }, $('setVoiceGateModel').checked ? 'new listeners use the voice-activity model' : 'new listeners use the energy gate');
   if ($('setFrogTurnEndLocal')) $('setFrogTurnEndLocal').onchange = () => saveSettings({ frogTurnEndLocal: $('setFrogTurnEndLocal').checked }, $('setFrogTurnEndLocal').checked ? '“over” decided on this computer' : '“over” decided by Jev');
+  bindAiCommands(root);
   bindPlainSteps(root);
   bindContextSummary(root);
   $('setArtifactLibraries').onchange = () => saveSettings({ artifactNetwork: $('setArtifactLibraries').checked ? 'libraries' : 'open' }, 'artifact pages updated');
   bindOptions(root, 'setModelSource', v => {
-    if (v === 'pi') return saveSettings({ usePiDefault: true, provider: '', model: '' }, 'model: pi’s default');
+    if (v === 'pi') return saveSettings({ usePiDefault: true, harness: 'pi', account: 'default', provider: '', model: '' }, 'model: pi’s default');
     const cur = currentSettingsModel();
-    // "fixed" with no model yet: keep what pi resolved to, so nothing changes
-    // until the user picks.
-    saveSettings({ usePiDefault: false, provider: cur.provider, model: cur.model }, 'model: fixed to ' + modelLabelOf(cur.provider, cur.model));
+    // "fixed" with no model yet: keep what resolved, or open picker if empty.
+    if (!cur.model) {
+      renderSettings();
+      const option = document.querySelector('input[name=setModelSource][value="fixed"]');
+      return openHarnessModelPicker(option ? option.closest('label') : document.body, { harnesses: ['agy', 'claude', 'codex', 'pi'], selected: cur }, m => {
+        if (!m) return;
+        const patch = m.harness === 'pi'
+          ? { usePiDefault: false, harness: 'pi', account: 'default', provider: m.provider, model: m.model, contextTokens: m.contextWindow || undefined }
+          : { usePiDefault: false, harness: m.harness, account: m.account || 'default', provider: '', model: m.model, contextTokens: m.contextWindow || undefined };
+        saveSettings(patch, 'model: ' + modelTargetLabel(patch));
+      });
+    }
+    saveSettings({
+      usePiDefault: false, harness: cur.harness || 'pi', account: cur.account || 'default',
+      provider: cur.harness && cur.harness !== 'pi' ? '' : cur.provider, model: cur.model,
+    }, 'model: fixed to ' + modelTargetLabel(cur));
   });
   const pick = $('setModelPick');
-  if (pick) pick.onclick = () => openModelPicker(pick, { selected: [settingsOf().provider + '/' + settingsOf().model] }, ([m]) => {
-    const item = modelsState && modelsState.models && modelsState.models.find(x => x.provider === m.provider && x.model === m.modelId);
-    saveSettings({
-      usePiDefault: false, provider: m.provider, model: m.modelId,
-      contextTokens: item && item.context || undefined,
-      thinking: item && !item.thinking ? 'off' : (settingsOf().thinking || 'off'),
-    }, 'model: ' + modelLabelOf(m.provider, m.modelId));
+  if (pick) pick.onclick = () => openHarnessModelPicker(pick, { harnesses: ['agy', 'claude', 'codex', 'pi'], selected: settingsOf() }, m => {
+    if (!m) return;
+    const item = m.harness === 'pi' && modelsState && modelsState.models && modelsState.models.find(x => x.provider === m.provider && x.model === m.model);
+    const patch = m.harness === 'pi'
+      ? {
+          usePiDefault: false, harness: 'pi', account: 'default', provider: m.provider, model: m.model,
+          contextTokens: (item && item.context) || m.contextWindow || undefined,
+          thinking: item && !item.thinking ? 'off' : (settingsOf().thinking || 'off'),
+        }
+      : {
+          usePiDefault: false, harness: m.harness, account: m.account || 'default', provider: '', model: m.model,
+          contextTokens: m.contextWindow || undefined,
+          thinking: settingsOf().thinking || 'low',
+        };
+    saveSettings(patch, 'model: ' + modelTargetLabel(patch));
   });
   $('setThinking').onchange = () => saveSettings({ thinking: $('setThinking').value }, 'thinking: ' + $('setThinking').value);
 }
@@ -18335,7 +19215,7 @@ document.addEventListener('click', e => {
   const bridge = window.ChatteringApp;
   if (!bridge || !bridge.openExternal || e.defaultPrevented) return;
   const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-  if (!a) return;
+  if (!a || a.classList.contains('art-newtab')) return;
   let url;
   try { url = new URL(a.getAttribute('href'), location.href); } catch { return; }
   if (!/^https?:$/.test(url.protocol) || url.host === location.host) return;
@@ -19338,6 +20218,9 @@ async function readAloudV2Node(btn, node, convId) {
   btn.disabled = false;
 }
 
+let _v2MountSeq = 0;
+let _v2PathBatchTimer = null;
+
 async function showV2Chat({
   convId = null,
   v1Key = null,
@@ -19363,6 +20246,7 @@ async function showV2Chat({
     : convId
       ? 'v2=' + encodeURIComponent(convId)
       : 'v2';
+  const mountSeq = ++_v2MountSeq;
   const alreadyMounted = viewKind === 'v2' && window._v2ChatHandle;
   if (alreadyMounted) {
     if (hash !== currentHash) setRoute('v2', hash, { project: routeProject, selectScope });
@@ -19389,7 +20273,7 @@ async function showV2Chat({
   try {
     _v2ModulePromise ||= import('/v2/ui/app.js');
     const mod = await _v2ModulePromise;
-    if (viewKind !== 'v2') return;
+    if (viewKind !== 'v2' || mountSeq !== _v2MountSeq) return;
     window._v2ChatHandle = mod.mountV2Chat(viewEl, {
       embedded: true,
       wsPath: '/api/v2/ws',
@@ -19407,7 +20291,20 @@ async function showV2Chat({
       v1Bridge: {
         renderMarkdown: src => typeof mdRender === 'function' ? mdRender(src) : src,
         wireSpeech: typeof wireAgentSpeech === 'function' ? wireAgentSpeech : null,
+        snippetTrigger: () => typeof snippetTrigger === 'function' ? snippetTrigger() : ';;',
+        openSnippetForm: (seed, onSaved) => typeof openSnippetForm === 'function' ? openSnippetForm(seed, onSaved) : null,
         openContext: typeof window.openContextPanel === 'function' ? opts => window.openContextPanel(opts) : null,
+        openImageLightbox: (src, title) => typeof openMediaLightbox === 'function' ? openMediaLightbox(src, title) : null,
+        onComposerFocus: focused => {
+          ensureComposeViewportBound();
+          if (focused) {
+            if (phoneLayout() && !isEink() && !document.body.classList.contains('home')) {
+              document.body.classList.add('chrome-min');
+            }
+          } else {
+            checkChromeRecoverable();
+          }
+        },
         readAloud: (btn, node, cid) => readAloudV2Node(btn, node, cid),
         resumePrompt: () => (typeof appSettingsData !== 'undefined' && appSettingsData && appSettingsData.resumePrompt) || '',
         openShare: key => typeof window.openShareForKey === 'function' ? window.openShareForKey(key) : null,
@@ -19415,6 +20312,7 @@ async function showV2Chat({
         onV2Scroll: el => typeof window.peopleAttachV2Scroll === 'function' ? window.peopleAttachV2Scroll(el) : null,
         moveProject: key => openProjectPicker(key),
         openProject: proj => showProjectOverview(proj),
+        openLiveFile: (p, opts) => typeof openLiveFile === 'function' ? openLiveFile(p, opts) : null,
         openMade: () => window.Made && typeof Made.open === 'function' ? Made.open() : null,
         openChanges: key => typeof openConversationReview === 'function' ? openConversationReview(key) : null,
         delegationSummary: (keys, taskIds = []) => {
@@ -19430,6 +20328,10 @@ async function showV2Chat({
         },
         openArtifacts: () => typeof Beside !== 'undefined' && typeof Beside.showLists === 'function' ? Beside.showLists('artifacts') : null,
         joinGroup: (key, gid) => typeof ListGroups !== 'undefined' && typeof ListGroups.move === 'function' ? ListGroups.move([key], gid) : null,
+        onForkCreated: (fromKey, toKey) => {
+          try { if (typeof ListGroups !== 'undefined' && typeof ListGroups.follow === 'function') ListGroups.follow(fromKey, toKey); } catch {}
+          void load().catch(() => {});
+        },
         undoProjectSetup: async made => {
           if (!made || !made.project) return;
           const out = await postJson('/api/project/undo-setup', { project: made.project });
@@ -19496,9 +20398,21 @@ async function showV2Chat({
               });
             }
           }
-          if (convKey && typeof wireTranscriptPathCandidates === 'function') {
-            wireTranscriptPathCandidates(el, convKey).catch(() => {});
-          }
+        },
+        // Coalesce path-existence checks across all newly-rendered rows into ONE
+        // single deferred POST /api/path/exists request instead of N per-row POSTs
+        // (which previously saturated the browser's 6-connection HTTP pool).
+        onBatchRendered: (listEl, cwd, wraps, cid) => {
+          const convKey = cid ? 'v2:' + cid : (activeRel || '');
+          if (!convKey || typeof wireTranscriptPathCandidates !== 'function') return;
+          clearTimeout(_v2PathBatchTimer);
+          _v2PathBatchTimer = setTimeout(() => {
+            _v2PathBatchTimer = null;
+            if (!listEl || !listEl.isConnected) return;
+            const curCid = window._v2ChatHandle?.store?.activeConvId;
+            if (cid && curCid && curCid !== cid) return;
+            wireTranscriptPathCandidates(listEl, convKey).catch(() => {});
+          }, 80);
         },
         liveTerminal: window.LiveTerminal || null,
         toast: msg => toast(msg),
@@ -19778,11 +20692,21 @@ PHONE_MQ.addEventListener('change', applyPhoneShell);
 window.chatteringBack = () => {
   // The full-screen reader (design/113) is over everything: it goes first.
   if (window.ReadingReader && ReadingReader.back()) return true;
+  const lightbox = document.querySelector('.media-lightbox');
+  if (lightbox) {
+    const closeBtn = lightbox.querySelector('[data-media-act="close"]');
+    if (closeBtn) closeBtn.click();
+    else lightbox.remove();
+    return true;
+  }
   const esc = el => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   const pop = document.querySelector('.file-action-menu, .mpick, .thinking-picker');
   if (pop) { esc(pop); if (pop.isConnected) pop.remove(); return true; }
   const tools = document.querySelector('.compose-tools[open]');
   if (tools) { tools.open = false; return true; }
+  if (viewKind === 'v2' && window._v2ChatHandle && typeof window._v2ChatHandle.handleBack === 'function' && window._v2ChatHandle.handleBack()) {
+    return true;
+  }
   if (phoneSheetOpen()) { closePhoneSheets(); return true; }
   // What sits beside the conversation, over it on a phone (pair.js): it steps aside.
   if (window.Pair && Pair.back()) return true;
@@ -20693,7 +21617,7 @@ document.addEventListener('keydown', e => {
   if (readOverlayOpen()) { readingKeydown(e); return; }
   if (agentsTrayOpen()) { agentsPopKeydown(e); return; }
   // Native task buttons and disclosures own Tab, Space, and Enter.
-  if (e.target.closest('.dg-card, .dg-origin')) return;
+  if (e.target.closest?.('.dg-card, .dg-origin')) return;
   // Composer controls stay one chord away, including while the user types.
   // Use code, not key, so keyboard layout and Alt characters do not matter.
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.repeat) {
@@ -20716,11 +21640,20 @@ document.addEventListener('keydown', e => {
     }
     // alt+; the snippet picker; alt+shift+; saves the selection as one.
     // By key position, so shifted layouts (: on the same key) still work.
-    if (e.code === 'Semicolon' && $('agentText')) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.shiftKey) saveSelectionAsSnippet(); else openSnipPalette();
-      return;
+    if (e.code === 'Semicolon') {
+      if (viewKind === 'v2' && window._v2ChatHandle && window._v2ChatHandle.mainComposer) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) window._v2ChatHandle.mainComposer.saveSelectionAsSnippet();
+        else window._v2ChatHandle.mainComposer.openSnippetPicker();
+        return;
+      }
+      if ($('agentText')) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) saveSelectionAsSnippet(); else openSnipPalette();
+        return;
+      }
     }
   }
   if (inField) return;
@@ -20865,13 +21798,18 @@ document.addEventListener('keydown', e => {
       break;
     }
     case 'm': {
-      const mic = viewKind === 'v2' ? document.querySelector('.v2-chat-root [data-mic]') : $('agentMic');
+      const mic = viewKind === 'v2' ? document.querySelector('.v2-chat-root [data-mic-btn]') : $('agentMic');
       if (mic && !mic.hidden && !mic.disabled) { e.preventDefault(); mic.click(); }
       break;
     }
     case 'h': e.preventDefault(); setHelpMini(!helpMiniOn); break;
     case 'T': {
       // T = tree: navigate branches, forks, and parallel replies by keyboard.
+      if (viewKind === 'v2' && window._v2ChatHandle && typeof window._v2ChatHandle.toggleTreePanel === 'function') {
+        e.preventDefault();
+        window._v2ChatHandle.toggleTreePanel();
+        break;
+      }
       if (!activeRel) break;
       e.preventDefault();
       if (viewKind === 'tree') open(activeRel, 'bottom');
@@ -20988,6 +21926,14 @@ live.onmessage = ev => {
   if (d.type === 'program-live') { if (window.Programs) Programs.live(d); return; }
   if (d.type === 'anywhere') { if (window.AnywhereUI) AnywhereUI.changed(); return; }
   if (d.type === 'app-update') { if (window.AppUpdateUI) AppUpdateUI.changed(d.update); return; }
+  if (d.type === 'chattering-open') {
+    if (typeof d.url === 'string' && d.url.startsWith('/') && !d.url.startsWith('//')) {
+      const target = new URL(d.url, location.origin);
+      if (target.pathname === location.pathname && target.hash) { if (location.hash !== target.hash) location.hash = target.hash; }
+      else location.href = target.pathname + target.search + target.hash;
+    }
+    return;
+  }
   // A new stream is a new connection id: follow the open notebook on it,
   // and the AI programs when their pages are open.
   if (d.type === 'hello' && docState) setTimeout(() => docFollow(docState), 0);
@@ -21381,8 +22327,15 @@ fetch('/api/git/repos').then(r => r.json()).then(d => {
   gitReposCache = (d && d.repos) || [];
   if (viewKind === 'home' && tab === 'conv') render();
 }).catch(() => {});
+let _v2WakeLoadTimer = null;
 // The agents' own programs (design/91): their settings, before the first draft renders.
-Promise.all([load(), window.LiveTerminal ? LiveTerminal.init().catch(() => false) : false]).then(() => {
+// When booting straight into a v2 conversation (`#v2` / `#v2=…`), mount the v2 chat
+// immediately in parallel with `load()` instead of waiting behind the full `/api/sessions`
+// payload over cellular/remote connections.
+const _bootHashEarly = hashRoute();
+const _bootIsV2 = _bootHashEarly === 'v2' || _bootHashEarly.startsWith('v2=');
+const _bootInitPromise = Promise.all([load(), window.LiveTerminal ? LiveTerminal.init().catch(() => false) : false]);
+const _runFirstRoute = () => {
   // The stack finds its place (a reload) or starts here (a new tab); the
   // page then renders from the hash as it always did.
   try { history.scrollRestoration = 'manual'; } catch {}
@@ -21391,22 +22344,46 @@ Promise.all([load(), window.LiveTerminal ? LiveTerminal.init().catch(() => false
   navShownId = bootEntry.id;
   nav.refresh();
   if (typeof bootEntry.projectScope === 'string') { restoringScopeEntry = bootEntry.id; setWorkspaceScope(bootEntry.projectScope, { stamp: false }); }
-  Promise.resolve(dispatchHash(bootHash)).then(() => {
+  return Promise.resolve(dispatchHash(bootHash)).then(() => {
     // A reload comes back to the same scroll, like a browser page.
     if (bootScroll && nav.current()?.id === bootEntry.id && viewKind !== 'conversation' && viewKind !== 'home') navHold = Navigation.holdScroll($('view'), bootScroll.view);
   }).catch(err => console.error('first route failed:', err)).finally(() => {
     if (restoringScopeEntry === bootEntry.id) restoringScopeEntry = null;
+  });
+};
+if (_bootIsV2) {
+  Promise.all([_runFirstRoute(), _bootInitPromise]).finally(() => {
+    window.appBooted = true;
+    prefetchDocumentEditor();
+  });
+} else {
+  _bootInitPromise.then(() => _runFirstRoute()).finally(() => {
     // The first screen is drawn: what opens now stays (tests wait for this).
     window.appBooted = true;
+    prefetchDocumentEditor();
   });
-  prefetchDocumentEditor();
-});
+}
 // SSE `update` events patch the list live; this poll only reconciles what a
 // missed event could leave behind (fork families, folds). It used to run
 // every 30 s, which re-downloaded the full list whenever an agent wrote.
-setInterval(() => { if (!document.hidden) load(); }, 120000);
+setInterval(() => { if (!document.hidden && !(viewKind === 'v2' && sessionsLoaded && (Date.now() - lastSessionsLoadAt) < 300000)) load(); }, 120000);
 setInterval(() => { if (!document.hidden) loadJobs(); }, 15000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(_v2WakeLoadTimer);
+  _v2WakeLoadTimer = null;
+  if (document.hidden) return;
+  // In v2 chat on mobile/remote links, avoid blasting the multi-MB `/api/sessions`
+  // payload on every short unlock: fetch tiny read-state right away and only
+  // defer a background session-list reconciliation when >5 min stale.
+  if (viewKind === 'v2' && sessionsLoaded) {
+    fetchAgentReadState();
+    if (Date.now() - lastSessionsLoadAt > 300000) {
+      _v2WakeLoadTimer = setTimeout(() => { _v2WakeLoadTimer = null; if (!document.hidden) load(); }, 2500);
+    }
+    return;
+  }
+  load();
+});
 if (window.isSecureContext && navigator.serviceWorker) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }

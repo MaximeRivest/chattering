@@ -364,7 +364,11 @@ function issueCredential(roster, userId, { label = '', kind = 'invite', ttlMs = 
   if (credential.kind === 'session') {
     const sessions = u.credentials.filter(c => c.kind === 'session');
     if (sessions.length > SESSION_CREDENTIALS_KEPT) {
-      const drop = new Set(sessions.slice(0, sessions.length - SESSION_CREDENTIALS_KEPT).map(c => c.id));
+      // Evict the least recently used sessions first so active browsers stay signed in.
+      const byUsage = sessions
+        .filter(c => c.id !== credential.id)
+        .sort((a, b) => (Date.parse(a.lastUsedAt || a.createdAt || 0) || 0) - (Date.parse(b.lastUsedAt || b.createdAt || 0) || 0));
+      const drop = new Set(byUsage.slice(0, sessions.length - SESSION_CREDENTIALS_KEPT).map(c => c.id));
       u.credentials = u.credentials.filter(c => !drop.has(c.id));
     }
   }
@@ -380,18 +384,22 @@ function revokeCredential(roster, userId, credentialId) {
   return c;
 }
 
-// Which person does this secret belong to? The install token is the owner's.
-function userForSecret(roster, secret, installToken) {
+// Which person and credential does this secret belong to? The install token is the owner's.
+function credentialForSecret(roster, secret, installToken) {
   if (!secret) return null;
-  if (installToken && safeEqual(secret, installToken)) return ownerOf(roster);
+  if (installToken && safeEqual(secret, installToken)) return { user: ownerOf(roster), credential: { kind: 'install' } };
   const h = sha256(secret);
   for (const u of roster.users) {
     const c = u.credentials.find(x => x.kind !== 'install' && x.hash && safeEqual(x.hash, h));
     // A credential with an end (company sign-in sessions) ends.
     if (c && c.expiresAt && Date.parse(c.expiresAt) <= Date.now()) return null;
-    if (c) { c.lastUsedAt = new Date().toISOString(); return u; }
+    if (c) { c.lastUsedAt = new Date().toISOString(); return { user: u, credential: c }; }
   }
   return null;
+}
+function userForSecret(roster, secret, installToken) {
+  const hit = credentialForSecret(roster, secret, installToken);
+  return hit ? hit.user : null;
 }
 
 // What a request proves. tier: console (this machine's own console: the
@@ -410,10 +418,12 @@ function identify({ roster, installToken, isLocal, cookie, authorization }) {
     secret = decoded.includes(':') ? decoded.slice(decoded.indexOf(':') + 1) : decoded;
     via = 'basic';
   }
-  const user = userForSecret(roster, secret, installToken);
+  const hit = credentialForSecret(roster, secret, installToken);
+  const user = hit && hit.user;
   if (!user || user.disabled) return null;
-  if (isLocal && installToken && safeEqual(secret, installToken)) return { user, tier: 'console', via };
-  return { user, tier: user.role, via };
+  const extra = hit.credential && hit.credential.expiresAt ? { expiresAt: hit.credential.expiresAt } : {};
+  if (isLocal && installToken && safeEqual(secret, installToken)) return { user, tier: 'console', via, ...extra };
+  return { user, tier: user.role, via, ...extra };
 }
 
 const canManageUsers = identity => !!identity && ['console', 'owner', 'admin'].includes(identity.tier);

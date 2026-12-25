@@ -76,6 +76,7 @@ async function startApp(options = {}) {
 
   const addr = app.server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : opts.port;
+  coordinator.setServerEndpoint({ port: actualPort, token });
 
   // Kick off background discovery and read-only v1 history scan without delaying boot.
   coordinator.discover().catch(() => {});

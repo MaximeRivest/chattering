@@ -6,8 +6,12 @@
 
 import { api } from './state.js';
 import { esc, renderMarkdown, renderDiffHtml } from './markdown.js';
+import { fmtTokens, parseClientUsage, formatTurnUsage } from './usage.js';
+import { harnessShortLabel, delegationStatusMeta, formatDurationCompact } from './tree-drawer.js';
 
 const DEFAULT_ASK_AGAIN_MS = 90 * 1000;
+const INITIAL_VISIBLE_ROWS = 40;
+const LOAD_OLDER_STEP = 40;
 
 function statusLabel(status) {
   switch (status) {
@@ -21,23 +25,28 @@ function statusLabel(status) {
   }
 }
 
-function fmtCompactTokens(n) {
-  const num = Number(n || 0);
-  if (!Number.isFinite(num) || num <= 0) return '';
-  if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
-  if (num >= 1000) return (num / 1000).toFixed(num >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k';
-  return String(Math.round(num));
-}
-
-function formatUsageMeta(usage) {
-  if (!usage || typeof usage !== 'object') return '';
-  const parts = [];
-  const inp = Number(usage.input || usage.inputTokens || 0);
-  const out = Number(usage.output || usage.outputTokens || 0);
-  if (inp > 0) parts.push(`${fmtCompactTokens(inp)} in`);
-  if (out > 0) parts.push(`${fmtCompactTokens(out)} out`);
-  if (Number(usage.cost || 0) > 0) parts.push(`$${Number(usage.cost).toFixed(3)}`);
-  return parts.join(' · ');
+function renderCompactionBlockHtml(nodeId, idx, b, openDetailsSet) {
+  const key = `${nodeId}:cmp:${idx}`;
+  const isOpen = openDetailsSet && openDetailsSet.get(key) === true;
+  const range = b.beforeTokens && b.afterTokens
+    ? `${fmtTokens(b.beforeTokens)} → ${fmtTokens(b.afterTokens)}`
+    : (b.beforeTokens ? `from ${fmtTokens(b.beforeTokens)}` : '');
+  const who = b.source === 'agy-checkpoint' ? 'Antigravity compacted'
+    : b.source === 'claude-compact' ? 'Claude Code compacted'
+    : b.source === 'codex-compact' ? 'Codex compacted'
+    : b.source === 'pi-compaction' ? 'Pi compacted'
+    : 'compacted';
+  const extras = [];
+  if (range) extras.push(range);
+  if (b.preservedUserCount) extras.push(`${b.preservedUserCount} user intents preserved`);
+  if (b.fileDiffsCount) extras.push(`${b.fileDiffsCount} file diffs`);
+  const summaryBody = String(b.summary || '').trim();
+  return `
+    <details class="v2-compact-mark v2-inline-compact" data-block-key="${esc(key)}" ${isOpen ? 'open' : ''}>
+      <summary>▤ ${esc(who)}${extras.length ? ' · ' + esc(extras.join(' · ')) : ''} · click to read summary</summary>
+      <div class="v2-compact-body">${summaryBody ? `<div class="md md-body">${renderMarkdown(summaryBody)}</div>` : '<p>Earlier steps were summarized to free context space.</p>'}</div>
+    </details>
+  `;
 }
 
 function askAgainThresholdMs() {
@@ -95,13 +104,56 @@ function summarizeStepGroup(items, nodeStatus) {
 
 function extractToolPath(b) {
   const args = (b && b.args && typeof b.args === 'object') ? b.args : {};
-  const p = args.file_path || args.notebook_path || args.path || args.Path || args.TargetFile || '';
+  const p = args.file_path || args.notebook_path || args.path || args.Path || args.TargetFile || args.AbsolutePath || args.FilePath || '';
   return typeof p === 'string' && p.trim() ? p.trim() : '';
 }
 
 function isFileWriteToolName(name) {
   const nm = String(name || '').toLowerCase();
-  return nm === 'edit' || nm === 'write' || nm === 'edit_file' || nm === 'write_file' || nm === 'replace' || nm === 'apply_patch' || nm === 'create_file';
+  return nm === 'edit'
+    || nm === 'write'
+    || nm === 'edit_file'
+    || nm === 'write_file'
+    || nm === 'write_to_file'
+    || nm === 'replace'
+    || nm === 'replace_file_content'
+    || nm === 'multi_replace_file_content'
+    || nm === 'apply_patch'
+    || nm === 'create_file';
+}
+
+function splitFileLines(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const norm = text.replace(/\r\n/g, '\n');
+  return (norm.endsWith('\n') ? norm.slice(0, -1) : norm).split('\n');
+}
+
+function diffTextPair(oldStr, newStr, maxPerSide = 80) {
+  const oldLines = splitFileLines(oldStr);
+  const newLines = splitFileLines(newStr);
+  // Trim shared prefix/suffix lines so counts reflect real changed lines
+  let p = 0;
+  while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
+  let oEnd = oldLines.length - 1;
+  let nEnd = newLines.length - 1;
+  while (oEnd >= p && nEnd >= p && oldLines[oEnd] === newLines[nEnd]) { oEnd--; nEnd--; }
+  const del = Math.max(0, oEnd - p + 1);
+  const add = Math.max(0, nEnd - p + 1);
+  const diff = [
+    ...oldLines.slice(p, oEnd + 1).slice(0, maxPerSide).map(l => '-' + l),
+    ...newLines.slice(p, nEnd + 1).slice(0, maxPerSide).map(l => '+' + l),
+  ].join('\n');
+  return { add, del, diff };
+}
+
+function countDiffLines(diff) {
+  let add = 0;
+  let del = 0;
+  for (const ln of String(diff || '').split('\n')) {
+    if (ln.startsWith('+') && !ln.startsWith('+++')) add++;
+    else if (ln.startsWith('-') && !ln.startsWith('---')) del++;
+  }
+  return { add, del };
 }
 
 function isDelegateToolName(name) {
@@ -125,47 +177,11 @@ function delegateTitleFromBlock(b) {
   return String(raw).replace(/\s+/g, ' ').trim().slice(0, 120);
 }
 
-function computeStepFileChanges(items, cwd) {
+export function computeStepFileChanges(items, cwd) {
   const byPath = new Map();
   const cleanCwd = cwd ? String(cwd).replace(/\/+$/, '') : '';
-  for (const { block: b } of items) {
-    if (!b || b.kind !== 'tool' || b.isError || !isFileWriteToolName(b.name)) continue;
-    const rawPath = extractToolPath(b);
-    if (!rawPath) continue;
-    const nm = String(b.name || '').toLowerCase();
-    const isWrite = nm === 'write' || nm === 'write_file' || nm === 'create_file';
-    const a = (b.args && typeof b.args === 'object') ? b.args : {};
-    const oldStr = a.old_string ?? a.oldText ?? a.Target ?? null;
-    const newStr = a.new_string ?? a.newText ?? a.Replacement ?? a.content ?? a.Content ?? null;
-    let add = 0;
-    let del = 0;
-    let diff = b.diff || '';
-    if (diff) {
-      for (const ln of String(diff).split('\n')) {
-        if (ln.startsWith('+') && !ln.startsWith('+++')) add++;
-        else if (ln.startsWith('-') && !ln.startsWith('---')) del++;
-      }
-    } else if (typeof oldStr === 'string' && typeof newStr === 'string') {
-      const oldLines = oldStr.split('\n');
-      const newLines = newStr.split('\n');
-      // Trim shared prefix/suffix lines so counts reflect real changed lines
-      let p = 0;
-      while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
-      let oEnd = oldLines.length - 1;
-      let nEnd = newLines.length - 1;
-      while (oEnd >= p && nEnd >= p && oldLines[oEnd] === newLines[nEnd]) { oEnd--; nEnd--; }
-      del = Math.max(0, oEnd - p + 1);
-      add = Math.max(0, nEnd - p + 1);
-      diff = [
-        ...oldLines.slice(p, oEnd + 1).slice(0, 80).map(l => '-' + l),
-        ...newLines.slice(p, nEnd + 1).slice(0, 80).map(l => '+' + l),
-      ].join('\n');
-    } else if (isWrite && typeof newStr === 'string') {
-      const lines = newStr.split('\n');
-      add = lines.length;
-      diff = lines.slice(0, 80).map(l => '+' + l).join('\n');
-    }
-
+  const recordChange = (rawPath, { isWrite, isAppend, add, del, diff, hasCounts }) => {
+    if (!rawPath) return;
     let rel = rawPath;
     if (cleanCwd && rel.startsWith(cleanCwd + '/')) rel = rel.slice(cleanCwd.length + 1);
     else rel = rel.replace(/^\/home\/[^/]+/, '~');
@@ -175,10 +191,22 @@ function computeStepFileChanges(items, cwd) {
 
     const prev = byPath.get(rawPath);
     if (prev) {
-      prev.add += add;
-      prev.del += del;
       prev.steps += 1;
-      if (diff) prev.diff = prev.diff ? prev.diff + '\n' + diff : diff;
+      if (isWrite && !isAppend && prev.kind === 'added') {
+        if (hasCounts) {
+          prev.add = add;
+          prev.del = 0;
+          prev.hasCounts = true;
+        }
+        if (diff) prev.diff = diff;
+      } else {
+        if (hasCounts) {
+          prev.add += add;
+          prev.del += del;
+          prev.hasCounts = true;
+        }
+        if (diff) prev.diff = prev.diff ? prev.diff + '\n' + diff : diff;
+      }
     } else {
       byPath.set(rawPath, {
         path: rawPath,
@@ -188,10 +216,101 @@ function computeStepFileChanges(items, cwd) {
         kind: isWrite ? 'added' : 'modified',
         add,
         del,
+        hasCounts,
         steps: 1,
         diff,
       });
     }
+  };
+
+  for (const { block: b } of items) {
+    if (!b || b.kind !== 'tool' || b.isError || !isFileWriteToolName(b.name)) continue;
+    const nm = String(b.name || '').toLowerCase();
+    const a = (b.args && typeof b.args === 'object') ? b.args : {};
+
+    // Codex `apply_patch` passes multi-file changes under `args.changes`.
+    if (nm === 'apply_patch' && Array.isArray(a.changes) && a.changes.length) {
+      for (const ch of a.changes) {
+        if (!ch || typeof ch.path !== 'string' || !ch.path.trim()) continue;
+        const chDiff = typeof ch.diff === 'string' ? ch.diff : '';
+        const chCounts = chDiff ? countDiffLines(chDiff) : { add: 0, del: 0 };
+        const chKind = ch.kind && (ch.kind.type === 'add' || ch.kind === 'add');
+        recordChange(ch.path.trim(), {
+          isWrite: Boolean(chKind),
+          isAppend: false,
+          add: chCounts.add,
+          del: chCounts.del,
+          diff: chDiff,
+          hasCounts: Boolean(chDiff),
+        });
+      }
+      continue;
+    }
+
+    const rawPath = extractToolPath(b);
+    if (!rawPath) continue;
+    const isWrite = nm === 'write' || nm === 'write_file' || nm === 'create_file' || nm === 'write_to_file';
+    const isAppend = Boolean(a.Append ?? a.append);
+    let add = 0;
+    let del = 0;
+    let diff = b.diff || '';
+    let hasCounts = false;
+
+    const stats = b.diffStats && typeof b.diffStats === 'object' ? b.diffStats : null;
+    if (stats && typeof stats.add === 'number' && typeof stats.del === 'number') {
+      add = stats.add;
+      del = stats.del;
+      hasCounts = true;
+    } else if (diff) {
+      const c = countDiffLines(diff);
+      add = c.add;
+      del = c.del;
+      hasCounts = true;
+    } else {
+      const chunks = Array.isArray(a.edits)
+        ? a.edits
+        : (Array.isArray(a.ReplacementChunks) ? a.ReplacementChunks : null);
+      if (chunks && chunks.length) {
+        const parts = [];
+        for (const c of chunks) {
+          if (!c || typeof c !== 'object') continue;
+          const oS = c.oldText ?? c.old_string ?? c.Target ?? c.TargetContent ?? null;
+          const nS = c.newText ?? c.new_string ?? c.Replacement ?? c.ReplacementContent ?? null;
+          if (typeof oS !== 'string' || typeof nS !== 'string') continue;
+          const d = diffTextPair(oS, nS, 60);
+          add += d.add;
+          del += d.del;
+          if (d.diff) parts.push(d.diff);
+          hasCounts = true;
+        }
+        diff = parts.join('\n');
+      } else {
+        const oldStr = a.old_string ?? a.oldText ?? a.Target ?? a.TargetContent ?? null;
+        const newStr = a.new_string ?? a.newText ?? a.Replacement ?? a.ReplacementContent ?? a.content ?? a.Content ?? a.CodeContent ?? null;
+        if (typeof oldStr === 'string' && typeof newStr === 'string') {
+          const d = diffTextPair(oldStr, newStr, 80);
+          add = d.add;
+          del = d.del;
+          diff = d.diff;
+          hasCounts = true;
+        } else if (isWrite && (typeof newStr === 'string' || a.EmptyFile === true)) {
+          const lines = typeof newStr === 'string' ? splitFileLines(newStr) : [];
+          add = lines.length;
+          diff = lines.slice(0, 120).map(l => '+' + l).join('\n');
+          hasCounts = true;
+        }
+      }
+      if (!isWrite && typeof b.output === 'string' && b.output) {
+        const m = /\(\+(\d+)\/-(\d+)\s+lines?\)/.exec(b.output);
+        if (m) {
+          add = Number(m[1]);
+          del = Number(m[2]);
+          hasCounts = true;
+        }
+      }
+    }
+
+    recordChange(rawPath, { isWrite, isAppend, add, del, diff, hasCounts });
   }
   return [...byPath.values()];
 }
@@ -203,9 +322,12 @@ function renderStepChangesStripHtml(nodeId, groupIdx, items, cwd, openDetailsSet
     const key = `${nodeId}:sc:${groupIdx}:${idx}`;
     const isOpen = openDetailsSet && openDetailsSet.get(key) === true;
     const letter = f.kind === 'added' ? 'A' : 'M';
-    const counts = f.kind === 'added'
-      ? `<span class="sc-n"><span class="sc-add">+${f.add}</span></span>`
-      : `<span class="sc-n"><span class="sc-add">+${f.add}</span><span class="sc-del">−${f.del}</span></span>`;
+    let counts = '';
+    if (f.hasCounts) {
+      counts = f.kind === 'added' && f.del === 0
+        ? `<span class="sc-n"><span class="sc-add">+${f.add}</span></span>`
+        : `<span class="sc-n"><span class="sc-add">+${f.add}</span><span class="sc-del">−${f.del}</span></span>`;
+    }
     const stepsTag = f.steps > 1 ? `<span class="sc-tag sc-quiet">${f.steps} steps</span>` : '';
     const diffBody = f.diff
       ? `<div class="v2-sc-diff">${renderDiffHtml(f.diff)}</div>`
@@ -228,7 +350,14 @@ function renderStepChangesStripHtml(nodeId, groupIdx, items, cwd, openDetailsSet
 }
 
 function renderDelegationCardsHtml(node, items, dgConvKey) {
-  const launches = items.filter(it => it.block && it.block.kind === 'tool' && it.block.name === 'delegate');
+  const launches = items.filter(it => {
+    const b = it && it.block;
+    if (!b || b.kind !== 'tool' || b.name !== 'delegate') return false;
+    // Only render v1 Pi .dg-card placeholders when it looks like a v1 Pi delegation (not a v2 universal `del_*`).
+    const out = String(b.output || '');
+    if (/\bdel_[0-9a-f]{12,}/i.test(out)) return false;
+    return true;
+  });
   if (!launches.length || !dgConvKey) return '';
   return `<div class="dg-cards">` + launches.map((it, ordinal) => {
     const b = it.block;
@@ -239,25 +368,102 @@ function renderDelegationCardsHtml(node, items, dgConvKey) {
   }).join('') + `</div>`;
 }
 
+function renderUniversalDelegationsHtml(node, delegs, openDetailsSet, { descCountById = null, canAct = true } = {}) {
+  if (!Array.isArray(delegs) || !delegs.length) return '';
+  return `<div class="v2-deleg-cards">` + delegs.map(d => {
+    const key = `${node.id}:udel:${d.id}`;
+    const st = delegationStatusMeta(d.status);
+    const live = d.status === 'running' || d.status === 'waiting_approval';
+    const hasPref = openDetailsSet && openDetailsSet.has(key);
+    const isOpen = hasPref ? openDetailsSet.get(key) : (d.status === 'waiting_approval');
+    const stats = d.stats || {};
+    const dur = formatDurationCompact(d.createdAt, d.finishedAt);
+    const descCount = descCountById ? (descCountById.get(d.id) || 0) : 0;
+    const modelLabel = d.modelLabel && d.modelLabel !== d.agentId
+      ? `${harnessShortLabel(d.agentId)} · ${d.modelLabel}`
+      : harnessShortLabel(d.agentId);
+    const metaBits = [
+      d.role || '',
+      d.accessMode && d.accessMode !== 'full' ? d.accessMode : '',
+      dur,
+      stats.toolCount ? `${stats.toolCount} ${stats.toolCount === 1 ? 'tool' : 'tools'}` : '',
+      stats.filesTouchedCount ? `${stats.filesTouchedCount} ${stats.filesTouchedCount === 1 ? 'file' : 'files'}` : '',
+      descCount ? `+${descCount} nested` : '',
+    ].filter(Boolean);
+    const snippet = d.errorText || stats.latestSnippet || '';
+    const stepsHtml = Array.isArray(stats.recentSteps) && stats.recentSteps.length
+      ? `<div class="v2-subagent-steps">${stats.recentSteps.map(step => `<div class="v2-subagent-step">${step.isError ? '✗' : step.done ? '✓' : '●'} ${esc(step.name)}${step.summary ? ' · ' + esc(step.summary) : ''}</div>`).join('')}</div>`
+      : '';
+    const filesHtml = Array.isArray(stats.filesTouched) && stats.filesTouched.length
+      ? `<div class="v2-deleg-files">Files: ${stats.filesTouched.slice(0, 10).map(f => `<code>${esc(f.split('/').pop() || f)}</code>`).join(' ')}</div>`
+      : '';
+    const pendingHtml = stats.pendingApprovalCount
+      ? `<div class="v2-deleg-apr-bar">⚠ Waiting for your OK: ${esc((stats.pendingApprovals || []).map(a => a.subject).join('; '))} <button type="button" class="v2-sub-open-btn is-warn" data-open-deleg-conv="${esc(d.childConversationId)}">Approve ↗</button></div>`
+      : '';
+    const actsHtml = `
+      <span class="v2-deleg-acts">
+        <button type="button" class="v2-sub-open-btn" data-open-deleg-conv="${esc(d.childConversationId)}" title="Open full subagent conversation to inspect every message, thinking block, tool call, and diff">Open ↗</button>
+        <button type="button" class="v2-sub-open-btn" data-open-deleg-graph="${esc(d.id)}" title="Open delegation graph explorer">⑂ Graph</button>
+        ${canAct && live ? `<button type="button" class="v2-sub-open-btn is-danger" data-deleg-control="cancel" data-deleg-id="${esc(d.id)}" title="Stop this subagent and its descendants">Stop</button>` : ''}
+        ${canAct && !live && d.status !== 'cancelled' && d.review !== 'accepted' ? `<button type="button" class="v2-sub-open-btn" data-deleg-review="accepted" data-deleg-id="${esc(d.id)}">Accept</button>` : ''}
+        ${canAct && !live && d.status !== 'cancelled' && d.review !== 'rejected' ? `<button type="button" class="v2-sub-open-btn" data-deleg-review="rejected" data-deleg-id="${esc(d.id)}">Reject</button>` : ''}
+      </span>
+    `;
+    return `
+      <details class="v2-deleg-card" data-block-key="${esc(key)}" data-tone="${esc(st.tone)}" data-deleg-id="${esc(d.id)}" ${isOpen ? 'open' : ''}>
+        <summary class="v2-deleg-sum">
+          <span class="dg-state" data-tone="${esc(st.tone)}">${st.glyph} ${esc(st.word)}</span>
+          <span class="v2-deleg-title">↳ ${esc(d.title)}</span>
+          <span class="agent-pill v2-deleg-harness">${esc(modelLabel)}</span>
+          ${d.review && d.review !== 'unreviewed' ? `<span class="dg-graph-review" data-review="${esc(d.review)}">${esc(d.review)}</span>` : ''}
+          ${d.paused ? '<span class="dg-graph-tag">paused</span>' : ''}
+          ${metaBits.length ? `<span class="v2-deleg-meta">${esc(metaBits.join(' · '))}</span>` : ''}
+          ${snippet ? `<span class="v2-deleg-snip">${esc(snippet.slice(0, 110))}</span>` : ''}
+          ${actsHtml}
+        </summary>
+        <div class="v2-deleg-body">
+          ${pendingHtml}
+          ${d.prompt ? `<div class="v2-deleg-sec-lbl">Brief</div><pre class="tool-output v2-deleg-pre">${esc(d.prompt.slice(0, 1400))}${d.prompt.length > 1400 ? '…' : ''}</pre>` : ''}
+          ${stepsHtml}
+          ${filesHtml}
+          ${d.errorText ? `<div class="v2-deleg-err">${esc(d.errorText)}</div>` : ''}
+          ${d.resultSummary ? `<div class="v2-deleg-sec-lbl">Result</div><pre class="tool-output v2-deleg-pre">${esc(d.resultSummary.slice(0, 2400))}${d.resultSummary.length > 2400 ? '…' : ''}</pre>` : (!stepsHtml && !d.errorText ? `<div class="v2-sub-empty">${live ? 'Working in child conversation…' : 'No final text output.'}</div>` : '')}
+        </div>
+      </details>
+    `;
+  }).join('') + `</div>`;
+}
+
+function delegationListSig(delegs, descCountById) {
+  if (!Array.isArray(delegs) || !delegs.length) return '';
+  return delegs.map(d => {
+    const st = d.stats || {};
+    const dc = descCountById ? (descCountById.get(d.id) || 0) : 0;
+    return `${d.id}:${d.status}:${d.review}:${d.paused ? 1 : 0}:${st.toolCount || 0}:${st.filesTouchedCount || 0}:${st.pendingApprovalCount || 0}:${(d.resultSummary || '').length}:${(st.latestSnippet || '').length}:${dc}`;
+  }).join(',');
+}
+
 function synthesizeEditDiff(b) {
   if (!b || b.diff) return b ? b.diff : '';
   const nm = String(b.name || '').toLowerCase();
-  if (!nm.includes('edit') && nm !== 'replace') return '';
+  if (!nm.includes('edit') && !nm.includes('replace')) return '';
   const a = (b.args && typeof b.args === 'object') ? b.args : {};
-  const oldStr = a.old_string ?? a.oldText ?? a.Target ?? null;
-  const newStr = a.new_string ?? a.newText ?? a.Replacement ?? null;
+  const chunks = Array.isArray(a.edits)
+    ? a.edits
+    : (Array.isArray(a.ReplacementChunks) ? a.ReplacementChunks : null);
+  if (chunks && chunks.length) {
+    return chunks.map(c => {
+      if (!c || typeof c !== 'object') return '';
+      const oS = c.oldText ?? c.old_string ?? c.Target ?? c.TargetContent ?? null;
+      const nS = c.newText ?? c.new_string ?? c.Replacement ?? c.ReplacementContent ?? null;
+      if (typeof oS !== 'string' || typeof nS !== 'string' || oS === nS) return '';
+      return diffTextPair(oS, nS, 60).diff;
+    }).filter(Boolean).join('\n');
+  }
+  const oldStr = a.old_string ?? a.oldText ?? a.Target ?? a.TargetContent ?? null;
+  const newStr = a.new_string ?? a.newText ?? a.Replacement ?? a.ReplacementContent ?? null;
   if (typeof oldStr !== 'string' || typeof newStr !== 'string' || oldStr === newStr) return '';
-  const oldLines = oldStr.split('\n');
-  const newLines = newStr.split('\n');
-  let p = 0;
-  while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
-  let oEnd = oldLines.length - 1;
-  let nEnd = newLines.length - 1;
-  while (oEnd >= p && nEnd >= p && oldLines[oEnd] === newLines[nEnd]) { oEnd--; nEnd--; }
-  return [
-    ...oldLines.slice(p, oEnd + 1).slice(0, 80).map(l => '-' + l),
-    ...newLines.slice(p, nEnd + 1).slice(0, 80).map(l => '+' + l),
-  ].join('\n');
+  return diffTextPair(oldStr, newStr, 80).diff;
 }
 
 function renderSubagentsHtml(nodeId, subagents, openDetailsSet) {
@@ -436,6 +642,12 @@ function renderBlocksHtml(node, openDetailsSet, { cwd = '', dgConvKey = '', inli
       if ((b.text || '').trim()) stepRun.push({ block: b, idx });
     } else if (b.kind === 'tool') {
       stepRun.push({ block: b, idx });
+    } else if (b.kind === 'compaction') {
+      flushSteps();
+      out.push(renderCompactionBlockHtml(node.id, idx, b, openDetailsSet));
+    } else if (b.kind === 'steer' && (b.text || '').trim()) {
+      flushSteps();
+      out.push(`<div class="v2-steer-callout"><span class="v2-steer-lbl">↳ steered</span><div class="v2-steer-text">${esc(b.text)}</div></div>`);
     } else if (b.kind === 'text' && (b.text || '').trim()) {
       flushSteps();
       out.push(`<div class="md md-body">${renderMarkdown(b.text)}</div>`);
@@ -489,16 +701,22 @@ function nodeSignature(node, aprs, extra = '') {
   const aSig = (aprs || []).map(a => `${a.id}:${a.state}:${a.resolvedAt || ''}`).join(',');
   const wait = waitingFirstWordInfo(node);
   const wSig = wait ? `w:${wait.elapsedSec}:${wait.stuck ? 1 : 0}` : '';
-  const uSig = node.usage ? `${node.usage.input || 0}/${node.usage.output || 0}` : '';
+  const pu = node.usage ? parseClientUsage(node.usage, { agentId: node.agentId || '', modelId: node.modelId || '' }) : null;
+  const uSig = pu ? `${pu.contextTokens}/${pu.cacheRead}/${pu.output}/${pu.cost || 0}/${pu.compacted ? 1 : 0}` : '';
   return `${node.id}|${node.status}|${node.updatedAt || ''}|${(node.text || '').length}|${node.errorText || ''}|${bSig}|${aSig}|${wSig}|${uSig}|${extra}`;
 }
 
-function modelLabelFor(ans) {
+export function modelLabelFor(ans) {
   const parts = [];
   const raw = ans.modelLabel || ans.modelId || '';
   const short = raw.includes('/') ? raw.slice(raw.indexOf('/') + 1) : raw;
+  const fullId = String(ans.modelId || '');
+  const provider = fullId.includes('/') ? fullId.slice(0, fullId.indexOf('/')) : '';
   if (short) parts.push(short);
   else if (ans.agentId) parts.push(ans.agentId);
+  if (provider && (!short || !short.toLowerCase().includes(provider.toLowerCase()))) {
+    parts.push(provider);
+  }
   if (ans.agentId && short && !short.toLowerCase().includes(ans.agentId.toLowerCase())) {
     parts.push(ans.agentId);
   }
@@ -523,8 +741,9 @@ function coalesceAssistantChain(chain) {
     }
     if (n.text && n.text.trim()) text = text ? `${text}\n\n${n.text}` : n.text;
     if (n.usage) {
-      lastUsage = n.usage;
-      if (Number(n.usage.cost || 0) > 0) totalCost += Number(n.usage.cost);
+      const pu = parseClientUsage(n.usage, { agentId: n.agentId || '', modelId: n.modelId || '' });
+      lastUsage = pu || n.usage;
+      if (pu && pu.cost > 0) totalCost += pu.cost;
     }
   }
   const usage = lastUsage
@@ -539,13 +758,106 @@ function coalesceAssistantChain(chain) {
   };
 }
 
+// Long user prompts collapse by default so pasting a huge spec/log never forces
+// tedious scrolling through the conversation. Expanded state stays sticky per
+// turn across live streaming via openDetailsSet.
+const USER_FOLD_LINES = 10;
+const USER_FOLD_CHARS = 900;
+const USER_DOM_SLICE_CHARS = 12000;
+const USER_PREVIEW_SLICE_CHARS = 2400;
+
+function countTextLines(s) {
+  if (!s) return 0;
+  let n = 1;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+function fmtTextSize(chars) {
+  if (chars >= 1024 * 1024) return (chars / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' MB';
+  if (chars >= 1024) return (chars / 1024).toFixed(chars >= 10 * 1024 ? 0 : 1).replace(/\.0$/, '') + ' KB';
+  return `${chars} chars`;
+}
+
+function shouldFoldUserText(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  if (s.length > USER_FOLD_CHARS) return true;
+  return countTextLines(s) > USER_FOLD_LINES;
+}
+
+function userFoldPreviewText(text) {
+  const s = String(text || '');
+  if (s.length <= USER_DOM_SLICE_CHARS) return s;
+  const nl = s.lastIndexOf('\n', USER_PREVIEW_SLICE_CHARS);
+  return s.slice(0, nl > USER_PREVIEW_SLICE_CHARS / 2 ? nl : USER_PREVIEW_SLICE_CHARS);
+}
+
+function userCopyText(node) {
+  if (!node) return '';
+  const pieces = [];
+  for (const p of node.parts || []) {
+    if (p && p.kind === 'pasted' && p.text) pieces.push(String(p.text));
+  }
+  if (node.text) pieces.push(String(node.text));
+  return pieces.join('\n\n');
+}
+
 function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
   const path = store.getActivePath();
   const rows = [];
   let lastModelKey = '';
+  let prevContextTokens = 0;
   const cwd = (store.conversation && store.conversation.cwd) || store.draftCwd || '';
   const dgConvKey = (store.conversation && store.conversation.meta && store.conversation.meta.v1Key)
     || (store.activeConvId ? 'v2:' + store.activeConvId : '');
+  const canAct = store.canAct !== false;
+
+  // Map universal v2 delegations launched from this conversation to their anchor assistant nodes.
+  const delegsByNode = new Map();
+  const unanchoredDelegs = [];
+  const descCountById = new Map();
+  const graph = store.delegationGraph;
+  if (graph && Array.isArray(graph.delegations) && graph.delegations.length) {
+    const kidsOfConv = new Map();
+    for (const d of graph.delegations) {
+      if (!kidsOfConv.has(d.parentConversationId)) kidsOfConv.set(d.parentConversationId, []);
+      kidsOfConv.get(d.parentConversationId).push(d);
+    }
+    const countDesc = convId => {
+      let c = 0;
+      for (const k of (kidsOfConv.get(convId) || [])) c += 1 + countDesc(k.childConversationId);
+      return c;
+    };
+    for (const d of graph.delegations) {
+      if (d.parentConversationId !== store.activeConvId) continue;
+      descCountById.set(d.id, countDesc(d.childConversationId));
+      if (d.parentNodeId && store.nodes.has(d.parentNodeId)) {
+        if (!delegsByNode.has(d.parentNodeId)) delegsByNode.set(d.parentNodeId, []);
+        delegsByNode.get(d.parentNodeId).push(d);
+      } else {
+        unanchoredDelegs.push(d);
+      }
+    }
+  }
+  const lastAssistantOnPath = [...path].reverse().find(n => n && (n.kind === 'assistant' || n.kind === 'merge')) || null;
+  if (unanchoredDelegs.length && lastAssistantOnPath) {
+    const arr = delegsByNode.get(lastAssistantOnPath.id) || [];
+    arr.push(...unanchoredDelegs);
+    delegsByNode.set(lastAssistantOnPath.id, arr);
+  }
+  const collectDelegs = ans => {
+    if (!ans) return [];
+    if (Array.isArray(ans._coalescedIds)) {
+      const out = [];
+      for (const cid of ans._coalescedIds) {
+        const arr = delegsByNode.get(cid);
+        if (arr) out.push(...arr);
+      }
+      return out;
+    }
+    return delegsByNode.get(ans.id) || [];
+  };
 
   for (let i = 0; i < path.length; i++) {
     const node = path[i];
@@ -553,17 +865,37 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
     if (node.kind === 'user') {
       const siblings = store.getChildren(node.parentId).filter(n => n.kind === 'user');
       const sibIdx = siblings.findIndex(s => s.id === node.id);
-      const sig = nodeSignature(node, null, `sib:${sibIdx}/${siblings.length}`);
+      const isLong = shouldFoldUserText(node.text);
+      const isExpanded = isLong && Boolean(openDetailsSet.get('user-expand:' + node.id));
+      const hasNextReply = Boolean(path[i + 1] && (path[i + 1].kind === 'assistant' || path[i + 1].kind === 'merge'));
+      const sig = nodeSignature(node, null, `sib:${sibIdx}/${siblings.length}|fold:${isLong ? (isExpanded ? 'open' : 'shut') : 'none'}|nr:${hasNextReply ? 1 : 0}`);
       rows.push({
         key: `user:${node.id}`,
         sig,
         nodeId: node.id,
         render: () => {
-          const partsHtml = (node.parts || []).map(p => {
+          const partsHtml = (node.parts || []).map((p, idx) => {
             if (p.kind === 'image' && p.preview) {
-              return `<span class="ctx-chip"><img class="ctx-img-thumb" src="${esc(p.preview)}" alt="" /><span>${esc(p.label || 'Image')}</span></span>`;
+              return `<button type="button" class="ctx-chip is-clickable" data-inspect-turn-img="${esc(p.preview)}" data-inspect-turn-img-label="${esc(p.label || 'Image')}" title="Click to view ${esc(p.label || 'Image')}"><img class="ctx-img-thumb" src="${esc(p.preview)}" loading="lazy" decoding="async" alt="" /><span>${esc(p.label || 'Image')}</span></button>`;
             }
-            return `<span class="ctx-chip ${p.kind === 'project-memory' ? 'memory' : ''}"><span>${esc(p.label || p.kind)}</span></span>`;
+            const icon = p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '▤' : p.kind === 'include-all' ? '⑂' : p.kind === 'pasted' ? '⎘' : '✎';
+            const cls = `ctx-chip${p.kind === 'project-memory' ? ' memory' : ''}${p.kind === 'pasted' ? ' pasted' : ''}`;
+            if (p.text) {
+              let tip = p.preview ? `${p.preview} — click to read` : 'Click to read full text';
+              if (p.kind === 'project-memory') {
+                const tok = p.estTokens || Math.ceil(p.text.length / 4);
+                const tokLbl = tok >= 1000 ? `~${Math.round(tok / 1000)}K tokens` : `~${tok} tokens`;
+                const bits = [tokLbl];
+                if (p.omitted && p.omitted.evidenceQuotesTotal > 0) {
+                  bits.push(`${p.omitted.evidenceQuotesIncluded}/${p.omitted.evidenceQuotesTotal} intent quotes`);
+                } else if (p.truncated) {
+                  bits.push('trimmed to fit budget');
+                }
+                tip = `${bits.join(' · ')} — click to read`;
+              }
+              return `<button type="button" class="${cls} is-clickable" data-inspect-turn-part="${esc(node.id)}:${idx}" title="${esc(tip)}"><span>${icon} ${esc(p.label || p.kind)}</span></button>`;
+            }
+            return `<span class="${cls}"><span>${icon} ${esc(p.label || p.kind)}</span></span>`;
           }).join('');
 
           const switcherHtml = siblings.length > 1 ? `
@@ -574,15 +906,48 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
             </span>
           ` : '';
 
+          const rawText = String(node.text || '');
+          const lineCount = isLong ? countTextLines(rawText) : 0;
+          const sizeLabel = isLong ? `${lineCount.toLocaleString()} lines · ${fmtTextSize(rawText.length)}` : '';
+          const shownText = isLong && !isExpanded ? userFoldPreviewText(rawText) : rawText;
+
+          const stickyBarHtml = isLong && isExpanded ? `
+            <div class="turn-user-sticky-bar">
+              <span class="turn-user-stats">${esc(sizeLabel)}</span>
+              <div class="turn-user-sticky-acts">
+                ${hasNextReply ? `<button type="button" class="turn-user-fold-btn" data-jump-reply="${esc(node.id)}" title="Jump down to reply">↓ reply</button>` : ''}
+                <button type="button" class="turn-user-fold-btn" data-toggle-user-fold="${esc(node.id)}">Collapse</button>
+              </div>
+            </div>
+          ` : '';
+
+          const bodyHtml = rawText ? `
+            <div class="turn-user-body">
+              <div class="turn-user-text">${esc(shownText)}</div>
+            </div>
+          ` : '';
+
+          const foldBarHtml = isLong ? (
+            isExpanded
+              ? `<div class="turn-user-fold-bar"><button type="button" class="turn-user-fold-btn" data-toggle-user-fold="${esc(node.id)}">Collapse · ${esc(sizeLabel)}</button></div>`
+              : `<div class="turn-user-fold-bar"><button type="button" class="turn-user-fold-btn" data-toggle-user-fold="${esc(node.id)}">Show all · ${esc(sizeLabel)}</button></div>`
+          ) : '';
+
+          const foldCls = isLong ? (isExpanded ? ' is-expanded' : ' is-folded') : '';
+          const hasCopy = Boolean(rawText || (node.parts || []).some(p => p && p.kind === 'pasted' && p.text));
+
           return `
-            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}" data-node-id="${esc(node.id)}" data-node-kind="user">
+            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}${foldCls}" data-node-id="${esc(node.id)}" data-node-kind="user">
+              ${stickyBarHtml}
               ${partsHtml ? `<div class="turn-user-parts">${partsHtml}</div>` : ''}
-              <div class="turn-user-text">${esc(node.text)}</div>
+              ${bodyHtml}
+              ${foldBarHtml}
               <div class="turn-actions">
                 ${switcherHtml}
-                <button type="button" class="turn-action-btn" data-copy-node="${esc(node.id)}" title="Copy message">copy</button>
+                ${hasCopy ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(node.id)}" title="Copy message">copy</button>` : ''}
                 <button type="button" class="turn-action-btn" data-edit-node="${esc(node.id)}" title="Edit and create a sibling branch">edit</button>
-                <button type="button" class="turn-action-btn" data-branch-node="${esc(node.id)}" title="Continue a new branch from here">branch</button>
+                <button type="button" class="turn-action-btn" data-branch-node="${esc(node.id)}" title="Continue a new branch from here inside this conversation">branch</button>
+                <button type="button" class="turn-action-btn" data-fork-node="${esc(node.id)}" title="Duplicate conversation through this message into a separate conversation">fork</button>
               </div>
             </article>
           `;
@@ -646,8 +1011,15 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
           return approvalsByNode.get(ans.id) || [];
         };
 
-        const groupSig = `${isMulti ? 'M' : 'S'}|bar:${showModelBar ? barLabel : ''}|sel:${activeAnswerId}|` + answers.map(a =>
-          nodeSignature(a, collectAprs(a), a.id === activeAnswerId ? 'sel' : '')
+        const prevCtxSnapshot = prevContextTokens;
+        const selectedAns = answers.find(a => a.id === activeAnswerId) || answers[0];
+        if (selectedAns && selectedAns.usage) {
+          const sp = parseClientUsage(selectedAns.usage, { agentId: selectedAns.agentId || '', modelId: selectedAns.modelId || '' });
+          if (sp && sp.contextTokens > 0 && !sp.isCumulative) prevContextTokens = sp.contextTokens;
+        }
+
+        const groupSig = `${isMulti ? 'M' : 'S'}|bar:${showModelBar ? barLabel : ''}|sel:${activeAnswerId}|pctx:${prevCtxSnapshot}|` + answers.map(a =>
+          nodeSignature(a, collectAprs(a), (a.id === activeAnswerId ? 'sel' : '') + '|ud:' + delegationListSig(collectDelegs(a), descCountById))
         ).join('||');
 
         rows.push({
@@ -668,28 +1040,40 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
               const aprs = collectAprs(ans);
               const stText = statusLabel(ans.status);
               const receiptIcon = ans.handoffReceipt && ans.handoffReceipt.nativeFork ? '⑂' : '⇄';
+              const canInspectHandoff = Boolean(ans.handoffReceipt && (ans.handoffReceipt.preview || ans.handoffReceipt.carriedTurns > 0));
               const receipt = ans.handoffReceipt && ans.handoffReceipt.summary
-                ? `<div class="abortbar handoff-receipt${ans.handoffReceipt.nativeFork ? ' native-fork' : ''}">${receiptIcon} ${esc(ans.handoffReceipt.summary)}</div>`
+                ? (canInspectHandoff
+                    ? `<button type="button" class="abortbar handoff-receipt is-clickable${ans.handoffReceipt.nativeFork ? ' native-fork' : ''}" data-inspect-handoff="${esc(ans.id)}" title="Click to inspect the exact conversation history carried into this turn">${receiptIcon} ${esc(ans.handoffReceipt.summary)}</button>`
+                    : `<div class="abortbar handoff-receipt${ans.handoffReceipt.nativeFork ? ' native-fork' : ''}">${receiptIcon} ${esc(ans.handoffReceipt.summary)}</div>`)
                 : '';
-              const usageStr = formatUsageMeta(ans.usage);
+              const usageFmt = formatTurnUsage(ans.usage, {
+                agentId: ans.agentId || '',
+                modelId: ans.modelId || ans.modelLabel || '',
+                prevContextTokens: prevCtxSnapshot > 0 ? prevCtxSnapshot : null,
+              });
 
               // Single assistant replies stay quiet and borderless like Classic
               // Chattering (live progress lives in the Bottom Live Strip).
               // Multi-model columns and merge replies show a clean column header.
               const showCardHdr = isMulti || ans.kind === 'merge';
               const showLiveStatus = !showCardHdr && stText && ans.status !== 'running';
+              const ansFullId = String(ans.modelId || '');
+              const ansProvider = ansFullId.includes('/') ? ansFullId.slice(0, ansFullId.indexOf('/')) : '';
+              const subParts = [ansProvider, ans.agentId, ans.effort && ans.effort !== 'normal' ? ans.effort : ''].filter(Boolean);
               const hdrHtml = showCardHdr ? `
                 <div class="answer-hdr">
                   <div class="answer-who">
                     <b>${esc(ans.kind === 'merge' ? 'Merged answer' : (ans.modelLabel || ans.agentId || 'AI'))}</b>
-                    ${ans.agentId ? `<span class="answer-sub">${esc(ans.agentId)}${ans.effort && ans.effort !== 'normal' ? ' · ' + esc(ans.effort) : ''}</span>` : ''}
+                    ${subParts.length ? `<span class="answer-sub">${esc(subParts.join(' · '))}</span>` : ''}
                   </div>
                   ${isMulti && isSelected ? `<span class="answer-current-tag">continues from here</span>` : ''}
                   ${stText ? `<span class="status-pill ${esc(ans.status)}">${esc(stText)}</span>` : ''}
                 </div>
               ` : (showLiveStatus ? `<div class="answer-live-status ${esc(ans.status)}">${esc(stText)}</div>` : '');
 
-              return `<article class="${cardCls} msg assistant" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}">${receipt}${hdrHtml}${renderBlocksHtml(ans, openDetailsSet, { cwd, dgConvKey, inlineWait: isMulti })}<div class="v2-art-slot" data-v2-art-node="${esc(ans.id)}"></div>${aprs.map(renderApprovalHtml).join('')}${ans.errorText ? `<div class="error-banner"><span class="error-banner-text">${esc(ans.errorText)}</span>${ans.status === 'incomplete' || ans.status === 'failed' ? `<button type="button" class="v2-resume-btn" data-resume-node="${esc(ans.id)}" title="${ans.status === 'incomplete' ? 'Continue this interrupted reply with the same model' : 'Retry this reply with the same model'}">${ans.status === 'incomplete' ? 'Resume' : 'Retry'}</button>` : ''}</div>` : ''}<div class="turn-actions">${usageStr ? `<span class="turn-usage">${esc(usageStr)}</span>` : ''}${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}${ans.text ? `<button type="button" class="turn-action-btn msg-read v2-msg-read" data-read-node="${esc(ans.id)}" title="Read aloud">read</button>` : ''}${isMulti ? `<button type="button" class="turn-action-btn" data-select-head="${esc(ans.id)}">${isSelected ? '✓ continuing here' : 'continue here'}</button>` : `<button type="button" class="turn-action-btn" data-branch-node="${esc(ans.id)}" title="Branch from here">branch</button>`}${ans.kind === 'assistant' && ans.status !== 'running' ? `<button type="button" class="turn-action-btn" data-regen-user="${esc(node.id)}" title="Ask again for another reply side by side">regenerate</button>` : ''}</div></article>`;
+              const ansDelegs = collectDelegs(ans);
+              const uDelegHtml = renderUniversalDelegationsHtml(ans, ansDelegs, openDetailsSet, { descCountById, canAct });
+              return `<article class="${cardCls} msg assistant" data-node-id="${esc(ans.id)}" data-node-kind="${esc(ans.kind)}" data-status="${esc(ans.status)}">${receipt}${hdrHtml}${renderBlocksHtml(ans, openDetailsSet, { cwd, dgConvKey, inlineWait: isMulti })}${uDelegHtml}<div class="v2-art-slot" data-v2-art-node="${esc(ans.id)}"></div>${aprs.map(renderApprovalHtml).join('')}${ans.errorText ? `<div class="error-banner"><span class="error-banner-text">${esc(ans.errorText)}</span>${ans.status === 'incomplete' || ans.status === 'failed' ? `<button type="button" class="v2-resume-btn" data-resume-node="${esc(ans.id)}" title="${ans.status === 'incomplete' ? 'Continue this interrupted reply with the same model' : 'Retry this reply with the same model'}">${ans.status === 'incomplete' ? 'Resume' : 'Retry'}</button>` : ''}</div>` : ''}<div class="turn-actions">${usageFmt.text ? `<button type="button" class="turn-usage" data-inspect-context title="${esc(usageFmt.title)}">${esc(usageFmt.text)}</button>` : ''}${ans.text ? `<button type="button" class="turn-action-btn" data-copy-node="${esc(ans.id)}" title="Copy message Markdown">copy</button>` : ''}${ans.text ? `<button type="button" class="turn-action-btn msg-read v2-msg-read" data-read-node="${esc(ans.id)}" title="Read aloud">read</button>` : ''}${ans.text && ans.status !== 'running' ? `<button type="button" class="turn-action-btn" data-notebook-node="${esc(ans.id)}" title="Turn this answer into a runnable Markdown rat notebook">notebook</button>` : ''}${isMulti ? `<button type="button" class="turn-action-btn" data-select-head="${esc(ans.id)}">${isSelected ? '✓ continuing here' : 'continue here'}</button>` : `<button type="button" class="turn-action-btn" data-branch-node="${esc(ans.id)}" title="Branch from here inside this conversation">branch</button>`}<button type="button" class="turn-action-btn" data-fork-node="${esc(ans.id)}" title="Duplicate conversation through this message into a separate conversation">fork</button>${ans.kind === 'assistant' && ans.status !== 'running' ? `<button type="button" class="turn-action-btn" data-regen-user="${esc(node.id)}" title="Ask again for another reply side by side">regenerate</button>` : ''}</div></article>`;
             }).join('');
 
             const multiBar = isMulti && completedAssistants.length >= 2 ? `
@@ -709,6 +1093,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
         i += consumed;
       }
     } else if (node.kind === 'compact') {
+      prevContextTokens = 0;
       const sig = nodeSignature(node, null, 'compact');
       rows.push({
         key: `compact:${node.id}`,
@@ -725,42 +1110,59 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet) {
       const showModelBar = curModelKey && lastModelKey && curModelKey !== lastModelKey;
       const barLabel = showModelBar ? ('model → ' + modelLabelFor(node)) : '';
       if (curModelKey) lastModelKey = curModelKey;
-      const sig = nodeSignature(node, aprs, 'solo:' + barLabel);
+      const soloDelegs = collectDelegs(node);
+      const sig = nodeSignature(node, aprs, 'solo:' + barLabel + '|ud:' + delegationListSig(soloDelegs, descCountById));
       rows.push({
         key: `solo:${node.id}`,
         sig,
         isAssistantGroup: true,
         nodes: [node],
-        render: () => `<div class="turn-answers-wrap">${showModelBar ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>` : ''}<article class="answer-card single-prose msg assistant" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}">${renderBlocksHtml(node, openDetailsSet, { cwd, dgConvKey })}<div class="v2-art-slot" data-v2-art-node="${esc(node.id)}"></div>${aprs.map(renderApprovalHtml).join('')}</article></div>`,
+        render: () => `<div class="turn-answers-wrap">${showModelBar ? `<div class="modelbar"><span>${esc(barLabel)}</span></div>` : ''}<article class="answer-card single-prose msg assistant" data-node-id="${esc(node.id)}" data-node-kind="${esc(node.kind)}">${renderBlocksHtml(node, openDetailsSet, { cwd, dgConvKey })}${renderUniversalDelegationsHtml(node, soloDelegs, openDetailsSet, { descCountById, canAct })}<div class="v2-art-slot" data-v2-art-node="${esc(node.id)}"></div>${aprs.map(renderApprovalHtml).join('')}</article></div>`,
       });
     }
   }
   return rows;
 }
 
-export function renderTimeline({
-  store,
-  listEl,
-  queueEl,
-  welcomeEl,
-  onEditTurn,
-  onBranchFrom,
-  onIncludeAll,
-  onNodeRendered = null,
-  onReadAloud = null,
-  onResumeNode = null,
-  onToast,
-}) {
+export function renderTimeline(args) {
+  const {
+    store,
+    listEl,
+    queueEl,
+    welcomeEl,
+    expandAll = false,
+    onEditTurn,
+    onBranchFrom,
+    onForkFrom = null,
+    onOpenConversation = null,
+    onIncludeAll,
+    onInspectPart = null,
+    onInspectImage = null,
+    onInspectContext = null,
+    onInspectHandoff = null,
+    onNodeRendered = null,
+    onBatchRendered = null,
+    onReadAloud = null,
+    onMakeNotebook = null,
+    onResumeNode = null,
+    onToast,
+  } = args;
   const path = store.getActivePath();
   welcomeEl.hidden = path.length > 0 || store.queue.length > 0;
 
   if (!listEl._openDetails) listEl._openDetails = new Map();
   const openDetailsSet = listEl._openDetails;
 
-  // Reset detail preferences when switching to a different conversation.
+  // Reset detail preferences and tail window when switching to a different conversation.
   if (listEl._convId !== store.activeConvId) {
     listEl._convId = store.activeConvId;
+    listEl._visibleTail = INITIAL_VISIBLE_ROWS;
     openDetailsSet.clear();
+  }
+  if (expandAll) {
+    listEl._visibleTail = Infinity;
+  } else if (!listEl._visibleTail) {
+    listEl._visibleTail = INITIAL_VISIBLE_ROWS;
   }
 
   const approvalsByNode = new Map();
@@ -770,8 +1172,47 @@ export function renderTimeline({
     approvalsByNode.set(a.nodeId, arr);
   }
 
-  const rows = buildRowDescriptors(store, approvalsByNode, openDetailsSet);
+  const allRows = buildRowDescriptors(store, approvalsByNode, openDetailsSet);
   const cwd = (store.conversation && store.conversation.cwd) || store.draftCwd || '';
+
+  // Tail-window very long histories so opening a 200+ turn conversation paints in <15ms.
+  let rows = allRows;
+  if (allRows.length > listEl._visibleTail) {
+    const hiddenCount = allRows.length - listEl._visibleTail;
+    rows = [
+      {
+        key: '__older__',
+        sig: `older:${hiddenCount}`,
+        nodes: [],
+        render: () => `
+          <div class="v2-older-bar">
+            <button type="button" class="v2-older-btn" data-load-older>Show earlier turns (${hiddenCount} older)</button>
+            <button type="button" class="v2-older-all-btn" data-load-all-older>Show all</button>
+          </div>
+        `,
+      },
+      ...allRows.slice(hiddenCount),
+    ];
+  }
+
+  const forkedFrom = store.conversation && store.conversation.meta && store.conversation.meta.forkedFrom;
+  if (forkedFrom && forkedFrom.conversationId) {
+    const srcTitle = String(forkedFrom.title || 'the original conversation').replace(/^⤔\s*/, '').trim() || 'the original conversation';
+    rows = [
+      {
+        key: '__fork_origin__',
+        sig: `fork:${forkedFrom.conversationId}:${srcTitle}`,
+        nodes: [],
+        render: () => `
+          <div class="v2-fork-origin">
+            <span>⤔ Separate conversation · forked from</span>
+            <button type="button" class="v2-fork-origin-link" data-open-fork-source="${esc(forkedFrom.conversationId)}">${esc(srcTitle)}</button>
+          </div>
+        `,
+      },
+      ...rows,
+    ];
+  }
 
   // Map existing row containers by stable data-row-key for zero-wipe reconciliation!
   const existingByKey = new Map();
@@ -792,6 +1233,7 @@ export function renderTimeline({
   }
 
   let cursor = listEl.firstElementChild;
+  const mutatedWraps = [];
   for (const row of rows) {
     let wrap = existingByKey.get(row.key);
     let mutated = false;
@@ -837,13 +1279,28 @@ export function renderTimeline({
         mutated = true;
       }
     }
-    if (mutated && typeof onNodeRendered === 'function') {
-      try { onNodeRendered(wrap, cwd, row.nodes || []); } catch {}
+    if (mutated) {
+      mutatedWraps.push(wrap);
+      if (typeof onNodeRendered === 'function') {
+        try { onNodeRendered(wrap, cwd, row.nodes || []); } catch {}
+      }
     }
+  }
+  if (mutatedWraps.length && typeof onBatchRendered === 'function') {
+    try { onBatchRendered(listEl, cwd, mutatedWraps); } catch {}
   }
 
   // Render queued messages strictly BELOW the timeline!
-  const queueSig = JSON.stringify((store.queue || []).map(q => [q.id, q.state, q.envelope && q.envelope.text]));
+  const runningSubs = typeof store.getActiveRunningSubagents === 'function' ? store.getActiveRunningSubagents() : [];
+  const waitingLabel = runningSubs.length === 1
+    ? `waiting on ${runningSubs[0].title || runningSubs[0].role || 'subagent'} · runs next`
+    : runningSubs.length > 1
+      ? `waiting on ${runningSubs.length} subagents · runs next`
+      : 'queued · runs next';
+  const queueSig = JSON.stringify({
+    waitingLabel,
+    items: (store.queue || []).map(q => [q.id, q.state, q.envelope && q.envelope.text]),
+  });
   if (store.queue && store.queue.length) {
     queueEl.hidden = false;
     if (queueEl.dataset.queueSig !== queueSig) {
@@ -857,8 +1314,8 @@ export function renderTimeline({
       ` : '') + store.queue.map(q => `
         <div class="queue-card" data-queue-id="${esc(q.id)}">
           <div class="queue-body">
-            <div class="queue-label">${q.state === 'held' ? 'held · paused' : 'queued · runs next'}</div>
-            <div class="queue-text">${esc((q.envelope && q.envelope.text) || '')}</div>
+            <div class="queue-label">${esc(q.state === 'held' ? 'held · paused' : waitingLabel)}</div>
+            <div class="queue-text">${esc((q.envelope && q.envelope.text) || ((q.envelope && q.envelope.parts) || []).filter(p => p && p.kind === 'pasted').map(p => p.label || 'Pasted text').join(' · ') || '')}</div>
           </div>
           <button type="button" class="turn-action-btn" data-cancel-queue="${esc(q.id)}">cancel</button>
         </div>
@@ -872,7 +1329,7 @@ export function renderTimeline({
     }
   }
 
-  listEl._handlers = { onEditTurn, onBranchFrom, onIncludeAll, onReadAloud, onResumeNode, onToast, store };
+  listEl._handlers = { onEditTurn, onBranchFrom, onForkFrom, onOpenConversation, onIncludeAll, onInspectPart, onInspectImage, onInspectContext, onInspectHandoff, onReadAloud, onMakeNotebook, onResumeNode, onToast, store, renderArgs: args };
   queueEl._handlers = { onToast, store };
 }
 
@@ -896,10 +1353,113 @@ export function bindTimelineEvents(listEl, queueEl) {
     if (btn && !btn.disabled) btn.click();
   });
 
+  const expandOlder = all => {
+    const h = listEl._handlers;
+    if (!h || !h.renderArgs) return;
+    const sc = listEl.closest('.timeline-scroll');
+    const prevHeight = sc ? sc.scrollHeight : 0;
+    const prevTop = sc ? sc.scrollTop : 0;
+    listEl._visibleTail = all ? Infinity : ((listEl._visibleTail || INITIAL_VISIBLE_ROWS) + LOAD_OLDER_STEP);
+    renderTimeline(h.renderArgs);
+    if (sc && sc.scrollHeight > prevHeight) {
+      sc.scrollTop = prevTop + (sc.scrollHeight - prevHeight);
+    }
+  };
+
+  // Auto-load older turns smoothly when the user scrolls up to the top of a long conversation.
+  const scrollHost = listEl.closest('.timeline-scroll');
+  if (scrollHost && !scrollHost._v2OlderScrollBound) {
+    scrollHost._v2OlderScrollBound = true;
+    scrollHost.addEventListener('scroll', () => {
+      if (scrollHost.scrollTop > 120) return;
+      if (!listEl.querySelector('[data-load-older]')) return;
+      if (listEl._olderAutoLock) return;
+      listEl._olderAutoLock = true;
+      requestAnimationFrame(() => {
+        try {
+          if (scrollHost.scrollTop <= 120 && listEl.querySelector('[data-load-older]')) {
+            expandOlder(false);
+          }
+        } finally {
+          listEl._olderAutoLock = false;
+        }
+      });
+    }, { passive: true });
+  }
+
   listEl.addEventListener('click', async e => {
     const h = listEl._handlers;
     if (!h) return;
     const { store, onEditTurn, onBranchFrom, onIncludeAll, onToast } = h;
+
+    if (e.target.closest('[data-load-older]')) {
+      e.preventDefault();
+      expandOlder(false);
+      return;
+    }
+    if (e.target.closest('[data-load-all-older]')) {
+      e.preventDefault();
+      expandOlder(true);
+      return;
+    }
+
+    const openDelegConvBtn = e.target.closest('[data-open-deleg-conv]');
+    if (openDelegConvBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetId = openDelegConvBtn.dataset.openDelegConv;
+      if (targetId && h.onOpenConversation) h.onOpenConversation(targetId);
+      return;
+    }
+
+    const openDelegGraphBtn = e.target.closest('[data-open-deleg-graph]');
+    if (openDelegGraphBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const delId = openDelegGraphBtn.dataset.openDelegGraph;
+      if (h.onOpenDelegationGraph) h.onOpenDelegationGraph(delId);
+      return;
+    }
+
+    const delegCtrlBtn = e.target.closest('[data-deleg-control]');
+    if (delegCtrlBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = delegCtrlBtn.dataset.delegId;
+      const action = delegCtrlBtn.dataset.delegControl;
+      if (!id || !action) return;
+      delegCtrlBtn.disabled = true;
+      try {
+        await api(`/api/v2/delegations/${encodeURIComponent(id)}/control`, { method: 'POST', body: { action } });
+        await store.refreshDelegationGraph();
+        onToast(action === 'cancel' ? 'Delegation subtree stopped.' : `Delegation ${action}d.`);
+      } catch (err) {
+        onToast((err && err.message) || 'Could not control delegation.');
+      } finally {
+        if (delegCtrlBtn.isConnected) delegCtrlBtn.disabled = false;
+      }
+      return;
+    }
+
+    const delegRevBtn = e.target.closest('[data-deleg-review]');
+    if (delegRevBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = delegRevBtn.dataset.delegId;
+      const review = delegRevBtn.dataset.delegReview;
+      if (!id || !review) return;
+      delegRevBtn.disabled = true;
+      try {
+        await api(`/api/v2/delegations/${encodeURIComponent(id)}/review`, { method: 'POST', body: { review } });
+        await store.refreshDelegationGraph();
+        onToast(`Marked delegation ${review}.`);
+      } catch (err) {
+        onToast((err && err.message) || 'Could not record review.');
+      } finally {
+        if (delegRevBtn.isConnected) delegRevBtn.disabled = false;
+      }
+      return;
+    }
 
     const openSubBtn = e.target.closest('[data-open-subagent-id]');
     if (openSubBtn) {
@@ -950,6 +1510,15 @@ export function bindTimelineEvents(listEl, queueEl) {
       return;
     }
 
+    const nbBtn = e.target.closest('[data-notebook-node]');
+    if (nbBtn) {
+      const node = store.nodes.get(nbBtn.dataset.notebookNode);
+      if (node && node.text && h.onMakeNotebook) {
+        h.onMakeNotebook(nbBtn, node);
+      }
+      return;
+    }
+
     const resumeBtn = e.target.closest('[data-resume-node]');
     if (resumeBtn) {
       const node = store.nodes.get(resumeBtn.dataset.resumeNode);
@@ -967,11 +1536,64 @@ export function bindTimelineEvents(listEl, queueEl) {
       return;
     }
 
+    const toggleFoldBtn = e.target.closest('[data-toggle-user-fold]');
+    if (toggleFoldBtn) {
+      e.preventDefault();
+      const nodeId = toggleFoldBtn.dataset.toggleUserFold;
+      if (nodeId) {
+        if (!listEl._openDetails) listEl._openDetails = new Map();
+        const key = 'user-expand:' + nodeId;
+        const wasOpen = Boolean(listEl._openDetails.get(key));
+        if (wasOpen) listEl._openDetails.delete(key);
+        else listEl._openDetails.set(key, true);
+        if (h.renderArgs) renderTimeline(h.renderArgs);
+        if (wasOpen) {
+          const turnEl = listEl.querySelector(`.turn-user[data-node-id="${CSS.escape(nodeId)}"]`);
+          const sc = listEl.closest('.timeline-scroll');
+          if (turnEl && sc) {
+            const tr = turnEl.getBoundingClientRect();
+            const sr = sc.getBoundingClientRect();
+            if (tr.top < sr.top) turnEl.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      }
+      return;
+    }
+
+    const jumpReplyBtn = e.target.closest('[data-jump-reply]');
+    if (jumpReplyBtn) {
+      e.preventDefault();
+      const row = jumpReplyBtn.closest('.timeline-row');
+      const nextRow = row && row.nextElementSibling;
+      if (nextRow) nextRow.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+
+    const inspectImgBtn = e.target.closest('[data-inspect-turn-img]');
+    if (inspectImgBtn) {
+      e.preventDefault();
+      const src = inspectImgBtn.dataset.inspectTurnImg;
+      const label = inspectImgBtn.dataset.inspectTurnImgLabel || 'Image';
+      if (src && typeof h.onInspectImage === 'function') h.onInspectImage({ src, label });
+      return;
+    }
+
+    const inspectPartBtn = e.target.closest('[data-inspect-turn-part]');
+    if (inspectPartBtn) {
+      e.preventDefault();
+      const [nodeId, idxStr] = String(inspectPartBtn.dataset.inspectTurnPart || '').split(':');
+      const node = nodeId && store.nodes.get(nodeId);
+      const part = node && Array.isArray(node.parts) ? node.parts[Number(idxStr)] : null;
+      if (part && h.onInspectPart) h.onInspectPart(part);
+      return;
+    }
+
     const copyNodeBtn = e.target.closest('[data-copy-node]');
     if (copyNodeBtn) {
       const node = store.nodes.get(copyNodeBtn.dataset.copyNode);
-      if (node && node.text) {
-        navigator.clipboard?.writeText(node.text).catch(() => {});
+      const textToCopy = node ? (node.kind === 'user' ? userCopyText(node) : (node.text || '')) : '';
+      if (textToCopy) {
+        navigator.clipboard?.writeText(textToCopy).catch(() => {});
         const prev = copyNodeBtn.textContent;
         copyNodeBtn.textContent = 'copied';
         setTimeout(() => { if (copyNodeBtn.isConnected) copyNodeBtn.textContent = prev; }, 1200);
@@ -1001,6 +1623,19 @@ export function bindTimelineEvents(listEl, queueEl) {
         writeInBtn.disabled = false;
         if (input) input.disabled = false;
       }
+      return;
+    }
+
+    const inspectCtxBtn = e.target.closest('[data-inspect-context]');
+    if (inspectCtxBtn && typeof h.onInspectContext === 'function') {
+      h.onInspectContext('window');
+      return;
+    }
+
+    const inspectHandoffBtn = e.target.closest('[data-inspect-handoff]');
+    if (inspectHandoffBtn && typeof h.onInspectHandoff === 'function') {
+      const node = store.nodes.get(inspectHandoffBtn.dataset.inspectHandoff);
+      if (node && node.handoffReceipt) h.onInspectHandoff(node);
       return;
     }
 
@@ -1089,6 +1724,19 @@ export function bindTimelineEvents(listEl, queueEl) {
       return;
     }
 
+    const forkBtn = e.target.closest('[data-fork-node]');
+    if (forkBtn && typeof h.onForkFrom === 'function') {
+      const node = store.nodes.get(forkBtn.dataset.forkNode);
+      if (node) h.onForkFrom(node, forkBtn);
+      return;
+    }
+
+    const openSourceBtn = e.target.closest('[data-open-fork-source]');
+    if (openSourceBtn && typeof h.onOpenConversation === 'function') {
+      h.onOpenConversation(openSourceBtn.dataset.openForkSource);
+      return;
+    }
+
     const incBtn = e.target.closest('[data-include-all]');
     if (incBtn) {
       onIncludeAll(incBtn.dataset.includeAll);
@@ -1108,6 +1756,25 @@ export function bindTimelineEvents(listEl, queueEl) {
         onToast(err.message);
       } finally {
         mergeBtn.disabled = false;
+      }
+      return;
+    }
+
+    // Touch tap-to-reveal for hover-hidden message actions (covers phones with S-Pen/stylus where hover may report hover: hover).
+    const isTouch = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(hover: none), (pointer: coarse)').matches;
+    if (isTouch && !e.target.closest('button, a, input, textarea, select, summary, label, .turn-actions')) {
+      const sel = typeof window.getSelection === 'function' ? String(window.getSelection() || '').trim() : '';
+      if (!sel) {
+        const card = e.target.closest('.turn-user, .answer-card');
+        if (card) {
+          const wasOpen = card.classList.contains('actions-open');
+          for (const other of listEl.querySelectorAll('.actions-open')) {
+            if (other !== card) other.classList.remove('actions-open');
+          }
+          card.classList.toggle('actions-open', !wasOpen);
+        }
       }
     }
   });

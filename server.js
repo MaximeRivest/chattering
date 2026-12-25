@@ -277,17 +277,70 @@ function clearSignInCookieHeaders(req, { legacyToo = false } = {}) {
   const names = [signInCookieName(), LEGACY_SIGN_IN_COOKIE, ...(legacyToo ? ['chattering'] : [])];
   return names.filter(n => cookieValue(req, n)).map(n => authGuard.cookieHeader(n, '', req, { maxAge: 0 }));
 }
-function moveLegacySignInCookie(req, res) {
+// Sliding cookie renewal: re-issue the sign-in cookie periodically during active
+// use so a browser that stays open (or works through an Anywhere link for > 30
+// days) never silently hits Max-Age expiry. Throttled per (secret, host, UA).
+const COOKIE_RENEW_MS = process.env.CHATTERING_COOKIE_RENEW_MS != null && process.env.CHATTERING_COOKIE_RENEW_MS !== ''
+  ? Math.max(0, Number(process.env.CHATTERING_COOKIE_RENEW_MS))
+  : 6 * 3600 * 1000;
+const cookieRenewedAt = new Map();
+function cookieRenewKey(secret, req) {
+  const host = String((req && req.headers && req.headers.host) || '').toLowerCase().replace(/:\d+$/, '');
+  const ua = String((req && req.headers && req.headers['user-agent']) || '');
+  return crypto.createHash('sha256').update(secret + '\0' + host + '\0' + ua).digest('hex').slice(0, 32);
+}
+function markCookieRenewed(secret, req, now = Date.now()) {
+  const key = cookieRenewKey(secret, req);
+  cookieRenewedAt.delete(key);
+  cookieRenewedAt.set(key, now);
+  if (cookieRenewedAt.size > 1024) cookieRenewedAt.delete(cookieRenewedAt.keys().next().value);
+}
+function signInRenewalHeaders(req, identity) {
+  if (!LAN_TOKEN || !identity || identity.via !== 'cookie' || identity.expiresAt) return [];
   const used = signInCookieOf(req);
-  if (!used || used.name === signInCookieName()) {
-    // Signed in by the own name (or a bearer): an aiconvo leftover goes.
-    if (cookieValue(req, LEGACY_SIGN_IN_COOKIE)) res.setHeader('Set-Cookie', [authGuard.cookieHeader(LEGACY_SIGN_IN_COOKIE, '', req, { maxAge: 0 })]);
-    return;
+  if (!used) return [];
+  if (used.name !== signInCookieName()) {
+    // Signed in by an older name: that cookie is this install's. Move it.
+    markCookieRenewed(used.value, req);
+    const headers = [signInCookieHeader(used.value, req), authGuard.cookieHeader(used.name, '', req, { maxAge: 0 })];
+    if (used.name !== LEGACY_SIGN_IN_COOKIE && cookieValue(req, LEGACY_SIGN_IN_COOKIE)) headers.push(authGuard.cookieHeader(LEGACY_SIGN_IN_COOKIE, '', req, { maxAge: 0 }));
+    return headers;
   }
-  // Signed in by an older name: that cookie is this install's. Move it.
-  const headers = [signInCookieHeader(used.value, req), authGuard.cookieHeader(used.name, '', req, { maxAge: 0 })];
-  if (used.name !== LEGACY_SIGN_IN_COOKIE && cookieValue(req, LEGACY_SIGN_IN_COOKIE)) headers.push(authGuard.cookieHeader(LEGACY_SIGN_IN_COOKIE, '', req, { maxAge: 0 }));
-  res.setHeader('Set-Cookie', headers);
+  const headers = [];
+  if (cookieValue(req, LEGACY_SIGN_IN_COOKIE)) headers.push(authGuard.cookieHeader(LEGACY_SIGN_IN_COOKIE, '', req, { maxAge: 0 }));
+  const key = cookieRenewKey(used.value, req);
+  const now = Date.now();
+  const last = cookieRenewedAt.get(key) || 0;
+  if (!last || now - last >= COOKIE_RENEW_MS) {
+    markCookieRenewed(used.value, req, now);
+    headers.push(signInCookieHeader(used.value, req));
+  }
+  return headers;
+}
+function appendSetCookie(res, cookies) {
+  const list = [].concat(cookies || []).filter(Boolean);
+  if (!list.length) return;
+  const prev = res.getHeader('Set-Cookie');
+  const existing = prev ? (Array.isArray(prev) ? prev : [String(prev)]) : [];
+  res.setHeader('Set-Cookie', [...existing, ...list]);
+}
+function refreshSignInCookie(req, res, identity) {
+  appendSetCookie(res, signInRenewalHeaders(req, identity));
+}
+function localHostName(req) {
+  const h = String((req && req.headers && req.headers.host) || '').toLowerCase();
+  if (h.startsWith('127.0.0.1:') || h === '127.0.0.1') return '127.0.0.1';
+  if (h.startsWith('localhost:') || h === 'localhost') return 'localhost';
+  return '';
+}
+function linkReturnUrl(req, identity, linkId, nextPath = '/') {
+  const id = String(linkId || '').trim();
+  if (!id || !identity || !identity.user) return null;
+  const host = localHostName(req);
+  if (!host || !isLocalRequest(req)) return null;
+  const l = anywhereLinks.list().find(x => x.id === id && (identity.tier === 'console' || !x.by || x.by.id === identity.user.id));
+  if (!l) return null;
+  return `http://${host}:${l.port}${safeNext(nextPath)}`;
 }
 // The pages shown before sign-in cannot fetch the icon (every other path
 // needs a signed-in visitor), so they carry it inline.
@@ -324,14 +377,19 @@ function ssoPerson(claims) {
   if (who.email && user.sso) user.sso.email = who.email;
   return user;
 }
-function lanLoginPage(error = '') {
+function lanLoginPage(error = '', { link = '', next = '' } = {}) {
+  const linkId = /^[A-Za-z0-9_-]{1,40}$/.test(String(link || '')) ? String(link) : '';
+  const nextPath = next ? safeNext(next) : '';
+  const ssoHref = linkId
+    ? '/auth/sso?next=' + encodeURIComponent('/?link=' + encodeURIComponent(linkId) + (nextPath && nextPath !== '/' ? '&next=' + encodeURIComponent(nextPath) : ''))
+    : '/auth/sso';
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chattering</title>${FAVICON_LINK}
 <style>html,body{margin:0;background:#fff;color:#000;font:18px/1.4 monospace}main{max-width:28rem;margin:12vh auto;padding:1rem}h1{font-size:1.4rem;margin:0 0 .2rem}h1 small{font-weight:400;font-size:.8rem;color:#555}label,input,button{display:block;width:100%;box-sizing:border-box}input,button{font:inherit;padding:.6rem;margin:.4rem 0;border:2px solid #000;background:#fff;color:#000}button{font-weight:700}p{margin:0 0 1rem}.err{font-weight:700}</style></head>
 <body><main><h1>Chattering <small>by Rockfrog</small></h1><p>Enter your token for this Chattering (your invite link, or the install token from settings → machines). After this, the device stays signed in as you.</p>
 <p><small>On this machine itself: the install token is the file <code>lan-token</code> in Chattering's cache folder, and the Chattering launcher signs the browser in with it.</small></p>
 ${error ? `<p class="err">${error.replace(/</g, '&lt;')}</p>` : ''}
-${ssoConfigured() ? `<p><a href="/auth/sso" style="display:block;text-align:center;padding:.6rem;border:2px solid #000;color:#000;text-decoration:none;font-weight:700">Sign in with ${String(appSettings.sso.name || 'your company account').replace(/[<&"]/g, c => ({ '<': '&lt;', '&': '&amp;', '"': '&quot;' })[c])}</a></p><p><small>or with a token:</small></p>` : ''}
-<form method="post" action="/login"><label for="token">token</label><input id="token" name="token" autocomplete="off" autofocus><button type="submit">open Chattering</button></form></main></body></html>`;
+${ssoConfigured() ? `<p><a href="${ssoHref}" style="display:block;text-align:center;padding:.6rem;border:2px solid #000;color:#000;text-decoration:none;font-weight:700">Sign in with ${String(appSettings.sso.name || 'your company account').replace(/[<&"]/g, c => ({ '<': '&lt;', '&': '&amp;', '"': '&quot;' })[c])}</a></p><p><small>or with a token:</small></p>` : ''}
+<form method="post" action="/login">${linkId ? `<input type="hidden" name="link" value="${escapeHtml(linkId)}">` : ''}${nextPath && nextPath !== '/' ? `<input type="hidden" name="next" value="${escapeHtml(nextPath)}">` : ''}<label for="token">token</label><input id="token" name="token" autocomplete="off" autofocus><button type="submit">open Chattering</button></form></main></body></html>`;
 }
 // The page an invite link lands on: who invited you, to what, your name,
 // and the one command for people who want the project on their own
@@ -1618,6 +1676,35 @@ function pushRelayOrigins() {
   for (const o of String(process.env.CHATTERING_PUSH_ORIGINS || '').split(/[\s,]+/).filter(Boolean)) { try { out.push(new URL(o).origin); } catch {} }
   return [...new Set(out)];
 }
+// Per-person queue of recent notifications for linked desktop helpers
+// (`hotkeys-device.js`), so Wayland/niri/mako desktops get native popups
+// across all workspaces even when browser notifications stay inside the window.
+const desktopNotifyQueues = new Map(); // userId → { seq, items: [{ seq, ...msg }], waiters: Set<fn> }
+function desktopNotifySlot(userId) {
+  let slot = desktopNotifyQueues.get(userId);
+  if (!slot) { slot = { seq: 0, items: [], waiters: new Set() }; desktopNotifyQueues.set(userId, slot); }
+  return slot;
+}
+function desktopNotifyPush(userId, msg) {
+  if (!userId || !msg) return;
+  const slot = desktopNotifySlot(userId);
+  slot.seq += 1;
+  slot.items.push({ seq: slot.seq, kind: msg.kind, title: msg.title, body: msg.body, key: msg.key || null, url: msg.url || '/', tag: msg.tag || null, at: msg.at || Date.now() });
+  if (slot.items.length > 30) slot.items.splice(0, slot.items.length - 30);
+  for (const wake of slot.waiters) { try { wake(); } catch {} }
+  slot.waiters.clear();
+}
+function desktopNotifyWait(userId, since, waitMs) {
+  const slot = desktopNotifySlot(userId);
+  if (slot.seq > since || !waitMs) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); slot.waiters.delete(done); resolve(); };
+    const timer = setTimeout(done, waitMs);
+    if (timer.unref) timer.unref();
+    slot.waiters.add(done);
+  });
+}
+
 function pushing() {
   if (pushState) return pushState;
   const service = pushLib.createPushService({ dir: path.join(DATA_DIR, 'push'), extraOrigins: pushRelayOrigins, log: m => console.log(m) });
@@ -1631,6 +1718,7 @@ function pushing() {
     // In that person's own list (a conversation they have open).
     listed: (key, userId) => { const s = agentReadOf(userId || null); return agentReadLib.isListed(s, key, liveNotify.entryActivityAt(index[key])); },
     unread: pushUnreadFor,
+    onDesktop: desktopNotifyPush,
     log: m => console.error('[push] ' + m),
   });
   pushState = { service, here, notifier, fanouts: new Map() };
@@ -2097,6 +2185,63 @@ async function artifactResolve(identity, params) {
     versions: versions.map(({ sig, ...v }) => v), live: { exists: !!stat, same: liveSame, files: disk ? disk.files : 0 },
     show, head, cap, site: previewLib.siteId(key, root), entry: isDir ? '' : path.basename(abs),
   };
+}
+
+// A short-lived (30 min), signed capability link for opening an artifact or
+// file in an external browser (e.g. phone Chrome when the Chattering app is
+// connected over Anywhere and cannot route previews.<relay> outside its
+// WebView). Served at /b/<cap>/<version>/<entry> on siteHome (public TLS) or
+// the preview listener, sandboxed into an opaque origin for HTML.
+const BROWSER_LINK_TTL_MS = 30 * 60 * 1000;
+function browserLinkBase() {
+  const pub = typeof siteHome !== 'undefined' && siteHome ? siteHome.status() : null;
+  if (pub && pub.url) return { base: pub.url.replace(/\/+$/, ''), where: 'public' };
+  if (appSettings.shareBase) return { base: String(appSettings.shareBase).replace(/\/+$/, ''), where: 'public' };
+  const tailnet = tailnetName();
+  if (tailnet) return { base: `https://${tailnet}:${PREVIEW_TAILNET_PORT}`, where: 'tailnet' };
+  if (!isLoopback(HOST)) {
+    const ip = lanAddresses()[0];
+    if (ip) return { base: `https://${ip}:${PREVIEW_TLS_PORT}`, where: 'lan' };
+  }
+  return { base: `http://localhost:${PREVIEW_PORT}`, where: 'local' };
+}
+async function artifactBrowserLink(identity, body) {
+  const { base, where } = browserLinkBase();
+  const expiresAt = Date.now() + BROWSER_LINK_TTL_MS;
+  if (body && body.kind === 'file') {
+    const io = viewerIo(identity);
+    const rawPath = String(body.path || '').trim();
+    if (!rawPath) throw Object.assign(new Error('Which file?'), { status: 400 });
+    const abs = path.resolve(rawPath.startsWith('~/') ? path.join(io.home, rawPath.slice(2)) : rawPath);
+    assertPathAccess(identity, abs, 'see');
+    let stat;
+    try { stat = await io.stat(abs); } catch { throw Object.assign(new Error('File not found.'), { status: 404 }); }
+    if (stat.isDirectory()) throw Object.assign(new Error('Cannot open a folder as a single file.'), { status: 400 });
+    const entry = path.basename(abs);
+    const cap = previewCaps.sign({ u: identity.user.id, k: '', r: path.dirname(abs), e: entry, f: 1, b: 1 }, BROWSER_LINK_TTL_MS);
+    return { url: `${base}/b/${cap}/live/${encodeURIComponent(entry)}`, expiresAt, where };
+  }
+  const r = await artifactResolve(identity, {
+    id: body && body.id,
+    path: body && body.path,
+    head: (body && body.head) || '',
+    type: (body && body.type) || 'auto',
+    title: (body && body.title) || '',
+  });
+  const ver = body && /^[a-f0-9]{64}$/.test(String(body.version || '')) ? String(body.version) : (r.show || 'live');
+  const root = r.isDir ? r.path : path.dirname(r.path);
+  const recorded = r.recordedPath || r.path;
+  const recordedRoot = r.isDir ? recorded : path.dirname(recorded);
+  const cap = previewCaps.sign({
+    u: identity.user.id,
+    k: String(body.id || ''),
+    r: root,
+    ...(recordedRoot !== root ? { o: recordedRoot } : {}),
+    e: r.isDir ? '' : path.basename(r.path),
+    t: r.kind === 'slides' ? 'slides' : undefined,
+    b: 1,
+  }, BROWSER_LINK_TTL_MS);
+  return { url: `${base}/b/${cap}/${ver}/${r.entry ? encodeURIComponent(r.entry) : ''}`, expiresAt, where };
 }
 
 // The HTML of a widget: the arguments of its `show` tool call, read from the
@@ -10052,6 +10197,17 @@ const anywhereLinks = anywhereLinksLib.createAnywhereLinks({
     if (!identity || !identity.user) return false;
     return identity.tier === 'console' || !link.by || identity.user.id === link.by.id;
   },
+  refreshCookie: req => {
+    const identity = identifyRequest(req);
+    return identity ? signInRenewalHeaders(req, identity) : [];
+  },
+  signInUrl: (req, link) => {
+    const host = localHostName(req) || 'localhost';
+    const next = safeNext(String(req.url || '/'));
+    const qs = new URLSearchParams({ link: link.id });
+    if (next && next !== '/') qs.set('next', next);
+    return `http://${host}:${PORT}/?${qs.toString()}`;
+  },
   local: (req, res, link) => linkWayBack(req, res, link),
   onChange: () => { clearTimeout(anywhereTimer); anywhereTimer = setTimeout(() => broadcast({ type: 'anywhere' }), 150); localMachines.publish().catch(() => {}); },
   log: m => console.error(m),
@@ -10153,8 +10309,10 @@ function settingsResponse(identity = ownerIdentity()) {
     // The frog's memory switch (design/102), its own, beside the background work.
     frog: { memory: typeof theFrog !== 'undefined' ? theFrog.memoryOn() : true },
     resolved: {
-      provider: appSettings.usePiDefault ? piDefault.provider : appSettings.provider,
-      model: appSettings.usePiDefault ? piDefault.model : appSettings.model,
+      harness: appSettings.harness || 'pi',
+      account: appSettings.account || 'default',
+      provider: appSettings.harness && appSettings.harness !== 'pi' ? '' : (appSettings.usePiDefault ? piDefault.provider : appSettings.provider),
+      model: appSettings.harness && appSettings.harness !== 'pi' ? appSettings.model : (appSettings.usePiDefault ? piDefault.model : appSettings.model),
       label: currentModelLabel(),
       contextTokens: piContextTokens(),
       thinking: appSettings.thinking,
@@ -11501,16 +11659,130 @@ function splitTextToTokenBudget(text, tokenBudget) {
   return parts;
 }
 
-// One `pi -p` call: the transport of Chattering's AI programs (pirouter.js,
-// ai-programs.js). The system message goes to --system-prompt as a file, the
-// user message on standard input. Tool-less, session-less, on the model
-// settings → model names, with the call context the program runs in
-// (modelCallContext: automatic or asked for, the background kind, the
+// hub-own: internal model usage ledger (shared by Pi and non-Pi single-turn calls)
+function recordInternalUsage(finalMessage, ctx, runAs) {
+  if (!finalMessage || !finalMessage.usage) return;
+  const record = {
+    type: 'message', id: crypto.randomUUID(), parentId: null,
+    timestamp: new Date(finalMessage.timestamp || Date.now()).toISOString(),
+    chatteringCategory: 'internal',
+    ...(ctx && ctx.purpose ? { chatteringPurpose: String(ctx.purpose) } : {}),
+    // The person the call is for, when one is (a made program's endpoint):
+    // their usage, and their budget, rather than background work.
+    ...(ctx && (ctx.person || runAs) ? { chatteringPerson: String(ctx.person || runAs.user.id) } : {}),
+    message: { ...finalMessage, content: [] },
+  };
+  try { fs.appendFileSync(INTERNAL_USAGE_FILE, JSON.stringify(record) + '\n', { mode: 0o600 }); } catch {}
+}
+
+// Single-turn, tool-less, ephemeral model call through a non-Pi native harness
+// (`agy`, `claude`, `codex`), executed as the caller's actor (person-ops.js
+// 'model.turn.*' -> harness/single-turn.js). Streams text and thinking deltas
+// and resolves with a Pi-compatible final assistant message.
+async function execHarnessTurn({ target, system, input, signal = null, onDelta = null, onThinking = null, runAs = null, health, automatic, ctx = {} }) {
+  const actor = runAs ? actorOfPrincipal(runAs) : localActor;
+  const label = settingsLib.targetLabel(target, target.harness);
+  const timeoutMs = ctx.timeoutMs || 1800000;
+  let permit = null;
+  let runId = null;
+  const onAbort = () => {
+    if (runId) actor.op('model.turn.stop', runId).catch(() => {});
+  };
+  try {
+    health.setIdentity(label);
+    permit = health.begin({ automatic });
+    if (signal) {
+      if (signal.aborted) throw abortedModelCall();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const started = await actor.op('model.turn.start', {
+      harness: target.harness,
+      account: target.account || 'default',
+      model: target.model || '',
+      thinking: ctx.thinking || target.thinking || appSettings.thinking || 'off',
+      system: String(system || ''),
+      input: String(input || ''),
+    });
+    runId = started && started.id ? started.id : null;
+    if (!runId) throw new Error(target.harness + ' did not start');
+    if (signal && signal.aborted) {
+      onAbort();
+      throw abortedModelCall();
+    }
+    let next = 0;
+    const t0 = Date.now();
+    let lastActivity = t0;
+    for (;;) {
+      if (signal && signal.aborted) {
+        onAbort();
+        throw abortedModelCall();
+      }
+      const snap = await actor.op('model.turn.read', runId, next);
+      if (snap && Array.isArray(snap.events) && snap.events.length) {
+        lastActivity = Date.now();
+        for (const ev of snap.events) {
+          if (ev.type === 'text_delta' && onDelta) onDelta(String(ev.delta || ''));
+          else if (ev.type === 'thinking_delta' && onThinking) onThinking(String(ev.delta || ''));
+        }
+        next = Number.isInteger(snap.next) ? snap.next : next + snap.events.length;
+      }
+      if (!snap || snap.done) {
+        if (signal && signal.aborted) throw abortedModelCall();
+        if (snap && snap.error) throw new Error(String(snap.error));
+        const finalMessage = snap && snap.message;
+        if (!finalMessage || finalMessage.role !== 'assistant') throw new Error(target.harness + ' gave no answer');
+        if (finalMessage.stopReason === 'aborted') throw abortedModelCall();
+        if (finalMessage.stopReason === 'error') throw new Error(finalMessage.errorMessage || 'the model call failed');
+        health.success(permit);
+        recordInternalUsage(finalMessage, ctx, runAs);
+        return finalMessage;
+      }
+      const now = Date.now();
+      if (now - t0 > timeoutMs) {
+        onAbort();
+        const err = new Error(`model call timed out after ${Math.round(timeoutMs / 1000)}s`);
+        err.code = 'ETIMEDOUT';
+        throw err;
+      }
+      if (MODEL_ACTIVITY_TIMEOUT_MS > 0 && now - lastActivity > MODEL_ACTIVITY_TIMEOUT_MS) {
+        onAbort();
+        const err = new Error(`model produced no output for ${Math.round(MODEL_ACTIVITY_TIMEOUT_MS / 1000)}s`);
+        err.code = 'MODEL_ACTIVITY_TIMEOUT';
+        throw err;
+      }
+      await new Promise(r => setTimeout(r, 40));
+    }
+  } catch (error) {
+    if (signal && signal.aborted || error.code === 'ABORTED') {
+      health.release(permit);
+      throw abortedModelCall();
+    }
+    if (permit) {
+      error.modelCallFailure = true;
+      health.failure(permit, error);
+    }
+    if (error.code === 'MODEL_CALLS_PAUSED' || error.code === 'MODEL_ACTIVITY_TIMEOUT') throw error;
+    const message = String(error.stderr || '').trim() || error.message;
+    const wrapped = new Error(message);
+    wrapped.code = error.code;
+    wrapped.modelCallFailure = true;
+    throw wrapped;
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+// One single-turn model call: the transport of Chattering's AI programs
+// (pirouter.js, ai-programs.js). Routes through the selected harness: `pi -p`
+// (default) or a native harness (`agy`, `claude`, `codex`) via person-ops.js
+// ('model.turn.*'). Tool-less, session-less, with the call context the program
+// runs in (modelCallContext: automatic or asked for, the background kind, the
 // thinking level, a time limit, a stop signal: a stopped call rejects with
 // code 'ABORTED' and leaves the model's health untouched, since a person's
 // stop is no failure). `onDelta` and `onThinking` receive the reply's text
-// and thinking as Pi writes them. Resolves with Pi's final assistant message;
-// its usage joins the internal usage ledger under the program's name (purpose).
+// and thinking as the model writes them. Resolves with a Pi-compatible final
+// assistant message; its usage joins the internal usage ledger under the
+// program's name (purpose).
 async function piExec({ system, input, signal: ownSignal = null, onDelta = null, onThinking = null }) {
   const ctx = modelCallContext.getStore() || {};
   const signal = ownSignal || ctx.signal || null;
@@ -11523,14 +11795,23 @@ async function piExec({ system, input, signal: ownSignal = null, onDelta = null,
   const background = ctx.background || (automatic ? 'memory' : null);
   if (background && !backgroundAllowed(background)) throw backgroundRefusal(background);
   // A call may go to another model than the settings one (ctx.model:
-  // { provider, model }), with its own health (ctx.health): that model
-  // failing must not pause notes and memory, nor the other way round.
+  // { harness?, account?, provider?, model }), with its own health (ctx.health):
+  // that model failing must not pause notes and memory, nor the other way round.
   // A person on their own account (design/108): the call is theirs, made by
-  // their own Pi, as them, with their models (their last pick, else their Pi
-  // default), never this server's settings model; on a circuit of their own.
+  // their own harness, as them, with their models (their last pick, else their
+  // Pi default), never this server's settings model unless explicitly targeted;
+  // on a circuit of their own.
   const runAs = principalAccount(ctx.principal) ? ctx.principal : null;
   const health = ctx.health || (runAs ? personModelHealth(runAs.walls.account.name) : memoryModelHealth);
-  const own = ctx.model && ctx.model.provider && ctx.model.model ? ctx.model : runAs ? personModelPick(runAs) : null;
+  const explicit = settingsLib.targetHasModel(ctx.model) ? ctx.model : null;
+  const own = explicit || (runAs ? personModelPick(runAs) : (appSettings.harness && appSettings.harness !== 'pi' && appSettings.model ? { harness: appSettings.harness, account: appSettings.account || 'default', provider: '', model: appSettings.model } : null));
+  const harness = own ? settingsLib.normalizeHarness(own.harness) : 'pi';
+  if (harness !== 'pi') {
+    return execHarnessTurn({
+      target: { harness, account: own.account || 'default', provider: '', model: own.model, thinking: own.thinking || '' },
+      system, input, signal, onDelta, onThinking, runAs, health, automatic, ctx,
+    });
+  }
   // Work nobody asked for waits while its plan is short of room: the rest
   // is kept for people (design/109). A person's Pi default is theirs to
   // know, not this server's: their calls without a pick are not held.
@@ -11549,9 +11830,9 @@ async function piExec({ system, input, signal: ownSignal = null, onDelta = null,
   let permit = null;
   let carry = '';
   try {
-    health.setIdentity(own ? own.provider + '/' + own.model : runAs ? 'pi default (' + runAs.walls.account.name + ')' : currentModelLabel());
+    health.setIdentity(own ? settingsLib.targetLabel(own) : runAs ? 'pi default (' + runAs.walls.account.name + ')' : currentModelLabel());
     permit = health.begin({ automatic });
-    const overrides = { ...(ctx.thinking ? { thinking: ctx.thinking } : {}), ...(own ? { usePiDefault: false, provider: own.provider, model: own.model } : runAs ? { usePiDefault: true } : {}) };
+    const overrides = { ...(ctx.thinking ? { thinking: ctx.thinking } : {}), ...(own ? { usePiDefault: false, harness: 'pi', provider: own.provider, model: own.model } : runAs ? { usePiDefault: true, harness: 'pi' } : {}) };
     const pi = runtimeLib.piCommand([...piArgs(Object.keys(overrides).length ? overrides : null), '--mode', 'json', '--system-prompt', tmp]);
     const launched = runAs ? runAs.walls.launch(pi.file, pi.args, { cwd: runAs.walls.account.home }) : null;
     const result = await execFileWithActivityTimeout(
@@ -11587,19 +11868,7 @@ async function piExec({ system, input, signal: ownSignal = null, onDelta = null,
     health.success(permit);
     // JSON mode gives the final provider usage: these no-session calls join
     // the cost reports under the program's name.
-    if (finalMessage.usage) {
-      const record = {
-        type: 'message', id: crypto.randomUUID(), parentId: null,
-        timestamp: new Date(finalMessage.timestamp || Date.now()).toISOString(),
-        chatteringCategory: 'internal',
-        ...(ctx.purpose ? { chatteringPurpose: String(ctx.purpose) } : {}),
-        // The person the call is for, when one is (a made program's endpoint):
-        // their usage, and their budget, rather than background work.
-        ...(ctx.person || runAs ? { chatteringPerson: String(ctx.person || runAs.user.id) } : {}),
-        message: { ...finalMessage, content: [] },
-      };
-      try { fs.appendFileSync(INTERNAL_USAGE_FILE, JSON.stringify(record) + '\n', { mode: 0o600 }); } catch {}
-    }
+    recordInternalUsage(finalMessage, ctx, runAs);
     return finalMessage;
   } catch (error) {
     if (signal && signal.aborted) {
@@ -11626,15 +11895,34 @@ async function piExec({ system, input, signal: ownSignal = null, onDelta = null,
 function personModelPick(principal) {
   const pick = normalizePickedModels(modelPrefs.last[modelPickUserId(principal)]?.models)[0];
   if (!pick || claudeAccountsLib.accountOfProvider(pick.provider) && claudeAccountsLib.accountOfProvider(pick.provider) !== 'default') return null;
-  return { provider: pick.provider, model: pick.modelId };
+  if (pick.provider === 'agy' || pick.provider === 'claude' || pick.provider === 'codex') {
+    return { harness: pick.provider, account: 'default', provider: '', model: pick.modelId };
+  }
+  return { harness: 'pi', account: 'default', provider: pick.provider, model: pick.modelId };
+}
+// Configured optional model override for AI commands & notebook derivation, or null (inherits main model).
+function aiCommandsModel() {
+  const p = appSettings.aiCommands || {};
+  if (!settingsLib.targetHasModel(p)) return null;
+  return {
+    harness: settingsLib.normalizeHarness(p.harness),
+    account: settingsLib.normalizeAccount(p.account),
+    provider: p.provider || '',
+    model: p.model || '',
+    ...(p.thinking ? { thinking: p.thinking } : {}),
+  };
 }
 // What a person's calls are said to answer with.
-function modelLabelFor(identity) {
+function modelLabelFor(identity, { slot = null } = {}) {
+  if (slot === 'aiCommands') {
+    const dedicated = aiCommandsModel();
+    if (dedicated) return settingsLib.targetLabel(dedicated);
+  }
   let principal = null;
   try { principal = identity && identity.user ? principalFor(identity) : null; } catch {}
   if (!principalAccount(principal)) return currentModelLabel();
   const pick = personModelPick(principal);
-  return pick ? pick.provider + '/' + pick.model : 'your Pi default';
+  return pick ? settingsLib.targetLabel(pick) : 'your Pi default';
 }
 // The principal one-off model calls run as for this requester: theirs on
 // their own account, else this server's (null).
@@ -11650,14 +11938,17 @@ function personModelHealth(account) {
 }
 
 // Chattering's own AI programs (ai-programs.js, design/74): FunctAI
-// functions on the model settings → model names, reached through Pi, logged
-// to the FunctAI call log the Programs pages read.
+// functions on the model settings → model names, reached through Pi or a
+// selected harness (agy, claude, codex), logged to the FunctAI call log.
 const OFF_WORDS = new Set(['0', 'false', 'no', 'off']);
 const aiPrograms = require('./ai-programs.js').createAiPrograms({
   piExec,
   chatPost: (url, body, timeoutMs) => httpJson(url, body, timeoutMs),
   voiceEndpoint: () => ({ url: voiceSetting('voiceModelUrl'), model: voiceSetting('voiceModel'), timeoutMs: (modelCallContext.getStore() || {}).timeoutMs || 60000 }),
   lm: () => {
+    if (appSettings.harness && appSettings.harness !== 'pi' && appSettings.model) {
+      return settingsLib.targetLabel(appSettings);
+    }
     const d = readPiDefault();
     const provider = appSettings.usePiDefault ? d.provider : appSettings.provider;
     const model = appSettings.usePiDefault ? d.model : appSettings.model;
@@ -11678,7 +11969,7 @@ function aiProgram(name, inputs, { automatic, background, purpose, thinking, tim
   const ctx = { ...inherited };
   // person: the id of whoever the call is for (usage and budget), when a person asked for it.
   // model, health: another model than the settings one, and its own circuit (piExec).
-  // principal: a person on their own account, whose Pi makes the call (piExec).
+  // principal: a person on their own account, whose harness makes the call (piExec).
   if (principal === undefined && person) principal = ownPrincipalOfPerson(person) || undefined;
   for (const [k, v] of Object.entries({ automatic, background, thinking, timeoutMs, signal, person, model, health, principal })) if (v !== undefined) ctx[k] = v;
   ctx.purpose = purpose || name;
@@ -11687,7 +11978,7 @@ function aiProgram(name, inputs, { automatic, background, purpose, thinking, tim
   if (ctx.automatic) who.automatic = true;
   // The stop signal, this call's or the context's: a program's call is a
   // stream, and closing the stream is what stops it.
-  const lm = ctx.model && ctx.model.provider && ctx.model.model ? ctx.model.provider + '/' + ctx.model.model : null;
+  const lm = settingsLib.targetHasModel(ctx.model) ? settingsLib.targetLabel(ctx.model) : null;
   return modelCallContext.run(ctx, () => aiPrograms.run(name, inputs, { caller: who, onText, onEvent, signal: ctx.signal || null, lm }));
 }
 
@@ -11723,7 +12014,13 @@ function plainStepsLive(key) {
 }
 function plainStepsModel() {
   const p = appSettings.plainSteps || {};
-  return p.provider && p.model ? { provider: p.provider, model: p.model } : null;
+  if (!settingsLib.targetHasModel(p)) return null;
+  return {
+    harness: settingsLib.normalizeHarness(p.harness),
+    account: settingsLib.normalizeAccount(p.account),
+    provider: p.provider || '',
+    model: p.model || '',
+  };
 }
 // The page asks again every few seconds while a group is being written: the
 // few conversations on screens keep their parsed steps until they change.
@@ -11741,7 +12038,7 @@ async function plainStepsIndex(key) {
 }
 const plainSteps = require('./plain-steps.js').createPlainSteps({
   file: path.join(CACHE_DIR, 'plain-steps.json'),
-  model: () => { const m = plainStepsModel(); return m ? m.provider + '/' + m.model : currentModelLabel(); },
+  model: () => { const m = plainStepsModel(); return m ? settingsLib.targetLabel(m) : currentModelLabel(); },
   // Each field as the model writes it; a retry starts the answer again.
   run: async (program, inputs, live) => (await aiProgram(PLAIN_STEPS_PROGRAMS[program], inputs, {
     automatic: true, background: 'steps', thinking: 'off', timeoutMs: 120000,
@@ -17464,9 +17761,14 @@ function broadcastFileActivity(ev) {
     ledgerBroadcastPending.delete(key);
     broadcast({ type: 'file-activity', path: ev.path, project: ev.project || '', ts: ev.ts, actor: ev.actor, producer: ev.producer, convKey: ev.conv_key || null });
     // People have this file open as a shared text: an agent's (or git's)
-    // write on disk becomes one minimal edit in it, cursors kept.
-    if (collab.has('file:' + ev.path)) {
-      fsp.readFile(ev.path, 'utf8').then(text => { if (!text.includes('\0')) collab.fromDisk('file:' + ev.path, text); }).catch(() => {});
+    // write on disk becomes one minimal edit in it, cursors kept. Read as the
+    // path's owner (design/106) so own-account files update too.
+    if (hasCollabForPath(ev.path)) {
+      actorForPath(ev.path).io.readFile(ev.path).then(buf => {
+        const text = Buffer.from(buf).toString('utf8');
+        if (text.includes('\0')) return;
+        reconcileCollabDisk(ev.path, text);
+      }).catch(() => {});
     }
   }, 250);
   ledgerBroadcastPending.set(key, { timer });
@@ -18103,6 +18405,7 @@ async function filesAskTargetResponse(pathValue, projectValue, identity) {
   const inherited = newConversationModels(identity).models[0] || null;
   return {
     path: abs, project, area, continue: candidates[0] || null, candidates: candidates.slice(0, 5), newAllowed: !!(meta && meta.cwd),
+    chatV2: appSettings.chatV2 !== false,
     codexAllowed: !!(meta && meta.cwd) && !codexRefused(identity) && agentsInstalledFor(identity).codex !== false,
     agyAllowed: !!(meta && meta.cwd) && !agyRefused(identity) && agentsInstalledFor(identity).agy !== false,
     defaultModel: inherited,
@@ -18269,6 +18572,14 @@ async function filesAskResponse(body, identity) {
     const modelId = chosenHarness === 'pi' && lead
       ? `${lead.provider}/${lead.modelId}`
       : (typeof body.model === 'string' && body.model ? body.model : null);
+    const accountId = settingsLib.normalizeAccount(body.account);
+    const rawEffort = typeof body.effort === 'string' ? body.effort.trim().toLowerCase() : '';
+    const v2Effort = ['quick', 'normal', 'deep', 'max'].includes(rawEffort)
+      ? rawEffort
+      : (rawEffort === 'low' || rawEffort === 'minimal' || thinking === 'minimal' || thinking === 'low' ? 'quick'
+        : rawEffort === 'high' || rawEffort === 'xhigh' || thinking === 'high' || thinking === 'xhigh' ? 'deep'
+        : rawEffort === 'max' || thinking === 'max' ? 'max'
+        : 'normal');
     const parts = [];
     if (brief) {
       parts.push({ id: 'ask_brief', kind: 'selection', label: path.basename(abs), path: abs, text: brief });
@@ -18283,9 +18594,10 @@ async function filesAskResponse(body, identity) {
       images: Array.isArray(body.images) ? body.images : [],
       targets: [{
         agentId: chosenHarness,
-        accountId: 'default',
+        accountId,
         modelId,
-        effort: thinking === 'high' || thinking === 'xhigh' ? 'deep' : thinking === 'minimal' || thinking === 'low' ? 'quick' : 'normal',
+        ...(typeof body.modelLabel === 'string' && body.modelLabel.trim() ? { modelLabel: body.modelLabel.trim().slice(0, 120) } : {}),
+        effort: v2Effort,
       }],
       accessMode: 'full',
     });
@@ -19329,6 +19641,7 @@ async function releaseSharedFilesUnder(identity, abs) {
     const other = collab.people(name).find(p => p.id !== me);
     if (other) throw Object.assign(new Error(`${other.name || 'Someone'} has ${path.basename(name.slice(5))} open right now. Try again once they have left it.`), { status: 409 });
   }
+  await inkLive.releaseUnder(abs);
   for (const name of names) collab.close(name);
   await Promise.allSettled([...collabSaving]);
 }
@@ -19601,7 +19914,10 @@ async function fileReadResponse(pathValue, key = '', reviewId = '') {
 function collabDiskWritten(abs, text, fromCollab) {
   const name = 'file:' + abs;
   if (fromCollab) collab.markSaved(name, text);
-  else if (collab.has(name)) collab.fromDisk(name, text);
+  else {
+    if (collab.has(name)) collab.fromDisk(name, text);
+    syncShareEmbedsForFile(abs, text);
+  }
 }
 // The editor's save for a person on their own account (design/105): their
 // host writes it as them; this server keeps its records of the text.
@@ -19609,12 +19925,17 @@ async function fileSaveAs(mine, abs, body, user) {
   if (typeof body.text !== 'string') throw new Error('missing text');
   const text = body.text;
   const saved = await accountFiles.saveText(mine.host, abs, text, { baseSha: body.baseSha || null });
+  return recordFileSave(abs, body, user, saved);
+}
+function recordFileSave(abs, body, user, saved) {
+  const text = body.text;
   observeFileHistory(abs, { text: saved.oldText, state: saved.oldState, source: 'before editor save' });
+  const archiveFrom = fileArchive?.latestId(abs);
   collabDiskWritten(abs, text, body.fromCollab);
   const historyWarning = observeFileHistory(abs, { text, actor: 'human', source: 'editor save' });
   if (saved.oldText !== text) {
     const delta = docLineDelta(saved.oldText, text);
-    ledgerRecordEditorSave(abs, { added: delta.added, removed: delta.removed, chars: docCharDelta(saved.oldText, text), sha: saved.sha, actor: 'human', input: body.input || 'keyboard', user });
+    ledgerRecordEditorSave(abs, { added: delta.added, removed: delta.removed, chars: docCharDelta(saved.oldText, text), sha: saved.sha, actor: 'human', input: body.input || 'keyboard', user, archiveFrom, archiveTo: historyWarning ? null : fileArchive?.latestId(abs) });
     recentFilesTouch(abs, { project: String(body.project || ''), kind: 'saved', actor: 'human' });
   }
   return { ok: true, path: abs, sha: saved.sha, historyWarning };
@@ -19959,7 +20280,7 @@ async function noteConvertResponse(body, identity) {
   assertPathAccess(identity, abs, 'act');
   const to = body.to === 'text' ? 'text' : 'ink';
   const opts = { path: abs, to, paper: body.paper, when: body.when, title: String(body.title || '').slice(0, 200) };
-  const out = mine ? await mine.host.call('op', 'notes.convert', opts) : await inkNotes.convert(opts);
+  const out = await inkLive.beforeChange(abs, () => actorOf(identity).op('notes.convert', opts));
   if (out.unchanged) return { ok: true, path: abs, kind: to };
   const user = identity && identity.user ? identity.user.id : undefined;
   await recordDocEdit({ ts: Date.now(), path: out.path, action: 'create', actor: 'human', input: to === 'text' ? 'keyboard' : 'pen', added: 0, removed: 0, sha: sha256Hex(out.text), user });
@@ -21356,7 +21677,13 @@ async function fileLinkBlock(item, { io = null } = {}) {
 const summaryJobs = new Map(); // key\0v → promise
 function contextSummaryModel() {
   const p = appSettings.contextSummary || {};
-  return p.provider && p.model ? { provider: p.provider, model: p.model } : null;
+  if (!settingsLib.targetHasModel(p)) return null;
+  return {
+    harness: settingsLib.normalizeHarness(p.harness),
+    account: settingsLib.normalizeAccount(p.account),
+    provider: p.provider || '',
+    model: p.model || '',
+  };
 }
 async function contextSummaryFor(key, { person = null, force = false } = {}) {
   const entry = index[key];
@@ -21377,7 +21704,7 @@ async function contextSummaryFor(key, { person = null, force = false } = {}) {
     if (!text) throw new Error('the model wrote no summary');
     const m = contextSummaryModel();
     return contextSummaries.put(key, v, { text, at: Date.now(), messages: list.length, omitted: input.omitted, lastTs: entry.lastTs || null,
-      model: m ? m.provider + '/' + m.model : currentModelLabel(), ms: Date.now() - t0 });
+      model: m ? settingsLib.targetLabel(m) : currentModelLabel(), ms: Date.now() - t0 });
   })();
   summaryJobs.set(job, run);
   try { return await run; } finally { summaryJobs.delete(job); }
@@ -22980,12 +23307,63 @@ async function notebookPathFor(identity, p) {
   try { return (await actorOf(identity).io.stat(p)).isFile() ? path.resolve(p) : null; } catch { return null; }
 }
 
+// Build a clean Markdown transcript of the conversation turns leading up to
+// `entryId`, for harness-agnostic notebook derivation (v2 conversations,
+// non-Pi conversations, or when deriving with a non-Pi model-harness pair).
+async function notebookConversationTranscript(key, entryId) {
+  const MAX_CHARS = 120000;
+  const turns = [];
+  if (String(key).startsWith('v2:')) {
+    const convId = String(key).slice(3);
+    const bridge = getV2Bridge();
+    const pathNodes = bridge.notebook.getPathToNode(convId, entryId);
+    if (!pathNodes || !pathNodes.length) throw new Error('answer not found in this conversation');
+    for (const n of pathNodes) {
+      if (n.kind !== 'user' && n.kind !== 'assistant' && n.kind !== 'merge') continue;
+      const body = String(n.text || '').trim();
+      if (!body) continue;
+      turns.push({ role: n.kind === 'user' ? 'User' : 'Assistant', text: body });
+    }
+  } else {
+    // hub-own: the parsed-conversation cache
+    const data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'));
+    const msgs = Array.isArray(data && data.messages) ? data.messages : [];
+    const cutIdx = msgs.findIndex(m => m && (m.eid === entryId || m.id === entryId));
+    const slice = cutIdx >= 0 ? msgs.slice(0, cutIdx + 1) : msgs;
+    for (const m of slice) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      const text = typeof m.text === 'string' && m.text.trim()
+        ? m.text.trim()
+        : Array.isArray(m.content)
+          ? m.content.filter(c => c && c.type === 'text' && c.text).map(c => c.text).join('\n').trim()
+          : '';
+      if (!text) continue;
+      turns.push({ role: m.role === 'user' ? 'User' : 'Assistant', text });
+    }
+  }
+  if (!turns.length) throw new Error('no conversation messages found to build a notebook from');
+  // Always keep the final answer intact; drop oldest turns first if over budget.
+  const formatted = turns.map((t, idx) => `## ${t.role} #${idx + 1}\n\n${t.text}`);
+  let total = formatted.reduce((s, x) => s + x.length + 2, 0);
+  let dropped = 0;
+  while (formatted.length > 1 && total > MAX_CHARS) {
+    total -= formatted.shift().length + 2;
+    dropped++;
+  }
+  if (dropped) formatted.unshift(`[… ${dropped} earlier turn${dropped === 1 ? '' : 's'} omitted …]`);
+  return formatted.join('\n\n');
+}
+
 // Where a conversation's project keeps its notebooks (design/41).
 // A real project keeps them at its root (a conversation started in a
 // subfolder still files them with the project). A loose conversation has
 // only the folder it ran in; the home folder is not a project.
 async function notebookRootFor(key) {
-  const entry = index[key];
+  let entry = index[key];
+  if (!entry && String(key).startsWith('v2:')) {
+    const conv = getV2Bridge().notebook.getConversation(String(key).slice(3));
+    if (conv) entry = { cwd: conv.cwd || '', project: conv.projectId || '' };
+  }
   if (!entry) throw new Error('not found');
   const project = projectOfEntry(entry, key);
   if (project && project !== LOOSE_PROJECT && project !== '?') {
@@ -22998,27 +23376,41 @@ async function notebookRootFor(key) {
   return { project: project || LOOSE_PROJECT, root: cwd };
 }
 
-// Derive a notebook from one answer: a private fork of the conversation at
-// that answer, one raw completion (same prepared context as the real
-// conversation, no tool runner), then a stamped file in the project.
+// Derive a notebook from one answer: for legacy Pi conversations running on Pi,
+// a private fork of the conversation at that answer (reusing cached context);
+// for v2 conversations, non-Pi conversations (Antigravity, Claude, Codex, Muse),
+// or when a non-Pi model-harness pair is configured, runs `derive_notebook`
+// through the unified single-turn harness router.
 // Returns { path, project, title, dropped } — `dropped` names `after`
 // entries the model invented and were removed.
 const derivingNotebooks = new Set();
-// A person on their own account (design/108): the fork, the derivation and
-// the notebook are theirs: the fork is staged in their home and read by
-// their own Pi worker, the model is theirs, and the notebook is written by
-// their host, as them.
-async function deriveNotebookFromAnswer(key, entryId, identity = null) {
+// A person on their own account (design/108): the derivation and the notebook
+// are theirs: the model call runs through their own account/harness, and the
+// notebook is written by their host, as them.
+async function deriveNotebookFromAnswer(key, entryId, identity = null, opts = {}) {
   const principal = callPrincipalFor(identity);
-  if (principal) assertRunsHere(key, principal, 'make a notebook from it');
+  const isV2 = String(key).startsWith('v2:');
+  if (isV2) {
+    const conv = getV2Bridge().notebook.getConversation(String(key).slice(3));
+    if (!conv) throw new Error('not found');
+    if (identity && !getV2Bridge().canSeeConversation(identity, conv)) throw Object.assign(new Error('not allowed'), { status: 403 });
+  } else if (principal) {
+    assertRunsHere(key, principal, 'make a notebook from it');
+  }
   const mine = principal ? filesOfPerson(usersLib.findUser(roster, principal.user.id) || principal.user) : null;
-  const { entry, sessionPath, cwd } = sessionPathsFor(key);
-  if (['claude', 'codex', 'agy'].includes(harnessOfSource(entry.source))) throw new Error('Deriving a notebook needs Pi. ' + ({ codex: 'Codex', agy: 'Antigravity', claude: 'Claude' }[harnessOfSource(entry.source)]) + ' conversations cannot be replayed here.');
+  const legacyPaths = !isV2 ? sessionPathsFor(key) : null;
+  const isLegacyPi = !isV2 && legacyPaths && !['claude', 'codex', 'agy', 'muse'].includes(harnessOfSource(legacyPaths.entry.source));
+  const explicitTarget = opts && opts.target && settingsLib.targetHasModel(opts.target) ? opts.target : null;
+  const configuredTarget = explicitTarget || aiCommandsModel() || (!principal && appSettings.harness && appSettings.harness !== 'pi' && appSettings.model
+    ? { harness: appSettings.harness, account: appSettings.account || 'default', provider: '', model: appSettings.model, thinking: appSettings.thinking }
+    : null);
+  const usePiCachedFork = isLegacyPi && (!configuredTarget || settingsLib.normalizeHarness(configuredTarget.harness) === 'pi') && !explicitTarget;
+
   const lockKey = key + '#' + entryId;
   if (derivingNotebooks.has(lockKey)) throw new Error('A notebook is already being written from this answer.');
   derivingNotebooks.add(lockKey);
   try {
-    await assertDelegationOwnership(sessionPath);
+    if (usePiCachedFork) await assertDelegationOwnership(legacyPaths.sessionPath);
     const { project, root } = await notebookRootFor(key);
     const notebooksDir = path.join(root, notebookDerive.NOTEBOOKS_DIR);
     const existing = mine ? await mine.host.call('op', 'notebook.list', root, { conversation: key }) : notebookDerive.listNotebooks(root, { conversation: key });
@@ -23026,30 +23418,48 @@ async function deriveNotebookFromAnswer(key, entryId, identity = null) {
     // doctor on a throwaway probe notebook pinned to this project).
     const env = await probeProjectPython(root, notebooksDir, mine);
     const prompt = notebookDerive.buildPrompt({ projectRoot: root, notebooksDir, existing, editable: env.editable, projectPackage: env.projectPackage });
-    // The same attached context and provider flags as a send from this
-    // conversation, so the prepared request matches the real one.
-    const contextItems = conversationContextOf(key);
-    const ctxBundle = contextItems.length ? await writeAttachedContextFile(contextItems) : null;
-    const extraArgs = [...piProviderExtraArgs(), ...(ctxBundle ? ['--append-system-prompt', principal ? ctxBundle.text : ctxBundle.file] : [])];
-    const stage = mine ? path.join(mine.home, '.cache', 'chattering', 'derive-' + crypto.randomBytes(6).toString('hex'))
-      : await fsp.mkdtemp(path.join(os.tmpdir(), 'chattering-derive-'));
+    assertNotGuest(currentIdentity(), 'Deriving a notebook');
     let result;
-    try {
-      const forked = await pisdk.piForkAt({ sessionPath, cwd }, entryId, { dir: stage,
-        ...(mine ? { read: f => readTranscriptText(f), publish: (file, text) => mine.host.call('write', file, text, { exclusive: true, mkdirs: true, mode: 0o600 }) } : {}) });
-      assertNotGuest(currentIdentity(), 'Deriving a notebook');
-      result = await pisdk.piDeriveAt(principal
-        ? { sessionPath: forked.file, cwd, env: { ...agentEnv(principal), ...agentCallerEnv(principal) }, extraArgs, walls: principal.walls, sessionDir: stage }
-        : { sessionPath: forked.file, cwd, env: agentEnv(), extraArgs }, { prompt });
-    } finally {
-      if (mine) await mine.host.call('rm', stage, { recursive: true }).catch(() => {});
-      else await fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
-    }
-    if (result.usage) {
-      // Same ledger as the other no-session model calls, so cost reports see it.
-      const record = { type: 'message', id: crypto.randomUUID(), parentId: null, timestamp: new Date(result.timestamp || Date.now()).toISOString(),
-        chatteringCategory: 'internal', chatteringPurpose: 'notebook', ...(principal ? { chatteringPerson: principal.user.id } : {}), message: { role: 'assistant', content: [], usage: result.usage, model: result.model.split('/').slice(1).join('/'), provider: result.model.split('/')[0] } };
-      try { fs.appendFileSync(INTERNAL_USAGE_FILE, JSON.stringify(record) + '\n', { mode: 0o600 }); } catch {}
+    if (usePiCachedFork) {
+      const { sessionPath, cwd } = legacyPaths;
+      // The same attached context and provider flags as a send from this
+      // conversation, so the prepared request matches the real one.
+      const contextItems = conversationContextOf(key);
+      const ctxBundle = contextItems.length ? await writeAttachedContextFile(contextItems) : null;
+      const extraArgs = [...piProviderExtraArgs(), ...(ctxBundle ? ['--append-system-prompt', principal ? ctxBundle.text : ctxBundle.file] : [])];
+      const stage = mine ? path.join(mine.home, '.cache', 'chattering', 'derive-' + crypto.randomBytes(6).toString('hex'))
+        : await fsp.mkdtemp(path.join(os.tmpdir(), 'chattering-derive-'));
+      try {
+        const forked = await pisdk.piForkAt({ sessionPath, cwd }, entryId, { dir: stage,
+          ...(mine ? { read: f => readTranscriptText(f), publish: (file, text) => mine.host.call('write', file, text, { exclusive: true, mkdirs: true, mode: 0o600 }) } : {}) });
+        result = await pisdk.piDeriveAt(principal
+          ? { sessionPath: forked.file, cwd, env: { ...agentEnv(principal), ...agentCallerEnv(principal) }, extraArgs, walls: principal.walls, sessionDir: stage }
+          : { sessionPath: forked.file, cwd, env: agentEnv(), extraArgs }, { prompt });
+      } finally {
+        if (mine) await mine.host.call('rm', stage, { recursive: true }).catch(() => {});
+        else await fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
+      }
+      if (result.usage) {
+        // Same ledger as the other no-session model calls, so cost reports see it.
+        const record = { type: 'message', id: crypto.randomUUID(), parentId: null, timestamp: new Date(result.timestamp || Date.now()).toISOString(),
+          chatteringCategory: 'internal', chatteringPurpose: 'notebook', ...(principal ? { chatteringPerson: principal.user.id } : {}), message: { role: 'assistant', content: [], usage: result.usage, model: result.model.split('/').slice(1).join('/'), provider: result.model.split('/')[0] } };
+        try { fs.appendFileSync(INTERNAL_USAGE_FILE, JSON.stringify(record) + '\n', { mode: 0o600 }); } catch {}
+      }
+    } else {
+      const conversation = await notebookConversationTranscript(key, entryId);
+      const { response } = await aiProgram('derive_notebook', { prompt, conversation }, {
+        automatic: false,
+        purpose: 'notebook',
+        thinking: (configuredTarget && configuredTarget.thinking) || appSettings.thinking || 'medium',
+        timeoutMs: 10 * 60 * 1000,
+        model: configuredTarget || undefined,
+        principal: principal || undefined,
+        caller: { user: programRater(identity), conversation: key },
+      });
+      result = {
+        text: aiPrograms.replyText(response),
+        model: (response && response.model) || (configuredTarget ? settingsLib.targetLabel(configuredTarget) : modelLabelFor(identity, { slot: 'aiCommands' })),
+      };
     }
     let text = notebookDerive.shapeReply(result.text);
     const title = notebookEnv.readScalar(text, ['title']) || 'notebook';
@@ -24640,6 +25050,8 @@ const APP_FILES = {
     '/file-viewers.css': { file: 'file-viewers.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/table-view.js': { file: 'table-view.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-format.js': { file: 'ink-format.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ink-changes.js': { file: 'ink-changes.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ink-live-client.js': { file: 'ink-live-client.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-editor.js': { file: 'ink-editor.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-editor.css': { file: 'ink-editor.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/notes.js': { file: 'notes.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -24695,6 +25107,9 @@ const APP_FILES = {
     // Chattering v2 unified chat UI modules (embedded in app.html via toggle).
     '/v2/ui/app.js': { file: 'v2/ui/app.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/state.js': { file: 'v2/ui/state.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/usage.js': { file: 'v2/ui/usage.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/context-inspector.js': { file: 'v2/ui/context-inspector.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/trace-view.js': { file: 'v2/ui/trace-view.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/composer.js': { file: 'v2/ui/composer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/live-strip.js': { file: 'v2/ui/live-strip.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/timeline.js': { file: 'v2/ui/timeline.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -24713,6 +25128,15 @@ const APP_FILES = {
     '/mark.svg': { file: 'icons/mark.svg', type: 'image/svg+xml', cache: 'public, max-age=86400' },
     '/favicon-32.png': { file: 'icons/favicon-32.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
     '/vendor/mermaid.min.js': { file: 'vendor/mermaid.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/katex/0.19.1/katex.min.js': { file: 'vendor/katex/0.19.1/katex.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/katex/0.19.1/copy-tex.min.js': { file: 'vendor/katex/0.19.1/copy-tex.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/katex/0.19.1/katex.min.css': { file: 'vendor/katex/0.19.1/katex.min.css', type: 'text/css; charset=utf-8', cache: 'public, max-age=86400' },
+    ...Object.fromEntries([
+      'AMS-Regular', 'Caligraphic-Bold', 'Caligraphic-Regular', 'Fraktur-Bold', 'Fraktur-Regular',
+      'Main-Bold', 'Main-BoldItalic', 'Main-Italic', 'Main-Regular', 'Math-BoldItalic', 'Math-Italic',
+      'SansSerif-Bold', 'SansSerif-Italic', 'SansSerif-Regular', 'Script-Regular',
+      'Size1-Regular', 'Size2-Regular', 'Size3-Regular', 'Size4-Regular', 'Typewriter-Regular',
+    ].map(f => ['/vendor/katex/0.19.1/fonts/KaTeX_' + f + '.woff2', { file: 'vendor/katex/0.19.1/fonts/KaTeX_' + f + '.woff2', type: 'font/woff2', cache: 'public, max-age=86400', compress: false }])),
     '/vendor/mrmd-document/0.9.4/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.9.4/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.10.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.10.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.11.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.11.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
@@ -24730,6 +25154,8 @@ const APP_FILES = {
     '/vendor/mrmd-document/0.23.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.23.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.24.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.24.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.25.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.25.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/mrmd-document/0.26.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.26.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.10.1/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.10.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/chattering.apk': { file: 'chattering.apk', type: 'application/vnd.android.package-archive', cache: 'no-store', compress: false },
 };
@@ -24843,6 +25269,7 @@ async function handleRequest(req, res) {
     };
     const setSignInCookie = (secret, next, who = null) => {
       noteSignIn('ok', { user: who ? { id: who.id, name: who.name } : undefined, via: u.pathname });
+      markCookieRenewed(secret, req);
       res.writeHead(302, { Location: next || '/', 'Set-Cookie': signInCookieHeader(secret, req) });
       res.end();
     };
@@ -25042,6 +25469,37 @@ async function handleRequest(req, res) {
           hotkeyStore.seen(computer);
           return json(res, 200, await hotkeyRun(person, computer, await programBody(req, 256 * 1024)));
         }
+        if (u.pathname === '/api/hotkeys/device/notifications' && req.method === 'GET') {
+          hotkeyStore.seen(computer);
+          const rawSince = u.searchParams.get('since');
+          const since = rawSince === null ? -1 : Number(rawSince);
+          const wait = Math.min(30, Math.max(0, Number(u.searchParams.get('wait')) || 0));
+          const slot = desktopNotifySlot(person.id);
+          if (!Number.isFinite(since) || since < 0) {
+            return json(res, 200, { seq: slot.seq, notifications: [] });
+          }
+          if (wait && since >= slot.seq) {
+            await desktopNotifyWait(person.id, since, wait * 1000);
+            if (res.destroyed) return;
+            if (!hotkeyStore.computerFor(presentedKey)) return json(res, 401, { error: 'This computer was unlinked.', code: 'unlinked' });
+          }
+          const notifications = slot.items.filter(n => n.seq > since);
+          return json(res, 200, { seq: slot.seq, notifications });
+        }
+        if (u.pathname === '/api/hotkeys/device/open' && req.method === 'POST') {
+          hotkeyStore.seen(computer);
+          const p = await programBody(req, 4096);
+          const url = typeof p.url === 'string' && p.url.startsWith('/') && !p.url.startsWith('//') ? p.url : '/';
+          const key = typeof p.key === 'string' ? p.key : null;
+          let delivered = 0;
+          const payload = `data: ${JSON.stringify({ type: 'chattering-open', url, key })}\n\n`;
+          for (const client of sseByConn.values()) {
+            const uid = client.identity && client.identity.user ? usersLib.resolveId(roster, client.identity.user.id) : null;
+            if (uid !== person.id) continue;
+            try { client.res.write(payload); delivered++; } catch {}
+          }
+          return json(res, 200, { ok: true, delivered });
+        }
         return json(res, 404, { error: 'no such route' });
       } catch (e) { return json(res, e.status || 500, { error: e.message }); }
     }
@@ -25110,7 +25568,12 @@ async function handleRequest(req, res) {
       if (tokenParam) {
         if (!(await gate())) return;
         const who = usersLib.userForSecret(roster, tokenParam, LAN_TOKEN);
-        if (who && !who.disabled) { saveRoster(); return setSignInCookie(tokenParam, landing, who); }
+        if (who && !who.disabled) {
+          saveRoster();
+          const whoId = { user: who, tier: isLocalRequest(req) && tokenParam === LAN_TOKEN ? 'console' : who.role };
+          const dest = linkReturnUrl(req, whoId, u.searchParams.get('link'), u.searchParams.get('next')) || (u.searchParams.get('next') ? safeNext(u.searchParams.get('next')) : landing);
+          return setSignInCookie(tokenParam, dest, who);
+        }
         noteSignIn('fail', { via: 'token-url' }, tokenParam);
       }
       const handoff = u.searchParams.get('handoff');
@@ -25124,30 +25587,42 @@ async function handleRequest(req, res) {
           const sameComputerOwner = claim.user.role === 'owner' && localMachines.isLocalKey(claim.iss) ? usersLib.ownerOf(roster) : null;
           const { user } = sameComputerOwner ? { user: sameComputerOwner } : usersLib.upsertHandoffUser(roster, claim.user, { aka: claim.aka });
           if (user.disabled) throw new Error('this person is disabled here');
-          const { secret } = usersLib.issueCredential(roster, user.id, { kind: 'session', label: 'handoff' });
-          saveRoster();
+          // A same-computer owner arriving on loopback already controls this
+          // install's lan-token: reusing it avoids burning session slots on
+          // every WSL↔Windows switch and preserves console tier.
+          const reuseLocal = !!(sameComputerOwner && isLocalRequest(req));
+          const secret = reuseLocal ? LAN_TOKEN : usersLib.issueCredential(roster, user.id, { kind: 'session', label: 'handoff' }).secret;
+          if (!reuseLocal) saveRoster();
           // From the other install on this computer, on into a link this
           // person made here (its switcher lists this install's links).
           const via = u.searchParams.get('link');
-          const l = via && sameComputerOwner ? anywhereLinks.list().find(x => x.id === via && (!x.by || x.by.id === user.id)) : null;
-          const host = String(req.headers.host || '').toLowerCase().startsWith('127.0.0.1:') ? '127.0.0.1' : 'localhost';
-          return setSignInCookie(secret, l ? `http://${host}:${l.port}/` : landing, user);
+          const arriving = { user, tier: reuseLocal ? 'console' : user.role };
+          const dest = (sameComputerOwner ? linkReturnUrl(req, arriving, via, u.searchParams.get('next')) : null) || landing;
+          return setSignInCookie(secret, dest, user);
         } catch (e) {
           noteSignIn('fail', { via: 'handoff' }, handoff);
           res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
-          return res.end(lanLoginPage('Could not sign you in from the other machine: ' + e.message + '. Enter a token instead.'));
+          return res.end(lanLoginPage('Could not sign you in from the other machine: ' + e.message + '. Enter a token instead.', { link: u.searchParams.get('link') || '', next: u.searchParams.get('next') || '' }));
         }
       }
       if (req.method === 'POST' && u.pathname === '/login') {
         let body = '';
         for await (const chunk of req) body += chunk;
-        const posted = new URLSearchParams(body).get('token') || '';
+        const form = new URLSearchParams(body);
+        const posted = form.get('token') || '';
+        const postedLink = form.get('link') || '';
+        const postedNext = form.get('next') || '';
         if (!(await gate())) return;
         const who = usersLib.userForSecret(roster, posted, LAN_TOKEN);
-        if (who && !who.disabled) { saveRoster(); return setSignInCookie(posted, '/', who); }
+        if (who && !who.disabled) {
+          saveRoster();
+          const whoId = { user: who, tier: isLocalRequest(req) && posted === LAN_TOKEN ? 'console' : who.role };
+          const dest = linkReturnUrl(req, whoId, postedLink, postedNext) || (postedNext ? safeNext(postedNext) : '/');
+          return setSignInCookie(posted, dest, who);
+        }
         noteSignIn('fail', { via: 'login' }, posted);
         res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(lanLoginPage('That token is wrong. Try again.'));
+        return res.end(lanLoginPage('That token is wrong. Try again.', { link: postedLink, next: postedNext }));
       }
     }
     const identity = identifyRequest(req);
@@ -25162,11 +25637,18 @@ async function handleRequest(req, res) {
       if (clear.length) res.setHeader('Set-Cookie', clear);
       if (u.pathname.startsWith('/api/')) return json(res, 401, { error: 'sign in first' });
       res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(lanLoginPage());
+      return res.end(lanLoginPage('', { link: u.searchParams.get('link') || '', next: u.searchParams.get('next') || '' }));
     }
     req.identity = identity;
-    moveLegacySignInCookie(req, res);
+    refreshSignInCookie(req, res, identity);
     requestContext.getStore().identity = identity;
+    if (req.method === 'GET' && u.pathname === '/' && u.searchParams.get('link')) {
+      const back = linkReturnUrl(req, identity, u.searchParams.get('link'), u.searchParams.get('next'));
+      if (back) {
+        res.writeHead(302, { Location: back, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+    }
     // A browser request that another site started (a preview page on another
     // port of this host is "same-site"; any other page is "cross-site") never
     // acts with this person's cookie or the machine's console trust. Bearer
@@ -26034,16 +26516,28 @@ async function handleRequest(req, res) {
           const reviewed = u.searchParams.get('reviewId') ? await reviewFileAs(mine, u.searchParams.get('reviewId'), u.searchParams.get('path') || '') : null;
           const { abs } = reviewed ? { abs: reviewed } : await accountFiles.locate(mine.host, ownCandidates(mine, u.searchParams.get('id') || '', u.searchParams.get('path') || ''));
           assertPathAccess(identity, abs, 'see');
-          const out = await accountFiles.readText(mine.host, abs, { max: FILE_EDIT_MAX });
+          const out = inkNotes.isInkPath(abs) ? await readInk(actorOf(identity), abs) : await accountFiles.readText(mine.host, abs, { max: FILE_EDIT_MAX });
+          if (inkNotes.isInkPath(abs)) out.inkLive = true;
           out.historyWarning = observeFileHistory(abs, { text: out.text, source: 'opened file' });
+          reconcileCollabDisk(abs, out.text);
           const writable = await mine.host.call('access', abs, fs.constants.W_OK).then(() => true, () => false);
           out.canAct = writable && canDo(identity, 'act', { project: projectOfPath(abs), creator: projectCreatorOf(projectOfPath(abs)) });
           return json(res, 200, out);
         }
         const out = await fileReadResponse(u.searchParams.get('path') || '', u.searchParams.get('id') || '', u.searchParams.get('reviewId') || '');
         assertPathAccess(identity, out.path, 'see');
+        reconcileCollabDisk(out.path, out.text);
+        if (inkNotes.isInkPath(out.path)) out.inkLive = true;
         out.canAct = canDo(identity, 'act', { project: projectOfPath(out.path), creator: projectCreatorOf(projectOfPath(out.path)) });
         json(res, 200, out);
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/ink/live' && req.method === 'POST') {
+      // A page without a working socket retries its own unconfirmed edits.
+      try {
+        const body = JSON.parse(await readRequestText(req, inkLiveLib.MAX_EDIT * 2));
+        const peer = await inkPeer(req, identity, body.path, body.client, body.created);
+        if (!peer.writable) return json(res, 403, { error: 'Read-only note' });
+        json(res, 200, await inkLive.submit(peer, body.edits, body.sha));
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/file/save' && req.method === 'POST') {
       let body = '';
@@ -26055,9 +26549,13 @@ async function handleRequest(req, res) {
           if (!path.isAbsolute(String(p.path || '')) && !String(p.path || '').startsWith('~')) throw new Error('an absolute path is needed');
           const abs = (p.reviewId ? await reviewFileAs(mine, p.reviewId, p.path) : null) || path.resolve(accountFiles.expandHome(mine.home, String(p.path || '')));
           assertPathAccess(identity, abs, 'act');
-          return json(res, 200, await fileSaveAs(mine, abs, p, identity.user));
+          const save = () => fileSaveAs(mine, abs, p, identity.user);
+          return json(res, 200, await (inkNotes.isInkPath(abs) ? inkLive.beforeChange(abs, save, p.input === 'pen' ? 'legacy-pen' : 'disk') : save()));
         }
-        assertPathAccess(identity, path.resolve(expandHomePath(String(p.path || ''))), 'act'); json(res, 200, await fileSaveResponse(p, identity.user));
+        const abs = path.resolve(expandHomePath(String(p.path || '')));
+        assertPathAccess(identity, abs, 'act');
+        const save = () => fileSaveResponse(p, identity.user);
+        json(res, 200, await (inkNotes.isInkPath(abs) ? inkLive.beforeChange(abs, save, p.input === 'pen' ? 'legacy-pen' : 'disk') : save()));
       }
       catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/doc/save' && req.method === 'POST') {
@@ -26917,6 +27415,11 @@ async function handleRequest(req, res) {
       for await (const chunk of req) { body += chunk; if (body.length > 16384) return json(res, 413, { error: 'too large' }); }
       try { json(res, 200, await artifactDeclare(identity, JSON.parse(body || '{}'))); }
       catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/browser-link' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 16384) return json(res, 413, { error: 'too large' }); }
+      try { json(res, 200, await artifactBrowserLink(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/conversation/reading' && req.method === 'PUT') {
       let body = '';
       for await (const chunk of req) { body += chunk; if (body.length > 256000) return json(res, 413, { error: 'Reading state too large' }); }
@@ -27042,10 +27545,20 @@ async function handleRequest(req, res) {
       let body = '';
       for await (const chunk of req) body += chunk;
       const parsed = JSON.parse(body);
-      if (!parsed.id || !index[parsed.id]) return json(res, 404, { error: 'not found' });
-      // Forking a mirror needs only to see it: the fork is this machine's own.
-      try { assertCan(identity, syncLib.isMirrorKey(parsed.id) ? 'see' : 'act', targetOf(parsed.id), 'this conversation'); json(res, 200, await forkSession(parsed.id, parsed.node)); }
-      catch (e) { json(res, e.status || 400, { error: e.message }); }
+      if (parsed.id && String(parsed.id).startsWith('v2:')) {
+        try {
+          const out = await getV2Bridge().forkConversation(identity, String(parsed.id).slice(3), {
+            nodeId: parsed.nodeId || parsed.node || null,
+            title: parsed.title || null,
+          });
+          json(res, 200, out);
+        } catch (e) { json(res, e.status || 400, { error: e.message }); }
+      } else {
+        if (!parsed.id || !index[parsed.id]) return json(res, 404, { error: 'not found' });
+        // Forking a mirror needs only to see it: the fork is this machine's own.
+        try { assertCan(identity, syncLib.isMirrorKey(parsed.id) ? 'see' : 'act', targetOf(parsed.id), 'this conversation'); json(res, 200, await forkSession(parsed.id, parsed.node)); }
+        catch (e) { json(res, e.status || 400, { error: e.message }); }
+      }
     } else if (u.pathname === '/api/fork-edit' && req.method === 'POST') {
       // pi only: fork BEFORE a user message; the response carries the message
       // text so the UI can prefill the composer for edit-and-resubmit.
@@ -28120,35 +28633,64 @@ async function handleRequest(req, res) {
       // Snippets and prompt templates visible from this conversation's cwd:
       // pi's own prompt folders, read from disk each time (a handful of
       // small files — no cache to go stale).
-      const key = u.searchParams.get('id');
-      let cwd = null;
-      if (key && index[key]) cwd = sessionPathsFor(key).cwd;
+      const key = String(u.searchParams.get('id') || '');
+      const rawCwd = String(u.searchParams.get('cwd') || '').trim();
       // A person on their own account: their own prompt folders, read as them.
       const mine = ownFilesOf(identity);
       try {
+        let cwd = null;
+        if (key && index[key]) {
+          cwd = sessionPathsFor(key).cwd;
+        } else if (key) {
+          const cid = key.startsWith('v2:') ? key.slice(3) : key;
+          const b = getV2Bridge();
+          const conv = cid && b && b.notebook ? b.notebook.getConversation(cid) : null;
+          if (conv && conv.cwd && (!identity || b.canSeeConversation(identity, conv))) cwd = conv.cwd;
+        }
+        if (!cwd && rawCwd) {
+          const abs = path.resolve(mine ? accountFiles.expandHome(mine.home, rawCwd) : expandHomePath(rawCwd));
+          if (identity) assertPathAccess(identity, abs, 'see');
+          cwd = abs;
+        }
         const out = mine ? await mine.host.call('op', 'snippets.list', { cwd, uses: snippetsLib.loadUses(SNIPPET_USES_FILE) })
           : snippetsLib.listSnippets({ cwd, uses: snippetsLib.loadUses(SNIPPET_USES_FILE) });
+        out.trigger = (appSettings && appSettings.snippetTrigger) || ';;';
         json(res, 200, out);
-      } catch (e) { json(res, 500, { error: e.message }); }
+      } catch (e) { json(res, e.status || 500, { error: e.message }); }
     } else if (u.pathname === '/api/snippets' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
       try {
         const p = JSON.parse(body || '{}');
         const mine = ownFilesOf(identity);
+        let projectCwd = null;
+        if (p.scope === 'project') {
+          const key = String(p.id || '');
+          const rawCwd = String(p.cwd || '').trim();
+          if (key && index[key]) {
+            projectCwd = sessionPathsFor(key).cwd;
+          } else if (key) {
+            const cid = key.startsWith('v2:') ? key.slice(3) : key;
+            const b = getV2Bridge();
+            const conv = cid && b && b.notebook ? b.notebook.getConversation(cid) : null;
+            if (conv && conv.cwd && (!identity || b.canActOnConversation(identity, conv))) projectCwd = conv.cwd;
+          }
+          if (!projectCwd && rawCwd) {
+            const abs = path.resolve(mine ? accountFiles.expandHome(mine.home, rawCwd) : expandHomePath(rawCwd));
+            if (identity) assertPathAccess(identity, abs, 'act');
+            projectCwd = abs;
+          }
+          if (!projectCwd) throw new Error('project snippets need a conversation with a project folder');
+        }
         if (mine) {
-          const cwd = p.scope === 'project' && p.id && index[String(p.id)] ? sessionPathsFor(String(p.id)).cwd : null;
-          if (p.scope === 'project' && !cwd) throw new Error('project snippets need a conversation with a project folder');
           let made;
-          try { made = await mine.host.call('op', 'snippets.create', { scope: p.scope === 'project' ? 'project' : 'global', cwd, name: p.name, body: p.body, description: p.description, kind: p.kind, argumentHint: p.argumentHint, overwrite: p.overwrite === true }); }
+          try { made = await mine.host.call('op', 'snippets.create', { scope: p.scope === 'project' ? 'project' : 'global', cwd: projectCwd, name: p.name, body: p.body, description: p.description, kind: p.kind, argumentHint: p.argumentHint, overwrite: p.overwrite === true }); }
           catch (e) { if (e.code === 'EXISTS') { const [msg, at] = e.message.split('\u0000'); throw Object.assign(new Error(msg), { code: 'EXISTS', path: at }); } throw e; }
           return json(res, 200, { ok: true, ...made, scope: p.scope === 'project' ? 'project' : 'global' });
         }
         let dir = snippetsLib.GLOBAL_DIR;
         if (p.scope === 'project') {
-          const key = String(p.id || '');
-          if (!key || !index[key]) throw new Error('project snippets need a conversation with a project folder');
-          dir = snippetsLib.projectDirFor(sessionPathsFor(key).cwd);
+          dir = snippetsLib.projectDirFor(projectCwd);
           if (!dir) throw new Error('this conversation has no project folder — save it as a global snippet');
         }
         const made = await snippetsLib.createSnippet({
@@ -28156,7 +28698,7 @@ async function handleRequest(req, res) {
           kind: p.kind, argumentHint: p.argumentHint, overwrite: p.overwrite === true,
         });
         json(res, 200, { ok: true, ...made, scope: p.scope === 'project' ? 'project' : 'global' });
-      } catch (e) { json(res, e.code === 'EXISTS' ? 409 : 400, { error: e.message, exists: e.code === 'EXISTS', path: e.path }); }
+      } catch (e) { json(res, e.status || (e.code === 'EXISTS' ? 409 : 400), { error: e.message, exists: e.code === 'EXISTS', path: e.path }); }
     } else if (u.pathname === '/api/snippets/used' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -28829,7 +29371,7 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/doc/ai' && req.method === 'GET') {
       // What the command box needs: which model answers, and whether AI
       // commands are open to this person.
-      json(res, 200, { available: aiCommandsRefusal(identity) || true, model: modelLabelFor(identity) });
+      json(res, 200, { available: aiCommandsRefusal(identity) || true, model: modelLabelFor(identity, { slot: 'aiCommands' }) });
     } else if (u.pathname === '/api/doc/ai' && req.method === 'POST') {
       // Run one AI command (ai-commands.js) on a text file's text (a
       // document, a source file, plain text — the file's surface decides
@@ -28859,13 +29401,21 @@ async function handleRequest(req, res) {
       const send = ev => { if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(ev) + '\n'); };
       try {
         // The reply as written is the new text (a leading space or line break included).
-        // On their own account, their own Pi and models (design/108).
+        // Uses the dedicated AI commands model-harness pair if configured, else
+        // Settings → Model (or on their own account, their own harness/model).
+        const dedicated = aiCommandsModel();
         const { response } = await aiProgram(program, inputs, {
-          automatic: false, thinking: checked.command.thinking, signal: stop.signal, timeoutMs: 5 * 60 * 1000, principal: callPrincipalFor(identity) || undefined,
-          onText: delta => send({ type: 'delta', text: delta }), caller: { user: programRater(identity), file: abs },
+          automatic: false,
+          thinking: (dedicated && dedicated.thinking) || checked.command.thinking,
+          model: dedicated || undefined,
+          signal: stop.signal,
+          timeoutMs: 5 * 60 * 1000,
+          principal: callPrincipalFor(identity) || undefined,
+          onText: delta => send({ type: 'delta', text: delta }),
+          caller: { user: programRater(identity), file: abs },
         });
         const text = aiPrograms.replyText(response);
-        send({ type: 'done', text, model: modelLabelFor(identity) });
+        send({ type: 'done', text, model: modelLabelFor(identity, { slot: 'aiCommands' }) });
       } catch (e) {
         if (e.code !== 'ABORTED') send({ type: 'error', message: e.code === 'MODEL_CALLS_PAUSED' ? 'the model is paused after repeated failures; try again in a moment' : e.message });
       } finally {
@@ -29205,14 +29755,17 @@ async function handleRequest(req, res) {
       let parsed;
       try { parsed = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
       const key = String(parsed.key || ''), entryId = String(parsed.entryId || '');
-      if (!index[key] || !entryId) return json(res, 400, { error: 'key and entryId are required' });
-      try { json(res, 200, await deriveNotebookFromAnswer(key, entryId, identity)); }
+      const hasV2 = key.startsWith('v2:') && getV2Bridge().notebook.getConversation(key.slice(3));
+      if ((!index[key] && !hasV2) || !entryId) return json(res, 400, { error: 'key and entryId are required' });
+      const target = parsed.target && typeof parsed.target === 'object' ? settingsLib.normalizeModelChoice(parsed.target, { allowThinking: true }) : null;
+      try { json(res, 200, await deriveNotebookFromAnswer(key, entryId, identity, { target })); }
       catch (e) { json(res, 200, { error: e.message }); }
     } else if (u.pathname === '/api/doc/notebooks' && req.method === 'GET') {
       // The notebooks a conversation produced: read from the files' own
       // front matter, so the disk is the index.
       const key = String(u.searchParams.get('key') || '');
-      if (!index[key]) return json(res, 404, { error: 'not found' });
+      const hasV2 = key.startsWith('v2:') && getV2Bridge().notebook.getConversation(key.slice(3));
+      if (!index[key] && !hasV2) return json(res, 404, { error: 'not found' });
       let root;
       try { ({ root } = await notebookRootFor(key)); } catch { return json(res, 200, { notebooks: [] }); }
       // Read as the folder's owner (design/106).
@@ -29677,11 +30230,19 @@ function syncV2ConversationToIndex(convId, snapshot) {
   const v1Entry = v1Key && index[v1Key] ? index[v1Key] : null;
   const prevEntry = index[key] || null;
 
-  // Inherit explicit project assignment from an imported v1 conversation so
-  // moving or filtering on the Gantt chart stays seamless.
+  // Inherit explicit project assignment from an imported v1 conversation or
+  // parent fork (when in the same folder) so moving/filtering stays seamless.
+  const forkedFromId = conv.meta && conv.meta.forkedFrom && conv.meta.forkedFrom.conversationId;
+  const forkedFromKey = forkedFromId ? ('v2:' + forkedFromId) : null;
   if (v1Key && conversationProjects[v1Key] && !conversationProjects[key]) {
     conversationProjects[key] = conversationProjects[v1Key];
     saveConversationProjectsSoon();
+  } else if (forkedFromKey && conversationProjects[forkedFromKey] && !conversationProjects[key]) {
+    const src = index[forkedFromKey];
+    if (conv.cwd && src && src.cwd && path.resolve(conv.cwd) === path.resolve(src.cwd)) {
+      conversationProjects[key] = conversationProjects[forkedFromKey];
+      saveConversationProjectsSoon();
+    }
   }
 
   let v2NativeKey = (prevEntry && prevEntry.v2NativeKey) || null;
@@ -29778,7 +30339,7 @@ function syncV2ConversationToIndex(convId, snapshot) {
   writeFileAtomic(cachePathFor(key), payload).catch(() => {});
   if (!entry.v2Empty) {
     markLeafDirty(key, prevEntry, entry, mtimeMs);
-    maybeAutoRetitle(key, prevEntry, entry);
+    if (!(conv.meta && conv.meta.forkedFrom)) maybeAutoRetitle(key, prevEntry, entry);
   }
   if (searchIdx && messages.length > 0) {
     try {
@@ -29836,9 +30397,13 @@ function handleV2RunStateChange(identity, info) {
           ? (info.errorText || 'failed')
           : 'done';
       if (info.errorText && info.status === 'failed') job.error = info.errorText;
+      const lastText = String(info.lastAssistantText || (entry && entry.last && entry.last.role === 'assistant' ? entry.last.text : '') || '');
+      if (lastText) job.lastAssistantText = lastText;
       job.finished = true;
       job.finishedAt = Date.now();
+      agentReadFinished(key, job.finishedAt);
       jobChanged(job);
+      const excerpt = replyExcerpt(job.lastAssistantText || '');
       broadcast({
         type: 'run-event',
         jobId,
@@ -29847,12 +30412,15 @@ function handleV2RunStateChange(identity, info) {
         status: job.status,
         statusText: job.statusText,
         finishedAt: job.finishedAt,
+        title: job.title,
+        excerpt,
       });
+      pushRunFinal(job, key);
       try { refreshUsageForKey(key); } catch {}
       try { speakRunDone(job); } catch {}
       try {
-        const excerpt = entry && entry.last && entry.last.role === 'assistant' ? entry.last.text : '';
-        frogRunEnded({ key, status: job.status, statusText: job.statusText, error: job.error || null, excerpt });
+        const frogExcerpt = entry && entry.last && entry.last.role === 'assistant' ? entry.last.text : lastText;
+        frogRunEnded({ key, status: job.status, statusText: job.statusText, error: job.error || null, excerpt: frogExcerpt });
       } catch {}
       setTimeout(() => {
         if (agentRunJobs.get(jobId) === job) agentRunJobs.delete(jobId);
@@ -29904,6 +30472,9 @@ function handleV2RunStateChange(identity, info) {
   } else {
     if (info.statusText) job.statusText = info.statusText;
     if (entry && entry.title) job.title = entry.title;
+  }
+  if (info.status === 'waiting_approval') {
+    pushQuestion(key, info.subject || info.statusText || 'Waiting for your OK', askedBy);
   }
   jobChanged(job);
   broadcast({
@@ -30110,6 +30681,7 @@ function getV2Bridge() {
       const sharing = cwd ? projectSharingFor(cwd, identity) : null;
       const sharedWithMe = !!(sharing && (sharing.mine || (sharing.with || []).some(w => w.me)));
       if (!sharedWithMe && !projectVisible(identity, project)) return null;
+      const docs = [];
       const sections = [];
       const sources = [];
       for (const kind of MEMORY_DOC_KINDS) {
@@ -30117,13 +30689,14 @@ function getV2Bridge() {
           const doc = await projectMemoryDocument(project, kind);
           const txt = String(doc && doc.text || '').trim();
           if (txt) {
+            docs.push({ kind, text: txt, path: doc.path || null });
             sections.push(`## ${kind}\n${txt}`);
             if (doc.path) sources.push(doc.path);
           }
         } catch {}
       }
-      if (!sections.length) return null;
-      return { projectName: project, sections, sources };
+      if (!docs.length) return null;
+      return { projectName: project, docs, sections, sources };
     },
     listPromptModes,
     getPlanLimits: async identity => {
@@ -30267,7 +30840,7 @@ async function shutdownGracefully() {
   shuttingDown = true;
   // Shared documents: typing not yet on disk is written, histories saved.
   try { collab.flushAll(); } catch {}
-  const sharedSaves = Promise.race([Promise.allSettled([...collabSaving]), sleep(3000)]);
+  const sharedSaves = Promise.race([Promise.allSettled([...collabSaving, inkLive.flushAll()]), sleep(3000)]);
   // Programs run live go on in their holder; the next start attaches again.
   try { if (liveTerminalsLib) liveTerminalsLib.detachAll(); } catch {}
   try { anywhere.stop(); } catch {}
@@ -30430,6 +31003,118 @@ function speechStreamUpgrade(req, socket, head) {
 // spectator on a read-only conversation sees the box and cursors but
 // cannot type into it.
 const { acceptWebSocket, refuseUpgrade } = require('./wsserver.js');
+// Ink changes are sets of finished lines, not edits to the SVG source. The
+// file is read and replaced by the requester's actor, including loose notes
+// in a separate account. Neither the path nor author can change on a socket.
+const inkLiveLib = require('./ink-live.js');
+const inkLive = inkLiveLib.createInkLive({ log: message => console.error('[ink]', message) });
+async function readInk(actor, abs, known = null) {
+  const stat = await actor.io.stat(abs);
+  if (!stat.isFile() || stat.size > inkNotes.INK_EDIT_MAX || await actor.io.realpath(abs) !== abs) throw new Error('Not an editable ink file');
+  const stamp = collabFileSig(stat);
+  if (stamp === known) return null;
+  const text = (await ioReadAll(actor.io, abs, stat.size)).toString('utf8');
+  if (text.includes('\0') || Buffer.byteLength(text) !== stat.size) throw new Error('Could not read the whole ink file');
+  return { path: abs, text, sha: sha256Hex(text), stamp };
+}
+async function inkPeer(req, identity, named, client, created) {
+  if (typeof client !== 'string' || !/^[a-zA-Z0-9_-]{16,64}$/.test(client) || typeof named !== 'string' || !path.isAbsolute(named) || !inkNotes.isInkPath(named)) throw new Error('Expected an ink note and a screen id');
+  const actor = actorOf(identity);
+  const abs = path.resolve(named);
+  assertPathAccess(identity, abs, 'see');
+  if (await actor.io.realpath(abs) !== abs) throw new Error('Open the ink note by its real path');
+  if (!actor.mine) await editableFilePath(abs, '', actor);
+  const project = projectOfPath(abs), target = { project, creator: projectCreatorOf(project) };
+  const writable = canDo(identity, 'act', target) && (!actor.mine || await actor.mine.host.call('access', abs, fs.constants.W_OK).catch(() => false));
+  const proof = { isLocal: isLocalRequest(req), cookie: signInCookie(req), authorization: req.headers.authorization };
+  const check = write => {
+    const current = wallsFor(usersLib.identify({ roster, installToken: LAN_TOKEN, ...proof }));
+    if (!current || current.user.id !== identity.user.id || viewerAccount(current) !== actor.account || !canDo(current, write ? 'act' : 'see', target)) throw Object.assign(new Error('No longer shared'), { status: 403 });
+  };
+  return { path: abs, key: abs + '\0' + identity.user.id + '\0' + client, created, writable, check,
+    read: known => readInk(actor, abs, known),
+    readable: () => reachable(identity, abs),
+    write: (text, baseSha) => requestContext.run({ identity }, async () => {
+      const oldText = await actor.op('notes.save', abs, text, baseSha);
+      return recordFileSave(abs, { text, project, input: 'pen' }, identity.user, { oldText, oldState: 'present', sha: sha256Hex(text) });
+    }) };
+}
+async function inkUpgrade(req, socket, head, u, identity) {
+  if (req.headers.origin && identity.via !== 'bearer') {
+    let host;
+    try { host = new URL(req.headers.origin).host; } catch {}
+    if (!host || host !== req.headers.host) return refuseUpgrade(socket, 403, 'Forbidden');
+  }
+  let peer;
+  try { peer = await inkPeer(req, identity, u.searchParams.get('path'), u.searchParams.get('client'), u.searchParams.get('created')); }
+  catch { return refuseUpgrade(socket, 403, 'Forbidden'); }
+  if (socket.destroyed) return;
+  const conn = acceptWebSocket(req, socket, head, { maxPayload: inkLiveLib.MAX_EDIT });
+  if (conn) inkLive.join(conn, { ...peer, preview: u.searchParams.get('preview') === '1' }, u.searchParams.get('sha'));
+}
+// While any browser holds a shared file open (on screen, parked in Open files,
+// or Beside), poll its stat through the opening actor's io (design/106) so
+// outside writes (agents, git, terminals) reach the shared copy even for
+// own-account files, non-git folders, gitignored files, and v2 runs.
+const COLLAB_POLL_MS = 1500;
+const collabFileWatchers = new Map(); // collab name → { refs, real, io, seen, timer, checking }
+const collabFileSig = st => st ? `${st.mtimeMs}:${st.size}:${st.ino}` : null;
+function hasCollabForPath(abs) {
+  if (!abs) return false;
+  if (collab.has('file:' + abs)) return true;
+  for (const w of collabFileWatchers.values()) if (w.real === abs) return true;
+  return false;
+}
+function reconcileCollabDisk(abs, text) {
+  if (!abs || typeof text !== 'string' || text.includes('\0')) return false;
+  let anyChanged = false;
+  const seen = new Set();
+  const apply = name => {
+    if (seen.has(name) || !collab.has(name)) return;
+    seen.add(name);
+    if (collab.fromDisk(name, text)) anyChanged = true;
+  };
+  apply('file:' + abs);
+  for (const [name, w] of collabFileWatchers) if (w.real === abs) apply(name);
+  if (anyChanged) syncShareEmbedsForFile(abs, text);
+  return anyChanged;
+}
+function watchCollabFile(name, real, io, initialSig = null) {
+  let w = collabFileWatchers.get(name);
+  if (!w) {
+    w = { refs: 0, real, io, seen: initialSig, timer: null, checking: false };
+    const look = async () => {
+      if (w.checking || !collab.has(name)) return;
+      w.checking = true;
+      try {
+        const st = await w.io.stat(w.real);
+        const sig = collabFileSig(st);
+        if (w.seen !== null && sig === w.seen) return;
+        const text = (await w.io.readFile(w.real)).toString('utf8');
+        w.seen = sig;
+        if (text.includes('\0')) return;
+        if (collab.fromDisk(name, text)) syncShareEmbedsForFile(w.real, text);
+      } catch (e) {
+        if (e && e.code === 'ENOENT') w.seen = 'ENOENT';
+      } finally {
+        w.checking = false;
+      }
+    };
+    w.timer = setInterval(look, COLLAB_POLL_MS);
+    if (w.timer.unref) w.timer.unref();
+    collabFileWatchers.set(name, w);
+  } else if (initialSig && w.seen === null) {
+    w.seen = initialSig;
+  }
+  w.refs++;
+  let done = false;
+  return () => {
+    if (done) return; done = true;
+    if (--w.refs > 0) return;
+    clearInterval(w.timer);
+    if (collabFileWatchers.get(name) === w) collabFileWatchers.delete(name);
+  };
+}
 async function collabUpgrade(req, socket, head) {
   const u = requestUrl(req);
   const identity = identifyRequest(req);
@@ -30437,7 +31122,7 @@ async function collabUpgrade(req, socket, head) {
   const name = decodeURIComponent(u.pathname.slice('/api/collab/'.length));
   const m = /^(compose|draft|file):(.+)$/.exec(name);
   if (!m) return refuseUpgrade(socket, 404, 'Not Found');
-  let canWrite = true, initialText = '';
+  let canWrite = true, initialText = '', watched = null;
   try {
     if (m[1] === 'compose') {
       const key = m[2];
@@ -30464,14 +31149,28 @@ async function collabUpgrade(req, socket, head) {
         if (!await actor.mine.host.call('access', real, fs.constants.R_OK).then(() => true, () => false)) return refuseUpgrade(socket, 404, 'Not Found');
         if (canWrite) canWrite = await actor.mine.host.call('access', real, fs.constants.W_OK).then(() => true, () => false);
       }
-      if (!collab.has(name)) {
-        try { initialText = (await actor.io.readFile(real)).toString('utf8'); }
-        catch (e) { return refuseUpgrade(socket, 404, 'Not Found'); }
+      // Always read disk on join (even when collab already holds the doc in
+      // memory for a parked tab or another device) so outside edits land at once.
+      let diskStat = null, diskText;
+      try {
+        diskStat = await actor.io.stat(real).catch(() => null);
+        diskText = (await actor.io.readFile(real)).toString('utf8');
+      } catch (e) { return refuseUpgrade(socket, 404, 'Not Found'); }
+      if (diskText.includes('\0')) return refuseUpgrade(socket, 415, 'Unsupported Media Type');
+      if (collab.has(name)) {
+        if (collab.fromDisk(name, diskText)) syncShareEmbedsForFile(real, diskText);
+      } else {
+        initialText = diskText;
       }
+      watched = { name, real, io: actor.io, sig: collabFileSig(diskStat) };
     }
   } catch (e) { return refuseUpgrade(socket, 400, 'Bad Request'); }
   const conn = acceptWebSocket(req, socket, head);
   if (!conn) return;
+  if (watched) {
+    const unwatch = watchCollabFile(watched.name, watched.real, watched.io, watched.sig);
+    conn.on('close', unwatch);
+  }
   // The page names the history of the copy it holds (collab-client.js);
   // absent for a page that does not speak lineages.
   const lineage = u.searchParams.has('lineage') ? String(u.searchParams.get('lineage') || '').slice(0, 64) : undefined;
@@ -30486,6 +31185,9 @@ collab.on('change', ev => {
   const abs = m[1];
   const last = (ev.contributors || []).sort((a, b) => (b.at || 0) - (a.at || 0))[0] || null;
   const who = last ? { id: last.id, name: last.name } : null;
+  // Owner/member edits in Chattering automatically authorize newly embedded
+  // relative HTML figures; visitor edits through a shared link never do.
+  if (who && !String(who.id || '').startsWith('link:')) syncShareEmbedsForFile(abs, ev.text);
   const body = { path: abs, text: ev.text, actor: 'human', input: 'keyboard', fromCollab: true };
   // Saved with the rights of whoever typed last (design/108): a person on
   // their own account by their process, as them; someone typing through a
@@ -30515,6 +31217,15 @@ function collabWriterOf(contributorId) {
 // computer on the preview address (never the app's), through one gate.
 const sharesLib = require('./shares.js');
 const shareStore = new sharesLib.ShareStore({ file: path.join(DATA_DIR, 'shares.json'), keyFile: path.join(DATA_DIR, 'share-secret') });
+// Sync owner-authorized HTML embeds for any active file shares pointing at `abs`.
+// Only invoked for owner/member/agent writes, never for `link:` visitor edits.
+function syncShareEmbedsForFile(abs, text) {
+  if (!abs || typeof text !== 'string' || !DOCUMENT_EXT.test(abs)) return;
+  const targets = shareStore.list(s => s.kind === 'file' && !s.revokedAt && s.path === abs);
+  if (!targets.length) return;
+  const embeds = sharesLib.extractRelativeHtmlEmbeds(text);
+  for (const s of targets) shareStore.setEmbeds(s.id, embeds);
+}
 const shareLimiter = authGuard.createLimiter();
 // What a share names, checked again on every request: the file is still
 // there and editable here, and the person who shared it still may (see for
@@ -30546,11 +31257,17 @@ async function resolveShare(share) {
   let abs;
   try { abs = await editableFilePath(share.path, '', actor); } catch { throw Object.assign(new Error('This document was moved or deleted.'), { status: 410 }); }
   if (!DOCUMENT_EXT.test(abs)) throw Object.assign(new Error('This document can no longer be shared.'), { status: 410 });
-  try { assertPathAccess(owner, abs, share.role === 'edit' ? 'act' : 'see'); }
+  const needsWrite = share.role === 'edit' || share.role === 'comment';
+  try { assertPathAccess(owner, abs, needsWrite ? 'act' : 'see'); }
   catch { throw Object.assign(new Error('The person who shared this can no longer share it.'), { status: 410 }); }
-  if (actor.kind === 'account' && share.role === 'edit' && !await actor.mine.host.call('access', abs, fs.constants.W_OK).then(() => true, () => false))
+  if (actor.kind === 'account' && needsWrite && !await actor.mine.host.call('access', abs, fs.constants.W_OK).then(() => true, () => false))
     throw Object.assign(new Error('The person who shared this can no longer change it.'), { status: 410 });
-  return { abs, owner: { name: owner.user.name || 'Someone' }, ...(actor.kind === 'account' ? { io: actor.io } : {}) };
+  return {
+    abs,
+    owner: { name: owner.user.name || 'Someone' },
+    readText: () => actor.io.readFile(abs).then(b => b.toString('utf8')),
+    ...(actor.kind === 'account' ? { io: actor.io } : {}),
+  };
 }
 const SHARE_STATIC = {
   'page.html': { file: 'share-page/page.html', type: 'text/html; charset=utf-8' },
@@ -30562,7 +31279,7 @@ const SHARE_STATIC = {
   'mermaid.js': { file: 'vendor/mermaid.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
   'viewer.js': { file: 'share-page/viewer.js', type: 'text/javascript; charset=utf-8' },
   'viewer.css': { file: 'share-page/viewer.css', type: 'text/css; charset=utf-8' },
-  'mrmd.js': { file: 'vendor/mrmd-document/0.25.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+  'mrmd.js': { file: 'vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
 };
 const shareStaticCache = new Map();
 function shareStaticFile(name) {
@@ -30705,6 +31422,7 @@ function appUidOf(share) {
 }
 const shareGate = sharesLib.createShareGate({
   store: shareStore, collab, resolve: resolveShare, limiter: shareLimiter,
+  onDiskText: (abs, text) => syncShareEmbedsForFile(abs, text),
   clientAddress: req => req.socket.visitorIp || authGuard.clientAddress(req),
   // Secure cookies only where the browser surely sees https: our own TLS, or
   // Tailscale Serve in front (it proxies from this machine).
@@ -30745,6 +31463,7 @@ const siteHome = require('./site-home.js').createSiteHome({
     res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     shareGate.handle(req, res).then(done => {
       if (done) return;
+      if (typeof req.url === 'string' && req.url.startsWith('/b/')) return previewHandler(req, res);
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Robots-Tag': 'noindex' });
       res.end('Nothing here. Links shared from Chattering look like ' + 'https://' + String(req.headers.host || '').replace(/[^a-z0-9.:-]/gi, '') + '/s/…\n');
     }).catch(() => { try { res.end(); } catch {} });
@@ -31117,6 +31836,7 @@ function shareView(share) {
   return { id: share.id, kind: share.kind, path: share.path, key: share.key, mode: share.mode, snapshotAt: share.snapshotAt, title: share.title, role: share.role, createdAt: share.createdAt, expiresAt: share.expiresAt,
     revokedAt: share.revokedAt, opens: share.opens, lastOpenAt: share.lastOpenAt, by: maker ? { id: maker.id, name: maker.name } : { id: share.createdBy, name: 'someone' },
     active: !!shareStore.active(share.id), live: shareGate.liveCount(share.id),
+    ...(share.kind === 'file' ? { embeds: share.embeds || [] } : {}),
     ...(share.kind === 'publication' ? {
       type: share.type, slug: share.slug, access: share.access, root: share.root, source: share.source,
       versions: share.versions.map(v => ({ root: v.root, at: v.at })).reverse(), pay: share.pay,
@@ -31216,11 +31936,15 @@ async function sharesApi(identity, req, u) {
     return { share: shareView(share) };
   }
   if (at === '/api/shares') {
-    const abs = await editableFilePath(String(body.path || ''), '', actorOf(identity));
+    const actor = actorOf(identity);
+    const abs = await editableFilePath(String(body.path || ''), '', actor);
     if (!DOCUMENT_EXT.test(abs)) throw Object.assign(new Error('Only Markdown documents can be shared by link for now.'), { status: 400 });
-    assertPathAccess(identity, abs, body.role === 'edit' ? 'act' : 'see');
-    const share = shareStore.create({ path: abs, title: String(body.title || '').trim().slice(0, 200) || path.basename(abs), role: body.role, createdBy: identity.user.id, expiresAt: body.expiresAt ?? null });
-    console.log(`[shares] ${identity.user.name} shared ${abs} (${share.role}) as ${share.id}`);
+    const needsWrite = body.role === 'edit' || body.role === 'comment';
+    assertPathAccess(identity, abs, needsWrite ? 'act' : 'see');
+    const docText = await actor.io.readFile(abs).then(b => b.toString('utf8')).catch(() => '');
+    const embeds = sharesLib.extractRelativeHtmlEmbeds(docText);
+    const share = shareStore.create({ path: abs, title: String(body.title || '').trim().slice(0, 200) || path.basename(abs), role: body.role, createdBy: identity.user.id, expiresAt: body.expiresAt ?? null, embeds });
+    console.log(`[shares] ${identity.user.name} shared ${abs} (${share.role}) as ${share.id}${embeds.length ? ` with ${embeds.length} embed(s)` : ''}`);
     return { share: shareView(share) };
   }
   const share = shareStore.get(String(body.id || ''));
@@ -31261,7 +31985,9 @@ async function sharesApi(identity, req, u) {
     return { share: shareView(share) };
   }
   if (at === '/api/shares/change') {
-    if (share.kind === 'file' && body.role === 'edit' && share.role !== 'edit') assertPathAccess(identity, share.path, 'act');
+    const nextNeedsWrite = body.role === 'edit' || body.role === 'comment';
+    const prevNeedsWrite = share.role === 'edit' || share.role === 'comment';
+    if (share.kind === 'file' && nextNeedsWrite && !prevNeedsWrite) assertPathAccess(identity, share.path, 'act');
     const roleChanged = body.role !== undefined && body.role !== share.role;
     const modeChanged = body.mode !== undefined && body.mode !== share.mode;
     // A snapshot is (re)taken when a link becomes one, or when asked.
@@ -31352,6 +32078,7 @@ function upgradeRequestInner(req, socket, head) {
   const gate = policy.checkRoute(identity, 'GET', u.pathname, u.searchParams, (key, right) => !index[key] || canDo(identity, right, targetOf(key)));
   if (!gate.ok) return refuseUpgrade(socket, 403, 'Forbidden');
   if (u.pathname.startsWith('/api/collab/')) return collabUpgrade(req, socket, head).catch(() => { try { socket.destroy(); } catch {} });
+  if (u.pathname === '/api/ink/live') return inkUpgrade(req, socket, head, u, identity).catch(() => socket.destroy());
   if (u.pathname === '/api/v2/ws') return getV2Bridge().handleUpgrade(req, socket, head, identity);
   if (u.pathname === '/api/voice/listen') return voiceListenUpgrade(req, socket, head);
   if (u.pathname === '/api/live-terminal/ws') {
@@ -31470,10 +32197,7 @@ applyLanMode(lanWanted(), () => {
         if (up) continue;
         lastWake.set(key, Date.now());
         try {
-          const cmd = localMachinesLib.wakeCommand(side);
-          const c = spawn(cmd.file, cmd.args, { detached: true, windowsHide: true, stdio: 'ignore' });
-          c.on('error', () => {});
-          c.unref();
+          localMachinesLib.startWake(side); // hidden, and outlives this process
           console.log(`[this computer] the Linux side (${key}) did not answer: waking it`);
         } catch (e) { console.log('[this computer] waking the Linux side: ' + e.message); }
       }

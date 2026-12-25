@@ -56,6 +56,35 @@ function createMockHands(behaviorFn) {
 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
+test('Retries keep completed work, retract failed fragments, and leave old gateway errors readable', async t => {
+  const nb = new MasterNotebook(':memory:');
+  t.after(() => nb.close());
+  const conv = nb.createConversation({ title: 'Retry' });
+  const hands = createMockHands(() => {});
+  const coord = new AgentCoordinator({ notebook: nb, hands });
+  const result = await coord.sendMessage(conv.id, { text: 'Go', accessMode: 'full', targets: [{ agentId: 'agy', modelId: 'gemini-4-neon' }] });
+  const nodeId = result.assistantNodes[0].id;
+  const { onEvent, onDone } = hands.runs.values().next().value.handlers;
+  onEvent({ kind: 'text_delta', delta: 'Before. ' });
+  onEvent({ kind: 'tool_start', callId: 'read1', name: 'read' });
+  onEvent({ kind: 'tool_end', callId: 'read1', output: 'saved' });
+  onEvent({ kind: 'thinking_delta', delta: 'test' });
+  onEvent({ kind: 'text_delta', delta: 'bad' });
+  onEvent({ kind: 'retry', textChars: 3, thinkingChars: 4, attempt: 1, maxAttempts: 2 });
+  assert.equal(nb.getNode(nodeId).blocks.at(-1).text, 'Retrying 1 of 2');
+  onEvent({ kind: 'text_delta', delta: 'After.' });
+  onDone({ status: 'completed' });
+  const done = nb.getNode(nodeId);
+  assert.equal(done.text, 'Before. After.');
+  assert.deepEqual(done.blocks.map(b => b.kind), ['text', 'tool', 'text']);
+  assert.equal(done.blocks[1].output, 'saved');
+  const html = '<html><svg>secret</svg><h1>Gateway time-out</h1>Ray ID: 12345678abcd1234</html>';
+  nb.updateNode(nodeId, { status: 'failed', errorText: html });
+  const old = nb.getNode(nodeId);
+  assert.match(old.errorText, /HTTP 504.*12345678abcd1234/);
+  assert.doesNotMatch(JSON.stringify(old), /secret/);
+});
+
 test('Coordinator: idempotency, strict queue-below-running, warm continuity, and cross-agent handoff receipt', async () => {
   const nb = new MasterNotebook(':memory:');
   const specsSeen = [];
@@ -344,6 +373,228 @@ test('Coordinator: turn-exact nativeFork, inline subagent_event blocks, and ques
   const resCustom = await coord.respondApproval(pending[0].id, '__custom__', { freeText: 'DuckDB + Parquet' });
   assert.equal(resCustom.resolution.label, 'DuckDB + Parquet');
   assert.equal(nb.getNode(rQ.assistantNodes[0].id).text, 'Chose: DuckDB + Parquet');
+
+  nb.close();
+});
+
+test('Coordinator: intent=steer injects into steer-capable active run, queues when unsupported, and dispatches if turn just ended', async () => {
+  const nb = new MasterNotebook(':memory:');
+
+  const active = new Map();
+  const steeredCalls = [];
+  let failNextSteerAndFinish = false;
+
+  const fakeHands = {
+    async call(op) {
+      if (op === 'discover') {
+        return [
+          makeAdapterDescriptor({
+            id: 'pi', name: 'Pi', maker: 'Pi', available: true,
+            models: [{ id: 'anthropic/sonnet', label: 'Sonnet', efforts: ['medium'] }],
+            capabilities: { steer: capabilitySupported('pi-rpc-steer') },
+          }),
+          makeAdapterDescriptor({
+            id: 'agy', name: 'Antigravity', maker: 'Google', available: true,
+            models: [{ id: 'gemini-4-neon', label: 'Neon', efforts: ['medium'] }],
+            capabilities: { steer: capabilityUnsupported('Antigravity waits for active turn and subagents.') },
+          }),
+        ];
+      }
+      return {};
+    },
+    async startRun(spec, handlers) {
+      active.set(spec.runId, { spec, handlers });
+      handlers.onEvent({ kind: 'text_delta', delta: 'Working on ' + spec.promptText });
+      return { started: true, runId: spec.runId };
+    },
+    async steerRun(runId, promptText) {
+      const entry = active.get(runId);
+      if (!entry) return { ok: false };
+      if (failNextSteerAndFinish) {
+        failNextSteerAndFinish = false;
+        active.delete(runId);
+        entry.handlers.onDone({ status: 'completed', text: 'Working on ' + entry.spec.promptText });
+        return { ok: false };
+      }
+      steeredCalls.push({ runId, promptText });
+      entry.handlers.onEvent({ kind: 'text_delta', delta: ' -> steered: ' + promptText });
+      return { ok: true };
+    },
+    async abortRun(runId) {
+      const entry = active.get(runId);
+      active.delete(runId);
+      if (entry) entry.handlers.onDone({ status: 'cancelled', text: '' });
+      return { ok: true };
+    },
+  };
+
+  const coord = new AgentCoordinator({ notebook: nb, hands: fakeHands });
+  const conv = nb.createConversation({ title: 'Steer test', cwd: '/tmp' });
+
+  // 1. Active Pi run supports steering -> intent: 'steer' injects directly and records inline steer block
+  const r1 = await coord.sendMessage(conv.id, {
+    text: 'Draft v1',
+    targets: [{ agentId: 'pi', modelId: 'anthropic/sonnet' }],
+  });
+  const a1Id = r1.assistantNodes[0].id;
+  const rSteer = await coord.sendMessage(conv.id, {
+    text: 'Keep it brief',
+    intent: 'steer',
+    targets: [{ agentId: 'pi', modelId: 'anthropic/sonnet' }],
+  });
+  assert.equal(rSteer.steered, true);
+  assert.equal(rSteer.queued, false);
+  assert.equal(nb.listQueue(conv.id).length, 0);
+  assert.equal(steeredCalls.length, 1);
+  assert.equal(steeredCalls[0].promptText, 'Keep it brief');
+
+  // Finish the Pi run and confirm the inline steer block persisted chronologically in blocks
+  const piRun = [...active.values()][0];
+  active.delete(piRun.spec.runId);
+  piRun.handlers.onDone({ status: 'completed', text: 'Working on Draft v1 -> steered: Keep it brief' });
+  const a1 = nb.getNode(a1Id);
+  assert.ok(a1.blocks.some(b => b.kind === 'steer' && b.text === 'Keep it brief'));
+
+  // 2. If steerRun fails because the turn settled mid-flight, Coordinator dispatches cleanly as the next turn
+  await coord.sendMessage(conv.id, {
+    text: 'Race turn',
+    targets: [{ agentId: 'pi', modelId: 'anthropic/sonnet' }],
+  });
+  failNextSteerAndFinish = true;
+  const rRace = await coord.sendMessage(conv.id, {
+    text: 'Arrived right at end',
+    intent: 'steer',
+    targets: [{ agentId: 'pi', modelId: 'anthropic/sonnet' }],
+  });
+  assert.equal(rRace.queued, false);
+  assert.ok(rRace.userNode && rRace.userNode.text === 'Arrived right at end');
+  const raceRun = [...active.values()][0];
+  active.delete(raceRun.spec.runId);
+  raceRun.handlers.onDone({ status: 'completed', text: 'Done' });
+
+  // 3. Active Antigravity run does NOT support steering -> intent: 'steer' falls back cleanly to queue
+  await coord.sendMessage(conv.id, {
+    text: 'Agy subagent task',
+    targets: [{ agentId: 'agy', modelId: 'gemini-4-neon' }],
+  });
+  const rAgy = await coord.sendMessage(conv.id, {
+    text: 'Follow up during agy',
+    intent: 'steer',
+    targets: [{ agentId: 'agy', modelId: 'gemini-4-neon' }],
+  });
+  assert.equal(rAgy.queued, true);
+  assert.equal(nb.listQueue(conv.id).length, 1);
+
+  await coord.stopConversation(conv.id);
+  for (const [, entry] of [...active]) {
+    active.delete(entry.spec.runId);
+    entry.handlers.onDone({ status: 'cancelled', text: '' });
+  }
+  nb.close();
+});
+
+test('Coordinator: continuing a forked conversation natively forks without mutating source, or hands off cleanly', async () => {
+  const nb = new MasterNotebook(':memory:');
+  const specs = [];
+  let turnSeq = 0;
+
+  const fakeHands = {
+    async call(op) {
+      if (op === 'discover') {
+        return [
+          makeAdapterDescriptor({
+            id: 'codex', name: 'Codex', maker: 'OpenAI', available: true,
+            models: [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['medium'] }],
+            capabilities: { nativeFork: capabilitySupported('codex-thread-fork') },
+          }),
+          makeAdapterDescriptor({
+            id: 'agy', name: 'Antigravity', maker: 'Google', available: true,
+            models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['medium'] }],
+            capabilities: { nativeFork: capabilityUnsupported('Uses Master Notebook handoff.') },
+          }),
+        ];
+      }
+      return {};
+    },
+    async startRun(spec, handlers) {
+      specs.push(spec);
+      turnSeq++;
+      const sid = spec.forkFrom
+        ? `forked_${spec.forkFrom.nativeSessionId}_${spec.forkFrom.nativeTurnId}`
+        : (spec.nativeSessionId || `${spec.agentId}_sess_${turnSeq}`);
+      const tid = `turn_${turnSeq}`;
+      setImmediate(() => {
+        handlers.onEvent({ kind: 'session_bound', nativeSessionId: sid, nativeSessionPath: `/tmp/${sid}.jsonl`, nativeTurnId: tid });
+        handlers.onDone({
+          status: 'completed',
+          text: `Reply on ${sid}: ${spec.promptText}`,
+          nativeSessionId: sid,
+          nativeSessionPath: `/tmp/${sid}.jsonl`,
+          nativeTurnId: tid,
+        });
+      });
+      return { started: true, runId: spec.runId };
+    },
+    async abortRun() { return { ok: true }; },
+  };
+
+  const coord = new AgentCoordinator({ notebook: nb, hands: fakeHands });
+  const src = nb.createConversation({ title: 'Main thread', cwd: '/tmp' });
+
+  // Turn 1 on Codex (turn_1)
+  const r1 = await coord.sendMessage(src.id, {
+    text: 'Initial architecture',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  const a1Id = r1.assistantNodes[0].id;
+
+  // Fork the conversation at Turn 1 into a separate conversation BEFORE Turn 2 advances source
+  const forked = nb.forkConversation(src.id, { nodeId: a1Id });
+
+  // Advance the ORIGINAL conversation to Turn 2 (mutating codex_sess_1)
+  await coord.sendMessage(src.id, {
+    text: 'Continue original only',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  assert.equal(specs[1].nativeSessionId, 'codex_sess_1');
+  assert.equal(specs[1].forkFrom, null);
+
+  // Now continue the FORKED conversation: MUST nativeFork at turn_1, NEVER resume codex_sess_1!
+  const rf1 = await coord.sendMessage(forked.conversation.id, {
+    text: 'Explore alternative B',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  assert.equal(specs[2].nativeSessionId, null, 'fork must never resume source session in-place');
+  assert.ok(specs[2].forkFrom, 'nativeFork adapter receives forkFrom');
+  assert.equal(specs[2].forkFrom.nativeSessionId, 'codex_sess_1');
+  assert.equal(specs[2].forkFrom.nativeTurnId, 'turn_1');
+  assert.equal(specs[2].forkFrom.isTip, false);
+  const forkNode1 = nb.getNode(rf1.assistantNodes[0].id);
+  assert.equal(forkNode1.handoffReceipt.nativeFork, true);
+
+  // Second turn on the forked conversation warmly resumes its OWN newly forked native session!
+  await coord.sendMessage(forked.conversation.id, {
+    text: 'Second turn on fork',
+    targets: [{ agentId: 'codex', modelId: 'gpt-5.4' }],
+  });
+  await wait(40);
+  assert.equal(specs[3].nativeSessionId, 'forked_codex_sess_1_turn_1');
+  assert.equal(specs[3].forkFrom, null);
+
+  // Forking and continuing on Antigravity (no nativeFork) hands off copied history cleanly
+  const forkedAgy = nb.forkConversation(src.id, { nodeId: a1Id });
+  const rfAgy = await coord.sendMessage(forkedAgy.conversation.id, {
+    text: 'Continue with Antigravity',
+    targets: [{ agentId: 'agy', modelId: 'gemini-4-neon' }],
+  });
+  await wait(40);
+  assert.equal(specs[4].nativeSessionId, null);
+  assert.equal(specs[4].forkFrom, null);
+  assert.ok(Array.isArray(specs[4].handoffTurns) && specs[4].handoffTurns.length >= 2, 'carries copied history via handoff');
+  assert.equal(nb.getNode(rfAgy.assistantNodes[0].id).handoffReceipt.nativeFork, undefined);
 
   nb.close();
 });

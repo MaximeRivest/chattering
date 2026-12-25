@@ -69,7 +69,7 @@ test('Antigravity handles a final result without a trailing newline, including f
   const out = await agy.runTurn(req, () => {}).done;
   assert.equal(out.text, 'Final answer');
   assert.equal(out.nativeSessionId, 'result-session');
-  assert.deepEqual(out.usage, { output_tokens: 3 });
+  assert.equal(out.usage && out.usage.output, 3);
   await assert.rejects(agy.runTurn({ ...req, env: { ...req.env, FIXTURE_FAIL: '1' } }, () => {}).done, /Service unavailable/);
 });
 
@@ -617,5 +617,961 @@ test('Agy hydrateAgyToolEvent recovers full untruncated show widget HTML from na
     assert.ok(hydrated.args.Arguments.html.length > 800);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Agy hydrateAgyToolEvent recovers exact diff + diffStats for write_file and edit_file without bloating args', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-filediff-'));
+  try {
+    const dbFile = path.join(tmp, 'conv.db');
+    const db = new DatabaseSync(dbFile);
+    db.exec('create table steps (idx integer primary key, step_type integer, status integer, step_payload blob)');
+    const encVarint = n => { const out = []; let v = BigInt(n); do { let b = Number(v & 0x7fn); v >>= 7n; if (v) b |= 0x80; out.push(b); } while (v); return Buffer.from(out); };
+    const encField = (num, buf) => Buffer.concat([encVarint((num << 3) | 2), encVarint(buf.length), buf]);
+    const encStr = (num, s) => encField(num, Buffer.from(String(s), 'utf8'));
+    const putStep = (idx, callId, toolName, argsObj, resultText) => {
+      const callBuf = Buffer.concat([encStr(1, callId), encStr(2, toolName), encStr(3, JSON.stringify(argsObj))]);
+      const mdBuf = encField(4, callBuf);
+      const resBuf = encField(2, encStr(1, resultText));
+      const stepPayload = Buffer.concat([encField(5, mdBuf), encField(140, resBuf)]);
+      db.prepare('insert into steps (idx, step_type, status, step_payload) values (?, ?, ?, ?)').run(idx, 132, 3, stepPayload);
+    };
+
+    const bigContent = Array.from({ length: 250 }, (_, i) => `line_${i + 1} = ${i}`).join('\n') + '\n';
+    putStep(22, 'call_w1', 'write_file', { Path: '/tmp/work/big.py', Overwrite: true, Content: bigContent }, 'Created file.');
+    putStep(25, 'call_e1', 'edit_file', {
+      Path: '/tmp/work/big.py',
+      Target: 'line_1 = 0',
+      Replacement: 'line_1 = 99',
+    }, 'Made 2 replacements in /tmp/work/big.py starting at line 1 (+2/-2 lines).');
+    db.close();
+
+    // Stream-json only sent { Path } and empty output.
+    const wHydrated = agy.hydrateAgyToolEvent({
+      kind: 'tool_end',
+      callId: 'agy_s22',
+      name: 'write_file',
+      args: { Path: '/tmp/work/big.py' },
+      output: '',
+      isError: false,
+    }, dbFile);
+    assert.deepEqual(wHydrated.diffStats, { add: 250, del: 0 });
+    assert.equal(wHydrated.args.Path, '/tmp/work/big.py');
+    assert.equal(wHydrated.args.Overwrite, true);
+    assert.equal(wHydrated.args.Content, undefined, 'must not copy full file Content into blocks_json');
+    assert.equal(wHydrated.output, 'Created file.');
+    assert.ok(wHydrated.diff.startsWith('+line_1 = 0\n+line_2 = 1'));
+    assert.equal(wHydrated.diff.split('\n').length, 120, 'diff preview is capped while diffStats stays exact');
+
+    const eHydrated = agy.hydrateAgyToolEvent({
+      kind: 'tool_end',
+      callId: 'agy_s25',
+      name: 'edit_file',
+      args: { Path: '/tmp/work/big.py' },
+      output: '',
+      isError: false,
+    }, dbFile);
+    assert.deepEqual(eHydrated.diffStats, { add: 2, del: 2 });
+    assert.equal(eHydrated.diff, '-line_1 = 0\n+line_1 = 99');
+    assert.match(eHydrated.output, /Made 2 replacements/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('timeline computeStepFileChanges handles agy overwrites, pi multi-edits, codex apply_patch, and unknown counts', async () => {
+  const { computeStepFileChanges } = await import('../ui/timeline.js');
+  const items = [
+    // Agy write_file followed by Overwrite write_file + edit_file on same path
+    { block: { kind: 'tool', name: 'write_file', args: { Path: '/w/plot.py', Overwrite: true }, diff: '+a\n+b', diffStats: { add: 48, del: 0 } } },
+    { block: { kind: 'tool', name: 'write_file', args: { Path: '/w/plot.py', Overwrite: true }, diff: '+x\n+y\n+z', diffStats: { add: 73, del: 0 } } },
+    { block: { kind: 'tool', name: 'edit_file', args: { Path: '/w/plot.py' }, diff: '-y\n+y2\n+y3', diffStats: { add: 2, del: 1 } } },
+    // Pi multi-edit (`args.edits`)
+    { block: { kind: 'tool', name: 'edit', args: { path: '/w/app.js', edits: [{ oldText: 'a\nb', newText: 'a\nb2\nb3' }, { oldText: 'c', newText: 'c2' }] } } },
+    // Codex apply_patch (`args.changes`)
+    { block: { kind: 'tool', name: 'apply_patch', args: { changes: [{ path: '/w/codex.ts', kind: { type: 'update' }, diff: '@@ -1 +1,2 @@\n-old\n+new1\n+new2' }] } } },
+    // Legacy/unhydrated write_file with only Path (must NOT report fake +0)
+    { block: { kind: 'tool', name: 'write_file', args: { Path: '/w/legacy.py' } } },
+  ];
+  const files = computeStepFileChanges(items, '/w');
+  const byBase = Object.fromEntries(files.map(f => [f.base, f]));
+
+  assert.equal(byBase['plot.py'].steps, 3);
+  assert.equal(byBase['plot.py'].add, 75);
+  assert.equal(byBase['plot.py'].del, 1);
+  assert.equal(byBase['plot.py'].hasCounts, true);
+
+  assert.equal(byBase['app.js'].kind, 'modified');
+  assert.equal(byBase['app.js'].add, 3);
+  assert.equal(byBase['app.js'].del, 2);
+  assert.equal(byBase['app.js'].hasCounts, true);
+
+  assert.equal(byBase['codex.ts'].kind, 'modified');
+  assert.equal(byBase['codex.ts'].add, 2);
+  assert.equal(byBase['codex.ts'].del, 1);
+  assert.equal(byBase['codex.ts'].hasCounts, true);
+
+  assert.equal(byBase['legacy.py'].hasCounts, false);
+});
+
+async function waitForProcessDead(pid, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if (e && e.code === 'ESRCH') return true;
+    }
+    await new Promise(r => setTimeout(r, 20));
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return !!(e && e.code === 'ESRCH');
+  }
+}
+
+test('Agy abort kills the full process tree under bwrap even after bwrap exits and child ignores SIGINT', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX process-group test');
+  const { findBwrap } = require('../hands/sandbox.js');
+  if (!findBwrap(process.env)) return t.skip('bwrap not installed');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-abort-'));
+  const pidFile = path.join(tmp, 'worker.pid');
+  try {
+    fs.mkdirSync(path.join(tmp, '.gemini', 'config'), { recursive: true });
+    const mockAgy = makeFakeBin(tmp, 'mock-agy-stubborn', `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      // Spawn a grandchild that inherits stdout and ignores SIGINT (mirrors
+      // lm15-gateway / wrapper processes where PR_SET_PDEATHSIG is 0 and bwrap
+      // exits immediately on SIGINT while the real agent keeps running).
+      const worker = spawn(process.execPath, ['-e', ${JSON.stringify(`
+        const fs = require('node:fs');
+        process.on('SIGINT', () => {});
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+        console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-abort-test' }));
+        console.log(JSON.stringify({ event: 'step_update', step_index: 1, step_type: 'PLANNER', state: 'RUNNING', text_delta: 'partial output' }));
+        setInterval(() => {
+          console.log(JSON.stringify({ event: 'step_update', step_index: 1, step_type: 'PLANNER', state: 'RUNNING', text_delta: '.' }));
+        }, 150);
+        setTimeout(() => process.exit(0), 30000);
+      `)}], { stdio: ['ignore', 'inherit', 'inherit'] });
+      worker.on('exit', code => process.exit(code || 0));
+    `);
+
+    const envAgy = {
+      ...process.env,
+      HOME: tmp,
+      XDG_CACHE_HOME: path.join(tmp, 'cache'),
+      XDG_STATE_HOME: path.join(tmp, 'state'),
+      CHATTERING_AGY: mockAgy,
+      CHATTERING_PORT: '1', // triggers private ~/.gemini/config bwrap overlay like production
+    };
+
+    const events = [];
+    let sawPartial;
+    const partialReady = new Promise(r => { sawPartial = r; });
+    const run = agy.runTurn({
+      cwd: tmp,
+      promptText: 'do long work',
+      accessMode: 'full',
+      env: envAgy,
+    }, ev => {
+      events.push(ev);
+      if (ev.kind === 'text_delta' && ev.delta.includes('partial output')) sawPartial();
+    });
+
+    await partialReady;
+    const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(grandchildPid > 0, 'grandchild pid recorded');
+
+    const startedAbort = Date.now();
+    run.abort();
+    const outcome = await run.done;
+    const elapsedMs = Date.now() - startedAbort;
+
+    assert.equal(outcome.status, 'cancelled');
+    assert.ok(elapsedMs < 5000, `abort should settle promptly via PGID escalation (took ${elapsedMs}ms)`);
+    assert.match(outcome.text, /partial output/);
+
+    // Confirm the surviving grandchild was actually killed (no orphan left behind).
+    assert.equal(await waitForProcessDead(grandchildPid), true, 'grandchild process must be dead after abort');
+  } finally {
+    try {
+      if (fs.existsSync(pidFile)) {
+        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        if (pid > 0) process.kill(pid, 'SIGKILL');
+      }
+    } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('terminateProcessTree force-settles if a detached grandchild holds stdio open past SIGKILL', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX process-group test');
+  const { spawn } = require('node:child_process');
+  const { USE_PROCESS_GROUP, terminateProcessTree } = require('../hands/adapters/base.js');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-force-settle-'));
+  const roguePidFile = path.join(tmp, 'rogue.pid');
+  try {
+    const child = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      const rogue = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+        detached: true,
+        stdio: ['ignore', 1, 2],
+      });
+      rogue.unref();
+      fs.writeFileSync(${JSON.stringify(roguePidFile)}, String(rogue.pid));
+      console.log('READY');
+      setTimeout(() => {}, 30000);
+    `], { stdio: ['pipe', 'pipe', 'pipe'], detached: USE_PROCESS_GROUP });
+
+    await new Promise(resolve => {
+      child.stdout.on('data', d => { if (String(d).includes('READY')) resolve(); });
+    });
+
+    let settled = false;
+    let forceSettled = false;
+    await new Promise(resolve => {
+      terminateProcessTree(child, {
+        isSettled: () => settled,
+        signals: [
+          { signal: 'SIGINT', delayMs: 0 },
+          { signal: 'SIGTERM', delayMs: 80 },
+          { signal: 'SIGKILL', delayMs: 160 },
+        ],
+        forceSettleDelayMs: 280,
+        onForceSettle: () => {
+          settled = true;
+          forceSettled = true;
+          resolve();
+        },
+      });
+    });
+
+    assert.equal(forceSettled, true, 'must force-settle even when a detached grandchild keeps stdout open');
+  } finally {
+    try {
+      if (fs.existsSync(roguePidFile)) {
+        const pid = Number(fs.readFileSync(roguePidFile, 'utf8').trim());
+        if (pid > 0) process.kill(pid, 'SIGKILL');
+      }
+    } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Claude abort escalates to SIGKILL for a stubborn grandchild even after wrapper exits on SIGTERM', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX process-group test');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-claude-abort-'));
+  const pidFile = path.join(tmp, 'grandchild.pid');
+  try {
+    // Wrapper dies immediately on SIGTERM (like bwrap), while the grandchild
+    // ignores SIGTERM and keeps stdout open. SIGKILL must still reach the PGID.
+    const mockClaude = makeFakeBin(tmp, 'mock-claude-stubborn', `
+      const fs = require('node:fs');
+      const { spawn } = require('node:child_process');
+      const worker = spawn(process.execPath, ['-e', ${JSON.stringify(`
+        const fs = require('node:fs');
+        process.on('SIGTERM', () => {});
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+        console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'claude-abort-test' }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'working...' } } }));
+        setTimeout(() => process.exit(0), 30000);
+      `)}], { stdio: ['ignore', 'inherit', 'inherit'] });
+      process.on('SIGTERM', () => process.exit(143));
+      worker.on('exit', code => process.exit(code || 0));
+    `);
+
+    const envClaude = {
+      ...process.env,
+      HOME: tmp,
+      CHATTERING_CLAUDE: mockClaude,
+    };
+
+    let sawText;
+    const ready = new Promise(r => { sawText = r; });
+    const run = claude.runTurn({
+      cwd: tmp,
+      promptText: 'run forever',
+      accessMode: 'full',
+      env: envClaude,
+    }, ev => {
+      if (ev.kind === 'text_delta' && ev.delta.includes('working')) sawText();
+    });
+
+    await ready;
+    const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(grandchildPid > 0, 'grandchild pid recorded');
+
+    const startedAt = Date.now();
+    run.abort();
+    const outcome = await run.done;
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(outcome.status, 'cancelled');
+    assert.ok(elapsedMs < 5000, `abort should escalate to SIGKILL promptly (took ${elapsedMs}ms)`);
+    assert.match(outcome.text, /working/);
+
+    assert.equal(await waitForProcessDead(grandchildPid), true, 'SIGTERM-ignoring grandchild must be dead after SIGKILL escalation');
+  } finally {
+    try {
+      if (fs.existsSync(pidFile)) {
+        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        if (pid > 0) process.kill(pid, 'SIGKILL');
+      }
+    } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('createAbortEscalator accelerates monotonically on repeat aborts without delaying SIGKILL', async t => {
+  if (process.platform === 'win32') return t.skip('POSIX process-group test');
+  const { spawn } = require('node:child_process');
+  const { USE_PROCESS_GROUP, createAbortEscalator } = require('../hands/adapters/base.js');
+
+  // Child ignores SIGINT and SIGTERM so only SIGKILL can stop it.
+  const child = spawn(process.execPath, ['-e', `
+    process.on('SIGINT', () => {});
+    process.on('SIGTERM', () => {});
+    console.log('READY');
+    setTimeout(() => {}, 30000);
+  `], { stdio: ['pipe', 'pipe', 'pipe'], detached: USE_PROCESS_GROUP });
+
+  try {
+    await new Promise(resolve => {
+      child.stdout.on('data', d => { if (String(d).includes('READY')) resolve(); });
+    });
+
+    let settled = false;
+    let gracefulCalls = 0;
+    const closed = new Promise(resolve => {
+      child.on('close', () => { settled = true; resolve(); });
+    });
+
+    const aborter = createAbortEscalator({
+      getChild: () => child,
+      isSettled: () => settled,
+      onGraceful: () => { gracefulCalls++; },
+      signals: [
+        { signal: 'SIGTERM', delayMs: 5000 },
+        { signal: 'SIGKILL', delayMs: 10000 },
+      ],
+      forceSettleDelayMs: 12000,
+      debounceMs: 60,
+    });
+
+    const t0 = Date.now();
+    aborter.trigger(); // stage 1 (graceful)
+    aborter.trigger(); // bounce (<60ms) -> ignored
+    assert.equal(gracefulCalls, 1);
+
+    await new Promise(r => setTimeout(r, 80));
+    aborter.trigger(); // stage 2 (SIGTERM immediately, SIGKILL in 1000ms)
+
+    await new Promise(r => setTimeout(r, 80));
+    aborter.trigger(); // stage 3 (SIGKILL immediately)
+
+    await closed;
+    aborter.cancel();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1000, `3rd abort should escalate immediately to SIGKILL (took ${elapsed}ms)`);
+  } finally {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+  }
+});
+
+test('Antigravity marks a subagent completed mid-turn once its report arrives in the parent DB and child DB is idle', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const agyTranscript = require('../hands/adapters/agy-transcript.js');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-sub-done-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const fakeHome = path.join(tmp, 'home');
+  const convDir = path.join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const parentId = '11111111-1111-4111-8111-111111111111';
+  const childId = '22222222-2222-4222-8222-222222222222';
+  const parentDbPath = path.join(convDir, `${parentId}.db`);
+  const childDbPath = path.join(convDir, `${childId}.db`);
+
+  const initDb = dbPath => {
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)');
+    db.close();
+  };
+  initDb(parentDbPath);
+  initDb(childDbPath);
+
+  // Child DB starts with an unfinished RUNNING step (status=2).
+  {
+    const db = new DatabaseSync(childDbPath);
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(0, 15, 2, Buffer.from('working'));
+    db.close();
+  }
+
+  // Unit check subagentReportSenders before and after parent receives system_message.
+  assert.equal(agyTranscript.subagentReportSenders(parentDbPath).has(childId), false);
+
+  const bin = makeFakeBin(tmp, 'agy', `
+    const { DatabaseSync } = require('node:sqlite');
+    const parentDb = ${JSON.stringify(parentDbPath)};
+    const childDb = ${JSON.stringify(childDbPath)};
+    const parentId = ${JSON.stringify(parentId)};
+    const childId = ${JSON.stringify(childId)};
+    const send = o => process.stdout.write(JSON.stringify(o) + '\\n');
+    process.stdin.resume();
+    process.stdin.on('end', () => {
+      send({ event: 'init', conversation_id: parentId });
+      send({
+        event: 'step_update',
+        step_update: {
+          step_index: 2,
+          step_type: 'tool',
+          state: 'ACTIVE',
+          tool_info: { name: 'invoke_subagent', parameters: { Role: 'Visual Designer', TypeName: 'self', Prompt: 'Design it' } },
+        },
+      });
+      send({
+        event: 'step_update',
+        step_update: {
+          step_index: 2,
+          step_type: 'subagent',
+          state: 'DONE',
+          tool_info: { name: 'invoke_subagent', output: JSON.stringify({ conversationId: childId }) },
+        },
+      });
+      // Finish child step + deliver system_message to parent DB while parent turn is STILL open!
+      setTimeout(() => {
+        const cdb = new DatabaseSync(childDb);
+        cdb.prepare('UPDATE steps SET status = 3 WHERE idx = 0').run();
+        cdb.close();
+        const pdb = new DatabaseSync(parentDb);
+        pdb.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(
+          4, 101, 3, Buffer.from('[Message] timestamp=2026-11-26T20:00:00Z sender=' + childId + ' content=DONE')
+        );
+        pdb.close();
+        send({ event: 'step_update', step_update: { step_index: 4, step_type: 'system_message', state: 'DONE' } });
+      }, 120);
+      // Parent replies 250ms later and finishes.
+      setTimeout(() => {
+        send({ event: 'step_update', step_update: { step_index: 5, step_type: 'agent_response', state: 'DONE', text_delta: 'All set!' } });
+        send({ event: 'result', result: { conversation_id: parentId, status: 'SUCCESS', response: 'All set!' } });
+        process.exit(0);
+      }, 360);
+    });
+  `);
+
+  const events = [];
+  let completedBeforeParentReply = false;
+  const run = agy.runTurn({
+    cwd: tmp,
+    promptText: 'launch subagent',
+    accessMode: 'full',
+    env: { ...process.env, HOME: fakeHome, CHATTERING_AGY: bin },
+  }, ev => {
+    events.push(ev);
+    if (ev.kind === 'subagent_event' && ev.status === 'completed' && !events.some(e => e.kind === 'text_delta')) {
+      completedBeforeParentReply = true;
+    }
+  });
+
+  const out = await run.done;
+  assert.equal(out.status, 'completed');
+  assert.equal(completedBeforeParentReply, true, 'subagent must flip to completed mid-turn as soon as its report arrives, before parent finishes');
+});
+
+test('Pi keeps the same RPC turn through gateway retries and reports only the final outcome', { timeout: 5000 }, async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-retry-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fakePi = makeFakeBin(tmp, 'pi', `
+    const send = event => console.log(JSON.stringify(event));
+    const fail = { role: 'assistant', stopReason: 'error', errorMessage: '<html><svg>12345</svg><div class="cf-error-504">Your IP address: private</div></html>' };
+    process.stdin.once('data', () => {
+      send({ type: 'message_start', message: { role: 'assistant' } });
+      send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'partial' } });
+      send({ type: 'message_end', message: fail });
+      send({ type: 'agent_end', willRetry: true });
+      send({ type: 'auto_retry_start', attempt: 1, maxAttempts: 1, errorMessage: fail.errorMessage });
+      setTimeout(() => {
+        send({ type: 'message_start', message: { role: 'assistant' } });
+        if (!process.env.TEST_FAIL) send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Recovered' } });
+        send({ type: 'message_end', message: process.env.TEST_FAIL ? fail : { role: 'assistant', stopReason: 'stop' } });
+        send({ type: 'agent_end', willRetry: false });
+        send({ type: 'agent_settled' });
+      }, 50);
+    });
+  `);
+  const events = [];
+  const run = fail => pi.runTurn({ cwd: tmp, promptText: 'Start', accessMode: 'full', piSessionDir: tmp,
+    env: { ...process.env, CHATTERING_PI: fakePi, TEST_FAIL: fail ? '1' : '' } }, ev => events.push(ev)).done;
+  const out = await run(false);
+  assert.equal(out.status, 'completed');
+  assert.equal(out.text, 'Recovered');
+  assert.equal(events.find(ev => ev.kind === 'retry').textChars, 7);
+  await assert.rejects(run(true), { message: 'The model service timed out (HTTP 504).' });
+  assert.doesNotMatch(JSON.stringify(events), /<svg>|private/);
+});
+
+test('Pi and Codex adapters support mid-turn steer() over their native structured RPC protocols', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-steer-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Fake Pi RPC binary that echoes steer commands and completes the turn
+  const fakePi = makeFakeBin(tmp, 'pi', `
+    const readline = require('node:readline');
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.type === 'prompt') {
+        process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Part 1. ' } }) + '\\n');
+      } else if (msg.type === 'steer') {
+        process.stdout.write(JSON.stringify({ type: 'response', command: 'steer', id: msg.id, success: true, data: { disposition: 'queued' } }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Steered: ' + msg.message } }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'agent_end' }) + '\\n');
+        process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\\n');
+      }
+    });
+  `);
+
+  let piSawDelta = null;
+  const piReady = new Promise(r => { piSawDelta = r; });
+  const piRun = pi.runTurn({
+    cwd: tmp,
+    promptText: 'Start work',
+    accessMode: 'full',
+    piSessionDir: tmp,
+    env: { ...process.env, CHATTERING_PI: fakePi },
+  }, ev => {
+    if (ev.kind === 'text_delta' && piSawDelta) { piSawDelta(); piSawDelta = null; }
+  });
+  await piReady;
+  assert.equal(piRun.steer('Focus on mobile'), true);
+  const piOut = await piRun.done;
+  assert.equal(piOut.text, 'Part 1. Steered: Focus on mobile');
+
+  // 2. Fake Codex app-server binary verifying `turn/steer` JSON-RPC params
+  const fakeCodex = makeFakeBin(tmp, 'codex', `
+    const readline = require('node:readline');
+    const rl = readline.createInterface({ input: process.stdin });
+    const send = o => process.stdout.write(JSON.stringify(o) + '\\n');
+    rl.on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      } else if (msg.method === 'thread/start') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_steer' } } });
+      } else if (msg.method === 'turn/start') {
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_99' } } });
+        send({ jsonrpc: '2.0', method: 'turn/started', params: { turn: { id: 'turn_99' } } });
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'Initial. ' } });
+      } else if (msg.method === 'turn/steer') {
+        const p = msg.params || {};
+        if (p.threadId !== 'thr_steer' || p.expectedTurnId !== 'turn_99') {
+          send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'turn mismatch' } });
+          return;
+        }
+        send({ jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn_99' } });
+        send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'Steered: ' + p.input[0].text } });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn_99', status: 'completed' } } });
+      }
+    });
+  `);
+
+  let codexSawDelta = null;
+  const codexReady = new Promise(r => { codexSawDelta = r; });
+  const codexRun = codex.runTurn({
+    cwd: tmp,
+    promptText: 'Start work',
+    accessMode: 'full',
+    env: { ...process.env, CHATTERING_CODEX: fakeCodex },
+  }, ev => {
+    if (ev.kind === 'text_delta' && codexSawDelta) { codexSawDelta(); codexSawDelta = null; }
+  });
+  await codexReady;
+  assert.equal(await codexRun.steer('Switch to tests'), true);
+  const codexOut = await codexRun.done;
+  assert.equal(codexOut.text, 'Initial. Steered: Switch to tests');
+});
+
+test('Antigravity ignores stale historical ERROR_MESSAGE poisoning on result when current turn completed cleanly in DB, while preserving real failures', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-stale-err-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const convDir = path.join(tmp, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  // Minimal protobuf encoders matching agy-transcript.js fields:
+  //   step field 20 = planner_response (field 8 = response text)
+  //   step field 24 = error_message (field 3 = error_details { field 1 = user_error_message })
+  const varint = n => {
+    const bytes = [];
+    let v = n >>> 0;
+    while (v >= 0x80) { bytes.push((v & 0x7f) | 0x80); v >>>= 7; }
+    bytes.push(v);
+    return Buffer.from(bytes);
+  };
+  const pbBytes = (fieldNum, buf) => Buffer.concat([varint((fieldNum << 3) | 2), varint(buf.length), buf]);
+  const pbStr = (fieldNum, s) => pbBytes(fieldNum, Buffer.from(String(s), 'utf8'));
+  const plannerPayload = text => pbBytes(20, pbStr(8, text));
+  const errorPayload = msg => pbBytes(24, pbBytes(3, pbStr(1, msg)));
+  const userPayload = text => pbBytes(19, pbStr(1, text));
+
+  const createConvDb = (cid, rows) => {
+    const dbPath = path.join(convDir, `${cid}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec('CREATE TABLE steps (idx integer primary key, step_type integer not null default 0, status integer not null default 0, step_payload blob)');
+    const ins = db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)');
+    for (const r of rows) ins.run(r.idx, r.type, r.status, r.payload);
+    db.close();
+    return dbPath;
+  };
+
+  const STALE_ERR = 'The stream was interrupted. Please continue the task you were working on.';
+
+  // Fake agy CLI whose behavior is controlled via env vars so we can exercise all 5 scenarios:
+  const fakeAgy = makeFakeBin(tmp, 'agy', `
+    const { DatabaseSync } = require('node:sqlite');
+    const path = require('node:path');
+    process.stdin.resume();
+    process.stdin.on('end', () => {
+      const cid = process.env.TEST_CID;
+      const mode = process.env.TEST_MODE;
+      const dbPath = path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'conversations', cid + '.db');
+      const append = JSON.parse(process.env.TEST_APPEND_JSON || '[]');
+      if (append.length) {
+        const db = new DatabaseSync(dbPath);
+        const ins = db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)');
+        for (const r of append) ins.run(r.idx, r.type, r.status, Buffer.from(r.payloadB64, 'base64'));
+        db.close();
+      }
+      console.log(JSON.stringify({ event: 'init', conversation_id: cid }));
+      if (process.env.TEST_TEXT) {
+        console.log(JSON.stringify({ event: 'step_update', step_index: Number(process.env.TEST_STEP_IDX || 4), step_type: 'PLANNER_RESPONSE', delta: process.env.TEST_TEXT, status: 'DONE' }));
+      }
+      if (process.env.TEST_STDERR) process.stderr.write(process.env.TEST_STDERR);
+      const res = {
+        conversation_id: cid,
+        status: mode === 'denied' ? 'SUCCESS' : 'ERROR',
+        error: mode === 'denied' ? undefined : ${JSON.stringify(STALE_ERR)},
+        response: process.env.TEST_TEXT || '',
+        denied_actions: mode === 'denied' ? [{ action: 'command', display_name: 'RunCommand' }] : [],
+      };
+      console.log(JSON.stringify({ event: 'result', result: res }));
+      process.exit(Number(process.env.TEST_EXIT || 0));
+    });
+  `);
+
+  const runCase = ({ cid, nativeSessionId = cid, mode = 'stale', append = [], text = 'All done.', stderr = '', exit = 0, stepIdx = 4 }) => {
+    const appendEnv = append.map(r => ({ idx: r.idx, type: r.type, status: r.status, payloadB64: r.payload.toString('base64') }));
+    return agy.runTurn({
+      cwd: tmp,
+      promptText: 'yes',
+      accessMode: 'full',
+      nativeSessionId,
+      env: {
+        ...process.env,
+        HOME: tmp,
+        CHATTERING_AGY: fakeAgy,
+        TEST_CID: cid,
+        TEST_MODE: mode,
+        TEST_APPEND_JSON: JSON.stringify(appendEnv),
+        TEST_TEXT: text,
+        TEST_STDERR: stderr,
+        TEST_EXIT: String(exit),
+        TEST_STEP_IDX: String(stepIdx),
+      },
+    }, () => {}).done;
+  };
+
+  // Case 1: Stale ERROR_MESSAGE in an earlier turn (idx 1), clean new turn (idx 3 user, idx 4 DONE planner)
+  const cid1 = '11111111-1111-4111-8111-111111111111';
+  createConvDb(cid1, [
+    { idx: 0, type: 14, status: 3, payload: userPayload('first') },
+    { idx: 1, type: 17, status: 3, payload: errorPayload(STALE_ERR) },
+    { idx: 2, type: 15, status: 3, payload: plannerPayload('Recovered earlier turn') },
+  ]);
+  const out1 = await runCase({
+    cid: cid1,
+    append: [
+      { idx: 3, type: 14, status: 3, payload: userPayload('yes') },
+      { idx: 4, type: 15, status: 3, payload: plannerPayload('All done.') },
+    ],
+    text: 'All done.',
+    stepIdx: 4,
+  });
+  assert.equal(out1.status, 'completed');
+  assert.equal(out1.text, 'All done.');
+
+  // Case 2: Transient ERROR_MESSAGE mid-turn (idx 1) followed by auto-recovery DONE planner (idx 2)
+  const cid2 = '22222222-2222-4222-8222-222222222222';
+  createConvDb(cid2, []);
+  const out2 = await runCase({
+    cid: cid2,
+    nativeSessionId: null,
+    append: [
+      { idx: 0, type: 14, status: 3, payload: userPayload('go') },
+      { idx: 1, type: 17, status: 3, payload: errorPayload(STALE_ERR) },
+      { idx: 2, type: 15, status: 3, payload: plannerPayload('Recovered in same turn.') },
+    ],
+    text: 'Recovered in same turn.',
+    stepIdx: 2,
+  });
+  assert.equal(out2.status, 'completed');
+  assert.equal(out2.text, 'Recovered in same turn.');
+
+  // Case 3: Real unrecovered ERROR_MESSAGE *after* partial planner response -> MUST still fail
+  const cid3 = '33333333-3333-4333-8333-333333333333';
+  createConvDb(cid3, []);
+  await assert.rejects(
+    runCase({
+      cid: cid3,
+      nativeSessionId: null,
+      append: [
+        { idx: 0, type: 14, status: 3, payload: userPayload('go') },
+        { idx: 1, type: 15, status: 3, payload: plannerPayload('Partial reply...') },
+        { idx: 2, type: 17, status: 3, payload: errorPayload(STALE_ERR) },
+      ],
+      text: 'Partial reply...',
+      stepIdx: 1,
+    }),
+    /stream was interrupted/
+  );
+
+  // Case 4: Real failure signaled by AGY_ERROR: on stderr or non-zero exit code -> MUST still fail
+  const cid4 = '44444444-4444-4444-8444-444444444444';
+  createConvDb(cid4, [
+    { idx: 0, type: 14, status: 3, payload: userPayload('first') },
+  ]);
+  await assert.rejects(
+    runCase({
+      cid: cid4,
+      append: [
+        { idx: 1, type: 14, status: 3, payload: userPayload('next') },
+        { idx: 2, type: 15, status: 3, payload: plannerPayload('Looks done') },
+      ],
+      text: 'Looks done',
+      stderr: 'AGY_ERROR: {"status":"UNAVAILABLE"}\n',
+      exit: 0,
+      stepIdx: 2,
+    }),
+    /stream was interrupted/
+  );
+
+  // Case 5: Permission denial (denied_actions) with exit 0 -> MUST still fail
+  const cid5 = '55555555-5555-4555-8555-555555555555';
+  createConvDb(cid5, [
+    { idx: 0, type: 14, status: 3, payload: userPayload('first') },
+  ]);
+  await assert.rejects(
+    runCase({
+      cid: cid5,
+      mode: 'denied',
+      append: [
+        { idx: 1, type: 14, status: 3, payload: userPayload('run it') },
+        { idx: 2, type: 15, status: 3, payload: plannerPayload('Need permission') },
+      ],
+      text: 'Need permission',
+      stepIdx: 2,
+    }),
+    /approval.*RunCommand/
+  );
+});
+
+test('Pi adapter surfaces stopReason=length (empty and partial) and honors models.json contextWindow overrides', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-pi-len-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const piAgentDir = path.join(tmp, 'pi-agent');
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.writeFileSync(path.join(piAgentDir, 'models.json'), JSON.stringify({
+    providers: {
+      'openai-codex': {
+        modelOverrides: {
+          'gpt-6.3-astra': { contextWindow: 872000 },
+        },
+      },
+    },
+  }));
+
+  const fakePi = makeFakeBin(tmp, 'fake-pi-len', `
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.type !== 'prompt') return;
+      console.log(JSON.stringify({ type: 'response', id: msg.id, command: 'prompt', success: true }));
+      if (msg.message === 'empty-length') {
+        console.log(JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            provider: 'openai-codex',
+            model: 'gpt-6.3-astra',
+            stopReason: 'length',
+            rawStopReason: 'incomplete.max_output_tokens',
+            usage: { input: 139, cacheRead: 268800, cacheWrite: 0, output: 16, totalTokens: 268955, cost: { total: 0.109 } },
+            content: [{ type: 'thinking', thinking: '' }],
+          },
+        }));
+      } else {
+        console.log(JSON.stringify({
+          type: 'message_update',
+          assistantMessageEvent: { type: 'text_delta', delta: 'Partial table...' },
+        }));
+        console.log(JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            provider: 'openai-codex',
+            model: 'gpt-6.3-astra',
+            stopReason: 'length',
+            rawStopReason: 'incomplete.max_output_tokens',
+            usage: { input: 200, cacheRead: 860000, cacheWrite: 0, output: 120, totalTokens: 860320, cost: { total: 0.5 } },
+            content: [{ type: 'text', text: 'Partial table...' }],
+          },
+        }));
+      }
+      console.log(JSON.stringify({ type: 'agent_end' }));
+      process.exit(0);
+    });
+  `);
+
+  const env = {
+    ...process.env,
+    CHATTERING_V2_DATA_DIR: path.join(tmp, 'data'),
+    CHATTERING_PI: fakePi,
+    PI_CODING_AGENT_DIR: piAgentDir,
+  };
+
+  // Case 1: Empty reply truncated by output token limit -> MUST reject with diagnostic error (not silent completed)
+  const ev1 = [];
+  await assert.rejects(
+    pi.runTurn({
+      cwd: tmp,
+      modelId: 'openai-codex/gpt-6.3-astra',
+      promptText: 'empty-length',
+      accessMode: 'full',
+      env,
+    }, e => ev1.push(e)).done,
+    /output token limit before producing any text \(16 output tokens at 269K\/872K context\)/
+  );
+  const usageEv1 = ev1.find(e => e.kind === 'usage');
+  assert.ok(usageEv1, 'usage event emitted before length error');
+  assert.equal(usageEv1.usage.contextWindow, 872000, 'reads models.json modelOverrides.contextWindow when catalog is cold');
+
+  // Case 2: Partial reply truncated by output token limit -> resolves incomplete with errorText so UI shows Resume banner
+  const out2 = await pi.runTurn({
+    cwd: tmp,
+    modelId: 'openai-codex/gpt-6.3-astra',
+    promptText: 'partial-length',
+    accessMode: 'full',
+    env,
+  }, () => {}).done;
+  assert.equal(out2.status, 'incomplete');
+  assert.equal(out2.text, 'Partial table...');
+  assert.match(out2.errorText, /cut off by the output token limit \(120 output tokens at 860K\/872K context\)/);
+  assert.equal(out2.usage.contextWindow, 872000);
+});
+
+test('v2 Store persists bootstrap/snapshot to localStorage and wakeReconnect catches up immediately', async () => {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  };
+  globalThis.location = { protocol: 'https:', host: 'example.test' };
+
+  const sockets = [];
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWS.CONNECTING;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.closed = true; this.readyState = FakeWS.CLOSED; if (this.onclose) this.onclose(); }
+    open() { this.readyState = FakeWS.OPEN; if (this.onopen) this.onopen(); }
+  }
+  FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3;
+  globalThis.WebSocket = FakeWS;
+
+  const { Store, clearClientCaches } = await import('../ui/state.js');
+  clearClientCaches();
+
+  const origFetch = globalThis.fetch;
+  try {
+    const snap = {
+      conversation: { id: 'conv_wake_1', title: 'Wake test', headNodeId: 'n1', updatedAt: new Date().toISOString() },
+      nodes: [{ id: 'n1', parentId: null, kind: 'assistant', status: 'completed', text: 'Cached reply', blocks: [] }],
+      approvals: [],
+      queue: [],
+      latestSeq: 7,
+      canAct: true,
+    };
+    let fetchCalls = 0;
+    globalThis.fetch = async url => {
+      fetchCalls++;
+      if (String(url).includes('/api/v2/conversations/conv_wake_1')) {
+        return { ok: true, status: 200, json: async () => snap };
+      }
+      return { ok: true, status: 200, json: async () => ({ connections: [], projects: [], modes: [] }) };
+    };
+
+    const s1 = new Store({ wsPath: '/api/v2/ws', embedded: true });
+    await s1.openConversation('conv_wake_1');
+    assert.equal(s1.nodes.get('n1').text, 'Cached reply');
+    s1.destroy();
+
+    // Simulate cold reload (in-memory caches wiped, localStorage intact)
+    const persisted = storage.get('ch2_snap_cache_v1');
+    assert.ok(persisted, 'snapshot persisted to localStorage');
+    clearClientCaches();
+    storage.set('ch2_snap_cache_v1', persisted);
+
+    let failNetwork = true;
+    globalThis.fetch = async () => {
+      if (failNetwork) throw new Error('offline');
+      return { ok: true, status: 200, json: async () => snap };
+    };
+    const s2 = new Store({ wsPath: '/api/v2/ws', embedded: true });
+    s2.connectWs();
+    const ws1 = sockets.at(-1);
+    ws1.open();
+    const res = await s2.openConversation('conv_wake_1');
+    assert.equal(res._fromStorage, true, 'cold reload paints from persisted localStorage snapshot');
+    assert.equal(s2.nodes.get('n1').text, 'Cached reply');
+
+    // Simulate phone wake on an open socket -> immediately re-subscribes with afterSeq
+    const beforeSub = ws1.sent.length;
+    s2._lastWakeAt = 0;
+    s2.wakeReconnect('visible');
+    assert.equal(ws1.sent.length, beforeSub + 1);
+    assert.equal(ws1.sent.at(-1).type, 'subscribe');
+    assert.equal(ws1.sent.at(-1).afterSeq, 7);
+
+    // Simulate wake after WS closed -> cancels 1500ms timer and opens new WS immediately
+    ws1.close();
+    const countBefore = sockets.length;
+    s2._lastWakeAt = 0;
+    s2.wakeReconnect('online');
+    assert.equal(sockets.length, countBefore + 1, 'wakeReconnect opens fresh WS immediately without waiting 1500ms');
+    s2.destroy();
+  } finally {
+    globalThis.fetch = origFetch;
+    clearClientCaches();
   }
 });

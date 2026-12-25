@@ -58,6 +58,34 @@ function toolStartMs(b, fallbackMs, toolStartMap) {
   return toolStartMap.get(key);
 }
 
+function formatLiveSnippet(raw, isMarkdown = false, maxLen = 72) {
+  let s = String(raw || '');
+  if (typeof window !== 'undefined' && window.StreamingTool && typeof window.StreamingTool.cleanOutput === 'function') {
+    s = window.StreamingTool.cleanOutput(s);
+  }
+  if (isMarkdown) {
+    // Work on a bounded tail so long streaming answers stay O(1).
+    if (s.length > 400) s = s.slice(-400);
+    s = s
+      .replace(/^[ \t]*(?:`{3,}|~{3,})\S*[ \t]*$/gm, ' ')
+      .replace(/\[([^\]]+)\]\([^)\s]+\)/g, '$1')
+      .replace(/^[ \t]*#{1,6}\s+/gm, '')
+      .replace(/^[ \t]*>\s?/gm, '')
+      .replace(/\*\*|__|~~/g, '')
+      .replace(/`+/g, '');
+  }
+  s = s.replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  const cut = s.length - maxLen;
+  let tail = s.slice(cut);
+  // Avoid starting the tail slice mid-word.
+  if (cut > 0 && !/\s/.test(s[cut - 1])) {
+    const sp = tail.indexOf(' ');
+    if (sp > 0 && sp < 24) tail = tail.slice(sp + 1);
+  }
+  return tail.trim();
+}
+
 function summarizeRunningNode(node, now, toolStartMap) {
   const blocks = Array.isArray(node.blocks) ? node.blocks : [];
   const startedMs = node.createdAt ? Date.parse(node.createdAt) : now;
@@ -91,10 +119,14 @@ function summarizeRunningNode(node, now, toolStartMap) {
 
   let nowStr = '';
   let water = '';
+  let waterIsMarkdown = false;
   let waitingFirstWord = false;
   let askAgainDue = false;
 
-  if (activeTool) {
+  const latest = blocks[blocks.length - 1];
+  if (latest?.kind === 'retry') {
+    nowStr = latest.text;
+  } else if (activeTool) {
     const t0 = toolStartMs(activeTool, now, toolStartMap);
     const elap = fmtElapsed(Math.max(0, now - t0));
     const nm = String(activeTool.name || 'tool').replace(/^mcp__chattering__/, '');
@@ -109,12 +141,15 @@ function summarizeRunningNode(node, now, toolStartMap) {
       ? activeSubagent.steps[activeSubagent.steps.length - 1]
       : '';
     water = String(activeSubagent.summary || activeSubagent.text || latestStep || 'running in background…');
+    waterIsMarkdown = true;
   } else if (lastText && lastText.text && lastText.text.trim()) {
     nowStr = `█ writing · ${lastText.text.length} chars`;
     water = lastText.text;
+    waterIsMarkdown = true;
   } else if (lastThink && lastThink.text && lastThink.text.trim()) {
     nowStr = `◌ thinking · ${lastThink.text.length} chars`;
     water = lastThink.text;
+    waterIsMarkdown = true;
   } else if (doneSteps > 0) {
     nowStr = '◌ thinking…';
   } else {
@@ -124,10 +159,7 @@ function summarizeRunningNode(node, now, toolStartMap) {
   }
 
   if (water) {
-    const cleaned = (typeof window !== 'undefined' && window.StreamingTool && typeof window.StreamingTool.cleanOutput === 'function')
-      ? window.StreamingTool.cleanOutput(water)
-      : String(water);
-    water = cleaned.replace(/\s+/g, ' ').trim().slice(-72);
+    water = formatLiveSnippet(water, waterIsMarkdown, 72);
   }
 
   const prefix = doneSteps > 0 ? `${doneSteps} ${doneSteps === 1 ? 'step' : 'steps'} · ` : '';
@@ -155,21 +187,30 @@ function renderFallbackToolPreview(previewEl, b) {
     }
     return true;
   }
-  const filePath = args.path || args.file_path || args.Path || args.TargetFile || '';
-  const oldStr = args.oldText ?? args.old_string ?? args.Target ?? null;
-  const newStr = args.newText ?? args.new_string ?? args.Replacement ?? null;
-  if (typeof oldStr === 'string' && typeof newStr === 'string') {
+  const filePath = args.path || args.file_path || args.Path || args.TargetFile || args.AbsolutePath || '';
+  const oldStr = args.oldText ?? args.old_string ?? args.Target ?? args.TargetContent ?? null;
+  const newStr = args.newText ?? args.new_string ?? args.Replacement ?? args.ReplacementContent ?? null;
+  let diffText = typeof b.diff === 'string' && b.diff ? b.diff : '';
+  if (!diffText && typeof oldStr === 'string' && typeof newStr === 'string') {
+    diffText = [
+      ...oldStr.split('\n').slice(0, 60).map(l => '-' + l),
+      ...newStr.split('\n').slice(0, 60).map(l => '+' + l),
+    ].join('\n');
+  } else if (!diffText && Array.isArray(args.edits) && args.edits.length) {
+    diffText = args.edits.map(e => [
+      ...String((e && e.oldText) || '').split('\n').slice(0, 30).map(l => '-' + l),
+      ...String((e && e.newText) || '').split('\n').slice(0, 30).map(l => '+' + l),
+    ].join('\n')).join('\n');
+  }
+  if (diffText) {
     previewEl.className = 'st-preview';
-    const sig = `edit:${status}:${filePath}:${oldStr.length}:${newStr.length}`;
+    const sig = `edit:${status}:${filePath}:${diffText.length}`;
     if (previewEl._sig !== sig) {
       previewEl._sig = sig;
-      const diffText = [
-        ...oldStr.split('\n').slice(0, 60).map(l => '-' + l),
-        ...newStr.split('\n').slice(0, 60).map(l => '+' + l),
-      ].join('\n');
+      const verb = nm.includes('write') || nm === 'create_file' ? 'Writing' : 'Editing';
       previewEl.innerHTML = `
-        <div class="st-title">Editing ${esc(filePath || 'file')} · ${esc(status)}</div>
-        <div class="st-parts"><section><div class="st-label">Replacement 1</div><div class="st-diff-wrap">${renderDiffHtml(diffText)}</div></section></div>
+        <div class="st-title">${verb} ${esc(filePath || 'file')} · ${esc(status)}</div>
+        <div class="st-parts"><section><div class="st-label">Diff</div><div class="st-diff-wrap">${renderDiffHtml(diffText)}</div></section></div>
         ${raw ? `<details class="st-raw"><summary>Raw arguments</summary><pre class="ls-args">${esc(raw)}</pre></details>` : ''}
       `;
     }
@@ -492,12 +533,13 @@ export class LiveStripController {
     if (liveDelegated) {
       this._mode = 'delegated';
       const donePart = liveDelegated.done ? ` · ${liveDelegated.done} done` : '';
-      setLiveText(this.el.sum, `↳ ${liveDelegated.live} delegated running${donePart} — waiting for their results`);
+      const aprPart = liveDelegated.waitingApproval ? ` · ⚠ ${liveDelegated.waitingApproval} waiting OK` : '';
+      setLiveText(this.el.sum, `↳ ${liveDelegated.live} delegated running${aprPart}${donePart} — click to inspect graph`);
       this.el.abort.hidden = true;
       this.el.again.hidden = true;
       this.el.full.hidden = true;
       this.el.line.setAttribute('aria-expanded', 'false');
-      this.el.line.title = 'Go to the newest running delegated work';
+      this.el.line.title = 'Open the delegation graph or jump to running delegated work';
       return;
     }
 

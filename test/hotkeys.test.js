@@ -124,7 +124,30 @@ test('Hyprland: the combination in its names, and Lua strings content cannot clo
   assert.equal(desktop.shellQuote("it's"), "'it'\\''s'");
   assert.equal(desktop.detect({}, 'darwin').supported, false);
   assert.equal(desktop.detect({ HYPRLAND_INSTANCE_SIGNATURE: 'x' }, 'linux').name, 'hyprland');
+  assert.equal(desktop.detect({ NIRI_SOCKET: '/run/user/1000/niri.sock' }, 'linux').name, 'niri');
+  assert.equal(desktop.detect({ XDG_CURRENT_DESKTOP: 'niri', WAYLAND_DISPLAY: 'wayland-1' }, 'linux').name, 'niri');
   assert.match(desktop.detect({ XDG_CURRENT_DESKTOP: 'GNOME', WAYLAND_DISPLAY: 'w' }, 'linux').reason, /GNOME/);
+});
+
+test('niri: KDL key names, escaping, and detecting taken binds in config.kdl', () => {
+  assert.deepEqual(desktop.niriCombo('Super+Ctrl+G'), { spec: 'Mod+Ctrl+G', canonical: 'Super+Ctrl+G', key: 'G' });
+  assert.deepEqual(desktop.niriCombo('Super+Q'), { spec: 'Mod+Q', canonical: 'Super+Q', key: 'Q' });
+  assert.equal(desktop.niriCombo('Super+Enter').spec, 'Mod+Return');
+  assert.equal(desktop.niriCombo('Ctrl+PageDown').spec, 'Ctrl+Page_Down');
+  assert.equal(desktop.kdlString('Say "hi" \\ now'), '"Say \\"hi\\" \\\\ now"');
+  const sample = `
+    // Commented out bind: Mod+Q { spawn "ignored"; }
+    binds {
+      Mod+Return hotkey-overlay-title="Terminal" { spawn "foot"; }
+      Mod+W { close-window; }
+      Mod+Ctrl+G hotkey-overlay-title="Chattering: Fix writing" { spawn "x"; }
+    }
+  `;
+  const taken = desktop.parseNiriBinds(sample);
+  assert.equal(taken.get('Super+Enter'), 'Terminal');
+  assert.equal(taken.get('Super+W'), 'close-window');
+  assert.equal(taken.has('Super+Q'), false, 'commented bind is ignored');
+  assert.equal(taken.has('Super+Ctrl+G'), false, 'Chattering-owned bind is ignored');
 });
 
 test('an answer replacing a selection keeps the space around it', () => {

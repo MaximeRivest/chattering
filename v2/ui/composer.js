@@ -11,12 +11,148 @@
 //
 // Never tears down the textarea when catalogs or run state update.
 
-import { api } from './state.js';
+import { api, findMatchingModel } from './state.js';
 import { esc } from './markdown.js';
+import { fmtTokens, fmtDelta, inferClientContextWindow, parseClientUsage } from './usage.js';
 
 const EFFORT_ORDER = ['quick', 'normal', 'deep', 'max'];
 const EFFORT_LABELS = { quick: 'Quick (low)', normal: 'Normal (medium)', deep: 'Deep (high)', max: 'Max' };
 const EFFORT_SHORT = { quick: 'low', normal: 'medium', deep: 'high', max: 'max' };
+
+// Large text pastes turn into a quiet clickable chip above the textarea so the
+// user can still write/edit their instruction cleanly (one click or Ctrl+Z
+// moves the pasted text right back into the textarea).
+const PASTE_CHIP_CHARS = 1500;
+const PASTE_CHIP_LINES = 30;
+const MAX_IMAGES = 8;
+const MAX_IMAGE_FILE_BYTES = 48 * 1024 * 1024;
+const IMAGE_MAX_EDGE = 1600;
+const IMAGE_JPEG_QUALITY = 0.82;
+
+function isTouchKeyboardDevice() {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(pointer: coarse)').matches;
+}
+
+function isEinkDevice() {
+  if (typeof document === 'undefined') return false;
+  const r = document.documentElement;
+  return r.dataset.theme === 'eink' || r.dataset.themeMode === 'binary';
+}
+
+function looksLikeImageFile(file) {
+  if (!file) return false;
+  if (file.type && String(file.type).toLowerCase().startsWith('image/')) return true;
+  if (!file.type && file.name && /\.(png|jpe?g|gif|webp|avif|bmp|heic|heif)$/i.test(file.name)) return true;
+  return false;
+}
+
+function compressImageFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!file) return reject(new Error('No image file.'));
+    if (file.size > MAX_IMAGE_FILE_BYTES) {
+      return reject(new Error('That image is over 48 MB — too large to attach from a browser.'));
+    }
+    const readRaw = () => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (!m) return reject(new Error('Could not read image data.'));
+        resolve({
+          mimeType: m[1] || file.type || 'image/png',
+          data: m[2],
+          label: file.name || 'Pasted image',
+          preview: dataUrl,
+        });
+      };
+      reader.onerror = () => reject(new Error('Could not read that image file.'));
+      reader.readAsDataURL(file);
+    };
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Image === 'undefined') {
+      return readRaw();
+    }
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => {
+      try {
+        let w = im.naturalWidth || im.width;
+        let h = im.naturalHeight || im.height;
+        if (!w || !h) {
+          URL.revokeObjectURL(url);
+          return readRaw();
+        }
+        const scaled = w > IMAGE_MAX_EDGE || h > IMAGE_MAX_EDGE;
+        if (scaled) {
+          const s = IMAGE_MAX_EDGE / Math.max(w, h);
+          w = Math.max(1, Math.round(w * s));
+          h = Math.max(1, Math.round(h * s));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext && canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          return readRaw();
+        }
+        ctx.drawImage(im, 0, 0, w, h);
+        URL.revokeObjectURL(url);
+        const keepPng = !scaled && file.type === 'image/png' && file.size <= 512 * 1024;
+        const dataUrl = keepPng
+          ? canvas.toDataURL('image/png')
+          : canvas.toDataURL('image/jpeg', IMAGE_JPEG_QUALITY);
+        const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+        if (!m) return reject(new Error('Bad image data.'));
+        resolve({
+          mimeType: m[1],
+          data: m[2],
+          label: file.name || 'Pasted image',
+          preview: dataUrl,
+        });
+      } catch (err) {
+        try { URL.revokeObjectURL(url); } catch {}
+        reject(err);
+      }
+    };
+    im.onerror = () => {
+      try { URL.revokeObjectURL(url); } catch {}
+      const name = file && file.name ? ` (${file.name})` : '';
+      reject(new Error(`This browser could not decode that image${name}. HEIC photos and very large photos need the Chattering app, or a JPEG/PNG copy.`));
+    };
+    im.src = url;
+  });
+}
+
+function countTextLines(text) {
+  if (!text) return 0;
+  let n = 1;
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+function fmtPasteSize(chars) {
+  if (chars >= 1024 * 1024) return (chars / (1024 * 1024)).toFixed(1).replace(/\.0$/, '') + ' MB';
+  if (chars >= 1024) return (chars / 1024).toFixed(chars >= 10 * 1024 ? 0 : 1).replace(/\.0$/, '') + ' KB';
+  return `${chars} chars`;
+}
+
+function makePastedPart(rawText) {
+  const text = String(rawText || '').replace(/\r\n/g, '\n');
+  const lines = countTextLines(text);
+  const chars = text.length;
+  const firstLine = (text.split('\n').find(l => l.trim()) || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+  return {
+    id: 'paste_' + Math.random().toString(36).slice(2, 9),
+    kind: 'pasted',
+    label: `Pasted · ${lines.toLocaleString()} lines (${fmtPasteSize(chars)})`,
+    preview: firstLine,
+    lines,
+    chars,
+    text,
+  };
+}
 
 const ACCESS_META = {
   look: { short: 'look', label: 'Just look', desc: 'Read-only — cannot edit files or change disk' },
@@ -24,44 +160,109 @@ const ACCESS_META = {
   full: { short: 'full', label: 'Full access', desc: 'Can edit files and run commands directly' },
 };
 
-function fmtCompactTokens(n, upper = false) {
-  const num = Number(n || 0);
-  if (!Number.isFinite(num) || num <= 0) return '';
-  if (num >= 1_000_000) return (num / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
-  if (num >= 1000) return (num / 1000).toFixed(num >= 100000 ? 0 : 1).replace(/\.0$/, '') + (upper ? 'K' : 'k');
-  return String(Math.round(num));
+const SNIP_STOP_RE = /\$\{[^}]*\}|\$(?:\d+|@|ARGUMENTS)(?![\w])/g;
+
+// The trigger token under the caret: `;;rem` → { start, end, query: 'rem' }.
+// Only at a word start, so `a;;b` inside code stays plain text.
+export function snipQueryAt(value, selectionStart, selectionEnd, trigger = ';;') {
+  if (selectionStart !== selectionEnd) return null;
+  const trig = String(trigger || ';;').trim() || ';;';
+  const before = String(value || '').slice(0, selectionStart);
+  const at = before.lastIndexOf(trig);
+  if (at < 0) return null;
+  const prev = at > 0 ? before[at - 1] : '';
+  if (prev && !/[\s(\["'«—-]/.test(prev)) return null;
+  const query = before.slice(at + trig.length);
+  if (/[\s\n]/.test(query)) return null;
+  return { start: at, end: selectionStart, query };
 }
 
-function inferContextWindow(store, modelId) {
-  const targets = store.selectedTargets || [];
-  const t = targets[0];
-  const want = String(modelId || (t && t.modelId) || '').toLowerCase();
-  if (t) {
-    const conn = (store.agents || []).find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
-    const m = conn && Array.isArray(conn.models)
-      ? conn.models.find(x => x.id === t.modelId || x.modelId === t.modelId)
-      : null;
-    if (m && Number(m.contextWindow) > 0) return Number(m.contextWindow);
+// Same ranking order as snippets.js: exact, prefix, substring, description,
+// then subsequence; ties break by use count, lastUsed, and name.
+export function rankSnippets(items, query) {
+  const q = String(query || '').trim().toLowerCase();
+  const sub = (hay, needle) => {
+    let i = 0;
+    for (const ch of hay) if (ch === needle[i]) { i++; if (i === needle.length) return true; }
+    return false;
+  };
+  const scored = [];
+  for (const s of items || []) {
+    const name = String(s.name || '').toLowerCase();
+    const desc = String(s.description || '').toLowerCase();
+    let score;
+    if (!q) score = 3;
+    else if (name === q) score = 6;
+    else if (name.startsWith(q)) score = 5;
+    else if (name.includes(q)) score = 4;
+    else if (desc.includes(q)) score = 2;
+    else if (sub(name, q)) score = 1;
+    else continue;
+    scored.push({ s, score });
   }
-  if (/gemini/.test(want)) return 1_000_000;
-  if (/gpt-5|codex/.test(want)) return 272_000;
-  if (/claude|opus|sonnet|haiku/.test(want)) return 200_000;
-  if (/o1|o3|o4/.test(want)) return 200_000;
-  return 0;
+  scored.sort((a, b) =>
+    b.score - a.score
+    || (b.s.uses || 0) - (a.s.uses || 0)
+    || (b.s.lastUsed || 0) - (a.s.lastUsed || 0)
+    || String(a.s.name || '').localeCompare(String(b.s.name || ''))
+  );
+  return scored.map(x => x.s);
+}
+
+export function findNextSnipStop(value, from = 0, to = null) {
+  const str = String(value || '');
+  const scan = (lo, hi) => {
+    SNIP_STOP_RE.lastIndex = 0;
+    const m = SNIP_STOP_RE.exec(str.slice(lo, hi));
+    SNIP_STOP_RE.lastIndex = 0;
+    return m ? [lo + m.index, lo + m.index + m[0].length] : null;
+  };
+  return scan(from, typeof to === 'number' ? to : str.length) || scan(0, str.length);
+}
+
+export function formatTargetLabel(store, t) {
+  const conn = (store.agents || []).find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
+  const prefix = conn && conn.account && conn.account !== 'default' ? `${conn.accountLabel} · ` : '';
+  const fullId = String(t.modelId || '');
+  const slash = fullId.indexOf('/');
+  const provider = slash > 0 ? fullId.slice(0, slash) : '';
+  const rawName = t.modelLabel || fullId;
+  const shortName = rawName.includes('/') ? rawName.slice(rawName.indexOf('/') + 1) : rawName;
+  let disambig = '';
+  if (provider) {
+    const sameNameCount = conn && Array.isArray(conn.models)
+      ? conn.models.filter(m => m && (m.modelId === shortName || m.label === shortName)).length
+      : 0;
+    // Show provider when multiple providers expose the same bare model name (e.g. Pi's
+    // `anthropic/claude-opus-5-5` vs `claude-code-urlscan/claude-opus-5-5`), or while
+    // the catalog hasn't loaded yet so a provider-qualified id stays transparent.
+    if (sameNameCount > 1 || !conn || !Array.isArray(conn.models) || !conn.models.length) {
+      disambig = ` · ${provider}`;
+    }
+  }
+  return {
+    chipText: prefix + shortName + disambig,
+    titleText: `${conn ? conn.accountLabel : t.agentId} · ${fullId || rawName}`,
+  };
 }
 
 export class ComposerController {
   constructor(hostEl, store, {
     compact = false,
     onInspectPart = null,
+    onInspectImage = null,
+    onFocusChange = null,
     onToast = null,
     onSubmitted = null,
     onOpenContext = null,
+    onInspectContext = null,
     onOpenLiveTerminal = null,
     onOpenTree = null,
     onOpenFiles = null,
     onOpenDiff = null,
     wireSpeech = null,
+    getSnippetTrigger = null,
+    onOpenSnippetForm = null,
     initialParts = [],
     allowDestinationToggle = false,
     hasLiveStrip = false,
@@ -71,14 +272,19 @@ export class ComposerController {
     this.compact = compact;
     this.hasLiveStrip = !!hasLiveStrip;
     this.onInspectPart = onInspectPart;
+    this.onInspectImage = onInspectImage;
+    this.onFocusChange = onFocusChange;
     this.onToast = onToast || (() => {});
     this.onSubmitted = onSubmitted || (() => {});
     this.onOpenContext = onOpenContext;
+    this.onInspectContext = onInspectContext;
     this.onOpenLiveTerminal = onOpenLiveTerminal;
     this.onOpenTree = onOpenTree;
     this.onOpenFiles = onOpenFiles;
     this.onOpenDiff = onOpenDiff;
     this.wireSpeech = wireSpeech;
+    this.getSnippetTrigger = typeof getSnippetTrigger === 'function' ? getSnippetTrigger : null;
+    this.onOpenSnippetForm = typeof onOpenSnippetForm === 'function' ? onOpenSnippetForm : null;
     this.allowDestinationToggle = allowDestinationToggle;
 
     this.parts = [...initialParts]; // { id, kind, label, text, path?, startLine?, endLine? }
@@ -91,11 +297,26 @@ export class ComposerController {
     this.mentionOpen = false;
     this.mentionItems = [];
     this.mentionRange = null;
+    this.snippetOpen = false;
+    this.snippetDetached = false;
+    this.snippetItems = [];
+    this.snippetSel = 0;
+    this.snippetRange = null;
+    this.snippetQuery = '';
+    this.snippetStops = false;
+    this._snipCache = null;
+    this._snipReqSeq = 0;
+    this._serverTrigger = ';;';
     this.submitting = false;
 
     this._renderShell();
     this._bindEvents();
     this.sync();
+    // In standalone mode (no v1Bridge trigger getter), warm-read the configured
+    // snippet trigger once so custom triggers work on the very first keystroke.
+    if (!this.getSnippetTrigger) {
+      this._loadSnippets().catch(() => {});
+    }
   }
 
   _renderShell() {
@@ -116,7 +337,7 @@ export class ComposerController {
         </div>
         <div class="composer-chips" data-chips></div>
         <textarea class="composer-textarea" data-input rows="${this.compact ? 3 : 1}"
-          placeholder="say the word…" title="Write a message (@ to attach a file, paste an image, Shift+Tab for thinking)"></textarea>
+          placeholder="say the word…" title="Write a message (@ to attach a file, ;; for snippets, paste an image, Shift+Tab for thinking)"></textarea>
         <div class="composer-controls">
           <div class="compose-left">
             <details class="v2-compose-tools" data-tools-details>
@@ -127,7 +348,9 @@ export class ComposerController {
                   <select class="v2-tools-select" data-mode-select aria-label="Prompt mode"></select>
                 </div>
                 <button type="button" data-ctx-btn hidden title="Inspect and attach background knowledge">Context</button>
+                <button type="button" data-tools-inspect-ctx hidden title="Open Trace Studio: sections, context growth, and exact provider wire payload (Shift+X)">Trace &amp; wire inspector</button>
                 <button type="button" data-attach-btn title="Attach an image">Attach image</button>
+                <button type="button" data-tools-snippets title="Insert a saved snippet (;; or Alt+;)">Snippets</button>
                 <button type="button" data-tools-tree hidden title="Open the conversation tree (Shift+T)">Conversation tree</button>
                 <button type="button" data-tools-files hidden title="Browse workspace files beside chat (Ctrl+B)">Workspace files</button>
                 <button type="button" data-tools-diff hidden title="Inspect git changes">Git diff</button>
@@ -142,13 +365,14 @@ export class ComposerController {
             <button type="button" class="v2-mode-badge" data-mode-badge hidden title="Active prompt mode — click to change"></button>
           </div>
 
-          <div class="v2-ctxmeter" data-usage-meter></div>
+          <button type="button" class="v2-ctxmeter" data-usage-meter hidden title="Click to open Trace Studio (sections, context growth, and exact provider wire payload)"></button>
 
           <div class="compose-right">
             <button type="button" class="v2-dial-chip" data-access-btn title="Permission level"></button>
             <button type="button" class="v2-dial-chip" data-effort-btn title="Thinking depth (Shift+Tab)"></button>
             <button type="button" class="v2-dial-chip v2-model-chip" data-model-btn title="Choose who answers (check 2+ to compare side by side)"></button>
             <button type="button" class="danger-btn" data-stop-btn hidden>Stop</button>
+            <button type="button" class="ghost-btn" data-queue-btn hidden title="Queue below the active reply — runs after this turn finishes">Queue</button>
             <button type="button" class="btn-primary" data-send-btn>Send</button>
           </div>
         </div>
@@ -190,6 +414,7 @@ export class ComposerController {
           <div class="picker-list" data-picker-list></div>
         </div>
         <div class="mention-popover" data-mention hidden></div>
+        <div class="snippet-popover" data-snippet hidden role="listbox" aria-label="Snippets"></div>
       </div>
     `;
 
@@ -205,7 +430,9 @@ export class ComposerController {
       modeSelect: this.hostEl.querySelector('[data-mode-select]'),
       modeBadge: this.hostEl.querySelector('[data-mode-badge]'),
       ctxBtn: this.hostEl.querySelector('[data-ctx-btn]'),
+      toolsInspectCtx: this.hostEl.querySelector('[data-tools-inspect-ctx]'),
       attachBtn: this.hostEl.querySelector('[data-attach-btn]'),
+      toolsSnippets: this.hostEl.querySelector('[data-tools-snippets]'),
       toolsTree: this.hostEl.querySelector('[data-tools-tree]'),
       toolsFiles: this.hostEl.querySelector('[data-tools-files]'),
       toolsDiff: this.hostEl.querySelector('[data-tools-diff]'),
@@ -218,6 +445,7 @@ export class ComposerController {
       effortBtn: this.hostEl.querySelector('[data-effort-btn]'),
       modelBtn: this.hostEl.querySelector('[data-model-btn]'),
       stopBtn: this.hostEl.querySelector('[data-stop-btn]'),
+      queueBtn: this.hostEl.querySelector('[data-queue-btn]'),
       sendBtn: this.hostEl.querySelector('[data-send-btn]'),
       effortPop: this.hostEl.querySelector('[data-effort-pop]'),
       effortSeg: this.hostEl.querySelector('[data-effort-seg]'),
@@ -228,6 +456,7 @@ export class ComposerController {
       pickerSearch: this.hostEl.querySelector('[data-picker-search]'),
       pickerList: this.hostEl.querySelector('[data-picker-list]'),
       mention: this.hostEl.querySelector('[data-mention]'),
+      snippet: this.hostEl.querySelector('[data-snippet]'),
       askDestSeg: this.hostEl.querySelector('[data-ask-dest-seg]'),
     };
   }
@@ -237,11 +466,23 @@ export class ComposerController {
     this.el.picker.hidden = which !== 'picker';
     this.el.effortPop.hidden = which !== 'effort';
     this.el.accessPop.hidden = which !== 'access';
-    if (which && this.el.toolsDetails) this.el.toolsDetails.open = false;
+    if (which) {
+      if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+      this._closeMention();
+      this._closeSnippets({ silent: true });
+    }
     if (which === 'picker') {
       this._renderPicker();
-      this.el.pickerSearch.focus();
+      if (!isTouchKeyboardDevice()) this.el.pickerSearch.focus();
     }
+  }
+
+  closeTransient() {
+    if (this.openPop) { this._setOpenPop(null); return true; }
+    if (this.el.toolsDetails && this.el.toolsDetails.open) { this.el.toolsDetails.open = false; return true; }
+    if (this.mentionOpen) { this._closeMention(); return true; }
+    if (this.snippetOpen) { this._closeSnippets({ silent: true }); return true; }
+    return false;
   }
 
   _bindEvents() {
@@ -254,6 +495,9 @@ export class ComposerController {
       }
       if (this.mentionOpen && !this.el.box.contains(e.target)) {
         this._closeMention();
+      }
+      if (this.snippetOpen && !this.el.box.contains(e.target)) {
+        this._closeSnippets({ silent: true });
       }
     };
     document.addEventListener('click', this._onDocClick);
@@ -318,7 +562,7 @@ export class ComposerController {
         this.store.selectedTargets = [target];
         this._setOpenPop(null);
       }
-      this.store.savePreferences();
+      this.store.savePreferences('targets');
       this._reconcileAccessForTargets();
       this.sync();
       if (this.openPop === 'picker') this._renderPicker();
@@ -327,7 +571,7 @@ export class ComposerController {
     this.el.modeSelect.addEventListener('change', async () => {
       const val = this.el.modeSelect.value || '';
       this.store.selectedModeKey = val;
-      this.store.savePreferences();
+      this.store.savePreferences('mode');
       this.sync();
       if (this.store.activeConvId) {
         api(`/api/v2/conversations/${encodeURIComponent(this.store.activeConvId)}/mode`, {
@@ -341,6 +585,28 @@ export class ComposerController {
       if (this.el.toolsDetails) this.el.toolsDetails.open = false;
       this.el.fileInput.click();
     });
+
+    if (this.el.toolsSnippets) {
+      this.el.toolsSnippets.addEventListener('click', e => {
+        e.stopPropagation();
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.openSnippetPicker();
+      });
+    }
+
+    if (this.onInspectContext && !this.compact) {
+      if (this.el.usageMeter) {
+        this.el.usageMeter.addEventListener('click', () => {
+          if (this.store.activeConvId) this.onInspectContext('window');
+        });
+      }
+      if (this.el.toolsInspectCtx) {
+        this.el.toolsInspectCtx.addEventListener('click', () => {
+          if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+          if (this.store.activeConvId) this.onInspectContext('window');
+        });
+      }
+    }
 
     if (this.onOpenContext) {
       this.el.ctxBtn.hidden = false;
@@ -417,7 +683,7 @@ export class ComposerController {
       const btn = e.target.closest('[data-effort]');
       if (!btn || btn.disabled) return;
       this.store.selectedEffort = btn.dataset.effort;
-      this.store.savePreferences();
+      this.store.savePreferences('effort');
       this._setOpenPop(null);
       this.sync();
     });
@@ -430,18 +696,67 @@ export class ComposerController {
         return;
       }
       this.store.selectedAccess = btn.dataset.access;
-      this.store.savePreferences();
+      this.store.savePreferences('access');
       this._setOpenPop(null);
       this.sync();
     });
 
     this.el.input.addEventListener('input', () => {
+      this._lastAutoChip = null;
       this._autoGrow();
+      if (this._checkSnippets()) return;
       this._checkMention();
+    });
+
+    this.el.input.addEventListener('click', () => {
+      if (this.snippetOpen && !this.snippetDetached) this._checkSnippets();
+    });
+
+    this.el.input.addEventListener('focus', () => {
+      if (typeof this.onFocusChange === 'function') this.onFocusChange(true);
+    });
+
+    this.el.input.addEventListener('blur', () => {
+      if (typeof this.onFocusChange === 'function') this.onFocusChange(false);
     });
 
     this.el.input.addEventListener('keydown', e => {
       if (e.isComposing) return;
+      // Alt+; opens the snippet picker; Alt+Shift+; saves the selection/draft as a snippet.
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'Semicolon') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) this.saveSelectionAsSnippet();
+        else this.openSnippetPicker();
+        return;
+      }
+      // Undo immediately after an auto-chipped paste restores it inline in the box.
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && this._lastAutoChip) {
+        const info = this._lastAutoChip;
+        this._lastAutoChip = null;
+        if (this.parts.some(p => p.id === info.partId)) {
+          e.preventDefault();
+          this.inlinePart(info.partId, info.selStart, info.selEnd);
+          return;
+        }
+      }
+      // Inline snippet popover: arrows navigate, Enter or Tab inserts, Esc keeps typed text.
+      if (this.snippetOpen && !this.snippetDetached) {
+        if (this._handleSnippetListKeydown(e)) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._closeSnippets({ silent: true });
+          return;
+        }
+      }
+      // After inserting a snippet with blanks ($1, $@, ${...}), Tab walks them.
+      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && this.snippetStops) {
+        if (this._selectNextSnipStop()) {
+          e.preventDefault();
+          return;
+        }
+      }
       if (e.key === 'Escape') {
         if (this.openPop) { this._setOpenPop(null); e.preventDefault(); return; }
         if (this.el.toolsDetails && this.el.toolsDetails.open) { this.el.toolsDetails.open = false; e.preventDefault(); return; }
@@ -451,8 +766,13 @@ export class ComposerController {
         e.preventDefault();
         const curIdx = EFFORT_ORDER.indexOf(this.store.selectedEffort);
         this.store.selectedEffort = EFFORT_ORDER[(curIdx + 1) % EFFORT_ORDER.length];
-        this.store.savePreferences();
+        this.store.savePreferences('effort');
         this.sync();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        this.submit();
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey) {
@@ -461,39 +781,91 @@ export class ComposerController {
           this._pickMention(this.mentionItems[0]);
           return;
         }
+        // Touch keyboards have no Shift+Enter: keep Return = newline (matches v1).
+        if (isTouchKeyboardDevice()) return;
         e.preventDefault();
         this.submit();
       }
     });
 
-    // Paste images straight into the composer
+    // Paste images straight into the composer; turn very large text pastes into
+    // a clickable chip (one-click "inline" or Ctrl+Z moves it right into the box).
     this.el.input.addEventListener('paste', e => {
-      const items = e.clipboardData && e.clipboardData.items;
-      if (!items) return;
-      for (const item of items) {
-        if (item.type && item.type.startsWith('image/')) {
-          const file = item.getAsFile();
-          if (file) this._addImageFile(file);
-        }
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const fromFiles = Array.from(cd.files || []).filter(looksLikeImageFile);
+      const fromItems = Array.from(cd.items || [])
+        .map(it => (it && (it.kind === 'file' || (it.type && it.type.startsWith('image/'))) ? it.getAsFile() : null))
+        .filter(looksLikeImageFile);
+      const imageFiles = fromFiles.length ? fromFiles : fromItems;
+      if (imageFiles.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.addImageFiles(imageFiles);
+        return;
+      }
+      const pasted = cd.getData ? cd.getData('text/plain') : '';
+      if (!pasted) return;
+      const lines = countTextLines(pasted);
+      if (pasted.length >= PASTE_CHIP_CHARS || lines >= PASTE_CHIP_LINES) {
+        e.preventDefault();
+        const ta = this.el.input;
+        const part = makePastedPart(pasted);
+        this.parts.push(part);
+        this._lastAutoChip = { partId: part.id, selStart: ta.selectionStart || 0, selEnd: ta.selectionEnd || 0 };
+        this._renderChips();
+        this.sync();
       }
     });
 
+    this.el.box.addEventListener('dragover', e => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault();
+        this.el.box.classList.add('is-dragover');
+      }
+    });
+    this.el.box.addEventListener('dragleave', e => {
+      if (!this.el.box.contains(e.relatedTarget)) this.el.box.classList.remove('is-dragover');
+    });
+    this.el.box.addEventListener('drop', e => {
+      this.el.box.classList.remove('is-dragover');
+      const imgs = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(looksLikeImageFile);
+      if (!imgs.length) return;
+      e.preventDefault();
+      this.addImageFiles(imgs);
+    });
+
     this.el.fileInput.addEventListener('change', () => {
-      for (const f of this.el.fileInput.files || []) this._addImageFile(f);
+      const picked = Array.from(this.el.fileInput.files || []);
       this.el.fileInput.value = '';
+      if (picked.length) this.addImageFiles(picked);
     });
 
     this.el.chips.addEventListener('click', e => {
+      const inl = e.target.closest('[data-inline-part]');
+      if (inl) {
+        this.inlinePart(inl.dataset.inlinePart);
+        return;
+      }
       const rm = e.target.closest('[data-rm-part]');
       if (rm) {
+        if (this._lastAutoChip && this._lastAutoChip.partId === rm.dataset.rmPart) this._lastAutoChip = null;
         this.parts = this.parts.filter(p => p.id !== rm.dataset.rmPart);
         this._renderChips();
+        this.sync();
         return;
       }
       const rmImg = e.target.closest('[data-rm-img]');
       if (rmImg) {
         this.images = this.images.filter(i => i.id !== rmImg.dataset.rmImg);
         this._renderChips();
+        this.sync();
+        return;
+      }
+      const imgInspect = e.target.closest('[data-inspect-img]');
+      if (imgInspect && this.onInspectImage) {
+        const img = this.images.find(i => i.id === imgInspect.dataset.inspectImg);
+        if (img && img.preview) this.onInspectImage({ src: img.preview, label: img.label || 'Image' });
         return;
       }
       const lbl = e.target.closest('[data-inspect-part]');
@@ -509,7 +881,17 @@ export class ComposerController {
       this._pickMention({ path: btn.dataset.mentionPath });
     });
 
+    this.el.snippet.addEventListener('mousedown', e => {
+      const row = e.target.closest('[data-snip-idx]');
+      if (!row) return;
+      e.preventDefault();
+      this._pickSnippet(Number(row.dataset.snipIdx));
+    });
+
     this.el.sendBtn.addEventListener('click', () => this.submit());
+    if (this.el.queueBtn) {
+      this.el.queueBtn.addEventListener('click', () => this.submit({ forceQueue: true }));
+    }
     this.el.stopBtn.addEventListener('click', async () => {
       if (!this.store.activeConvId) return;
       try {
@@ -535,24 +917,29 @@ export class ComposerController {
     ta.style.height = Math.min(220, Math.max(44, ta.scrollHeight)) + 'px';
   }
 
+  async addImageFiles(files) {
+    // Snapshot immediately: FileList and DataTransfer items are live and may clear after await.
+    const picked = Array.from(files || []).filter(looksLikeImageFile);
+    let added = 0;
+    let firstError = null;
+    for (const file of picked) {
+      if (this.images.length >= MAX_IMAGES) {
+        this.onToast(`Up to ${MAX_IMAGES} images per message.`);
+        break;
+      }
+      try {
+        const img = await compressImageFile(file);
+        if (this.addImageData(img)) added++;
+      } catch (err) {
+        firstError = firstError || err;
+      }
+    }
+    if (firstError) this.onToast(firstError.message || 'Could not add image.');
+    return added;
+  }
+
   _addImageFile(file) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      const comma = dataUrl.indexOf(',');
-      if (comma < 0) return;
-      const mimeType = file.type || 'image/png';
-      const data = dataUrl.slice(comma + 1);
-      this.images.push({
-        id: 'img_' + Math.random().toString(36).slice(2, 9),
-        label: file.name || 'Pasted image',
-        mimeType,
-        data,
-        preview: dataUrl,
-      });
-      this._renderChips();
-    };
-    reader.readAsDataURL(file);
+    return this.addImageFiles(file ? [file] : []);
   }
 
   addPart(part) {
@@ -574,8 +961,36 @@ export class ComposerController {
   }
 
   removePart(id) {
+    if (this._lastAutoChip && this._lastAutoChip.partId === id) this._lastAutoChip = null;
     this.parts = this.parts.filter(p => p.id !== id);
     this._renderChips();
+  }
+
+  inlinePart(id, selStart = null, selEnd = null) {
+    const idx = this.parts.findIndex(p => p.id === id);
+    if (idx < 0) return;
+    const part = this.parts[idx];
+    this.parts.splice(idx, 1);
+    if (this._lastAutoChip && this._lastAutoChip.partId === id) this._lastAutoChip = null;
+    const ta = this.el && this.el.input;
+    if (ta) {
+      const insert = String(part.text || '');
+      if (typeof selStart === 'number' && typeof selEnd === 'number') {
+        const before = ta.value.slice(0, selStart);
+        const after = ta.value.slice(selEnd);
+        ta.value = before + insert + after;
+        const pos = before.length + insert.length;
+        try { ta.setSelectionRange(pos, pos); } catch {}
+      } else if (ta.value.trim()) {
+        ta.value = ta.value.replace(/\s*$/, '\n\n') + insert;
+      } else {
+        ta.value = insert;
+      }
+      this._autoGrow();
+      ta.focus();
+    }
+    this._renderChips();
+    this.sync();
   }
 
   getParts() {
@@ -599,8 +1014,12 @@ export class ComposerController {
   }
 
   addImageData(img) {
-    if (!img || !img.data) return;
-    const mimeType = img.mimeType || img.mime || 'image/png';
+    if (!img || !img.data) return false;
+    if (this.images.length >= MAX_IMAGES) {
+      this.onToast(`Up to ${MAX_IMAGES} images per message.`);
+      return false;
+    }
+    const mimeType = img.mimeType || img.mime || 'image/jpeg';
     this.images.push({
       id: img.id || ('img_' + Math.random().toString(36).slice(2, 9)),
       label: img.label || img.name || 'Attached image',
@@ -609,6 +1028,8 @@ export class ComposerController {
       preview: img.preview || `data:${mimeType};base64,${img.data}`,
     });
     this._renderChips();
+    this.sync();
+    return true;
   }
 
   clearAttachments() {
@@ -617,12 +1038,20 @@ export class ComposerController {
     this._renderChips();
   }
 
-  setBranchMode(parentId, bannerText, prefillText = '') {
+  setBranchMode(parentId, bannerText, prefillText = '', prefillParts = null) {
     this.branchParentId = parentId;
     this.branchBannerText = bannerText;
-    if (prefillText) {
-      this.el.input.value = prefillText;
+    if (prefillText !== undefined && prefillText !== null && (prefillText || Array.isArray(prefillParts))) {
+      this.el.input.value = String(prefillText || '');
       this._autoGrow();
+    }
+    if (Array.isArray(prefillParts)) {
+      const mem = this.parts.find(p => p.kind === 'project-memory');
+      this.parts = prefillParts
+        .filter(p => p && p.kind !== 'image' && p.kind !== 'project-memory' && p.text)
+        .map(p => ({ ...p, id: p.id || ('part_' + Math.random().toString(36).slice(2, 9)) }));
+      if (mem) this.parts.unshift(mem);
+      this._renderChips();
     }
     this.sync();
     this.el.input.focus();
@@ -697,6 +1126,301 @@ export class ComposerController {
     this.el.mention.hidden = true;
   }
 
+  _snippetTrigger() {
+    if (this.getSnippetTrigger) {
+      try {
+        const t = this.getSnippetTrigger();
+        if (typeof t === 'string' && t.trim()) return t.trim();
+      } catch {}
+    }
+    return this._serverTrigger || ';;';
+  }
+
+  invalidateSnippets() {
+    this._snipCache = null;
+  }
+
+  async _loadSnippets(force = false) {
+    const convId = this.store.activeConvId ? `v2:${this.store.activeConvId}` : '';
+    const cwd = this._currentCwd();
+    const cacheKey = `${convId}|${cwd}`;
+    const c = this._snipCache;
+    if (!force && c && c.key === cacheKey && Date.now() - c.at < 4000) return c.data;
+    const qs = new URLSearchParams();
+    if (convId) qs.set('id', convId);
+    if (cwd) qs.set('cwd', cwd);
+    const url = '/api/snippets' + (qs.toString() ? '?' + qs.toString() : '');
+    const data = await api(url);
+    if (data && typeof data.trigger === 'string' && data.trigger.trim()) {
+      this._serverTrigger = data.trigger.trim();
+    }
+    this._snipCache = { key: cacheKey, at: Date.now(), data };
+    return data;
+  }
+
+  _checkSnippets() {
+    const ta = this.el.input;
+    if (!ta) return false;
+    // The blank-walking session ends by itself once no placeholder remains.
+    if (this.snippetStops) {
+      SNIP_STOP_RE.lastIndex = 0;
+      this.snippetStops = SNIP_STOP_RE.test(ta.value);
+      SNIP_STOP_RE.lastIndex = 0;
+    }
+    if (this.snippetDetached) return false;
+    const hit = snipQueryAt(ta.value, ta.selectionStart, ta.selectionEnd, this._snippetTrigger());
+    if (!hit) {
+      if (this.snippetOpen) this._closeSnippets({ silent: true });
+      return false;
+    }
+    if (!this.snippetOpen) {
+      this._closeMention();
+      if (this.openPop) this._setOpenPop(null);
+      this.snippetOpen = true;
+      this.snippetDetached = false;
+      this.snippetSel = 0;
+      this.el.snippet.innerHTML = '<div class="snippet-rows" data-snip-rows></div>';
+      this.el.snippet.hidden = false;
+    }
+    this.snippetRange = [hit.start, hit.end];
+    this.snippetQuery = hit.query;
+    this._paintSnippets();
+    return true;
+  }
+
+  openSnippetPicker() {
+    if (!this.el || !this.el.snippet) return;
+    if (this.snippetDetached && this.snippetOpen) {
+      this._closeSnippets();
+      return;
+    }
+    this._closeMention();
+    if (this.openPop) this._setOpenPop(null);
+    const ta = this.el.input;
+    this.snippetOpen = true;
+    this.snippetDetached = true;
+    this.snippetSel = 0;
+    this.snippetQuery = '';
+    this.snippetRange = ta ? [ta.selectionStart, ta.selectionEnd] : [0, 0];
+    this.el.snippet.innerHTML = `
+      <div class="snippet-search-row">
+        <span class="snippet-lead">${esc(this._snippetTrigger())}</span>
+        <input type="text" class="snippet-search" data-snip-search placeholder="snippet · enter inserts · esc closes" spellcheck="false" autocomplete="off" />
+      </div>
+      <div class="snippet-rows" data-snip-rows></div>
+    `;
+    this.el.snippet.hidden = false;
+    const inp = this.el.snippet.querySelector('[data-snip-search]');
+    if (inp) {
+      inp.addEventListener('input', () => {
+        this.snippetSel = 0;
+        this.snippetQuery = inp.value;
+        this._paintSnippets();
+      });
+      inp.addEventListener('keydown', e => {
+        if (e.isComposing) return;
+        e.stopPropagation();
+        if (this._handleSnippetListKeydown(e)) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this._closeSnippets();
+        }
+      });
+      inp.focus();
+    }
+    this._paintSnippets();
+  }
+
+  _handleSnippetListKeydown(e) {
+    const n = (this.snippetItems || []).length;
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && n) {
+      e.preventDefault();
+      this.snippetSel = ((this.snippetSel || 0) + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+      this._paintSnippetRows();
+      return true;
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.ctrlKey && !e.metaKey && n) {
+      e.preventDefault();
+      this._pickSnippet(this.snippetSel || 0);
+      return true;
+    }
+    return false;
+  }
+
+  _closeSnippets({ silent = false } = {}) {
+    if (!this.snippetOpen && !this.snippetDetached) return;
+    const wasDetached = this.snippetDetached;
+    this.snippetOpen = false;
+    this.snippetDetached = false;
+    this.snippetItems = [];
+    this.snippetRange = null;
+    this.snippetSel = 0;
+    if (this.el && this.el.snippet) {
+      this.el.snippet.hidden = true;
+      this.el.snippet.innerHTML = '';
+    }
+    if (wasDetached && !silent && this.el && this.el.input) {
+      this.el.input.focus();
+    }
+  }
+
+  async _paintSnippets() {
+    const host = this.el && this.el.snippet && this.el.snippet.querySelector('[data-snip-rows]');
+    if (!host || !this.snippetOpen) return;
+    const q = this.snippetQuery || '';
+    const reqSeq = ++this._snipReqSeq;
+    let data;
+    try {
+      if (!host.childElementCount) host.innerHTML = '<div class="snippet-hint">loading…</div>';
+      data = await this._loadSnippets();
+    } catch (e) {
+      if (!this.snippetOpen || reqSeq !== this._snipReqSeq) return;
+      host.innerHTML = `<div class="snippet-hint">${esc(e.message || 'could not load snippets')}</div>`;
+      return;
+    }
+    if (!this.snippetOpen || reqSeq !== this._snipReqSeq || (this.snippetQuery || '') !== q) return;
+    const ranked = rankSnippets(data.items || [], q);
+    const list = ranked.slice(0, 20).map(s => ({ ...s, row: 'snip' }));
+    if (q && !ranked.length && /^[a-z0-9_-]+$/i.test(q) && this.onOpenSnippetForm) {
+      list.push({ row: 'new', name: q.toLowerCase() });
+    }
+    this.snippetItems = list;
+    this.snippetSel = Math.min(this.snippetSel || 0, Math.max(0, list.length - 1));
+    if (!list.length) {
+      host.innerHTML = '<div class="snippet-hint">' + (
+        q ? 'no snippet matches' : 'no snippets yet — select text in the composer and press alt+shift+; to save one'
+      ) + '</div>';
+      return;
+    }
+    this._paintSnippetRows();
+  }
+
+  _paintSnippetRows() {
+    const host = this.el && this.el.snippet && this.el.snippet.querySelector('[data-snip-rows]');
+    if (!host) return;
+    const list = this.snippetItems || [];
+    const sel = this.snippetSel || 0;
+    let html = '';
+    let lastGroup = null;
+    list.forEach((s, i) => {
+      const group = s.row === 'new' ? 'new' : (s.kind === 'snippet' ? 'snippets' : 'templates');
+      if (group !== lastGroup) {
+        html += `<div class="snippet-group">${group}</div>`;
+        lastGroup = group;
+      }
+      if (s.row === 'new') {
+        html += `<button type="button" class="snippet-row snippet-new${i === sel ? ' active' : ''}" role="option" aria-selected="${i === sel}" data-snip-idx="${i}">`
+          + `<span class="snippet-name">＋ ${esc(s.name)}</span>`
+          + `<span class="snippet-desc">save a new snippet with this name</span>`
+          + `</button>`;
+        return;
+      }
+      const meta = [s.scope === 'project' ? 'project' : '', s.uses ? `${s.uses}×` : ''].filter(Boolean).join(' · ');
+      html += `<button type="button" class="snippet-row${i === sel ? ' active' : ''}" role="option" aria-selected="${i === sel}" data-snip-idx="${i}" title="${esc(String(s.body || '').slice(0, 400))}">`
+        + `<span class="snippet-name">${esc(s.name)}</span>`
+        + `<span class="snippet-desc">${esc(s.description || '')}</span>`
+        + (meta ? `<span class="snippet-meta">${esc(meta)}</span>` : '')
+        + `</button>`;
+    });
+    host.innerHTML = html;
+    const cur = host.querySelector('.snippet-row.active');
+    if (cur) cur.scrollIntoView({ block: 'nearest' });
+  }
+
+  _pickSnippet(i) {
+    const s = (this.snippetItems || [])[i];
+    if (!s) return;
+    const range = this.snippetRange || [0, 0];
+    const ta = this.el.input;
+    const inline = this.snippetOpen && !this.snippetDetached;
+    if (s.row === 'new') {
+      this._closeSnippets({ silent: true });
+      if (ta && inline) this._replaceRange(ta, range, '');
+      if (this.onOpenSnippetForm) {
+        this.onOpenSnippetForm({
+          name: s.name,
+          body: '',
+          cwd: this._currentCwd(),
+          id: this.store.activeConvId ? `v2:${this.store.activeConvId}` : '',
+        }, () => this.invalidateSnippets());
+      }
+      return;
+    }
+    this._closeSnippets({ silent: true });
+    if (!ta) return;
+    this._insertSnippetText(ta, s.body, range);
+    fetch('/api/snippets/used', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: s.path }),
+    }).catch(() => {});
+    if (this._snipCache) this._snipCache.at = 0;
+  }
+
+  _replaceRange(ta, range, text) {
+    ta.focus();
+    const [a, b] = range;
+    ta.setSelectionRange(Math.min(a, ta.value.length), Math.min(b, ta.value.length));
+    let done = false;
+    try { done = document.execCommand('insertText', false, text); } catch {}
+    if (!done) {
+      ta.setRangeText(text, ta.selectionStart, ta.selectionEnd, 'end');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  _insertSnippetText(ta, body, range) {
+    let text = String(body || '').replace(/\s+$/, '');
+    const [a, b] = range;
+    const after = ta.value.slice(b, b + 1);
+    const before = a > 0 ? ta.value[a - 1] : '';
+    if (before && !/\s/.test(before)) text = ' ' + text;
+    if (after && !/\s/.test(after)) text += ' ';
+    else if (!after && !text.includes('\n')) text += ' ';
+    this._replaceRange(ta, range, text);
+    const insertedFrom = a;
+    const insertedTo = a + text.length;
+    this._autoGrow();
+    SNIP_STOP_RE.lastIndex = 0;
+    this.snippetStops = SNIP_STOP_RE.test(text);
+    SNIP_STOP_RE.lastIndex = 0;
+    if (this.snippetStops) this._selectNextSnipStop(insertedFrom, insertedTo);
+  }
+
+  _selectNextSnipStop(from = null, to = null) {
+    const ta = this.el.input;
+    if (!ta) return false;
+    const start = typeof from === 'number' ? from : ta.selectionEnd;
+    const hit = findNextSnipStop(ta.value, start, to);
+    if (!hit) {
+      this.snippetStops = false;
+      return false;
+    }
+    ta.focus();
+    ta.setSelectionRange(hit[0], hit[1]);
+    return true;
+  }
+
+  saveSelectionAsSnippet() {
+    const ta = this.el && this.el.input;
+    if (!ta) return;
+    const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    const body = sel.trim() ? sel : ta.value;
+    if (!body.trim()) {
+      this.onToast('Nothing to save — type or select some text first.');
+      return;
+    }
+    if (!this.onOpenSnippetForm) {
+      this.onToast('Snippet form unavailable here.');
+      return;
+    }
+    this.onOpenSnippetForm({
+      body,
+      cwd: this._currentCwd(),
+      id: this.store.activeConvId ? `v2:${this.store.activeConvId}` : '',
+    }, () => this.invalidateSnippets());
+  }
+
   _accessSupportForTargets() {
     const targets = this.store.selectedTargets || [];
     const result = {
@@ -722,18 +1446,37 @@ export class ComposerController {
     const sup = this._accessSupportForTargets();
     if (!sup[this.store.selectedAccess]?.ok) {
       this.store.selectedAccess = sup.full.ok ? 'full' : sup.look.ok ? 'look' : 'ask';
-      this.store.savePreferences();
+      this.store.savePreferences('access');
     }
   }
 
   _renderChips() {
     const html = [];
     for (const p of this.parts) {
-      const cls = p.kind === 'project-memory' ? 'ctx-chip memory' : 'ctx-chip';
-      const icon = p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '▤' : p.kind === 'include-all' ? '⑂' : '✎';
+      const cls = p.kind === 'project-memory' ? 'ctx-chip memory' : p.kind === 'pasted' ? 'ctx-chip pasted' : 'ctx-chip';
+      const icon = p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '▤' : p.kind === 'include-all' ? '⑂' : p.kind === 'pasted' ? '⎘' : '✎';
+      let title = 'Click to inspect';
+      if (p.kind === 'pasted' && p.preview) {
+        title = `${p.preview} — click to preview`;
+      } else if (p.kind === 'project-memory') {
+        const tok = p.estTokens || (p.text ? Math.ceil(p.text.length / 4) : 0);
+        const tokLbl = tok >= 1000 ? `~${Math.round(tok / 1000)}K tokens` : tok > 0 ? `~${tok} tokens` : '';
+        const bits = [tokLbl];
+        if (p.omitted && p.omitted.evidenceQuotesTotal > 0) {
+          bits.push(`${p.omitted.evidenceQuotesIncluded}/${p.omitted.evidenceQuotesTotal} intent quotes`);
+        } else if (p.truncated) {
+          bits.push('trimmed to fit budget');
+        }
+        const meta = bits.filter(Boolean).join(' · ');
+        title = meta ? `${meta} — click to inspect` : 'Click to inspect';
+      }
+      const inlineBtn = p.kind === 'pasted'
+        ? `<button type="button" class="ctx-chip-inline" data-inline-part="${esc(p.id)}" title="Move pasted text into the box to edit (or press Ctrl+Z right after pasting)">inline</button>`
+        : '';
       html.push(`
         <span class="${cls}">
-          <span class="ctx-chip-label" data-inspect-part="${esc(p.id)}" title="Click to inspect">${icon} ${esc(p.label)}</span>
+          <span class="ctx-chip-label" data-inspect-part="${esc(p.id)}" title="${esc(title)}">${icon} ${esc(p.label)}</span>
+          ${inlineBtn}
           <button type="button" class="ctx-chip-rm" data-rm-part="${esc(p.id)}" aria-label="Remove ${esc(p.label)}">×</button>
         </span>
       `);
@@ -741,8 +1484,10 @@ export class ComposerController {
     for (const img of this.images) {
       html.push(`
         <span class="ctx-chip">
-          <img class="ctx-img-thumb" src="${esc(img.preview)}" alt="" />
-          <span class="ctx-chip-label">${esc(img.label)}</span>
+          <button type="button" class="ctx-img-preview-btn" data-inspect-img="${esc(img.id)}" title="Click to preview ${esc(img.label)}">
+            <img class="ctx-img-thumb" src="${esc(img.preview)}" alt="" />
+            <span class="ctx-chip-label">${esc(img.label)}</span>
+          </button>
           <button type="button" class="ctx-chip-rm" data-rm-img="${esc(img.id)}" aria-label="Remove image">×</button>
         </span>
       `);
@@ -764,13 +1509,22 @@ export class ComposerController {
       if (!matching.length) continue;
       const quotaHtml = conn.quota && conn.quota.label ? `<span class="picker-quota">${esc(conn.quota.label)}</span>` : '';
       const askBadge = conn.capabilities && conn.capabilities.ask && conn.capabilities.ask.state === 'supported' ? 'ask' : '';
+      const isSelectedModel = m => selected.some(t => t.agentId === conn.agentId && (t.accountId || 'default') === (conn.account || 'default') && t.modelId === m.id);
+      const visible = matching.slice(0, 28);
+      const visibleIds = new Set(visible.map(m => m.id));
+      for (const m of matching) {
+        if (isSelectedModel(m) && !visibleIds.has(m.id)) {
+          visible.unshift(m);
+          visibleIds.add(m.id);
+        }
+      }
       parts.push(`<div class="picker-group">
         <div class="picker-group-hdr">
           <span>${esc(conn.accountLabel)}${conn.maker ? ' · ' + esc(conn.maker) : ''}</span>
           ${quotaHtml}
         </div>
-        ${matching.slice(0, 28).map(m => {
-          const isChecked = selected.some(t => t.agentId === conn.agentId && (t.accountId || 'default') === (conn.account || 'default') && t.modelId === m.id);
+        ${visible.map(m => {
+          const isChecked = isSelectedModel(m);
           return `
             <div class="picker-model-row ${isChecked ? 'checked' : ''}"
                  data-pick-key="${esc(conn.connectionId)}:${esc(m.id)}"
@@ -802,35 +1556,82 @@ export class ComposerController {
   }
 
   _computeUsageInfo() {
-    if (this.compact || !this.store.activeConvId) return { text: '', warn: false };
+    if (this.compact || !this.store.activeConvId) return { text: '', title: '', warn: false, clickable: false };
     const path = this.store.getActivePath();
     let lastUsage = null;
+    let prevCtx = 0;
     let lastModelId = '';
+    let lastAgentId = '';
     let totalCost = 0;
+    let hasAnyAssistant = false;
     for (const n of path) {
-      if (n.kind === 'assistant' && n.usage) {
-        lastUsage = n.usage;
+      if (!n) continue;
+      if (n.kind === 'compact') {
+        lastUsage = null;
+        prevCtx = 0;
+        continue;
+      }
+      if (n.kind === 'assistant' || n.kind === 'merge') {
+        hasAnyAssistant = true;
         if (n.modelId || n.modelLabel) lastModelId = n.modelId || n.modelLabel;
-        if (Number(n.usage.cost || 0) > 0) totalCost += Number(n.usage.cost);
+        if (n.agentId) lastAgentId = n.agentId;
+        if (n.usage) {
+          const parsed = parseClientUsage(n.usage, { agentId: n.agentId || '', modelId: n.modelId || n.modelLabel || '' });
+          if (parsed) {
+            if (parsed.cost > 0) totalCost += parsed.cost;
+            if (lastUsage && lastUsage.contextTokens > 0 && !lastUsage.isCumulative) {
+              prevCtx = lastUsage.contextTokens;
+            }
+            lastUsage = parsed;
+          }
+        }
       }
     }
-    if (!lastUsage) return { text: '', warn: false };
-    const inp = Number(lastUsage.input || lastUsage.inputTokens || 0);
-    const out = Number(lastUsage.output || lastUsage.outputTokens || 0);
-    const used = inp > 0 ? inp : out;
-    const win = inferContextWindow(this.store, lastModelId);
+    if (!lastUsage) {
+      return hasAnyAssistant
+        ? { text: 'context', title: 'Click to inspect system prompt, injections, and context window', warn: false, clickable: true }
+        : { text: '', title: '', warn: false, clickable: false };
+    }
+    if (lastUsage.isCumulative && !lastUsage.contextTokens) {
+      return {
+        text: 'context · inspect',
+        title: 'Legacy cumulative token record — click to inspect exact per-step context window from the session database.',
+        warn: false,
+        clickable: true,
+      };
+    }
+
+    const used = lastUsage.contextTokens || 0;
+    const win = lastUsage.contextWindow || inferClientContextWindow(this.store, lastModelId, lastAgentId);
+    const delta = lastUsage.contextDelta != null
+      ? lastUsage.contextDelta
+      : (prevCtx > 0 && used > 0 ? used - prevCtx : null);
     const parts = [];
     let warn = false;
     if (used > 0 && win > 0) {
       const pct = Math.min(100, Math.round((used / win) * 100));
       warn = pct >= 80;
-      parts.push(`~${fmtCompactTokens(used, true)}/${fmtCompactTokens(win, true)} used (${pct}%)`);
-    } else {
-      if (inp > 0) parts.push(`${fmtCompactTokens(inp, true)} in`);
-      if (out > 0) parts.push(`${fmtCompactTokens(out, true)} out`);
+      parts.push(`${warn ? '⚠ ' : ''}${fmtTokens(used, true)}/${fmtTokens(win, true)} (${pct}%)`);
+    } else if (used > 0) {
+      parts.push(`${fmtTokens(used, true)} ctx`);
+    } else if (lastUsage.output > 0) {
+      parts.push(`${fmtTokens(lastUsage.output, true)} out`);
     }
-    if (totalCost > 0) parts.push(`est. $${totalCost.toFixed(2)}`);
-    return { text: parts.join(' · '), warn };
+    if (delta && used > 0) parts.push(fmtDelta(delta, true));
+    if (lastUsage.cacheHitPct >= 5) parts.push(`${lastUsage.cacheHitPct}% cached`);
+    if (totalCost > 0) parts.push(`$${totalCost >= 0.1 ? totalCost.toFixed(2) : totalCost.toFixed(3)}`);
+
+    const tipLines = [];
+    if (used > 0) {
+      tipLines.push(`Context: ${used.toLocaleString()}${win > 0 ? ' / ' + win.toLocaleString() : ''} tokens`);
+      if (lastUsage.cacheRead > 0) tipLines.push(`Cached: ${lastUsage.cacheRead.toLocaleString()} (${lastUsage.cacheHitPct}%) · New: ${lastUsage.inputNew.toLocaleString()}`);
+      if (lastUsage.cacheWrite > 0) tipLines.push(`Cache write: ${lastUsage.cacheWrite.toLocaleString()}`);
+    }
+    if (lastUsage.output > 0) tipLines.push(`Last output: ${lastUsage.output.toLocaleString()}` + (lastUsage.thinking > 0 ? ` (${lastUsage.thinking.toLocaleString()} thinking)` : ''));
+    if (totalCost > 0) tipLines.push(`Branch cost: $${totalCost.toFixed(4)}`);
+    tipLines.push('Click to inspect context window, system prompt, and per-turn growth');
+
+    return { text: parts.join(' · '), title: tipLines.join('\n'), warn, clickable: true };
   }
 
   sync() {
@@ -873,19 +1674,14 @@ export class ComposerController {
       this.el.modelBtn.innerHTML = `◇ <span class="mname">choose model</span> ▾`;
       this.el.modelBtn.classList.remove('multi');
     } else if (targets.length === 1) {
-      const t = targets[0];
-      const conn = this.store.agents.find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
-      const prefix = conn && conn.account && conn.account !== 'default' ? `${conn.accountLabel} · ` : '';
-      const rawName = t.modelLabel || t.modelId || '';
-      const shortName = rawName.includes('/') ? rawName.slice(rawName.indexOf('/') + 1) : rawName;
-      this.el.modelBtn.innerHTML = `◇ <span class="mname">${esc(prefix + shortName)}</span> ▾`;
-      this.el.modelBtn.title = `${conn ? conn.accountLabel : t.agentId} · ${rawName}`;
+      const { chipText, titleText } = formatTargetLabel(this.store, targets[0]);
+      this.el.modelBtn.innerHTML = `◇ <span class="mname">${esc(chipText)}</span> ▾`;
+      this.el.modelBtn.title = titleText;
       this.el.modelBtn.classList.remove('multi');
     } else {
-      const firstRaw = targets[0].modelLabel || targets[0].modelId || '';
-      const firstShort = firstRaw.includes('/') ? firstRaw.slice(firstRaw.indexOf('/') + 1) : firstRaw;
-      this.el.modelBtn.innerHTML = `◇ <span class="mname">${esc(firstShort)}</span> <span class="mmore">+${targets.length - 1}</span> ▾`;
-      this.el.modelBtn.title = targets.map(t => t.modelLabel || t.modelId).join(' + ');
+      const first = formatTargetLabel(this.store, targets[0]);
+      this.el.modelBtn.innerHTML = `◇ <span class="mname">${esc(first.chipText)}</span> <span class="mmore">+${targets.length - 1}</span> ▾`;
+      this.el.modelBtn.title = targets.map(t => formatTargetLabel(this.store, t).titleText).join(' + ');
       this.el.modelBtn.classList.add('multi');
     }
 
@@ -914,6 +1710,9 @@ export class ComposerController {
 
     if (this.el.toolsCompact) {
       this.el.toolsCompact.hidden = this.compact || !this.store.activeConvId;
+    }
+    if (this.el.toolsInspectCtx) {
+      this.el.toolsInspectCtx.hidden = this.compact || !this.onInspectContext || !this.store.activeConvId;
     }
 
     // Thinking depth chip (`∴ high ▾`) + popover checkmarks
@@ -954,31 +1753,49 @@ export class ComposerController {
       this.el.capNote.innerHTML = '';
     }
 
-    // Quiet center context-window meter (`~53.5K/200K used (27%) · est. $0.29`)
+    // Quiet clickable center context-window meter (`291K/512K (57%) · +18K · 97% cached`)
     if (this.el.usageMeter) {
       const u = this._computeUsageInfo();
       this.el.usageMeter.textContent = u.text;
+      this.el.usageMeter.title = u.title || 'Click to inspect context window';
+      this.el.usageMeter.hidden = !u.text;
       this.el.usageMeter.classList.toggle('warn', !!u.warn);
+      this.el.usageMeter.classList.toggle('is-clickable', Boolean(u.clickable && this.onInspectContext));
     }
 
-    // Busy state: Send vs Queue next. When the Bottom Live Strip is mounted
-    // directly above the composer, its `abort` button owns stopping the run so
-    // the right-hand send row stays uncluttered.
+    // Busy state: Steer (when supported by active harness) vs Queue next. When the
+    // Bottom Live Strip is mounted directly above the composer, its `abort` button
+    // owns stopping the run so the right-hand send row stays uncluttered.
     const busy = !this.compact && this.store.isActiveBusy();
+    const steerInfo = busy && this.branchParentId === null && typeof this.store.getActiveSteerCapability === 'function'
+      ? this.store.getActiveSteerCapability()
+      : { supported: false, reason: '' };
+    const canSteer = Boolean(steerInfo.supported);
     this.el.stopBtn.hidden = !busy || this.hasLiveStrip;
+    if (this.el.queueBtn) {
+      this.el.queueBtn.hidden = !canSteer;
+      this.el.queueBtn.disabled = this.submitting || !targets.length;
+    }
     this.el.sendBtn.textContent = this.submitting
       ? 'Sending…'
-      : busy && this.branchParentId === null
-        ? 'Queue'
-        : this.branchParentId !== null
-          ? 'Branch'
-          : targets.length > 1
-            ? `send ×${targets.length}`
-            : 'send';
+      : canSteer
+        ? 'Steer'
+        : busy && this.branchParentId === null
+          ? 'Queue'
+          : this.branchParentId !== null
+            ? 'Branch'
+            : targets.length > 1
+              ? `send ×${targets.length}`
+              : 'send';
+    this.el.sendBtn.title = canSteer
+      ? 'Send into the running turn now'
+      : (busy && this.branchParentId === null)
+        ? (steerInfo.reason || 'Queue below the active reply — will run next')
+        : '';
     this.el.sendBtn.disabled = this.submitting || !targets.length;
   }
 
-  async submit() {
+  async submit({ forceQueue = false } = {}) {
     if (this.submitting) return;
     const text = this.el.input.value.trim();
     if (!text && !this.parts.length && !this.images.length) return;
@@ -994,6 +1811,7 @@ export class ComposerController {
           body: { target, instructions: (compactMatch[1] || '').trim() },
         });
         this.el.input.value = '';
+        this.el.input.dispatchEvent(new Event('input', { bubbles: true }));
         this._autoGrow();
         this.onToast('Compacting conversation into a crisp summary…');
       } catch (e) {
@@ -1036,6 +1854,12 @@ export class ComposerController {
         await this.store.openConversation(convId);
       }
 
+      const busy = !this.compact && this.store.isActiveBusy();
+      const wantSteer = !forceQueue
+        && busy
+        && this.branchParentId === null
+        && typeof this.store.canSteerActiveRun === 'function'
+        && this.store.canSteerActiveRun();
       const idempotencyKey = 'send_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
       const payload = {
         idempotencyKey,
@@ -1045,7 +1869,11 @@ export class ComposerController {
         accessMode: this.store.selectedAccess,
         modeKey: this.store.selectedModeKey || '',
         targets,
-        ...(this.branchParentId !== null ? { parentId: this.branchParentId, intent: 'branch' } : {}),
+        ...(this.branchParentId !== null
+          ? { parentId: this.branchParentId, intent: 'branch' }
+          : wantSteer
+            ? { intent: 'steer' }
+            : {}),
       };
 
       const res = await api(`/api/v2/conversations/${encodeURIComponent(convId)}/send`, {
@@ -1054,14 +1882,28 @@ export class ComposerController {
       });
 
       this.el.input.value = '';
+      this.el.input.dispatchEvent(new Event('input', { bubbles: true }));
       this._autoGrow();
+      if (isTouchKeyboardDevice() && !isEinkDevice()) {
+        try { this.el.input.blur(); } catch {}
+      }
+      this._closeSnippets({ silent: true });
+      this._closeMention();
+      this.snippetStops = false;
       this.parts = [];
       this.images = [];
       this.branchParentId = null;
       this.branchBannerText = '';
 
-      if (res.queued) {
-        this.onToast('Queued below the active reply — will run next.');
+      if (res.steered) {
+        this.onToast('Sent into the running turn.');
+      } else if (res.queued) {
+        const subs = typeof this.store.getActiveRunningSubagents === 'function'
+          ? this.store.getActiveRunningSubagents()
+          : [];
+        this.onToast(subs.length
+          ? 'Waiting on subagent — queued to run next.'
+          : 'Queued below the active reply — will run next.');
       }
       await this.store.loadConversations();
       this.onSubmitted(res, convId);

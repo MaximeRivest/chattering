@@ -23,6 +23,7 @@ function createPushNotifier({
   canSee = () => true,           // (userId, key) → may that person see it
   listed = () => true,           // (key) → is it in the list (opened by a person)
   unread = () => ({ count: null, keys: [] }), // (userId) → the unread replies, for the badge
+  onDesktop = null,              // (userId, msg) → deliver to linked desktop helpers (hotkeys-device.js)
   now = Date.now,
   log = () => {},
   waitMs = 1500,
@@ -70,9 +71,18 @@ function createPushNotifier({
     const h = await home();
     const t = now();
     for (const userId of who) {
-      const subs = service.forUser(userId);
-      if (!subs.length || (!Array.isArray(ev.to) && !canSee(userId, key))) continue;
+      if (!Array.isArray(ev.to) && !canSee(userId, key)) continue;
       const rows = here.forUser(userId, live);
+      if (onDesktop) {
+        const focusedHere = key && rows.some(r => r.visible && r.focused && t - r.at < 150000 && r.route === 'conversation:' + key && t - r.activeAt < 15 * 60 * 1000);
+        if (!focusedHere) {
+          const msg = policy.messageFor({ kind, key, title: ev.title, excerpt: ev.excerpt, detail: ev.detail, count: ev.count || 1,
+            prefs: { preview: true }, home: h, badge: null, open: null, at: t });
+          try { onDesktop(userId, msg); } catch {}
+        }
+      }
+      const subs = service.forUser(userId);
+      if (!subs.length) continue;
       let u = { count: null, keys: [] };
       try { u = unread(userId) || u; } catch {}
       const open = (u.keys || []).map(k => policy.tagFor(h.id, k));

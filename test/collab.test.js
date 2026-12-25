@@ -436,3 +436,21 @@ test('the page writes and reads the lineage messages exactly as lib0 does', () =
   assert.deepEqual(r.bytes(), blob);
   assert.throws(() => collabReader(new Uint8Array([200]), 0).uint(), /too short/);
 });
+
+test('an external revert back to an earlier saved version still lands after an outside edit', async t => {
+  const { collab, url } = await boot(t, { initialText: 'v1\n' });
+  const name = 'file:/tmp/revert.md';
+  const a = client(url + '/' + encodeURIComponent(name) + '?u=u_a');
+  await a.ready; await until(() => a.synced());
+  // Person edits v1 -> v2 and host saves it.
+  a.ydoc.getText('content').delete(0, 3);
+  a.ydoc.getText('content').insert(0, 'v2\n');
+  await until(() => collab.text(name) === 'v2\n');
+  collab.markSaved(name, 'v2\n');
+  // An agent writes v3 on disk, then immediately reverts disk back to v2.
+  assert.equal(collab.fromDisk(name, 'v3\n'), true);
+  await until(() => a.text() === 'v3\n');
+  assert.equal(collab.fromDisk(name, 'v2\n'), true, 'reverted disk version must not be dropped as an old self-write echo');
+  await until(() => a.text() === 'v2\n');
+  a.close();
+});

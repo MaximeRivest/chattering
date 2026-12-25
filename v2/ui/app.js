@@ -8,8 +8,9 @@ import { esc, setMarkdownRenderer } from './markdown.js';
 import { ComposerController } from './composer.js';
 import { LiveStripController } from './live-strip.js';
 import { renderTimeline, bindTimelineEvents } from './timeline.js';
-import { renderTreePanel } from './tree-drawer.js';
+import { renderTreePanel, harnessShortLabel, delegationStatusMeta } from './tree-drawer.js';
 import { WorkspacePanel } from './workspace-panel.js';
+import { TraceStudioController } from './trace-view.js';
 
 const THEMES = ['light', 'dark', 'eink'];
 
@@ -25,6 +26,8 @@ function buildEmbeddedHtml() {
               <button type="button" class="v2-share-btn" data-v2="shareBtn" hidden title="Who can see this" aria-label="Who can see this">◎</button>
               <span class="v2-conv-presence" data-v2="convPresence" hidden></span>
               <button type="button" class="v2-changes-btn" data-v2="changesBtn" hidden title="Review every change this conversation and its sub-agents made">± changes</button>
+              <button type="button" class="v2-graph-btn" data-v2="graphBtn" hidden title="Explore cross-harness delegation graph"></button>
+              <button type="button" class="v2-trace-btn" data-v2="traceBtn" hidden title="Inspect complete conversation trace &amp; exact provider wire payload (Shift+X)">◫ trace</button>
             </div>
             <div class="hdr-right">
               <span class="conn-pill conn-pill-compact" data-v2="connStatus" title="Live sync status" hidden><span class="dot"></span>Connecting…</span>
@@ -32,6 +35,8 @@ function buildEmbeddedHtml() {
                 <button type="button" class="icon-btn" data-v2="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false" title="Conversation options">⋯</button>
                 <div class="popover-menu" data-v2="moreMenu" hidden>
                   <button type="button" data-action="pick-folder">Change folder / project…</button>
+                  <button type="button" data-action="fork-conv">Fork conversation</button>
+                  <button type="button" data-action="open-trace">Trace &amp; wire inspector (Shift+X)</button>
                   <button type="button" data-action="open-tree">Conversation tree (Shift+T)</button>
                   <button type="button" data-action="open-files">Workspace files (Ctrl+B)</button>
                   <button type="button" data-action="git-diff">Inspect git changes</button>
@@ -54,6 +59,7 @@ function buildEmbeddedHtml() {
           </header>
 
           <div class="v2-setup-banner" data-v2="setupBanner" hidden></div>
+          <div class="v2-deleg-banner" data-v2="delegationBanner" hidden></div>
           <div class="v2-live-term-dock" data-v2="liveTermDock" hidden></div>
 
           <section class="timeline-scroll" data-v2="timelineScroll" aria-label="Conversation timeline">
@@ -85,6 +91,8 @@ function buildEmbeddedHtml() {
           </div>
           <div class="rp-body" data-v2="rpBody"></div>
         </aside>
+
+        <section class="ts-studio" data-v2="traceStudio" hidden aria-label="Conversation trace and wire inspector"></section>
       </div>
 
       <div class="modal-backdrop" data-v2="modalBackdrop" hidden>
@@ -124,6 +132,7 @@ export function mountV2Chat(rootEl, {
     : document.getElementById(name);
 
   const els = {
+    appShell: q('appShell'),
     sidebar: q('sidebar'),
     openSidebarBtn: q('openSidebarBtn'),
     closeSidebarBtn: q('closeSidebarBtn'),
@@ -145,11 +154,14 @@ export function mountV2Chat(rootEl, {
     convPresence: q('convPresence'),
     folderBadge: q('folderBadge'),
     changesBtn: q('changesBtn'),
+    graphBtn: q('graphBtn'),
+    traceBtn: q('traceBtn'),
     toggleTreeBtn: q('toggleTreeBtn'),
     toggleFilesBtn: q('toggleFilesBtn'),
     moreMenuBtn: q('moreMenuBtn'),
     moreMenu: q('moreMenu'),
     setupBanner: q('setupBanner'),
+    delegationBanner: q('delegationBanner'),
     liveTermDock: q('liveTermDock'),
     timelineScroll: q('timelineScroll'),
     emptyWelcome: q('emptyWelcome'),
@@ -164,6 +176,7 @@ export function mountV2Chat(rootEl, {
     rightPanel: q('rightPanel'),
     rpBody: q('rpBody'),
     closeRightPanelBtn: q('closeRightPanelBtn'),
+    traceStudio: q('traceStudio'),
     modalBackdrop: q('modalBackdrop'),
     modalCard: q('modalCard'),
     toastHost: q('toastHost'),
@@ -178,6 +191,7 @@ export function mountV2Chat(rootEl, {
   let searchQuery = '';
   let searchResults = null;
   let modalCleanup = null;
+  let activeModalComposer = null;
   let activeLiveTermKey = null;
   let pendingGroupId = draftGroup || '';
   let activeSetupBanner = createdSetup || null;
@@ -185,6 +199,9 @@ export function mountV2Chat(rootEl, {
   let activeHighlightQuery = String(highlightQuery || '').trim();
   let activeHitIdx = 0;
   let destroyed = false;
+  const isCoarsePointer = () => typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(pointer: coarse)').matches;
 
   if (!embedded && els.moreMenu) {
     for (const el of els.moreMenu.querySelectorAll('[data-v1-only]')) el.hidden = true;
@@ -438,13 +455,24 @@ export function mountV2Chat(rootEl, {
   }
 
   // Keep `.timeline-scroll`'s bottom padding synced to the floating composer dock's
-  // actual height (so growing textareas or opening the Glass Wall never cover prose).
+  // actual height (so growing textareas, attached chips, or opening the Glass Wall
+  // never cover prose — and keep the reader pinned at the bottom if they were there).
   const dockEl = els.composerDock || (els.mainComposerHost && els.mainComposerHost.closest('.composer-dock')) || els.mainComposerHost;
   let dockObserver = null;
   if (dockEl && typeof ResizeObserver !== 'undefined') {
+    let prevDockH = 0;
     const syncDockHeight = () => {
-      const h = Math.round(dockEl.getBoundingClientRect().height || 0);
-      if (h > 40 && scopeEl) scopeEl.style.setProperty('--v2-compose-h', `${h}px`);
+      const h = Math.ceil(dockEl.getBoundingClientRect().height || 0);
+      if (h > 40 && scopeEl && h !== prevDockH) {
+        const sc = els.timelineScroll;
+        const wasNearBottom = sc ? (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90) : false;
+        const grew = h > prevDockH;
+        prevDockH = h;
+        scopeEl.style.setProperty('--v2-compose-h', `${h}px`);
+        if (sc && wasNearBottom && grew) {
+          requestAnimationFrame(() => { sc.scrollTop = sc.scrollHeight; });
+        }
+      }
     };
     dockObserver = new ResizeObserver(syncDockHeight);
     dockObserver.observe(dockEl);
@@ -454,30 +482,194 @@ export function mountV2Chat(rootEl, {
   const liveStrip = els.liveStripHost ? new LiveStripController(els.liveStripHost, store, {
     onToast: toast,
     getDelegations: () => {
-      if (!v1Bridge || typeof v1Bridge.delegationSummary !== 'function' || !store.activeConvId) return null;
-      const keys = ['v2:' + store.activeConvId];
-      const v1k = store.conversation && store.conversation.meta && store.conversation.meta.v1Key;
-      if (v1k) keys.push(v1k);
-      const taskIds = [];
-      for (const el of els.timelineList.querySelectorAll('.dg-card[data-dg-id]')) {
-        if (el.dataset.dgId) taskIds.push(el.dataset.dgId);
+      // Combine v2 universal delegations (all harnesses) with legacy v1 Pi delegations
+      const graph = store.delegationGraph;
+      let v2Live = 0;
+      let v2Done = 0;
+      let v2Waiting = 0;
+      if (graph && Array.isArray(graph.delegations) && store.activeConvId) {
+        for (const d of graph.delegations) {
+          if (d.parentConversationId !== store.activeConvId && d.rootConversationId !== store.activeConvId) continue;
+          if (d.childConversationId === store.activeConvId) continue;
+          if (d.status === 'running') v2Live++;
+          else if (d.status === 'waiting_approval') { v2Live++; v2Waiting++; }
+          else if (d.status === 'completed') v2Done++;
+        }
       }
-      return v1Bridge.delegationSummary(keys, taskIds);
+      let v1Info = null;
+      if (v1Bridge && typeof v1Bridge.delegationSummary === 'function' && store.activeConvId) {
+        const keys = ['v2:' + store.activeConvId];
+        const v1k = store.conversation && store.conversation.meta && store.conversation.meta.v1Key;
+        if (v1k) keys.push(v1k);
+        const taskIds = [];
+        for (const el of els.timelineList.querySelectorAll('.dg-card[data-dg-id]')) {
+          if (el.dataset.dgId) taskIds.push(el.dataset.dgId);
+        }
+        v1Info = v1Bridge.delegationSummary(keys, taskIds);
+      }
+      const totalLive = v2Live + Number((v1Info && v1Info.live) || 0);
+      const totalDone = v2Done + Number((v1Info && v1Info.done) || 0);
+      if (totalLive <= 0) return v1Info;
+      return { live: totalLive, done: totalDone, waitingApproval: v2Waiting, hasV2: v2Live > 0 };
     },
     onJumpToDelegation: () => {
+      const graph = store.delegationGraph;
+      if (graph && Array.isArray(graph.delegations) && graph.delegations.length) {
+        openDelegationGraph();
+        return;
+      }
       const cards = [...els.timelineList.querySelectorAll('.dg-card')].filter(c => c.querySelector('.dg-state[data-tone="live"]'));
       const target = cards[cards.length - 1] || els.timelineList.querySelector('.dg-card');
       if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     },
   }) : null;
 
+  function inspectImagePreview({ src, label = 'Image' } = {}) {
+    if (!src) return;
+    if (v1Bridge && typeof v1Bridge.openImageLightbox === 'function') {
+      v1Bridge.openImageLightbox(src, label);
+      return;
+    }
+    openModal(`
+      <div class="modal-hdr">
+        <h2>${esc(label)}</h2>
+        <button type="button" class="icon-btn" data-close-modal>✕</button>
+      </div>
+      <div class="modal-img-wrap"><img class="modal-img" src="${esc(src)}" alt="${esc(label)}" /></div>
+    `);
+  }
+
+  function inspectPartModal(part, { allowInline = false } = {}) {
+    if (!part) return;
+    const metaBits = [];
+    if (part.kind === 'project-memory') {
+      const chars = Number(part.charCount || (part.text ? part.text.length : 0));
+      const tok = Number(part.estTokens || Math.ceil(chars / 4));
+      if (tok > 0) metaBits.push(`~${tok >= 1000 ? (tok / 1000).toFixed(tok >= 10000 ? 0 : 1) + 'K' : tok} tokens`);
+      if (chars > 0) metaBits.push(`${chars.toLocaleString()} chars`);
+      if (Array.isArray(part.sources) && part.sources.length) {
+        metaBits.push(`${part.sources.length} source${part.sources.length === 1 ? '' : 's'}`);
+      }
+      if (part.omitted && part.omitted.evidenceQuotesTotal > 0) {
+        metaBits.push(`${part.omitted.evidenceQuotesIncluded}/${part.omitted.evidenceQuotesTotal} intent quotes included`);
+      } else if (part.truncated) {
+        metaBits.push('trimmed cleanly to fit budget');
+      }
+    }
+    const metaHtml = metaBits.length
+      ? `<div class="modal-sub" style="font-size:12px;color:var(--text-faint);margin:-4px 0 10px">${esc(metaBits.join(' · '))}</div>`
+      : '';
+    openModal(`
+      <div class="modal-hdr">
+        <h2>${esc(part.label || 'Attached context')}</h2>
+        <div class="modal-hdr-acts">
+          ${allowInline && part.kind === 'pasted' ? `<button type="button" class="ghost-btn" data-modal-inline-part>Move into box</button>` : ''}
+          <button type="button" class="ghost-btn" data-modal-copy-part>Copy</button>
+          <button type="button" class="icon-btn" data-close-modal>✕</button>
+        </div>
+      </div>
+      ${metaHtml}
+      <div class="modal-pre">${esc(part.text || (part._deferredText ? '(Loading full text from server…)' : ''))}</div>
+    `);
+    const copyBtn = els.modalCard.querySelector('[data-modal-copy-part]');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard?.writeText(String(part.text || '')).catch(() => {});
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = 'Copy'; }, 1200);
+      });
+    }
+    const inlineBtn = els.modalCard.querySelector('[data-modal-inline-part]');
+    if (inlineBtn) {
+      inlineBtn.addEventListener('click', () => {
+        closeModal();
+        mainComposer.inlinePart(part.id);
+      });
+    }
+  }
+
+  const traceStudio = els.traceStudio
+    ? new TraceStudioController(els.traceStudio, {
+        onToast: toast,
+        onModeChange: (isOpen, mode) => {
+          if (els.traceBtn) els.traceBtn.classList.toggle('active', Boolean(isOpen));
+          if (els.appShell) els.appShell.classList.toggle('has-trace-split', Boolean(isOpen && mode === 'split'));
+          if (isOpen && mode === 'split' && els.rightPanel && !els.rightPanel.hidden) {
+            closeRightPanel();
+          }
+        },
+      })
+    : null;
+
+  function openTraceStudio({ initialTab = 'section', callIdx = null, mode = null } = {}) {
+    if (!store.activeConvId || !traceStudio) {
+      toast('Open a conversation first to inspect its trace.');
+      return;
+    }
+    const tabMap = { window: 'section', system: 'section', active: 'diff', section: 'section', wire: 'wire', diff: 'diff' };
+    const mappedTab = tabMap[initialTab] || 'section';
+    traceStudio.open({
+      convId: store.activeConvId,
+      title: (store.conversation && store.conversation.title) || 'Conversation',
+      initialTab: mappedTab,
+      callIdx,
+      mode,
+    });
+  }
+
+  function inspectContextModal(initialTab = 'window') {
+    openTraceStudio({ initialTab });
+  }
+
+  function inspectHandoffModal(node) {
+    const r = node && node.handoffReceipt;
+    if (!r) return;
+    const metaBits = [];
+    if (r.carriedTurns) metaBits.push(`${r.carriedTurns} turn${r.carriedTurns === 1 ? '' : 's'} carried`);
+    if (r.carriedToolSteps) metaBits.push(`${r.carriedToolSteps} tool step${r.carriedToolSteps === 1 ? '' : 's'} summarized`);
+    if (r.carriedChars) metaBits.push(`~${Math.ceil(r.carriedChars / 4).toLocaleString()} tokens`);
+    if (Array.isArray(r.omissions) && r.omissions.length) metaBits.push(`Omitted: ${r.omissions.join(', ')}`);
+    const bodyText = r.preview || (r.nativeFork
+      ? `Forked natively from session ${r.forkedFromSessionId || '(native session)'}.`
+      : 'No handoff preview captured for this turn.');
+    openModal(`
+      <div class="modal-hdr">
+        <h2>${esc(r.summary || 'Conversation handoff')}</h2>
+        <div class="modal-hdr-acts">
+          ${r.preview ? `<button type="button" class="ghost-btn" data-modal-copy-handoff>Copy</button>` : ''}
+          <button type="button" class="icon-btn" data-close-modal>✕</button>
+        </div>
+      </div>
+      ${metaBits.length ? `<div class="ci-note">${esc(metaBits.join(' · '))}</div>` : ''}
+      <div class="modal-pre">${esc(bodyText)}</div>
+    `);
+    const copyBtn = els.modalCard.querySelector('[data-modal-copy-handoff]');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard?.writeText(String(bodyText || '')).catch(() => {});
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = 'Copy'; }, 1200);
+      });
+    }
+  }
+
+  const getSnippetTrigger = v1Bridge && typeof v1Bridge.snippetTrigger === 'function'
+    ? () => v1Bridge.snippetTrigger()
+    : null;
+  const onOpenSnippetForm = v1Bridge && typeof v1Bridge.openSnippetForm === 'function'
+    ? (seed, onSaved) => v1Bridge.openSnippetForm(seed, onSaved)
+    : null;
+
   const mainComposer = new ComposerController(els.mainComposerHost, store, {
     hasLiveStrip: Boolean(liveStrip),
     onToast: toast,
     wireSpeech: v1Bridge && v1Bridge.wireSpeech ? v1Bridge.wireSpeech : null,
+    getSnippetTrigger,
+    onOpenSnippetForm,
     onOpenContext: v1Bridge && v1Bridge.openContext
       ? () => v1Bridge.openContext({ key: 'v2:' + (store.activeConvId || 'draft') })
       : null,
+    onInspectContext: tab => inspectContextModal(tab),
     onOpenLiveTerminal: v1Bridge && v1Bridge.liveTerminal ? () => openEmbeddedLiveTerminal() : null,
     onOpenTree: () => {
       if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
@@ -491,14 +683,12 @@ export function mountV2Chat(rootEl, {
       if (!els.rightPanel.hidden && rightTab === 'diff') closeRightPanel();
       else openRightPanel('diff');
     },
-    onInspectPart: part => {
-      openModal(`
-        <div class="modal-hdr">
-          <h2>${esc(part.label || 'Attached context')}</h2>
-          <button type="button" class="icon-btn" data-close-modal>✕</button>
-        </div>
-        <div class="modal-pre">${esc(part.text || '')}</div>
-      `);
+    onInspectPart: part => inspectPartModal(part, { allowInline: true }),
+    onInspectImage: img => inspectImagePreview(img),
+    onFocusChange: focused => {
+      if (v1Bridge && typeof v1Bridge.onComposerFocus === 'function') {
+        v1Bridge.onComposerFocus(focused);
+      }
     },
     onSubmitted: (_res, id) => {
       if (id && pendingGroupId && v1Bridge && typeof v1Bridge.joinGroup === 'function') {
@@ -519,6 +709,10 @@ export function mountV2Chat(rootEl, {
     onOpenModal: openModal,
     onCloseModal: closeModal,
     onToast: toast,
+    onInspectImage: img => inspectImagePreview(img),
+    onModalComposerChange: comp => { activeModalComposer = comp || null; },
+    getSnippetTrigger,
+    onOpenSnippetForm,
   });
 
   bindTimelineEvents(els.timelineList, els.queueArea);
@@ -562,10 +756,10 @@ export function mountV2Chat(rootEl, {
 
     if (els.conversationsList) {
       els.conversationsList.innerHTML = list.map(c => `
-        <button type="button" class="sb-item ${store.activeConvId === c.id ? 'active' : ''}" data-open-conv="${esc(c.id)}">
+        <button type="button" class="sb-item ${store.activeConvId === c.id ? 'active' : ''}${c.isDelegated ? ' is-delegated' : ''}" data-open-conv="${esc(c.id)}">
           <div class="sb-item-row">
-            <span class="sb-item-title">${esc(c.title)}</span>
-            ${c.pendingApprovals ? `<span class="sb-badge-apr">${c.pendingApprovals} OK</span>` : c.activeRuns ? '<span class="sb-badge-run" title="Running"></span>' : ''}
+            <span class="sb-item-title">${c.isDelegated ? '↳ ' : ''}${esc(c.title)}</span>
+            ${c.pendingApprovals || c.waitingDelegationApprovals ? `<span class="sb-badge-apr">${(c.pendingApprovals || 0) + (c.waitingDelegationApprovals || 0)} OK</span>` : (c.activeRuns || c.activeDelegations) ? '<span class="sb-badge-run" title="Running"></span>' : c.delegationCount ? `<span class="sb-badge-graph" title="${c.delegationCount} delegated subagents">⑂ ${c.delegationCount}</span>` : ''}
           </div>
           <div class="sb-item-meta">
             ${c.projectId ? `<span>${esc(c.projectId)}</span>` : ''}
@@ -664,6 +858,10 @@ export function mountV2Chat(rootEl, {
       }
       els.changesBtn.hidden = !hasToolCalls;
     }
+    if (els.traceBtn) {
+      els.traceBtn.hidden = !conv;
+      els.traceBtn.classList.toggle('active', Boolean(traceStudio && traceStudio.isOpen()));
+    }
     if (els.draftTitle) {
       const proj = (conv && conv.projectId) || store.selectedProjectId || '';
       els.draftTitle.textContent = proj ? `new conversation · ${proj}` : 'new conversation';
@@ -677,6 +875,85 @@ export function mountV2Chat(rootEl, {
         : 'Pick a folder above (or leave loose), choose one model below, or check several to compare side by side.';
     }
     renderSetupBanner();
+    renderDelegationBanner();
+    if (els.graphBtn) {
+      const g = store.delegationGraph;
+      const count = g && Array.isArray(g.delegations) ? g.delegations.length : 0;
+      els.graphBtn.hidden = count === 0;
+      if (count > 0) {
+        const s = g.summary || {};
+        const label = s.waitingApproval
+          ? `⑂ ${count} · ⚠ ${s.waitingApproval} OK`
+          : s.running
+            ? `⑂ ${count} · ● ${s.running}`
+            : `⑂ ${count}`;
+        els.graphBtn.textContent = label;
+        els.graphBtn.dataset.tone = s.waitingApproval ? 'warn' : (s.running ? 'live' : 'idle');
+        els.graphBtn.title = `Cross-harness delegation graph (${count} ${count === 1 ? 'subagent' : 'subagents'})`;
+      }
+    }
+  }
+
+  let focusDelegationId = null;
+
+  function openDelegationGraph(delId = null) {
+    focusDelegationId = delId || null;
+    if (els.rpBody) els.rpBody._treeMode = 'graph';
+    openRightPanel('tree');
+  }
+
+  function renderDelegationBanner() {
+    if (!els.delegationBanner) return;
+    const del = store.delegation;
+    const graph = store.delegationGraph;
+    if (!del || !graph) {
+      els.delegationBanner.hidden = true;
+      els.delegationBanner.innerHTML = '';
+      return;
+    }
+    const st = delegationStatusMeta(del.status);
+    const live = del.status === 'running' || del.status === 'waiting_approval';
+    const canAct = store.canAct !== false;
+    const crumbs = Array.isArray(graph.breadcrumbs) ? graph.breadcrumbs : [];
+    const crumbsHtml = crumbs.map((c, idx) => {
+      const isLast = idx === crumbs.length - 1;
+      const sep = idx > 0 ? '<span class="v2-db-sep" aria-hidden="true">›</span>' : '';
+      if (isLast) {
+        return `${sep}<span class="v2-db-cur">${esc(c.title)}</span>`;
+      }
+      const next = crumbs[idx + 1];
+      const scrollAttr = next && next.parentNodeId ? ` data-db-scroll="entry:${esc(next.parentNodeId)}"` : '';
+      return `${sep}<button type="button" class="v2-db-crumb" data-db-open-conv="${esc(c.conversationId)}"${scrollAttr} title="Jump back to ${esc(c.title)}">${esc(c.title)}${c.agentId ? ' (' + esc(harnessShortLabel(c.agentId)) + ')' : ''}</button>`;
+    }).join('');
+    const routeTxt = del.parentAgentId
+      ? `${harnessShortLabel(del.parentAgentId)} → ${harnessShortLabel(del.agentId)}`
+      : harnessShortLabel(del.agentId);
+    const modelPart = del.modelLabel && del.modelLabel !== del.agentId ? ` · ${del.modelLabel}` : '';
+    const rolePart = del.role ? ` · ${del.role}` : '';
+    const accessPart = del.accessMode ? ` · ${del.accessMode}` : '';
+
+    els.delegationBanner.hidden = false;
+    els.delegationBanner.innerHTML = `
+      <div class="v2-db-left">
+        <div class="v2-db-crumbs">
+          <span class="v2-db-glyph" aria-hidden="true">↰</span>
+          ${crumbsHtml}
+        </div>
+        <div class="v2-db-meta">
+          <span class="dg-state" data-tone="${esc(st.tone)}">${st.glyph} ${esc(st.word)}</span>
+          <span>${esc(routeTxt + modelPart + rolePart + accessPart)}</span>
+          ${del.review && del.review !== 'unreviewed' ? `<span class="dg-graph-review" data-review="${esc(del.review)}">${esc(del.review)}</span>` : ''}
+          ${del.paused ? '<span class="dg-graph-tag">paused</span>' : ''}
+        </div>
+      </div>
+      <div class="v2-db-acts">
+        <button type="button" class="v2-sub-open-btn" data-db-open-graph="${esc(del.id)}">⑂ Graph (${(graph.delegations || []).length})</button>
+        ${canAct && live ? `<button type="button" class="v2-sub-open-btn is-danger" data-db-control="cancel" data-deleg-id="${esc(del.id)}">Stop subtree</button>` : ''}
+        ${canAct && !del.cancelRequested ? `<button type="button" class="v2-sub-open-btn" data-db-control="${del.paused ? 'resume' : 'pause'}" data-deleg-id="${esc(del.id)}">${del.paused ? 'Resume' : 'Pause'}</button>` : ''}
+        ${canAct && !live && del.status !== 'cancelled' && del.review !== 'accepted' ? `<button type="button" class="v2-sub-open-btn" data-db-review="accepted" data-deleg-id="${esc(del.id)}">Accept</button>` : ''}
+        ${canAct && !live && del.status !== 'cancelled' && del.review !== 'rejected' ? `<button type="button" class="v2-sub-open-btn" data-db-review="rejected" data-deleg-id="${esc(del.id)}">Reject</button>` : ''}
+      </div>
+    `;
   }
 
   function renderConnStatus() {
@@ -699,10 +976,67 @@ export function mountV2Chat(rootEl, {
     }
     if (rightTab === 'files') workspacePanel.renderFiles();
     else if (rightTab === 'diff') workspacePanel.renderDiff();
-    else if (rightTab === 'tree') renderTreePanel(els.rpBody, store, { onToast: toast });
+    else if (rightTab === 'tree') {
+      renderTreePanel(els.rpBody, store, {
+        onToast: toast,
+        onForkNode: (node, btn) => forkConversationAt(node.id, btn),
+        onOpenConversation: targetId => handle.openConversation(targetId),
+        focusDelegationId,
+      });
+    }
+  }
+
+  function toggleTreePanel() {
+    if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
+    else openRightPanel('tree');
+  }
+
+  async function forkConversationAt(nodeId = null, btn = null) {
+    if (!store.activeConvId) {
+      toast('Start or open a conversation first.');
+      return null;
+    }
+    if (btn && btn.disabled) return null;
+    const sourceId = store.activeConvId;
+    const prevText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'forking…';
+    }
+    try {
+      const res = await api(`/api/v2/conversations/${encodeURIComponent(sourceId)}/fork`, {
+        method: 'POST',
+        body: nodeId ? { nodeId } : {},
+      });
+      if (!res || !res.conversation || !res.conversation.id) {
+        throw new Error((res && res.error) || 'Could not fork conversation.');
+      }
+      const newId = res.conversation.id;
+      if (v1Bridge && typeof v1Bridge.onForkCreated === 'function') {
+        try { v1Bridge.onForkCreated('v2:' + sourceId, 'v2:' + newId, res.conversation); } catch {}
+      }
+      if (!embedded) {
+        await store.refreshConversations().catch(() => {});
+      }
+      await handle.openConversation(newId);
+      toast('Forked into a separate conversation — original stays untouched.');
+      mainComposer.focus();
+      return res.conversation;
+    } catch (err) {
+      toast((err && err.message) || 'Could not fork conversation.');
+      return null;
+    } finally {
+      if (btn && btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = prevText || 'fork';
+      }
+    }
   }
 
   function openRightPanel(tab) {
+    if (traceStudio && traceStudio.isOpen() && traceStudio.getDockMode() === 'split') {
+      traceStudio.close();
+    }
     rightTab = tab;
     els.rightPanel.hidden = false;
     if (els.toggleTreeBtn) els.toggleTreeBtn.classList.toggle('active', tab === 'tree');
@@ -730,6 +1064,17 @@ export function mountV2Chat(rootEl, {
     if (!words.length) return [];
     const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(${words.map(escRe).join('|')})`, 'gi');
+    // Auto-expand folded user prompts if the search matches inside them.
+    for (const folded of Array.from(els.timelineList.querySelectorAll('.turn-user.is-folded'))) {
+      const nid = folded.dataset.nodeId;
+      const node = nid && store.nodes.get(nid);
+      if (node && node.text && re.test(node.text)) {
+        re.lastIndex = 0;
+        const btn = folded.querySelector('[data-toggle-user-fold]');
+        if (btn) btn.click();
+      }
+      re.lastIndex = 0;
+    }
     const marks = [];
     for (const root of els.timelineList.querySelectorAll('.turn-user-text, .md-body')) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -805,6 +1150,32 @@ export function mountV2Chat(rootEl, {
 
   function renderAll(reason) {
     if (destroyed) return;
+    if (reason === 'ws') {
+      renderConnStatus();
+      return;
+    }
+    if (reason === 'conversations' || reason === 'imported') {
+      renderSidebar();
+      return;
+    }
+    if (reason === 'conversation_loading') {
+      els.timelineScroll.classList.add('is-loading');
+      return;
+    }
+    if (reason === 'conversation_load_error') {
+      els.timelineScroll.classList.remove('is-loading');
+      return;
+    }
+    if (reason === 'agents' || reason === 'bootstrap') {
+      renderConnStatus();
+      renderSidebar();
+      renderHeader();
+      mainComposer.sync();
+      if (liveStrip) liveStrip.sync();
+      return;
+    }
+
+    els.timelineScroll.classList.remove('is-loading');
     renderConnStatus();
     renderSidebar();
     renderHeader();
@@ -817,15 +1188,46 @@ export function mountV2Chat(rootEl, {
       listEl: els.timelineList,
       queueEl: els.queueArea,
       welcomeEl: els.emptyWelcome,
+      expandAll: Boolean(pendingScrollTarget || activeHighlightQuery),
       onToast: toast,
       onNodeRendered: (el, cwd, nodes) => {
         if (v1Bridge && typeof v1Bridge.onNodeRendered === 'function') {
           v1Bridge.onNodeRendered(el, cwd, nodes, store.activeConvId);
         }
       },
+      onBatchRendered: (listEl, cwd, wraps) => {
+        if (v1Bridge && typeof v1Bridge.onBatchRendered === 'function') {
+          v1Bridge.onBatchRendered(listEl, cwd, wraps, store.activeConvId);
+        }
+      },
       onReadAloud: (btn, node) => {
         if (v1Bridge && typeof v1Bridge.readAloud === 'function') {
           v1Bridge.readAloud(btn, node, store.activeConvId);
+        }
+      },
+      onMakeNotebook: async (btn, node) => {
+        if (!store.activeConvId || !node || btn.disabled) return;
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'notebook…';
+        try {
+          const out = await api('/api/doc/notebook-from-answer', {
+            method: 'POST',
+            body: { key: 'v2:' + store.activeConvId, entryId: node.id },
+          });
+          if (out && out.error) throw new Error(out.error);
+          const name = String(out.path || '').split(/[\\/]/).pop() || 'notebook.md';
+          toast(`📓 ${name} (${out.model || 'created'})`);
+          if (v1Bridge && typeof v1Bridge.openLiveFile === 'function' && out.path) {
+            v1Bridge.openLiveFile(out.path, { project: out.project, root: out.root });
+          }
+        } catch (err) {
+          toast(err && err.message ? err.message : 'Could not create notebook.');
+        } finally {
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = prev;
+          }
         }
       },
       onOpenSubagent: async ({ agentId = 'agy', sessionId, title = 'Subagent' } = {}) => {
@@ -881,11 +1283,24 @@ export function mountV2Chat(rootEl, {
           els.timelineScroll.scrollTop = els.timelineScroll.scrollHeight;
         });
       },
+      onInspectPart: part => inspectPartModal(part),
+      onInspectImage: img => inspectImagePreview(img),
+      onInspectContext: tab => inspectContextModal(tab),
+      onInspectHandoff: node => inspectHandoffModal(node),
       onEditTurn: node => {
-        mainComposer.setBranchMode(node.parentId || '', 'Editing earlier message (original stays saved in Tree)', node.text);
+        mainComposer.setBranchMode(node.parentId || '', 'Editing earlier message (original stays saved in Tree)', node.text, node.parts || []);
       },
       onBranchFrom: node => {
         mainComposer.setBranchMode(node.id, 'Branching from earlier turn', '');
+      },
+      onForkFrom: (node, btn) => {
+        forkConversationAt(node && node.id ? node.id : null, btn);
+      },
+      onOpenConversation: targetId => {
+        if (targetId) handle.openConversation(targetId);
+      },
+      onOpenDelegationGraph: delId => {
+        openDelegationGraph(delId);
       },
       onIncludeAll: userNodeId => {
         const answers = store.getChildren(userNodeId).filter(n => n.kind === 'assistant' && n.text.trim());
@@ -906,7 +1321,12 @@ export function mountV2Chat(rootEl, {
     if (liveStrip) liveStrip.sync({ force: reason === 'conversation_opened' || reason === 'timeline' || reason === 'delegations' });
 
     if (rightTab === 'tree' && !els.rightPanel.hidden) {
-      renderTreePanel(els.rpBody, store, { onToast: toast });
+      renderTreePanel(els.rpBody, store, {
+        onToast: toast,
+        onForkNode: (node, btn) => forkConversationAt(node.id, btn),
+        onOpenConversation: targetId => handle.openConversation(targetId),
+        focusDelegationId,
+      });
     }
 
     if (reason === 'conversation_opened' && (pendingScrollTarget || activeHighlightQuery)) {
@@ -1077,6 +1497,64 @@ export function mountV2Chat(rootEl, {
       }
     });
   }
+  if (els.graphBtn) {
+    els.graphBtn.addEventListener('click', () => {
+      if (!els.rightPanel.hidden && rightTab === 'tree' && els.rpBody && els.rpBody._treeMode === 'graph') {
+        closeRightPanel();
+      } else {
+        openDelegationGraph();
+      }
+    });
+  }
+  if (els.delegationBanner) {
+    els.delegationBanner.addEventListener('click', async e => {
+      const openBtn = e.target.closest('[data-db-open-conv]');
+      if (openBtn) {
+        const targetId = openBtn.dataset.dbOpenConv;
+        const scroll = openBtn.dataset.dbScroll || null;
+        if (targetId) await handle.openConversation(targetId, { scroll });
+        return;
+      }
+      const graphBtn = e.target.closest('[data-db-open-graph]');
+      if (graphBtn) {
+        openDelegationGraph(graphBtn.dataset.dbOpenGraph || null);
+        return;
+      }
+      const ctrlBtn = e.target.closest('[data-db-control]');
+      if (ctrlBtn) {
+        const id = ctrlBtn.dataset.delegId;
+        const action = ctrlBtn.dataset.dbControl;
+        if (!id || !action) return;
+        ctrlBtn.disabled = true;
+        try {
+          await api(`/api/v2/delegations/${encodeURIComponent(id)}/control`, { method: 'POST', body: { action } });
+          await store.refreshDelegationGraph();
+          toast(action === 'cancel' ? 'Delegation subtree stopped.' : action === 'pause' ? 'New descendants paused.' : 'Descendants resumed.');
+        } catch (err) {
+          toast((err && err.message) || 'Could not control delegation.');
+        } finally {
+          if (ctrlBtn.isConnected) ctrlBtn.disabled = false;
+        }
+        return;
+      }
+      const revBtn = e.target.closest('[data-db-review]');
+      if (revBtn) {
+        const id = revBtn.dataset.delegId;
+        const review = revBtn.dataset.dbReview;
+        if (!id || !review) return;
+        revBtn.disabled = true;
+        try {
+          await api(`/api/v2/delegations/${encodeURIComponent(id)}/review`, { method: 'POST', body: { review } });
+          await store.refreshDelegationGraph();
+          toast(`Marked delegation ${review}.`);
+        } catch (err) {
+          toast((err && err.message) || 'Could not record review.');
+        } finally {
+          if (revBtn.isConnected) revBtn.disabled = false;
+        }
+      }
+    });
+  }
   if (els.draftFolderBtn) {
     els.draftFolderBtn.addEventListener('click', () => openFolderPickerModal());
   }
@@ -1096,6 +1574,12 @@ export function mountV2Chat(rootEl, {
     els.toggleTreeBtn.addEventListener('click', () => {
       if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
       else openRightPanel('tree');
+    });
+  }
+  if (els.traceBtn) {
+    els.traceBtn.addEventListener('click', () => {
+      if (traceStudio && traceStudio.isOpen()) traceStudio.close();
+      else openTraceStudio();
     });
   }
   if (els.toggleFilesBtn) {
@@ -1144,6 +1628,10 @@ export function mountV2Chat(rootEl, {
 
     if (action === 'pick-folder') {
       await openFolderPickerModal();
+    } else if (action === 'fork-conv') {
+      await forkConversationAt(null);
+    } else if (action === 'open-trace') {
+      openTraceStudio();
     } else if (action === 'open-tree') {
       openRightPanel('tree');
     } else if (action === 'open-files') {
@@ -1229,16 +1717,35 @@ export function mountV2Chat(rootEl, {
 
   const onKeyDown = e => {
     if (destroyed) return;
-    if (e.key === 'Escape' && !els.modalBackdrop.hidden) closeModal();
+    if (e.key === 'Escape' && !els.modalBackdrop.hidden) {
+      closeModal();
+      return;
+    }
+    if (!embedded && e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'Semicolon') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.shiftKey) mainComposer.saveSelectionAsSnippet();
+      else mainComposer.openSnippetPicker();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
       e.preventDefault();
       if (!els.rightPanel.hidden && rightTab === 'files') closeRightPanel();
       else openRightPanel('files');
     }
-    if (e.shiftKey && e.key === 'T' && document.activeElement.tagName !== 'TEXTAREA' && document.activeElement.tagName !== 'INPUT') {
+    const activeEl = document.activeElement;
+    const isTyping = activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT' || activeEl.tagName === 'SELECT' || activeEl.isContentEditable);
+    if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'X' && !isTyping) {
+      if (store.activeConvId && traceStudio) {
+        e.preventDefault();
+        if (traceStudio.isOpen()) traceStudio.close();
+        else openTraceStudio();
+        return;
+      }
+    }
+    if (!embedded && e.shiftKey && e.key === 'T' && !isTyping) {
       e.preventDefault();
-      if (!els.rightPanel.hidden && rightTab === 'tree') closeRightPanel();
-      else openRightPanel('tree');
+      toggleTreePanel();
     }
   };
   document.addEventListener('keydown', onKeyDown);
@@ -1248,7 +1755,52 @@ export function mountV2Chat(rootEl, {
     mainComposer,
     liveStrip,
     syncLiveStrip: () => { if (liveStrip) liveStrip.sync({ force: true }); },
+    acceptImage(img) {
+      const target = activeModalComposer || mainComposer;
+      if (!target || typeof target.addImageData !== 'function') return false;
+      return target.addImageData(img);
+    },
+    handleBack() {
+      if (els.modalBackdrop && !els.modalBackdrop.hidden) {
+        if (activeModalComposer && typeof activeModalComposer.closeTransient === 'function' && activeModalComposer.closeTransient()) {
+          return true;
+        }
+        closeModal();
+        return true;
+      }
+      if (els.moreMenu && !els.moreMenu.hidden) {
+        els.moreMenu.hidden = true;
+        if (els.moreMenuBtn) els.moreMenuBtn.setAttribute('aria-expanded', 'false');
+        return true;
+      }
+      if (mainComposer && typeof mainComposer.closeTransient === 'function' && mainComposer.closeTransient()) {
+        return true;
+      }
+      if (liveStrip && liveStrip.open) {
+        liveStrip.open = false;
+        liveStrip.frozenNodeId = null;
+        liveStrip.sync({ force: true });
+        return true;
+      }
+      if (traceStudio && traceStudio.isOpen()) {
+        traceStudio.close();
+        return true;
+      }
+      if (els.rightPanel && !els.rightPanel.hidden) {
+        closeRightPanel();
+        return true;
+      }
+      if (els.sidebar && els.sidebar.classList.contains('open')) {
+        els.sidebar.classList.remove('open');
+        return true;
+      }
+      return false;
+    },
     openRightPanel,
+    openTraceStudio,
+    traceStudio,
+    toggleTreePanel,
+    forkConversationAt,
     openFolderPickerModal,
     stepSearchHit,
     workspacePanel,
@@ -1266,10 +1818,14 @@ export function mountV2Chat(rootEl, {
       activeHighlightQuery = String(query || '').trim();
       activeHitIdx = 0;
       const snap = await store.openConversation(id);
+      if (!snap || destroyed || store.activeConvId !== id) return snap;
       mainComposer.clearBranchMode();
       mainComposer.setProjectMemory(null);
-      if (typeof onConvChanged === 'function') onConvChanged(id, (snap && snap.conversation && snap.conversation.meta && snap.conversation.meta.v1Key) || null);
+      if (typeof onConvChanged === 'function') onConvChanged(id, (snap.conversation && snap.conversation.meta && snap.conversation.meta.v1Key) || null);
       if (v1Bridge && typeof v1Bridge.syncPeople === 'function') v1Bridge.syncPeople();
+      if (traceStudio && traceStudio.isOpen()) {
+        traceStudio.open({ convId: id, title: (snap.conversation && snap.conversation.title) || 'Conversation' });
+      }
       return snap;
     },
     async openV1Key(key, { scroll = null, query = '' } = {}) {
@@ -1278,14 +1834,21 @@ export function mountV2Chat(rootEl, {
       activeHighlightQuery = String(query || '').trim();
       activeHitIdx = 0;
       const snap = await store.openV1Key(key);
-      if (snap && snap.conversation && typeof onConvChanged === 'function') {
+      if (!snap || !snap.conversation || destroyed || store.activeConvId !== snap.conversation.id) return snap;
+      mainComposer.clearBranchMode();
+      mainComposer.setProjectMemory(null);
+      if (typeof onConvChanged === 'function') {
         onConvChanged(snap.conversation.id, key);
       }
       if (v1Bridge && typeof v1Bridge.syncPeople === 'function') v1Bridge.syncPeople();
+      if (traceStudio && traceStudio.isOpen()) {
+        traceStudio.open({ convId: snap.conversation.id, title: snap.conversation.title || 'Conversation' });
+      }
       return snap;
     },
     async startDraft({ cwd = '', projectId = '', text = '', parts = [], images = [], group = '', createdSetup: setupInfo = null } = {}) {
       await closeEmbeddedLiveTerminal();
+      if (traceStudio && traceStudio.isOpen()) traceStudio.close();
       pendingScrollTarget = null;
       activeHighlightQuery = '';
       pendingGroupId = group || '';
@@ -1304,13 +1867,14 @@ export function mountV2Chat(rootEl, {
       }
       mainComposer.setText(text || '');
       renderHeader();
-      mainComposer.focus();
+      if (!isCoarsePointer()) mainComposer.focus();
     },
     destroy() {
       destroyed = true;
       clearInterval(waitTimer);
       clearTimeout(searchTimer);
       if (dockObserver) { try { dockObserver.disconnect(); } catch {} dockObserver = null; }
+      if (traceStudio) traceStudio.dispose();
       closeModal();
       closeEmbeddedLiveTerminal();
       document.removeEventListener('click', onDocClick);
@@ -1331,7 +1895,10 @@ export function mountV2Chat(rootEl, {
 
   window.__chatteringV2 = handle;
 
-  const ready = store.bootstrap({ cwd: draftCwd, projectId: draftProjectId }).then(async () => {
+  // Start bootstrap metadata & the requested conversation IN PARALLEL so opening
+  // a conversation from Home / File / Sidebar never waits behind `/api/v2/agents` discovery.
+  const bootPromise = store.bootstrap({ cwd: draftCwd, projectId: draftProjectId });
+  const initialOpenPromise = (async () => {
     if (destroyed) return;
     if (v1Key) {
       await handle.openV1Key(v1Key, { scroll: scrollTarget, query: highlightQuery }).catch(err => toast(err.message));
@@ -1348,10 +1915,11 @@ export function mountV2Chat(rootEl, {
         createdSetup,
       });
     } else {
-      mainComposer.focus();
+      await bootPromise;
+      if (!destroyed && !isCoarsePointer()) mainComposer.focus();
     }
-  });
-  handle.ready = ready;
+  })();
+  handle.ready = Promise.all([bootPromise, initialOpenPromise]);
 
   return handle;
 }

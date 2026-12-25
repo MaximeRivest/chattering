@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn, spawnSync } = require('node:child_process');
-const { ShareStore, createShareGate, makeBudget } = require('../shares.js');
+const { ShareStore, createShareGate, makeBudget, extractRelativeHtmlEmbeds, applyCommentAction } = require('../shares.js');
 const yjs = require('../vendor/yjs-server/13.6.29/yjs-server.cjs');
 const { chromiumBinary, chromiumAvailable } = require('./helpers/chromium.js');
 
@@ -54,7 +54,7 @@ test('the store: ids fit a host name, links can be copied again, a new link ends
     now += 1001;
     assert.equal(b.verifySecret(t.id, ts), null, 'expired');
     assert.throws(() => b.create({ path: '/tmp/x/c.md', role: 'view', createdBy: 'u_me', expiresAt: now - 1 }), /future/);
-    assert.throws(() => b.create({ path: '/tmp/x/c.md', role: 'own', createdBy: 'u_me' }), /view or edit/);
+    assert.throws(() => b.create({ path: '/tmp/x/c.md', role: 'own', createdBy: 'u_me' }), /view, comment or edit/);
     b.revoke(s.id);
     assert.equal(b.active(s.id), null);
     assert.equal(new ShareStore(opts).active(s.id), null, 'revocation is saved');
@@ -65,6 +65,45 @@ test('a visitor budget: a burst closes, the next minute opens again', () => {
   const b = makeBudget({ bytes: 100, perMs: 50 });
   assert.equal(b.take(60), true);
   assert.equal(b.take(60), false);
+});
+
+test('extractRelativeHtmlEmbeds finds authored relative HTML iframes and ignores fences, frontmatter, and external URLs', () => {
+  const md = [
+    '---',
+    'note: <iframe src="ignored-fm.html"></iframe>',
+    '---',
+    '',
+    '<iframe src="spectrum-visual.html" style="width:100%;height:560px;border:0"></iframe>',
+    '<iframe src="./assets/fig1.html?v=2#top" height="400"></iframe>',
+    '<iframe src="https://evil.example/x.html"></iframe>',
+    '<iframe src="../outside.html"></iframe>',
+    '<iframe src="notes.txt"></iframe>',
+    '```html',
+    '<iframe src="in-code.html"></iframe>',
+    '```',
+  ].join('\n');
+  assert.deepEqual(extractRelativeHtmlEmbeds(md), ['spectrum-visual.html', 'assets/fig1.html']);
+});
+
+test('applyCommentAction enforces pinned author, sanitization, and ownership without touching prose', () => {
+  const base = 'Hello world today.';
+  const add = applyCommentAction(base, { op: 'add', pos: 11, quote: 'Hello world', text: 'Great !--> start' }, 'Alice (via link)');
+  const doc1 = base.slice(0, add.index) + add.insert + base.slice(add.index + add.remove);
+  assert.ok(doc1.startsWith('Hello world<!--! @Alice (via link) [on "Hello world"]: Great !—> start !--> today.'));
+  assert.equal(doc1.split('<!--!').length, 2, 'delimiters cannot be broken out of');
+
+  const marker = doc1.match(/<!--![\s\S]*?!-->/)[0];
+  const rep = applyCommentAction(doc1, { op: 'reply', threadStart: 11, threadRaw: marker, text: 'Second thought' }, 'Bob (via link)');
+  const doc2 = doc1.slice(0, rep.index) + rep.insert + doc1.slice(rep.index + rep.remove);
+  assert.match(doc2, /!--> <!--! @Bob \(via link\): Second thought !-->/);
+
+  assert.throws(
+    () => applyCommentAction(doc2, { op: 'delete', threadStart: 11, markerRaw: marker }, 'Bob (via link)'),
+    /only delete your own/
+  );
+  const delOwn = applyCommentAction(doc2, { op: 'delete', threadStart: 11, markerRaw: marker }, 'Alice (via link)');
+  const doc3 = doc2.slice(0, delOwn.index) + delOwn.insert + doc2.slice(delOwn.index + delOwn.remove);
+  assert.equal(doc3, 'Hello world<!--! @Bob (via link): Second thought !--> today.');
 });
 
 // A y-websocket client in Node, with the headers a browser would send.
@@ -105,11 +144,13 @@ test('a real server: the gate, pictures, live edits on disk, viewers, names, end
   // A notebook as Chattering writes one: a cell, its output, a saved page
   // its run made, and a diagram. The page reports, to its parent, whether it
   // could reach the share's cookies (it must not: sandboxed).
-  fs.writeFileSync(path.join(docs, 'notes.md'), '# Plan\n\nFirst line.\n\n![frog](img/frog.png)\n\n## Code\n\n```py\nprint(1 + 2)\n```\n\n```output\n3\n```\n\n'
+  fs.writeFileSync(path.join(docs, 'notes.md'), '# Plan\n\nFirst line<!--! @Owner [on "First line"]: Initial note !-->.\n\n![frog](img/frog.png)\n\n## Code\n\n```py\nprint(1 + 2)\n```\n\n```output\n3\n```\n\n'
     + '<iframe class="rat-output" src="_assets/generated/abc123.html" sandbox="allow-scripts" loading="lazy" style="width:100%;height:120px;border:0"></iframe>\n\n'
+    + '<iframe src="figure.html" title="Authored visual" sandbox="allow-scripts" loading="lazy" style="width:100%;height:160px;border:0"></iframe>\n\n'
     + '```mermaid\ngraph LR\n  A[Visitor] --> B[Relay] --> C[Home]\n```\n');
   fs.mkdirSync(path.join(docs, '_assets', 'generated'), { recursive: true });
   fs.writeFileSync(path.join(docs, '_assets', 'generated', 'abc123.html'), '<!doctype html><body><b id="x">SAVED RESULT</b><script>let c; try { c = document.cookie; c = "read"; } catch (e) { c = "blocked"; } parent.postMessage({ display: "ran", cookie: c, origin: self.origin }, "*");</script></body>');
+  fs.writeFileSync(path.join(docs, 'figure.html'), '<!doctype html><body><b id="fig">AUTHORED FIGURE</b><script>parent.postMessage({ type: "mrmd-embed-height", height: 260 }, "*"); parent.postMessage({ authored: "ran", origin: self.origin }, "*");</script></body>');
   fs.writeFileSync(path.join(docs, 'page.html'), '<p>not a saved result</p>');
   fs.writeFileSync(path.join(docs, 'img', 'frog.png'), png);
   fs.writeFileSync(path.join(docs, 'secrets.txt'), 'not a picture');
@@ -199,7 +240,14 @@ test('a real server: the gate, pictures, live edits on disk, viewers, names, end
   assert.match(await r.text(), /SAVED RESULT/);
   assert.equal(r.headers.get('content-security-policy'), "sandbox allow-scripts; frame-ancestors 'self'");
   assert.equal(r.headers.get('x-frame-options'), null);
-  assert.equal((await asset('page.html')).status, 404, 'a page outside _assets/generated');
+  assert.equal((await asset('page.html')).status, 404, 'an unreferenced page outside _assets/generated stays blocked');
+  // An authored relative HTML embed referenced by the owner in notes.md: served, sandboxed.
+  r = await asset('figure.html');
+  assert.equal(r.status, 200);
+  assert.match(await r.text(), /AUTHORED FIGURE/);
+  assert.equal(r.headers.get('content-security-policy'), "sandbox allow-scripts; frame-ancestors 'self'");
+  assert.equal(r.headers.get('x-frame-options'), null);
+  assert.deepEqual(share.embeds, ['_assets/generated/abc123.html', 'figure.html']);
   assert.equal((await asset(path.join(other, 'private.png'))).status, 404, 'an absolute path');
   assert.equal((await asset('file:///etc/passwd')).status, 404);
 
@@ -212,11 +260,39 @@ test('a real server: the gate, pictures, live edits on disk, viewers, names, end
   await assert.rejects(bare.ready, 'no session, no socket');
   const ada = client(wsUrl, { Cookie: cookie, Origin: origin }); clients.push(ada);
   await ada.ready;
-  await until(() => ada.state.synced && ada.text().includes('First line.'), 'the text arrives');
+  await until(() => ada.state.synced && ada.text().includes('First line'), 'the text arrives');
   // She claims to be Maxime: everyone sees her as herself, via the link.
   ada.awareness.setLocalStateField('user', { id: 'u_owner', name: 'Maxime', color: '#000000' });
-  ada.ydoc.getText('content').insert(ada.text().indexOf('First line.'), 'Ada was here. ');
-  await until(() => fs.readFileSync(doc, 'utf8').includes('Ada was here. First line.'), 'the edit reaches the file', 15000);
+  ada.ydoc.getText('content').insert(ada.text().indexOf('First line'), 'Ada was here. ');
+  // Even an editor cannot escalate privileges by typing an iframe to an unreferenced sibling HTML file.
+  ada.ydoc.getText('content').insert(ada.text().length, '\n<iframe src="page.html"></iframe>\n');
+  await until(() => fs.readFileSync(doc, 'utf8').includes('Ada was here. First line'), 'the edit reaches the file', 15000);
+  assert.equal((await asset('page.html')).status, 404, 'visitor-added iframe never exposes sibling HTML files');
+
+  // A comment-only link: read-only prose over Yjs, server-enforced comments via POST /comment.
+  const commentShare = (await api('/api/shares', { path: doc, role: 'comment' })).body.share;
+  const cSecret = commentShare.links.find(l => l.where === 'local').url.split('#')[1];
+  r = await fetch(pv + '/s/' + commentShare.id + '/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ secret: cSecret }) });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).role, 'comment');
+  const cCookie = r.headers.get('set-cookie').split(';')[0];
+  const chloe = client(`ws://127.0.0.1:${previewPort}/s/${commentShare.id}/collab?name=Chloe`, { Cookie: cCookie, Origin: origin }); clients.push(chloe);
+  await chloe.ready;
+  await until(() => chloe.state.synced && chloe.text().includes('Ada was here.'), 'commenter sees live text');
+  chloe.ydoc.getText('content').insert(0, 'CHLOE PROSE HACK ');
+  const postC = body => fetch(pv + '/s/' + commentShare.id + '/comment', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cCookie }, body: JSON.stringify({ ...body, name: 'Chloe' }),
+  });
+  r = await postC({ op: 'add', pos: chloe.text().indexOf('# Plan') + 6, quote: 'Plan', text: 'Great outline!' });
+  assert.equal(r.status, 200);
+  await until(() => fs.readFileSync(doc, 'utf8').includes('<!--! @Chloe (via link) [on "Plan"]: Great outline! !-->'), 'comment lands live on disk', 15000);
+  await sleep(400);
+  assert.ok(!fs.readFileSync(doc, 'utf8').includes('CHLOE PROSE HACK'), 'comment-role visitor cannot edit prose over WS');
+  // Commenter cannot delete Owner's comment, can delete her own.
+  assert.equal((await postC({ op: 'delete', threadStart: 0, markerRaw: '<!--! @Owner [on "First line"]: Initial note !-->' })).status, 403);
+  assert.equal((await postC({ op: 'delete', threadStart: 0, markerRaw: '<!--! @Chloe (via link) [on "Plan"]: Great outline! !-->' })).status, 200);
+  await until(() => !fs.readFileSync(doc, 'utf8').includes('Great outline!'), 'own comment deleted', 15000);
+  assert.equal((await api('/api/shares/revoke', { id: commentShare.id })).status, 200);
 
   // A viewer: same live text, cannot write.
   const viewShare = (await api('/api/shares', { path: doc, role: 'view' })).body.share;
@@ -345,6 +421,11 @@ test('a real server: the gate, pictures, live edits on disk, viewers, names, end
   const ran = JSON.parse(await evaluate(`JSON.stringify(window.__msgs.find(m => m && m.display === 'ran'))`));
   assert.equal(ran.cookie, 'blocked', 'a saved result cannot reach the share\u2019s cookies');
   assert.equal(ran.origin, 'null', 'a saved result has an origin of its own');
+  // The authored HTML embed ran sandboxed AND auto-resized via mrmd-embed-height!
+  await waitFor(`window.__msgs.some(m => m && m.authored === 'ran')`, 'the authored figure ran');
+  await waitFor(`[...document.querySelectorAll('#doc iframe.cm-md-embed')].some(f => f.style.height === '260px')`, 'the authored figure auto-resized to 260px');
+  // Comments show inline as a pill and in the header counter.
+  await waitFor(`document.querySelector('#doc .cm-comment-pill') && document.getElementById('commentsBtn') && !document.getElementById('commentsBtn').hidden`, 'comment pill and header counter appear');
   // Typing in the page reaches the file on the computer.
   await evaluate(`(() => { const c = document.querySelector('#doc .cm-content'); c.focus(); const s = getSelection(); s.selectAllChildren(c); s.collapseToEnd(); return 1; })()`);
   await send('Input.insertText', { text: '\nGrace typed this.\n' }, visitor.sid);

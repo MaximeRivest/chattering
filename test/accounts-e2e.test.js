@@ -462,6 +462,13 @@ test('a person on their own account: artifacts, pictures, changes, documents and
   const note = await okJson('note', post(remote + '/api/notes/new', { project: tag, kind: 'text' }, tess));
   const page = await okJson('note to a page', post(remote + '/api/notes/convert', { path: note.path, to: 'ink', project: tag }, tess));
   theirs(path.relative(proj, page.path));
+  const ink = await okJson('live ink', post(remote + '/api/ink/live', {
+    path: page.path, client: 'ink-account-test-01', sha: page.sha,
+    edits: [{ rev: 1, delta: { page: 0, add: [{ value: { pts: [100, 100, 0.5, 250, 200, 0.7], t0: 20, dur: 10, w: 2, color: '' } }] } }],
+  }, tess));
+  assert.equal(ink.saved, 1);
+  assert.equal(require('../ink-format.js').parse(ink.text).pages[0].strokes.length, 1);
+  theirs(path.relative(proj, page.path));
   const loose = await okJson('loose note', post(remote + '/api/notes/new', { kind: 'text' }, tess));
   assert.ok(loose.path.startsWith('/home/' + ACCOUNT + '/'), 'a note without a project is in her home: ' + loose.path);
   const readme = await okJson('files project', get(remote + `/api/files/project?name=${tag}`, tess));
@@ -1013,6 +1020,34 @@ test('a person on their own account: the editor\u2019s AI, reviews, links, deleg
     ydoc.getText('content').insert(TEXT.length, 'Typed together.\n');
     await until(() => asTest(`cat ${doc}`).stdout.includes('Typed together.'), 20000, 'the shared copy saved');
     assert.equal(asTest(`stat -c %U ${doc}`).stdout.trim(), ACCOUNT, 'saved by her process: still her file');
+    // An outside write on disk (agent, git, terminal) reaches her open/parked
+    // shared editor even though the hub cannot watch or read her home folder.
+    asTest(`printf '%s\n' '# Updated on disk' 'From her agent.' > '${doc}'`);
+    await until(() => ydoc.getText('content').toString() === '# Updated on disk\nFrom her agent.\n', 10000, 'outside disk edit synced to her open collab doc');
+    // Opening the file again (or reading it) while an existing tab/parked editor
+    // holds the collab doc open reconciles with disk immediately.
+    asTest(`printf '%s\n' '# Latest version' 'Fresh on disk.' > '${doc}'`);
+    const reread = await okJson('re-read reconciles collab', get(remote + '/api/file/read?path=' + encodeURIComponent(doc), tess));
+    assert.equal(reread.text, '# Latest version\nFresh on disk.\n');
+    await until(() => ydoc.getText('content').toString() === '# Latest version\nFresh on disk.\n', 5000, 're-read immediately reconciled open collab doc');
+    // A second tab joining while the first is still open also sees disk changes on join.
+    asTest(`printf '%s\n' '# Third version' 'On second join.' > '${doc}'`);
+    const ydoc2 = new Y.Doc();
+    const ws2 = new WebSocket(remote.replace('http', 'ws') + '/api/collab/' + encodeURIComponent('file:' + doc), { headers: { Cookie: tess } });
+    ws2.binaryType = 'arraybuffer';
+    let synced2 = false;
+    const send2 = enc => { if (ws2.readyState === 1) ws2.send(encoding.toUint8Array(enc)); };
+    ws2.onmessage = ev => {
+      const dec = decoding.createDecoder(new Uint8Array(ev.data));
+      if (decoding.readVarUint(dec) !== 0) return;
+      const enc = encoding.createEncoder(); encoding.writeVarUint(enc, 0);
+      if (syncProtocol.readSyncMessage(dec, enc, ydoc2, ws2) === syncProtocol.messageYjsSyncStep2) synced2 = true;
+      if (encoding.length(enc) > 1) send2(enc);
+    };
+    await new Promise((resolve, reject) => { ws2.onopen = () => { const enc = encoding.createEncoder(); encoding.writeVarUint(enc, 0); syncProtocol.writeSyncStep1(enc, ydoc2); send2(enc); resolve(); }; ws2.onerror = () => reject(new Error('second collab socket refused')); });
+    await until(() => synced2 && ydoc2.getText('content').toString() === '# Third version\nOn second join.\n', 5000, 'second collab join reconciled disk immediately');
+    await until(() => ydoc.getText('content').toString() === '# Third version\nOn second join.\n', 5000, 'first collab socket also updated on second join');
+    ws2.close();
     ws.close();
     // The owner's file is not opened for her.
     const refused = new WebSocket(remote.replace('http', 'ws') + '/api/collab/' + encodeURIComponent('file:' + path.join(secretDir, 'plan.md')), { headers: { Cookie: tess } });

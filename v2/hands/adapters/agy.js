@@ -25,22 +25,30 @@ const {
   capabilitySupported,
   capabilityUnsupported,
   mapEffortToNative,
+  normalizeUsage,
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
+const { HARNESS_MAX_PROMPT_BYTES, utf8ByteLength } = require('../../protocol/project-memory.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
 const {
   stageImages,
   summarizeArgs,
+  summarizeFileToolChange,
   resolveRealAndAlt,
   chatteringAppRoot,
   chatteringMcpScript,
+  chatteringMcpEnv,
+  USE_PROCESS_GROUP,
+  isProcessGroupAlive,
+  terminateProcessTree,
+  createAbortEscalator,
 } = require('./base.js');
 const agyTranscript = require('./agy-transcript.js');
 const agyInstructions = require('./agy-instructions.js');
 const agyLive = require('../../../harness/agy-live.js');
 
 const MODEL_CACHE_MS = 5 * 60 * 1000;
-const USAGE_CACHE_MS = 45 * 1000;
+const USAGE_CACHE_MS = 3 * 60 * 1000;
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MUTATING_AGY_TOOLS = new Set([
   'run_command',
@@ -53,6 +61,8 @@ const MUTATING_AGY_TOOLS = new Set([
 ]);
 const modelCache = new Map();
 const usageCache = new Map();
+const modelInflight = new Map();
+const usageInflight = new Map();
 
 function findAgy(env = process.env) {
   const override = env.CHATTERING_AGY || process.env.CHATTERING_AGY;
@@ -202,17 +212,19 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
   const accounts = listAccounts(env);
   const workDir = cwd && fs.existsSync(cwd) ? cwd : homeDir(env);
   const hasBwrap = !!findBwrap(env);
-  const out = [];
 
-  for (const account of accounts) {
-    const slot = `${homeDir(env)}:${account}`;
-    const now = Date.now();
-    let hit = modelCache.get(slot);
-    if (!hit || refresh || now - hit.at > MODEL_CACHE_MS) {
+  const fetchModels = (account, slot) => {
+    const existing = modelInflight.get(slot);
+    if (existing) return existing;
+    const p = (async () => {
+      const at = Date.now();
       try {
         const binds = accountBinds(account, env);
         const w = wrapCommand(bin, ['--output-format', 'json', 'models'], { agentId: 'agy', cwd: workDir, access: 'full', binds, env });
-        const jsonOut = await execJson(w.file, w.args, env, 15000);
+        const [jsonOut, version] = await Promise.all([
+          execJson(w.file, w.args, env, 15000),
+          new Promise(res => execFile(bin, ['--version'], { env: cleanChildEnv(env), timeout: 5000 }, (e, so) => res(e ? null : String(so || '').trim().split('\n')[0]))).catch(() => null),
+        ]);
         let raw = jsonOut && jsonOut.command && jsonOut.command.data && Array.isArray(jsonOut.command.data.models)
           ? jsonOut.command.data.models
           : null;
@@ -221,32 +233,92 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
           const text = await new Promise((res, rej) => execFile(wPlain.file, wPlain.args, { env: cleanChildEnv(env), timeout: 15000 }, (e, so, se) => e ? rej(new Error(se || e.message)) : res(String(so || ''))));
           raw = parsePlainModels(text);
         }
-        const version = await new Promise(res => execFile(bin, ['--version'], { env: cleanChildEnv(env), timeout: 5000 }, (e, so) => res(e ? null : String(so || '').trim().split('\n')[0]))).catch(() => null);
-        hit = { at: now, models: groupAgyModels(raw), version, error: null };
-        modelCache.set(slot, hit);
+        const entry = { at, models: groupAgyModels(raw), version, error: null };
+        modelCache.set(slot, entry);
+        return entry;
       } catch (e) {
-        hit = { at: now, models: [], version: null, error: e.message };
-        modelCache.set(slot, hit);
+        const prev = modelCache.get(slot);
+        // Preserve previously discovered models on transient refresh failure.
+        const entry = prev && prev.models && prev.models.length
+          ? { ...prev, at }
+          : { at, models: [], version: null, error: e.message };
+        modelCache.set(slot, entry);
+        return entry;
+      } finally {
+        if (modelInflight.get(slot) === p) modelInflight.delete(slot);
       }
-    }
+    })();
+    modelInflight.set(slot, p);
+    return p;
+  };
 
-    let uHit = usageCache.get(slot);
-    if (!uHit || refresh || now - uHit.at > USAGE_CACHE_MS) {
+  const fetchUsage = (account, slot) => {
+    const existing = usageInflight.get(slot);
+    if (existing) return existing;
+    const p = (async () => {
+      const at = Date.now();
       try {
         const binds = accountBinds(account, env);
         const w = wrapCommand(bin, ['-p', '/usage', '--output-format', 'json'], { agentId: 'agy', cwd: workDir, access: 'full', binds, env });
         const uJson = await execJson(w.file, w.args, env, 8000);
         const quota = uJson && uJson.command && uJson.command.data ? parseQuota(uJson.command.data) : null;
-        uHit = { at: now, quota };
-        usageCache.set(slot, uHit);
+        const entry = { at, quota };
+        usageCache.set(slot, entry);
+        return entry;
       } catch {
-        uHit = { at: now, quota: null };
-        usageCache.set(slot, uHit);
+        const prev = usageCache.get(slot);
+        const entry = { at, quota: prev ? prev.quota : null };
+        usageCache.set(slot, entry);
+        return entry;
+      } finally {
+        if (usageInflight.get(slot) === p) usageInflight.delete(slot);
       }
+    })();
+    usageInflight.set(slot, p);
+    return p;
+  };
+
+  const out = await Promise.all(accounts.map(async account => {
+    const slot = `${homeDir(env)}:${account}`;
+    const now = Date.now();
+    let hit = modelCache.get(slot);
+    let uHit = usageCache.get(slot);
+
+    const modelStale = !hit || now - hit.at > MODEL_CACHE_MS;
+    const usageStale = !uHit || now - uHit.at > USAGE_CACHE_MS;
+
+    // Stale-while-revalidate: if we already have cached entries and the caller
+    // did not ask for an explicit refresh, return immediately (<2ms) and refresh
+    // in the background so waking phones never stall 5-9s on `agy usage`/`models`.
+    let modelP = null;
+    let usageP = null;
+    if (refresh || !hit) {
+      modelP = fetchModels(account, slot);
+    } else if (modelStale) {
+      fetchModels(account, slot).catch(() => {});
+    }
+    if (refresh) {
+      usageP = fetchUsage(account, slot);
+    } else if (!uHit) {
+      // On first cold discover, fetch usage in parallel with models if models are
+      // also cold; otherwise don't block the model picker on quota polling.
+      if (modelP) usageP = fetchUsage(account, slot);
+      else fetchUsage(account, slot).catch(() => {});
+    } else if (usageStale) {
+      fetchUsage(account, slot).catch(() => {});
+    }
+
+    if (modelP || usageP) {
+      const [mRes, uRes] = await Promise.all([
+        modelP || Promise.resolve(hit),
+        usageP || Promise.resolve(uHit),
+      ]);
+      hit = mRes;
+      uHit = uRes;
     }
 
     const neon = hit.models.find(m => /neon/i.test(m.id));
-    out.push(makeAdapterDescriptor({
+    return makeAdapterDescriptor({
       id: 'agy',
       name: 'Antigravity',
       maker: 'Google',
@@ -269,9 +341,10 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
         full: capabilitySupported('agy-stream-json'),
         nativeContinue: capabilitySupported('agy-conversation-db'),
         nativeFork: capabilityUnsupported('Branching creates a fresh Antigravity session caught up from Chattering Master Notebook.'),
+        steer: capabilityUnsupported('Antigravity waits for the active turn and subagents to finish before reading the next message.'),
       },
-    }));
-  }
+    });
+  }));
 
   return out;
 }
@@ -407,7 +480,10 @@ function createAgyStreamMerger(emit) {
       }
 
       if (done && idx != null) closedSteps.add(idx);
-      return { conversationId: rec.conversation_id || null };
+      return {
+        conversationId: rec.conversation_id || null,
+        systemMessage: type === 'SYSTEM_MESSAGE',
+      };
     }
 
     if (rec.event === 'result') {
@@ -426,6 +502,7 @@ function createAgyStreamMerger(emit) {
         done: true,
         conversationId: rec.conversation_id || null,
         error,
+        hasDeniedActions: denied.length > 0,
         usage: rec.usage || null,
       };
     }
@@ -470,10 +547,24 @@ function createAgyStreamMerger(emit) {
   return { feedStreamLine, feedWalSnapshot };
 }
 
-// Antigravity's stream-json `step_update` truncates every string parameter in
-// `tool_info.parameters` at 512 chars + `…`, which cuts Chattering's `show`
-// widget HTML right inside `<head><style>`. Read the full, untruncated
-// arguments back from Antigravity's native SQLite `.db` for Chattering MCP tools.
+const FILE_WRITE_AGY_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'create_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+const FILE_META_ARG_KEYS = [
+  'Path', 'TargetFile', 'AbsolutePath', 'FilePath',
+  'Overwrite', 'Append', 'EmptyFile',
+  'StartLine', 'EndLine', 'AllowMultiple', 'ArtifactMetadata',
+];
+
+// Antigravity's stream-json `step_update` truncates string parameters at 512 chars
+// (cutting Chattering's `show` widget HTML) and omits `Content`/`Target`/`Replacement`
+// completely from `write_file`/`edit_file` (leaving only `Path`). Read the full
+// call arguments and step result back from Antigravity's native SQLite `.db`.
 function hydrateAgyToolEvent(ev, dbFile) {
   if (!ev || (ev.kind !== 'tool_start' && ev.kind !== 'tool_end') || !ev.callId || !dbFile) return ev;
   const nm = String(ev.name || '');
@@ -482,10 +573,32 @@ function hydrateAgyToolEvent(ev, dbFile) {
     || nm === 'mcp__chattering__show'
     || nm === 'artifact'
     || nm === 'mcp__chattering__artifact';
-  if (!isChatteringMcp) return ev;
+  const isFileWrite = FILE_WRITE_AGY_TOOLS.has(nm);
+  if (!isChatteringMcp && !isFileWrite) return ev;
   if (!fs.existsSync(dbFile)) return ev;
   const full = agyTranscript.agyToolArgs(dbFile, '', ev.callId);
   if (!full || !full.args || typeof full.args !== 'object') return ev;
+  if (isFileWrite) {
+    const resultText = full.result || ev.output || '';
+    const change = summarizeFileToolChange(full.tool || nm, full.args, resultText);
+    if (!change && !full.result) return ev;
+    const nextArgs = {};
+    if (ev.args && typeof ev.args === 'object') {
+      for (const k of FILE_META_ARG_KEYS) {
+        if (ev.args[k] !== undefined) nextArgs[k] = ev.args[k];
+      }
+    }
+    for (const k of FILE_META_ARG_KEYS) {
+      if (full.args[k] !== undefined) nextArgs[k] = full.args[k];
+    }
+    return {
+      ...ev,
+      args: Object.keys(nextArgs).length ? nextArgs : ev.args,
+      ...(change && change.diff ? { diff: change.diff } : {}),
+      ...(change ? { diffStats: { add: change.add, del: change.del } } : {}),
+      ...(!ev.output && full.result ? { output: full.result } : {}),
+    };
+  }
   if (nm === 'call_mcp_tool') {
     if (full.server !== 'chattering') return ev;
     return {
@@ -503,7 +616,7 @@ function hydrateAgyToolEvent(ev, dbFile) {
 // Build a private per-run copy of `~/.gemini/config` so Chattering's hooks
 // (`chattering-modes`, `chattering-live`, and optional `chattering-ask`) and
 // MCP server run for THIS process without ever mutating the user's real `~/.gemini/config/hooks.json`.
-function createPrivateGeminiConfigOverlay({ env, cacheRoot, enableAsk, enableAskQuestion }) {
+function createPrivateGeminiConfigOverlay({ env, cacheRoot, enableAsk, enableAskQuestion, req = null }) {
   const appRoot = chatteringAppRoot();
   const modeHookScript = path.join(appRoot, 'harness', 'agy-mode-hook.js');
   const liveHookScript = path.join(appRoot, 'harness', 'agy-live-hook.js');
@@ -570,11 +683,7 @@ function createPrivateGeminiConfigOverlay({ env, cacheRoot, enableAsk, enableAsk
       chattering: {
         command: process.execPath,
         args: [mcpScript],
-        env: {
-          ...(env.CHATTERING_PORT ? { CHATTERING_PORT: String(env.CHATTERING_PORT) } : {}),
-          ...(env.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(env.CHATTERING_TOKEN) } : {}),
-          ...(env.CHATTERING_TOKEN_FILE ? { CHATTERING_TOKEN_FILE: String(env.CHATTERING_TOKEN_FILE) } : {}),
-        },
+        env: chatteringMcpEnv(req, env),
       },
     };
     fs.writeFileSync(path.join(overlayRoot, 'mcp_config.json'), JSON.stringify(mcpData, null, 2) + '\n', { mode: 0o600 });
@@ -622,7 +731,27 @@ function runTurn(req, emit) {
   }
 
   if (!req.nativeSessionId && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
-    promptBody = renderPromptWithHistory(req.handoffTurns, promptBody, 'Antigravity');
+    // Antigravity hard-truncates any single USER_INPUT wire message at 192,000 UTF-8 bytes.
+    // Drop oldest handoff turns if multibyte expansion ever pushes the flattened prompt
+    // past HARNESS_MAX_PROMPT_BYTES.agy (186,000 bytes) so the current user prompt at the
+    // tail is NEVER chopped off.
+    let turns = req.handoffTurns;
+    let rendered = renderPromptWithHistory(turns, promptBody, 'Antigravity');
+    while (turns.length > 1 && utf8ByteLength(rendered) > HARNESS_MAX_PROMPT_BYTES.agy) {
+      turns = turns.slice(1);
+      rendered = renderPromptWithHistory(turns, promptBody, 'Antigravity');
+    }
+    if (turns.length === 1 && utf8ByteLength(rendered) > HARNESS_MAX_PROMPT_BYTES.agy) {
+      const reserve = utf8ByteLength(promptBody) + 1024;
+      const maxTurnBytes = HARNESS_MAX_PROMPT_BYTES.agy - reserve;
+      if (maxTurnBytes > 2048) {
+        const trimmedTurn = { ...turns[0], text: Buffer.from(String(turns[0].text || ''), 'utf8').subarray(0, maxTurnBytes - 120).toString('utf8').replace(/\uFFFD$/, '') + '\n…[earlier turn trimmed to fit Antigravity 192KB step limit]' };
+        rendered = renderPromptWithHistory([trimmedTurn], promptBody, 'Antigravity');
+      } else {
+        rendered = promptBody;
+      }
+    }
+    promptBody = rendered;
   }
 
   const args = ['-p=', '--input-format', 'stream-json', '--output-format', 'stream-json', '--dangerously-skip-permissions'];
@@ -673,6 +802,7 @@ function runTurn(req, emit) {
       cacheRoot,
       enableAsk,
       enableAskQuestion,
+      req,
     });
   }
 
@@ -701,11 +831,35 @@ function runTurn(req, emit) {
 
   let child = null;
   let aborted = false;
+  let settled = false;
   let walTimer = null;
+  let forceCancel = null;
+  const aborter = createAbortEscalator({
+    getChild: () => child,
+    isSettled: () => settled,
+    signals: [
+      { signal: 'SIGINT', delayMs: 0 },
+      { signal: 'SIGTERM', delayMs: 1000 },
+      { signal: 'SIGKILL', delayMs: 3000 },
+    ],
+    forceSettleDelayMs: 4000,
+    onForceSettle: () => { if (forceCancel) forceCancel(); },
+  });
 
   const done = new Promise((resolve, reject) => {
     const cleanupAll = () => {
       clearInterval(walTimer);
+      aborter.cancel();
+      if (aborted && child && isProcessGroupAlive(child)) {
+        terminateProcessTree(child, {
+          isSettled: () => !isProcessGroupAlive(child),
+          signals: [
+            { signal: 'SIGTERM', delayMs: 0 },
+            { signal: 'SIGKILL', delayMs: 2000 },
+          ],
+          forceSettleDelayMs: 0,
+        });
+      }
       staged.cleanup();
       for (const [, p] of pendingApprovals) {
         try { p.resolve({ decision: 'deny', reason: 'Turn ended.' }); } catch {}
@@ -726,6 +880,18 @@ function runTurn(req, emit) {
     };
 
     const startProcess = () => {
+      if (aborted) {
+        settled = true;
+        cleanupAll();
+        return resolve({
+          status: 'cancelled',
+          nativeSessionId: req.nativeSessionId || null,
+          nativeSessionPath: null,
+          altPaths: [],
+          text: '',
+          usage: null,
+        });
+      }
       try {
         child = spawn(launch.file, launch.args, {
           cwd,
@@ -733,11 +899,13 @@ function runTurn(req, emit) {
             ...(modeFile ? { CHATTERING_MODE_FILE: modeFile } : {}),
             ...(liveDir ? { CHATTERING_AGY_LIVE: liveDir } : {}),
             ...(sockPath ? { CHATTERING_AGY_ASK_SOCK: sockPath } : {}),
-            ...(req.chatteringKey ? { CHATTERING_SESSION: req.chatteringKey } : {}),
+            ...chatteringMcpEnv(req, env),
           }),
           stdio: ['pipe', 'pipe', 'pipe'],
+          detached: USE_PROCESS_GROUP,
         });
       } catch (e) {
+        settled = true;
         cleanupAll();
         return reject(e);
       }
@@ -745,14 +913,106 @@ function runTurn(req, emit) {
       let conversationId = req.nativeSessionId || null;
       let buf = '';
       let stderr = '';
-      let settled = false;
       let finalText = '';
       let resultError = null;
+      let resultDenied = false;
+      let lastTurnHealth = null;
       let usage = null;
 
       const convDir = account === 'default'
         ? path.join(agyHome(env), 'conversations')
         : path.join(homeDir(env), '.gemini-accounts', account, 'conversations');
+
+      let turnStartStepIdx = -1;
+      if (conversationId) {
+        const initDb = path.join(convDir, `${conversationId}.db`);
+        if (fs.existsSync(initDb)) {
+          try {
+            const pre = agyTranscript.liveStep(initDb);
+            if (pre && Number.isFinite(pre.steps) && pre.steps > 0) turnStartStepIdx = pre.steps - 1;
+          } catch {}
+        }
+      }
+      let lastWalUsageIdx = turnStartStepIdx;
+      let lastWalContextTokens = 0;
+      const emittedCheckpoints = new Set();
+      let hasDbUsage = false;
+
+      const emitWalTelemetry = snap => {
+        if (!snap || typeof snap !== 'object') return;
+        if (snap.checkpoint && snap.checkpoint.idx > turnStartStepIdx && !emittedCheckpoints.has(snap.checkpoint.idx)) {
+          emittedCheckpoints.add(snap.checkpoint.idx);
+          emit({
+            kind: 'compaction',
+            summary: snap.checkpoint.summary || 'Antigravity compacted earlier conversation steps.',
+            beforeTokens: snap.checkpoint.beforeTokens || lastWalContextTokens || 0,
+            stepIdx: snap.checkpoint.idx,
+            preservedUserCount: (snap.checkpoint.preservedUserIntents || []).length,
+            tasksCount: snap.checkpoint.tasksCount || 0,
+            fileDiffsCount: snap.checkpoint.fileDiffsCount || 0,
+            source: 'agy-checkpoint',
+          });
+        }
+        if (snap.last && snap.last.idx > lastWalUsageIdx) {
+          lastWalUsageIdx = snap.last.idx;
+          const prevCtx = lastWalContextTokens > 0 ? lastWalContextTokens : null;
+          lastWalContextTokens = snap.last.contextTokens || (snap.last.input + snap.last.cacheRead);
+          const norm = normalizeUsage({
+            contextTokens: lastWalContextTokens,
+            contextWindow: snap.contextWindow || snap.last.contextWindow || 0,
+            inputNew: snap.last.input,
+            cacheRead: snap.last.cacheRead,
+            cacheWrite: 0,
+            output: snap.last.output,
+            thinking: snap.last.thinking || 0,
+            compacted: emittedCheckpoints.size > 0,
+          }, { agentId: 'agy', modelId: snap.model || req.modelId, prevContextTokens: prevCtx, source: 'agy-db' });
+          if (norm) {
+            usage = norm;
+            hasDbUsage = true;
+            emit({ kind: 'usage', usage });
+          }
+        }
+      };
+
+      const finalizeDbTelemetry = () => {
+        if (!conversationId) return;
+        const dbFile = path.join(convDir, `${conversationId}.db`);
+        if (!fs.existsSync(dbFile)) return;
+        try {
+          const tel = agyTranscript.readTurnTelemetry(dbFile, turnStartStepIdx);
+          if (!tel) return;
+          if (tel.turnHealth) lastTurnHealth = tel.turnHealth;
+          for (const cp of tel.compactions || []) {
+            if (!emittedCheckpoints.has(cp.stepIdx)) {
+              emittedCheckpoints.add(cp.stepIdx);
+              emit({
+                kind: 'compaction',
+                summary: cp.summary || 'Antigravity compacted earlier conversation steps.',
+                beforeTokens: cp.beforeTokens || 0,
+                afterTokens: cp.afterTokens || 0,
+                stepIdx: cp.stepIdx,
+                preservedUserCount: cp.preservedUserCount || 0,
+                tasksCount: cp.tasksCount || 0,
+                fileDiffsCount: cp.fileDiffsCount || 0,
+                source: 'agy-checkpoint',
+              });
+            }
+          }
+          if (tel.usage) {
+            const norm = normalizeUsage(tel.usage, {
+              agentId: 'agy',
+              modelId: (tel.genMeta && (tel.genMeta.concreteModel || tel.genMeta.model)) || req.modelId,
+              source: 'agy-db',
+            });
+            if (norm) {
+              usage = norm;
+              hasDbUsage = true;
+              emit({ kind: 'usage', usage });
+            }
+          }
+        } catch {}
+      };
 
       const resolveAgyPaths = cid => {
         if (!cid) return { sessionPath: null, altPaths: [] };
@@ -813,17 +1073,22 @@ function runTurn(req, emit) {
       const pollSubagents = ({ finalize = false, finalStatus = 'completed' } = {}) => {
         if (!trackedSubagents.size) return;
         discoverMissingChildIdsFromParentDb();
+        const parentDb = conversationId ? path.join(convDir, `${conversationId}.db`) : null;
+        const reportedSenders = (parentDb && fs.existsSync(parentDb))
+          ? agyTranscript.subagentReportSenders(parentDb)
+          : new Set();
         for (const sub of trackedSubagents.values()) {
           if (sub.failed) continue;
           let stepCount = sub.lastStepCount || 0;
           let lastTool = sub.lastTool || '';
           let lastSummary = sub.lastSummary || '';
+          let childLive = null;
           if (sub.childId) {
             const childDb = path.join(convDir, `${sub.childId}.db`);
             if (fs.existsSync(childDb)) {
               try {
-                const live = agyTranscript.liveStep(childDb);
-                if (live && Number.isFinite(live.steps)) stepCount = Math.max(stepCount, live.steps);
+                childLive = agyTranscript.liveStep(childDb);
+                if (childLive && Number.isFinite(childLive.steps)) stepCount = Math.max(stepCount, childLive.steps);
                 const parsed = agyTranscript.parseAgyConversation(childDb);
                 const msgs = (parsed && parsed.messages) || [];
                 let toolSteps = 0;
@@ -842,7 +1107,26 @@ function runTurn(req, emit) {
               } catch {}
             }
           }
+          const prevStatus = sub.status || 'running';
+          let nextStatus = prevStatus;
+          if (finalize) {
+            nextStatus = sub.completed ? 'completed' : finalStatus;
+          } else if (sub.childId) {
+            if (childLive && childLive.step) {
+              nextStatus = 'running';
+            } else if (reportedSenders.has(String(sub.childId).toLowerCase())) {
+              nextStatus = 'completed';
+            } else {
+              nextStatus = 'running';
+            }
+          } else {
+            nextStatus = 'running';
+          }
+          sub.status = nextStatus;
+          sub.completed = nextStatus === 'completed';
+
           const changed = finalize
+            || nextStatus !== prevStatus
             || stepCount !== sub.lastStepCount
             || lastTool !== sub.lastTool
             || lastSummary !== sub.lastSummary;
@@ -861,7 +1145,7 @@ function runTurn(req, emit) {
               stepCount: stepCount || undefined,
               toolSummary: lastTool || undefined,
               summary: lastSummary || undefined,
-              status: finalize ? finalStatus : 'running',
+              status: nextStatus,
             });
           }
         }
@@ -909,13 +1193,16 @@ function runTurn(req, emit) {
 
       let walTick = 0;
       walTimer = setInterval(() => {
-        if (!conversationId || settled) return;
+        if (!conversationId || settled || aborted) return;
         walTick++;
         const dbFile = path.join(convDir, `${conversationId}.db`);
         if (fs.existsSync(dbFile)) {
           try {
             const snap = agyTranscript.liveStep(dbFile);
-            if (snap) merger.feedWalSnapshot(snap);
+            if (snap) {
+              merger.feedWalSnapshot(snap);
+              emitWalTelemetry(snap);
+            }
           } catch {}
         }
         if (trackedSubagents.size && (walTick === 1 || walTick % 8 === 0)) {
@@ -932,18 +1219,41 @@ function runTurn(req, emit) {
         else resolve(outcome);
       };
 
+      forceCancel = () => {
+        pollSubagents({ finalize: true, finalStatus: 'failed' });
+        const rp = resolveAgyPaths(conversationId);
+        finish({
+          status: 'cancelled',
+          nativeSessionId: conversationId,
+          nativeSessionPath: rp.sessionPath,
+          altPaths: rp.altPaths,
+          text: finalText.replace(/\n+$/, ''),
+          usage,
+        });
+      };
+
       child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
-      child.on('error', err => finish(null, err));
-      child.stdin.on('error', err => finish(null, err));
+      child.on('error', err => { if (aborted) forceCancel(); else finish(null, err); });
+      child.stdin.on('error', err => { if (!aborted) finish(null, err); });
 
       const feedLine = line => {
         const info = merger.feedStreamLine(line);
         if (info && info.conversationId) conversationId = info.conversationId;
         if (info && info.usage) {
-          usage = info.usage;
-          emit({ kind: 'usage', usage });
+          // Prefer exact per-call DB telemetry over stream-json's cumulative result.usage;
+          // keep stream-json usage normalized as fallback when no native DB is present.
+          if (!hasDbUsage) {
+            usage = normalizeUsage(info.usage, { agentId: 'agy', modelId: req.modelId, source: 'agy-stream' }) || info.usage;
+            emit({ kind: 'usage', usage });
+          }
         }
-        if (info && info.error) resultError = info.error;
+        if (info && info.error) {
+          resultError = info.error;
+          resultDenied = !!info.hasDeniedActions;
+        }
+        if (info && info.systemMessage && trackedSubagents.size) {
+          pollSubagents();
+        }
       };
 
       child.stdout.setEncoding('utf8');
@@ -959,6 +1269,28 @@ function runTurn(req, emit) {
 
       child.on('close', code => {
         if (buf.trim()) feedLine(buf);
+        finalizeDbTelemetry();
+        // Upstream agy CLI (1.3.4) bug workaround: `printmode.buildResultOutput`
+        // runs `steps.BuildJSONOutput` -> `steps.LastStepError` across the entire
+        // conversation's steps (0..N) instead of just the current turn, never
+        // stopping at USER_INPUT or completed PLANNER_RESPONSE boundaries. Once
+        // any single transient ERROR_MESSAGE step exists in a conversation DB,
+        // every subsequent turn emits `result.status = "ERROR"` with that stale
+        // error even when the turn completed cleanly and `agy` exited 0 without
+        // `AGY_ERROR:`. Only clear the stale error when the DB affirmatively
+        // proves this turn finished with a completed PLANNER_RESPONSE after any
+        // error step in this turn.
+        if (
+          resultError
+          && !aborted
+          && code === 0
+          && !resultDenied
+          && !/\bAGY_ERROR:/.test(stderr)
+          && lastTurnHealth
+          && lastTurnHealth.cleanCompletion
+        ) {
+          resultError = null;
+        }
         const failedOrAborted = aborted || !!resultError || code !== 0;
         pollSubagents({ finalize: true, finalStatus: failedOrAborted ? 'failed' : 'completed' });
         if (aborted) {
@@ -1066,6 +1398,7 @@ function runTurn(req, emit) {
     });
 
     sockServer.on('error', err => {
+      settled = true;
       cleanupAll();
       reject(err);
     });
@@ -1076,21 +1409,14 @@ function runTurn(req, emit) {
   });
 
   return {
-    abort() {
+    abort(opts = {}) {
       aborted = true;
+      clearInterval(walTimer);
       for (const [, p] of pendingApprovals) {
         try { p.resolve({ decision: 'deny', reason: 'Stopped by user.' }); } catch {}
       }
       pendingApprovals.clear();
-      if (child && child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGINT'); } catch {}
-        setTimeout(() => {
-          try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); } catch {}
-        }, 1000).unref();
-        setTimeout(() => {
-          try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {}
-        }, 3000).unref();
-      }
+      aborter.trigger(opts);
     },
     respondApproval(nativeRequestId, choiceId, extra = {}) {
       const pending = pendingApprovals.get(String(nativeRequestId));

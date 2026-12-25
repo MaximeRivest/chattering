@@ -15,11 +15,13 @@
 // Output names inside records keep the keys the rest of the server reads.
 //
 // Not programs here, on purpose:
-// - deriving a notebook from an answer (the reply rides on the conversation's
-//   own Pi session and cached context);
 // - the simpler rewrite of a reply (inside the Pi session that answered);
 // - the TypeSafe voice commands (their choices are what is on the screen at
 //   that moment, a different question every time).
+// Note: deriving a notebook from an answer uses the Pi session's cached fork
+// when replying from a Pi conversation on Pi, and `derive_notebook` below for
+// v2 conversations, non-Pi conversations, or when a non-Pi model-harness pair
+// is selected.
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { AsyncLocalStorage } = require('async_hooks');
@@ -386,6 +388,22 @@ function definitions(t) {
       command: c.id,
     });
   }
+
+  // Deriving a rat Markdown notebook from an answer (notebook-derive.js),
+  // for v2 conversations, non-Pi conversations, or when a non-Pi harness is
+  // chosen for notebooks/AI commands.
+  add('derive_notebook', {
+    description: 'Turn a conversation answer into a self-standing Markdown rat notebook',
+    inputs: {
+      prompt: s('the notebook derivation instructions and project environment facts'),
+      conversation: s('the conversation turns leading up to and including the answer'),
+    },
+    output: t.string(),
+    template: [
+      { role: 'system', content: '{prompt}' },
+      { role: 'user', content: '{conversation}\n\nTurn the final assistant answer above into the self-standing Markdown notebook now.' },
+    ],
+  });
   return defs;
 }
 

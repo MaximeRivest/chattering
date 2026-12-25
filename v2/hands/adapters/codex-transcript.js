@@ -283,8 +283,30 @@ async function parseCodexRollout(absPath, { mtimeMs = null, depth = 0 } = {}) {
       if (t === 'task_started' && typeof item.turn_id === 'string' && item.turn_id.startsWith('external-import-turn-')) meta.codex.imported = true;
       if (t === 'token_count' && item.info) {
         const last = item.info.last_token_usage;
-        if (last) ctx.used = (Number(last.input_tokens) || 0) + (Number(last.output_tokens) || 0);
         if (item.info.model_context_window) ctx.window = Number(item.info.model_context_window) || ctx.window;
+        if (last) {
+          const inp = Number(last.input_tokens) || 0;
+          const cacheRead = Number(last.cached_input_tokens) || 0;
+          const out = Number(last.output_tokens) || 0;
+          const thinking = Number(last.reasoning_output_tokens) || 0;
+          ctx.used = inp + out;
+          if (inp > 0 || out > 0) {
+            push({
+              role: 'usage',
+              usage: {
+                contextTokens: inp || Number(last.total_tokens) || 0,
+                ...(ctx.window ? { contextWindow: ctx.window } : {}),
+                input: inp || Number(last.total_tokens) || 0,
+                inputNew: Math.max(0, inp - cacheRead),
+                cacheRead,
+                cacheWrite: Number(last.cache_write_input_tokens) || 0,
+                output: out,
+                ...(thinking > 0 ? { thinking } : {}),
+                source: 'codex-rollout',
+              },
+            }, line, ts);
+          }
+        }
       }
       if (t === 'user_message') {
         order.push(eid(line));

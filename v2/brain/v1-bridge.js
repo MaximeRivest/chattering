@@ -9,13 +9,29 @@
 //   - Every HTTP route and WebSocket event is authorized per `identity`.
 
 const path = require('node:path');
-const { MasterNotebook } = require('./notebook.js');
+const zlib = require('node:zlib');
+const { MasterNotebook, extractNodeImage } = require('./notebook.js');
 const { EventBus } = require('./event-bus.js');
 const { AgentCoordinator } = require('./coordinator.js');
+const { DelegationManager } = require('./delegation-manager.js');
 const { ACCESS_MODES, EFFORT_LEVELS } = require('../protocol/schema.js');
+const {
+  DEFAULT_MEMORY_BUDGET_CHARS,
+  clampBudget,
+  assembleProjectMemory,
+} = require('../protocol/project-memory.js');
+
+function requestAbortSignal(req, res) {
+  const ac = new AbortController();
+  const onClose = () => { if (!res.writableEnded) ac.abort(); };
+  req.on('aborted', onClose);
+  res.on('close', onClose);
+  return ac.signal;
+}
 
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 const AUTO_SCAN_COOLDOWN_MS = 20 * 1000;
+const GZIP_THRESHOLD_BYTES = 2048;
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -41,12 +57,40 @@ function readJsonBody(req) {
 }
 
 function sendJson(res, status, data) {
+  const json = JSON.stringify(data);
+  const acceptEnc = String((res && res.req && res.req.headers && res.req.headers['accept-encoding']) || '');
+  if (json.length >= GZIP_THRESHOLD_BYTES && /\bgzip\b/i.test(acceptEnc)) {
+    return new Promise(resolve => {
+      zlib.gzip(Buffer.from(json, 'utf8'), { level: 4 }, (err, gz) => {
+        if (!res.writableEnded) {
+          if (err) {
+            res.writeHead(status, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(json);
+          } else {
+            res.writeHead(status, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Encoding': 'gzip',
+              'Vary': 'Accept-Encoding',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(gz);
+          }
+        }
+        resolve();
+      });
+    });
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
   });
-  res.end(JSON.stringify(data));
+  res.end(json);
 }
 
 // Wrap `account-manager.js`'s `createHost` into the exact HandsClient interface
@@ -107,6 +151,9 @@ function createAccountHandsAdapter({ walls, appDir, nodePath, createHost, log })
     },
     respondApproval(runId, nativeRequestId, choiceId, extra = {}) {
       return host.call('runRespondApproval', runId, nativeRequestId, choiceId, extra);
+    },
+    steerRun(runId, promptText, images = []) {
+      return host.call('runSteer', runId, promptText, images).catch(() => ({ ok: false }));
     },
     close() {
       host.stop();
@@ -385,6 +432,16 @@ function createV2Bridge({
     }
   }
 
+  const bgNativeSyncInFlight = new Set();
+  function triggerBackgroundNativeSync(identity, conv) {
+    if (!conv || !conv.id || bgNativeSyncInFlight.has(conv.id)) return;
+    bgNativeSyncInFlight.add(conv.id);
+    Promise.resolve()
+      .then(() => syncNativeForConversation(identity, conv))
+      .catch(() => {})
+      .finally(() => { bgNativeSyncInFlight.delete(conv.id); });
+  }
+
   async function syncNativeForConversation(identity, conv, { force = false } = {}) {
     if (!conv || !identity) return { added: 0 };
     const proj = syncProjectName(conv.cwd, conv.projectId, conv) || null;
@@ -395,33 +452,59 @@ function createV2Bridge({
     let harness = null;
     let sourcePath = null;
     let accountId = (conv.meta && conv.meta.accountId) || 'default';
+    let hasExternalSource = false;
 
     if (conv.meta && conv.meta.liveTerminalSession && conv.meta.liveTerminalSession.sourcePath) {
       harness = conv.meta.liveTerminalSession.harness;
       sourcePath = conv.meta.liveTerminalSession.sourcePath;
       accountId = conv.meta.liveTerminalSession.accountId || accountId;
+      hasExternalSource = true;
+    }
+    if (!sourcePath && conv.meta && conv.meta.rawTerminalSession && conv.meta.rawTerminalSession.sourcePath) {
+      harness = conv.meta.rawTerminalSession.harness;
+      sourcePath = conv.meta.rawTerminalSession.sourcePath;
+      accountId = conv.meta.rawTerminalSession.accountId || accountId;
+      hasExternalSource = true;
     }
     const latestBind = notebook.getLatestNativeBinding(conv.id, { osAccount: pool.accountName });
-    if (!sourcePath && latestBind && latestBind.nativeSessionPath) {
-      harness = latestBind.agentId;
-      sourcePath = latestBind.nativeSessionPath;
-      accountId = latestBind.accountId || accountId;
-    }
     if (!sourcePath && conv.sourceKey) {
       const idx = conv.sourceKey.indexOf(':');
       if (idx > 0) {
         harness = conv.sourceKey.slice(0, idx);
         sourcePath = conv.sourceKey.slice(idx + 1);
+        if (latestBind && latestBind.nativeSessionPath === sourcePath && latestBind.accountId) {
+          accountId = latestBind.accountId;
+        }
+        hasExternalSource = true;
       }
     }
+    if (!sourcePath && force && latestBind && latestBind.nativeSessionPath) {
+      harness = latestBind.agentId;
+      sourcePath = latestBind.nativeSessionPath;
+      accountId = latestBind.accountId || accountId;
+    }
     if (!harness || !sourcePath) return { added: 0 };
+    // Pure v2 conversations with no external/live/raw terminal attached are authored solely
+    // by Chattering v2 — never auto-delta-sync their native files on routine GET reloads.
+    if (!force && !hasExternalSource) return { added: 0 };
     // Never touch another OS account's private session file.
     if (conv.ownerAccount && pool.accountName !== conv.ownerAccount && !conv.sourceKey) return { added: 0 };
 
     try {
       const st = await pool.hands.call('statExternalSession', [sourcePath]);
       if (!st || !st.exists) return { added: 0 };
-      const lastSynced = Number((conv.meta && conv.meta.syncedMtimeMs) || 0);
+      const syncedMtimes = conv.meta && conv.meta.syncedMtimes && typeof conv.meta.syncedMtimes === 'object'
+        ? conv.meta.syncedMtimes
+        : null;
+      const isPrimaryImported = Boolean(
+        (conv.meta && conv.meta.sourcePath === sourcePath)
+        || (conv.sourceKey && conv.sourceKey.slice(conv.sourceKey.indexOf(':') + 1) === sourcePath)
+      );
+      const lastSynced = Number(
+        (syncedMtimes && syncedMtimes[sourcePath])
+        || (isPrimaryImported && conv.meta && conv.meta.syncedMtimeMs)
+        || 0
+      );
       if (!force && lastSynced > 0 && st.mtimeMs <= lastSynced) return { added: 0 };
       const parsed = await pool.hands.call('parseExternalSession', [harness, sourcePath, { mtimeMs: st.mtimeMs }]);
       const delta = notebook.syncParsedConversationDelta(conv.id, {
@@ -475,6 +558,20 @@ function createV2Bridge({
     },
   });
 
+  const delegations = new DelegationManager({
+    notebook,
+    onConversationSynced: convId => notifySynced(convId),
+  });
+
+  async function stopConversationAcrossPools(convId) {
+    let stopped = 0;
+    for (const p of pools.values()) {
+      const r = await p.coordinator.stopConversation(convId);
+      stopped += Number((r && r.stopped) || 0);
+    }
+    return stopped;
+  }
+
   function assertCanSee(identity, convId) {
     const conv = notebook.getConversation(convId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
@@ -490,6 +587,47 @@ function createV2Bridge({
       throw Object.assign(new Error('You can read this conversation, but not change it.'), { status: 403 });
     }
     return conv;
+  }
+
+  async function forkConversationForUser(identity, convId, { nodeId = null, title = null } = {}) {
+    const conv = assertCanSee(identity, convId);
+    const guest = isGuest(identity);
+    if (guest && !canActOnConversation(identity, conv)) {
+      throw Object.assign(new Error('You can read this conversation, but not fork it.'), { status: 403 });
+    }
+    let forkCwd = conv.cwd || '';
+    let forkProjectId = syncProjectName(conv.cwd, conv.projectId, conv);
+    if (forkCwd) {
+      try {
+        checkWorkspaceAccess(identity, forkCwd, '', 'act');
+      } catch (err) {
+        if (guest) throw err;
+        // A member (e.g. a second household account) forking a conversation from
+        // another person's private folder gets their own copy and can pick their
+        // own folder/checkout to continue in.
+        forkCwd = '';
+        forkProjectId = '';
+      }
+    }
+    const uid = ownerIdOf(identity);
+    const pool = await getPool(identity, { project: forkProjectId || null });
+    const sameAccount = !guest && String(pool.accountName || '') === String(conv.ownerAccount || '');
+    const forked = notebook.forkConversation(convId, {
+      nodeId: nodeId || null,
+      title: title || null,
+      cwd: forkCwd,
+      projectId: forkProjectId,
+      ownerId: uid,
+      ownerAccount: pool.accountName,
+      copyNativeBindings: sameAccount,
+    });
+    notifySynced(forked.conversation.id);
+    return {
+      conversation: forked.conversation,
+      key: 'v2:' + forked.conversation.id,
+      headNodeId: forked.headNodeId,
+      copiedNodes: forked.copiedNodes,
+    };
   }
 
   async function handleRequest(req, res, u, identity) {
@@ -624,53 +762,75 @@ function createV2Bridge({
       if (method === 'GET' && pathname === '/api/v2/projects/memory') {
         const cwd = u.searchParams.get('cwd') || '';
         const projectId = u.searchParams.get('projectId') || '';
+        const rawBudget = u.searchParams.get('budgetChars');
+        const budgetChars = rawBudget ? clampBudget(Number(rawBudget), DEFAULT_MEMORY_BUDGET_CHARS) : DEFAULT_MEMORY_BUDGET_CHARS;
         const project = await resolveProjectFor(identity, { cwd, projectId });
         if (isGuest(identity) && !project) {
           return sendJson(res, 200, { memory: null });
         }
         let pool = null;
         try { pool = await getPool(identity, { project: project || null }); } catch {}
+        const hasSharedLoader = typeof loadSharedProjectMemory === 'function';
         const [hubMem, localMem] = await Promise.all([
-          typeof loadSharedProjectMemory === 'function' && (cwd || projectId || project)
+          hasSharedLoader && (cwd || projectId || project)
             ? Promise.resolve(loadSharedProjectMemory(identity, { cwd, projectId: projectId || project })).catch(() => null)
             : null,
           cwd && pool
-            ? pool.hands.call('projectMemory', [cwd, { skipHubNotes: typeof loadSharedProjectMemory === 'function' }]).catch(() => null)
+            ? pool.hands.call('projectMemory', [cwd, { skipHubNotes: hasSharedLoader, raw: true, budgetChars }]).catch(() => null)
             : null,
         ]);
-        const sections = [];
-        const sources = [];
-        const seenSources = new Set();
-        const addSource = fp => {
-          if (fp && !seenSources.has(fp)) {
-            seenSources.add(fp);
-            sources.push(fp);
+
+        const hubDocs = [];
+        if (hubMem && Array.isArray(hubMem.docs) && hubMem.docs.length) {
+          for (const d of hubMem.docs) {
+            if (d && d.text) hubDocs.push({ kind: d.kind || 'doc', text: d.text, path: d.path || null });
           }
-        };
-        if (hubMem && Array.isArray(hubMem.sections) && hubMem.sections.length) {
-          for (const s of hubMem.sections) sections.push(s);
-          for (const fp of hubMem.sources || []) addSource(fp);
+        } else if (hubMem && Array.isArray(hubMem.sections) && hubMem.sections.length) {
+          const srcs = Array.isArray(hubMem.sources) ? hubMem.sources : [];
+          for (let i = 0; i < hubMem.sections.length; i++) {
+            const rawSec = String(hubMem.sections[i] || '').trim();
+            const mSec = /^##\s+([^\n]+)\n([\s\S]*)$/.exec(rawSec);
+            if (mSec) hubDocs.push({ kind: mSec[1].trim(), text: mSec[2].trim(), path: srcs[i] || null });
+            else if (rawSec) hubDocs.push({ kind: `doc_${i + 1}`, text: rawSec, path: srcs[i] || null });
+          }
         }
-        if (localMem && localMem.text) {
-          sections.push(localMem.text);
-          for (const fp of localMem.sources || []) addSource(fp);
+
+        const localRules = [];
+        let readme = null;
+        if (localMem) {
+          if (Array.isArray(localMem.hubDocs) && localMem.hubDocs.length && !hubDocs.length) {
+            for (const d of localMem.hubDocs) {
+              if (d && d.text) hubDocs.push(d);
+            }
+          }
+          if (Array.isArray(localMem.localRules) && localMem.localRules.length) {
+            for (const r of localMem.localRules) {
+              if (r && r.text) localRules.push(r);
+            }
+          } else if (localMem.text) {
+            // Backwards compatibility with mock/legacy Hands responses returning pre-joined `{ text, sources }`.
+            const rawLocal = String(localMem.text).trim();
+            const mLocal = /^##\s+([^\n]+)\n([\s\S]*)$/.exec(rawLocal);
+            if (mLocal) {
+              localRules.push({ name: mLocal[1].trim(), text: mLocal[2].trim(), path: (localMem.sources && localMem.sources[0]) || null });
+            } else if (rawLocal) {
+              localRules.push({ name: 'Local', text: rawLocal, path: (localMem.sources && localMem.sources[0]) || null });
+            }
+          }
+          if (localMem.readme && localMem.readme.text) {
+            readme = localMem.readme;
+          }
         }
-        if (!sections.length) {
-          return sendJson(res, 200, { memory: null });
-        }
+
         const name = (hubMem && hubMem.projectName) || (localMem && localMem.projectName) || projectId || (cwd ? path.basename(cwd) : 'project');
-        const fullText = sections.join('\n\n').slice(0, 24000);
-        return sendJson(res, 200, {
-          memory: {
-            id: `mem_${name}`,
-            kind: 'project-memory',
-            label: `Project Memory · ${name}`,
-            projectName: name,
-            sources,
-            charCount: fullText.length,
-            text: fullText,
-          },
+        const memory = assembleProjectMemory({
+          projectName: name,
+          hubDocs,
+          localRules,
+          readme,
+          budgetChars,
         });
+        return sendJson(res, 200, { memory });
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/list') {
@@ -844,8 +1004,9 @@ function createV2Bridge({
         const existing = notebook.getConversationBySourceKey(info.sourceKey, uid)
           || notebook.getConversationBySourceKey(info.sourceKey, null);
         if (existing && canSeeConversation(identity, existing)) {
-          await syncNativeForConversation(identity, existing);
-          return sendJson(res, 200, { conversation: notebook.getConversation(existing.id) });
+          const snap = notebook.getConversationSnapshot(existing.id, { externalizeImages: true });
+          triggerBackgroundNativeSync(identity, existing);
+          return sendJson(res, 200, { ...snap, canAct: canActOnConversation(identity, existing) });
         }
         const principal = principalFor(identity, { project: info.projectId || null });
         const viewerAccount = extractAccountName(principal);
@@ -872,7 +1033,185 @@ function createV2Bridge({
           ownerAccount: convOwnerAccount,
         });
         notifySynced(conv.id);
-        return sendJson(res, 200, { conversation: conv });
+        const snap = notebook.getConversationSnapshot(conv.id, { externalizeImages: true });
+        return sendJson(res, 200, { ...snap, canAct: canActOnConversation(identity, conv) });
+      }
+
+      // Universal cross-harness delegations (/api/v2/delegations/*)
+      if (method === 'GET' && pathname === '/api/v2/delegations/agents') {
+        const cwd = u.searchParams.get('cwd') || null;
+        const refresh = u.searchParams.get('refresh') === '1';
+        const proj = cwd ? syncProjectName(cwd, '') : null;
+        const pool = await getPool(identity, { project: proj || null });
+        let agents = await delegations.listAvailableAgents(pool.coordinator, { cwd, refresh });
+        if (pool.isGuest) agents = agents.filter(a => a.agentId === 'pi');
+        return sendJson(res, 200, { agents });
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/delegations') {
+        const body = await readJsonBody(req);
+        const parentConv = delegations.resolveParentConversation({
+          parentConversationId: body.parentConversationId || body.conversationId || null,
+          session: body.session || null,
+          nativeSessionId: body.nativeSessionId || null,
+        });
+        if (!parentConv) {
+          return sendJson(res, 404, { error: 'Parent conversation not found. Pass parentConversationId or run inside a Chattering v2 conversation.' });
+        }
+        assertCanAct(identity, parentConv.id);
+        const childCwd = body.cwd ? String(body.cwd) : (parentConv.cwd || '');
+        if (body.cwd && String(body.cwd) !== String(parentConv.cwd || '')) {
+          const right = String(body.accessMode || body.access_mode || '').toLowerCase() === 'look' ? 'see' : 'act';
+          checkWorkspaceAccess(identity, String(body.cwd), '', right);
+        }
+        const convProj = await resolveProjectFor(identity, { cwd: childCwd, projectId: parentConv.projectId, conv: parentConv });
+        const pool = await getPool(identity, { project: convProj || null });
+        const authorUser = identity && identity.user
+          ? { id: String(identity.user.id), name: String(identity.user.name || '') }
+          : null;
+        const resDel = await delegations.spawnDelegation({
+          parentConversationId: parentConv.id,
+          parentNodeId: body.parentNodeId || null,
+          parentToolCallId: body.parentToolCallId || null,
+          parentAgentId: body.parentAgentId || '',
+          parentAccessMode: body.parentAccessMode || '',
+          title: body.title || '',
+          role: body.role || '',
+          prompt: body.prompt || '',
+          agentId: body.agentId || body.agent || '',
+          accountId: body.accountId || body.account || 'default',
+          modelId: body.modelId || body.model || null,
+          effort: body.effort || 'normal',
+          accessMode: body.accessMode || body.access_mode || '',
+          cwd: childCwd,
+          projectId: convProj,
+          modeKey: body.modeKey || '',
+          wait: Boolean(body.wait),
+          timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
+          signal: requestAbortSignal(req, res),
+          coordinator: pool.coordinator,
+          ownerId: uid,
+          ownerAccount: pool.accountName,
+          authorUser,
+          onBeforeLaunch: async ({ target }) => {
+            await ensureRunPrereqs(identity, pool, parentConv, [target]);
+          },
+        });
+        return sendJson(res, 201, resDel);
+      }
+
+      if (method === 'GET' && pathname === '/api/v2/delegations') {
+        const qConvId = u.searchParams.get('conversationId') || u.searchParams.get('parentConversationId') || u.searchParams.get('rootConversationId') || '';
+        const qSess = u.searchParams.get('session') || '';
+        const qNative = u.searchParams.get('nativeSessionId') || '';
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: qConvId || null,
+          session: qSess || null,
+          nativeSessionId: qNative || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+        assertCanSee(identity, conv.id);
+        const graph = notebook.getDelegationGraphForConversation(conv.id);
+        const text = delegations.formatStatusText(graph);
+        return sendJson(res, 200, { graph, text });
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/delegations/wait') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean) : (body.id ? [String(body.id)] : []);
+        let parentConv = null;
+        if (body.parentConversationId || body.conversationId || body.session || body.nativeSessionId) {
+          parentConv = delegations.resolveParentConversation({
+            parentConversationId: body.parentConversationId || body.conversationId || null,
+            session: body.session || null,
+            nativeSessionId: body.nativeSessionId || null,
+          });
+          if (parentConv) assertCanSee(identity, parentConv.id);
+        }
+        for (const id of ids) {
+          const d = notebook.getDelegation(id);
+          if (!d) return sendJson(res, 404, { error: `Delegation not found: ${id}` });
+          assertCanSee(identity, d.parentConversationId);
+        }
+        const out = await delegations.waitForDelegations({
+          ids,
+          parentConversationId: parentConv ? parentConv.id : null,
+          mode: body.mode || 'all',
+          timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
+          signal: requestAbortSignal(req, res),
+        });
+        return sendJson(res, 200, out);
+      }
+
+      let dm = /^\/api\/v2\/delegations\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (dm) {
+        const delId = decodeURIComponent(dm[1]);
+        const dsub = dm[2] || '';
+        const del = notebook.getDelegation(delId);
+        if (!del) return sendJson(res, 404, { error: 'Delegation not found.' });
+        assertCanSee(identity, del.childConversationId);
+
+        if (!dsub && method === 'GET') {
+          const graph = notebook.getDelegationGraphForConversation(del.childConversationId);
+          const enriched = (graph && graph.delegations && graph.delegations.find(x => x.id === del.id))
+            || notebook._enrichDelegationStats(del);
+          return sendJson(res, 200, {
+            delegation: enriched,
+            graph,
+            text: delegations.formatStatusText(graph, del.id),
+          });
+        }
+        if (dsub === 'transcript' && method === 'GET') {
+          const includeTools = u.searchParams.get('includeTools') !== '0';
+          const tail = u.searchParams.get('tail') ? Number(u.searchParams.get('tail')) : 20;
+          const result = delegations.readDelegationTranscript(del.id, { includeTools, tail });
+          return sendJson(res, 200, result);
+        }
+
+        // Mutating routes require act permission on parent/child conversation
+        assertCanAct(identity, del.childConversationId);
+
+        if (dsub === 'send' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const childConv = notebook.getConversation(del.childConversationId);
+          const convProj = await resolveProjectFor(identity, { cwd: childConv && childConv.cwd, projectId: childConv && childConv.projectId, conv: childConv });
+          const pool = await getPool(identity, { project: convProj || null });
+          const authorUser = identity && identity.user
+            ? { id: String(identity.user.id), name: String(identity.user.name || '') }
+            : null;
+          const out = await delegations.sendToDelegation(del.id, {
+            message: body.message || body.text || body.prompt || '',
+            agentId: body.agentId || body.agent || '',
+            accountId: body.accountId || body.account || '',
+            modelId: body.modelId || body.model || null,
+            effort: body.effort || '',
+            accessMode: body.accessMode || body.access_mode || '',
+            wait: Boolean(body.wait),
+            timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
+            signal: requestAbortSignal(req, res),
+            coordinator: pool.coordinator,
+            authorUser,
+            onBeforeLaunch: async ({ target }) => {
+              await ensureRunPrereqs(identity, pool, childConv, [target]);
+            },
+          });
+          return sendJson(res, 200, out);
+        }
+        if (dsub === 'control' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await delegations.controlDelegation(del.id, body.action, {
+            stopConversation: stopConversationAcrossPools,
+          });
+          return sendJson(res, 200, out);
+        }
+        if (dsub === 'review' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = delegations.reviewDelegation(del.id, {
+            review: body.review || body.decision || '',
+            note: body.note || body.evidence || '',
+          });
+          return sendJson(res, 200, out);
+        }
       }
 
       // Approvals
@@ -899,24 +1238,148 @@ function createV2Bridge({
         const needPool = () => getPool(identity, { project: convProj || null });
 
         if (!sub && method === 'GET') {
-          if (u.searchParams.get('sync') !== '0') {
+          const syncParam = u.searchParams.get('sync');
+          if (syncParam === '1') {
             await syncNativeForConversation(identity, conv);
+          } else if (syncParam !== '0') {
+            triggerBackgroundNativeSync(identity, conv);
           }
-          const snap = notebook.getConversationSnapshot(convId);
+          const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
           return sendJson(res, 200, { ...snap, canAct: canActOnConversation(identity, conv) });
+        }
+        const imgMatch = method === 'GET' ? /^nodes\/([^/]+)\/images\/(\d+)$/.exec(sub) : null;
+        if (imgMatch) {
+          const node = notebook.getNode(decodeURIComponent(imgMatch[1]));
+          if (!node || node.conversationId !== convId) {
+            return sendJson(res, 404, { error: 'Image not found.' });
+          }
+          const img = extractNodeImage(node, Number(imgMatch[2]));
+          if (!img) return sendJson(res, 404, { error: 'Image not found.' });
+          res.writeHead(200, {
+            'Content-Type': img.mimeType,
+            'Content-Length': img.buffer.length,
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(img.buffer);
+          return;
         }
         if (sub === 'raw-terminal' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
+          const rawAgentId = body.agentId || 'agy';
+          const rawAccountId = body.accountId || 'default';
           const binding = conv.headNodeId
-            ? notebook.getNativeBinding(convId, body.agentId || 'agy', body.accountId || 'default', conv.headNodeId, { osAccount: pool.accountName })
+            ? notebook.getNativeBinding(convId, rawAgentId, rawAccountId, conv.headNodeId, { osAccount: pool.accountName })
             : null;
           const cmd = await pool.hands.call('rawTerminalCommand', [{
-            agentId: body.agentId || 'agy',
+            agentId: rawAgentId,
             cwd: conv.cwd,
             nativeSessionId: binding ? binding.nativeSessionId : null,
           }]);
+          if (binding && binding.nativeSessionPath) {
+            const nextMeta = {
+              ...(conv.meta || {}),
+              rawTerminalSession: {
+                harness: rawAgentId,
+                accountId: rawAccountId,
+                sessionId: binding.nativeSessionId || null,
+                sourcePath: binding.nativeSessionPath,
+              },
+            };
+            notebook.updateConversation(convId, { meta: nextMeta });
+          }
           return sendJson(res, 200, cmd);
+        }
+
+        if (sub === 'context-inspect' && method === 'GET') {
+          const pool = await needPool();
+          const pathNodes = conv.headNodeId ? notebook.getPathToNode(convId, conv.headNodeId) : [];
+          const lastAsst = [...pathNodes].reverse().find(n => n && (n.kind === 'assistant' || n.kind === 'merge'));
+          const latestBind = notebook.getLatestNativeBinding(convId, { osAccount: pool.accountName });
+          let harness = (lastAsst && lastAsst.agentId) || (latestBind && latestBind.agentId) || '';
+          let nativeSessionId = (latestBind && latestBind.nativeSessionId) || '';
+          let nativeSessionPath = (latestBind && latestBind.nativeSessionPath) || '';
+          if (!nativeSessionPath && conv.sourceKey && conv.sourceKey.includes(':')) {
+            const idx = conv.sourceKey.indexOf(':');
+            if (!harness) harness = conv.sourceKey.slice(0, idx);
+            nativeSessionPath = conv.sourceKey.slice(idx + 1);
+          }
+          // Guests and non-owners never read another OS account's private native session files.
+          const isSameOwner = isOwner(identity) || (conv.ownerId && conv.ownerId === ownerIdOf(identity));
+          if (!isSameOwner || (conv.ownerAccount && pool.accountName !== conv.ownerAccount && !conv.sourceKey)) {
+            nativeSessionPath = '';
+          }
+          const modeObj = conv.modeKey ? resolveMode(conv.modeKey) : null;
+          const report = await pool.hands.call('inspectConversationContext', [{
+            harness,
+            nativeSessionId,
+            nativeSessionPath,
+            modelId: (lastAsst && (lastAsst.modelId || lastAsst.modelLabel)) || '',
+            modeKey: conv.modeKey || '',
+            modeLabel: (modeObj && modeObj.label) || '',
+            modeInstructions: (modeObj && modeObj.instructions) || '',
+            notebookNodes: pathNodes,
+          }], 15000);
+          return sendJson(res, 200, { report });
+        }
+
+        if ((sub === 'trace' || sub === 'trace/wire') && method === 'GET') {
+          const pool = await needPool();
+          const pathNodes = conv.headNodeId ? notebook.getPathToNode(convId, conv.headNodeId) : [];
+          const lastAsst = [...pathNodes].reverse().find(n => n && (n.kind === 'assistant' || n.kind === 'merge'));
+          const latestBind = notebook.getLatestNativeBinding(convId, { osAccount: pool.accountName });
+          let harness = (lastAsst && lastAsst.agentId) || (latestBind && latestBind.agentId) || '';
+          let nativeSessionId = (latestBind && latestBind.nativeSessionId) || '';
+          let nativeSessionPath = (latestBind && latestBind.nativeSessionPath) || '';
+          if (!nativeSessionPath && conv.sourceKey && conv.sourceKey.includes(':')) {
+            const idx = conv.sourceKey.indexOf(':');
+            if (!harness) harness = conv.sourceKey.slice(0, idx);
+            nativeSessionPath = conv.sourceKey.slice(idx + 1);
+          }
+          // Guests and non-owners never read another OS account's private native session files.
+          const isSameOwner = isOwner(identity) || (conv.ownerId && conv.ownerId === ownerIdOf(identity));
+          if (!isSameOwner || (conv.ownerAccount && pool.accountName !== conv.ownerAccount && !conv.sourceKey)) {
+            nativeSessionPath = '';
+          }
+          const modeObj = conv.modeKey ? resolveMode(conv.modeKey) : null;
+          const callParam = u.searchParams.get('call');
+          const callIdx = callParam != null && callParam !== '' && Number.isFinite(Number(callParam)) ? Number(callParam) : null;
+          const format = u.searchParams.get('format') || null;
+          const sectionId = u.searchParams.get('section') || null;
+          const spec = {
+            harness,
+            nativeSessionId,
+            nativeSessionPath,
+            modelId: (lastAsst && (lastAsst.modelId || lastAsst.modelLabel)) || '',
+            modeKey: conv.modeKey || '',
+            modeLabel: (modeObj && modeObj.label) || '',
+            modeInstructions: (modeObj && modeObj.instructions) || '',
+            notebookNodes: pathNodes,
+            callIdx,
+            format,
+            sectionId,
+          };
+          if (sub === 'trace/wire') {
+            const wire = await pool.hands.call('inspectConversationTraceWire', [spec], 25000);
+            return sendJson(res, 200, { wire });
+          }
+          const trace = await pool.hands.call('inspectConversationTrace', [spec], 20000);
+          return sendJson(res, 200, { trace });
+        }
+
+        if (sub === 'delegations' && method === 'GET') {
+          const graph = notebook.getDelegationGraphForConversation(convId);
+          return sendJson(res, 200, { graph });
+        }
+
+        if (sub === 'fork' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await forkConversationForUser(identity, convId, {
+            nodeId: body.nodeId || body.node || null,
+            title: body.title || null,
+          });
+          return sendJson(res, 201, result);
         }
 
         // All remaining routes mutate or run agents on this conversation: require 'act' permission.
@@ -924,7 +1387,7 @@ function createV2Bridge({
 
         if (sub === 'sync-native' && method === 'POST') {
           const delta = await syncNativeForConversation(identity, conv, { force: true });
-          const snap = notebook.getConversationSnapshot(convId);
+          const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
           return sendJson(res, 200, { ...snap, syncedAdded: delta.added || 0, canAct: true });
         }
         if (!sub && method === 'PATCH') {
@@ -959,8 +1422,23 @@ function createV2Bridge({
               const ctxParts = await Promise.resolve(getAttachedContextParts('v2:' + convId, identity));
               if (Array.isArray(ctxParts) && ctxParts.length) {
                 const seenIds = new Set(mergedParts.map(p => p && p.id).filter(Boolean));
+                // Avoid re-injecting an identical context-bundle already sent on an earlier user turn of this branch.
+                const sentBundleTexts = new Set();
+                const curParent = body.parentId !== undefined ? body.parentId : conv.headNodeId;
+                if (curParent) {
+                  for (const n of notebook.getPathToNode(convId, curParent)) {
+                    if (n && n.kind === 'user' && Array.isArray(n.parts)) {
+                      for (const p of n.parts) {
+                        if (p && p.kind === 'context-bundle' && p.text) sentBundleTexts.add(p.text);
+                      }
+                    }
+                  }
+                }
                 for (const cp of ctxParts) {
-                  if (cp && (!cp.id || !seenIds.has(cp.id))) mergedParts.push(cp);
+                  if (!cp) continue;
+                  if (cp.id && seenIds.has(cp.id)) continue;
+                  if (cp.kind === 'context-bundle' && cp.text && sentBundleTexts.has(cp.text)) continue;
+                  mergedParts.push(cp);
                 }
               }
             } catch {}
@@ -1274,6 +1752,7 @@ function createV2Bridge({
   }
 
   async function shutdown() {
+    delegations.close();
     eventBus.close();
     for (const p of pools.values()) {
       for (const convId of [...p.coordinator.activeByConv.keys()]) {
@@ -1286,6 +1765,7 @@ function createV2Bridge({
   }
 
   function close() {
+    delegations.close();
     eventBus.close();
     for (const p of pools.values()) p.hands.close();
     pools.clear();
@@ -1295,6 +1775,7 @@ function createV2Bridge({
   return {
     notebook,
     eventBus,
+    delegations,
     canSeeConversation,
     canActOnConversation,
     canAccessKey,
@@ -1302,6 +1783,7 @@ function createV2Bridge({
     syncNativeForConversation,
     sendProgrammatic,
     stopProgrammatic,
+    forkConversation: forkConversationForUser,
     getRecoveryInfo,
     getWidgetHtml,
     isNativePathOwnedByV2,

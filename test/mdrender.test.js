@@ -147,3 +147,152 @@ test('bare absolute paths still become open buttons and anchors stay text', () =
   assert.match(mdRender('see /home/me/x/y.md.'), /<button[^>]*data-transcript-path="\/home\/me\/x\/y\.md"[^>]*>\/home\/me\/x\/y\.md<\/button>\./);
   assert.strictEqual(squash(mdRender('[top](#top)')), '<p>top</p>');
 });
+
+test('indented fenced code block stays nested inside its list item and dedents cleanly', () => {
+  const src = [
+    '1. **Create the group + policy once:** `group.json` for `InsightRow`:',
+    '   ```json',
+    '   "judge": {',
+    '     "InsightRow": { "noun": "insight" }',
+    '   }',
+    '   ```',
+    '2. **Define the shared named types** (`types.json`)',
+  ].join('\n');
+  const h = mdRender(src);
+  assert.ok(!h.includes('```'), 'no literal triple backticks leak into output');
+  assert.strictEqual((h.match(/<ol\b/g) || []).length, 1, 'stays one continuous ordered list');
+  assert.match(h, /<li><b>Create the group \+ policy once:<\/b>.*<pre class="md-code" data-lang="json"><code class="lang-json">&quot;judge&quot;: \{\n  &quot;InsightRow&quot;: \{ &quot;noun&quot;: &quot;insight&quot; \}\n\}<\/code><\/pre>\n<\/li>\n<li><b>Define the shared named types<\/b>/s);
+});
+
+test('unclosed streaming indented code fence inside a list item still renders as code', () => {
+  const src = '1. Step one:\n   ```json\n   {\n     "ok": true';
+  const h = mdRender(src);
+  assert.ok(!h.includes('```'));
+  assert.match(h, /<ol>\n<li>Step one:\n<pre class="md-code" data-lang="json"><code class="lang-json">\{\n  &quot;ok&quot;: true<\/code><\/pre>\n<\/li>\n<\/ol>/);
+});
+
+test('indented fenced code block nests inside a sublist and column-0 fence closes the list', () => {
+  const nested = '1. Outer\n   - Inner\n     ```js\n     const x = 1;\n     ```\n   - Next inner\n2. Outer two';
+  const h1 = squash(mdRender(nested));
+  assert.strictEqual((h1.match(/<ol\b/g) || []).length, 1);
+  assert.strictEqual((h1.match(/<ul\b/g) || []).length, 1);
+  assert.match(h1, /<ul><li>Inner<pre class="md-code" data-lang="js"><code class="lang-js">const x = 1;<\/code><\/pre><\/li><li>Next inner<\/li><\/ul>/);
+
+  const topLevel = '- one\n```txt\nhello\n```';
+  const h2 = squash(mdRender(topLevel));
+  assert.match(h2, /<ul><li>one<\/li><\/ul><pre class="md-code"/);
+});
+
+test('inline code spans protect *, **, and ~~ from emphasis formatting', () => {
+  const h = mdRender('use `a * b * c` and `**kwargs` and `~~x~~` and `` foo `bar` ``');
+  assert.ok(!h.includes('<i>') && !h.includes('<b>') && !h.includes('<s>'));
+  assert.match(h, /<code>a \* b \* c<\/code>/);
+  assert.match(h, /<code>\*\*kwargs<\/code>/);
+  assert.match(h, /<code>~~x~~<\/code>/);
+  assert.match(h, /<code>foo `bar`<\/code>/);
+});
+
+test('v2 standalone renderMarkdownBuiltin also nests indented fenced code inside list items', async () => {
+  const { renderMarkdownBuiltin } = await import('../v2/ui/markdown.js');
+  const src = '1. First:\n   ```json\n   {\n     "a": 1\n   }\n   ```\n2. Second';
+  const h = renderMarkdownBuiltin(src);
+  assert.ok(!h.includes('```'));
+  assert.strictEqual((h.match(/<ol\b/g) || []).length, 1);
+  assert.match(h, /<li>First:<pre><button[^>]*>Copy<\/button><code class="lang-json">\{\n  &quot;a&quot;: 1\n\}<\/code><\/pre><\/li><li>Second<\/li>/);
+});
+
+test('inline and display LaTeX math render via vendored KaTeX in both v1 mdRender and v2 renderMarkdownBuiltin', async () => {
+  const { renderMarkdownBuiltin } = await import('../v2/ui/markdown.js');
+  const katex = require('../vendor/katex/0.19.1/katex.min.js');
+  const prevKatex = globalThis.katex;
+  globalThis.katex = katex;
+  try {
+    const sample = [
+      '### 1. Fix the Statistical Design: Depth on Eval ($K = 50$), Breadth on Train ($M = 800+$), and Exact Propensity Weights ($\\pi_{u,s}$)',
+      '',
+      '- **Eval needs depth ($35\\text{–}40$ stratified held-out stores $\\times 50$ visits $\\approx 1,800$ visits):**',
+      '  - At $n = 12$ visits/store, a 65% buy rate has a $\\pm 27\\%$ 95% CI.',
+      '  - At **$n = 50$ visits/store**, you can split humans $25$ vs. $25$ on every held-out store ($\\pm 7\\%$ SE).',
+      '  - Subsets along **two axes** ($M \\in \\{25, 50, 100\\}$ stores $\\times K \\in \\{1, 2, 5\\}$) with probability $1.0$ vs $\\sim 0.3$.',
+    ].join('\n');
+
+    for (const [name, fn] of [['mdRender', mdRender], ['v2Builtin', renderMarkdownBuiltin]]) {
+      const h = fn(sample);
+      assert.ok(!h.includes('$K = 50$'), `${name}: raw $K = 50$ should not remain`);
+      assert.ok(!h.includes('$\\pi_{u,s}$'), `${name}: raw $\\pi_{u,s}$ should not remain`);
+      assert.ok(!h.includes('$35\\text{–}40$'), `${name}: raw $35\\text{–}40$ should not remain`);
+      assert.ok(!h.includes('$\\pm 27\\%$'), `${name}: raw $\\pm 27\\%$ should not remain`);
+      assert.ok(h.includes('class="katex"'), `${name}: expected rendered KaTeX markup`);
+      assert.strictEqual((h.match(/data-math-done="1"/g) || []).length, 16, `${name}: all 16 inline math expressions rendered`);
+    }
+
+    // Emphasis inside math ($A^*$, $a * b * c$) must not collide with *italic*, and $x$/$y$ pairs cleanly
+    const starMath = mdRender('Compare **$A^*$** with $a * b * c$ and $x$/$y$.');
+    assert.ok(!starMath.includes('<i>'), 'asterisks inside math must not become <i>');
+    assert.strictEqual((starMath.match(/data-math-done="1"/g) || []).length, 4);
+
+    // Display math blocks ($$...$$, \[...\], ```math) including indented inside an ordered list
+    const disp = [
+      '1. Propensity estimator:',
+      '   $$',
+      '   \\hat{\\tau} = \\sum_{u,s} \\frac{Y_{u,s}}{\\pi_{u,s}}',
+      '   $$',
+      '2. Next step:',
+      '   ```math',
+      '   \\begin{pmatrix} x < y & a > b \\end{pmatrix}',
+      '   ```',
+    ].join('\n');
+    for (const fn of [mdRender, renderMarkdownBuiltin]) {
+      const h = fn(disp);
+      assert.strictEqual((h.match(/<ol\b/g) || []).length, 1, 'indented display math keeps ordered list intact');
+      assert.strictEqual((h.match(/class="katex-display"/g) || []).length, 2, 'both display blocks rendered');
+    }
+  } finally {
+    globalThis.katex = prevKatex;
+  }
+});
+
+test('currency, shell variables, code spans, and tables with math or prices do not false-trigger', async () => {
+  const { renderMarkdownBuiltin } = await import('../v2/ui/markdown.js');
+  const katex = require('../vendor/katex/0.19.1/katex.min.js');
+  const prevKatex = globalThis.katex;
+  globalThis.katex = katex;
+  try {
+    const prose = [
+      'It costs $25 for basic and $50 for pro.',
+      'Range: $25-$50 or ($25) and ($50) or US$25/US$50.',
+      'Shell vars $FOO/$BAR and `$K = 50$` stay literal, and \\$25 to \\$50 unescapes.',
+    ].join('\n');
+    for (const fn of [mdRender, renderMarkdownBuiltin]) {
+      const h = fn(prose);
+      assert.ok(!h.includes('md-math'), 'currency and code spans must not trigger math: ' + h);
+      assert.ok(h.includes('$25 to $50'), 'escaped \\$25 unescapes to $25');
+      assert.ok(h.includes('<code>$K = 50$</code>'), 'math inside backticks stays code');
+    }
+
+    // Mixed currency + real math on the same line
+    const mixed = mdRender('At $25 AOV, ($K = 50$) and *$\\pi = 3$* hold.');
+    assert.ok(mixed.includes('At $25 AOV, ('), 'leading $25 currency preserved');
+    assert.strictEqual((mixed.match(/data-math-done="1"/g) || []).length, 2, 'both real math spans rendered');
+
+    // GFM tables with pipes inside math ($\|x\|_2$, $P(A | B)$) and currency ($25)
+    const tbl = [
+      '| Item | Value | Notes |',
+      '| --- | --- | --- |',
+      '| Norm | $\\|x\\|_2$ | $P(A | B)$ |',
+      '| Plan | $25 | monthly |',
+    ].join('\n');
+    for (const fn of [mdRender, renderMarkdownBuiltin]) {
+      const h = fn(tbl);
+      assert.strictEqual((h.match(/<td>/g) || []).length, 6, 'pipes inside math do not split table cells');
+      assert.strictEqual((h.match(/data-math-done="1"/g) || []).length, 2);
+      assert.ok(h.includes('<td>$25</td>'));
+    }
+
+    // Search query matching inside math highlights raw TeX source safely
+    const searched = mdRender('Weight $\\pi_{u,s}$ here', 'pi');
+    assert.match(searched, /<code class="md-math-src">\\<mark>pi<\/mark>_\{u,s\}<\/code>/);
+  } finally {
+    globalThis.katex = prevKatex;
+  }
+});

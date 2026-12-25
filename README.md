@@ -286,6 +286,8 @@ built-in runtime source.
 
 ## Files
 
+**Live handwritten notes.** Open the same `.ink.svg` on two devices connected to one Chattering server. **Live · 2** means both screens have joined; tap it for details. The other screen sees the line grow as you draw, then the finished stroke when you lift the pen, before autosave. On older Android apps the fast pen sends complete lines only; **Page → Stream pen tip** uses the slower browser pen for that visit. If you see **Save only**, reload Chattering on both screens, not just the file. Erasing, moving a selection, typing, undo and redo are live too. Each screen keeps its own undo history and reading position. The note stays an ordinary SVG file. See [handwritten notes](design/98-handwritten-notes.md).
+
 **Conversation / Files** in the conversation bar (or **F** while reading a conversation) opens the project's files without changing the home view. The project summary's **files** tab opens the same browser. The former global lens switch is removed.
 
 - **Browse:** folder listings, breadcrumbs, repository selection, filename/content search, and a rendered README underneath. **Edit & run** opens that README in MRMD. Search is literal and case-insensitive; it skips dependency folders and binary contents, and reports when its result/time/size budget is reached. Symbolic links are displayed but not opened by the browser.

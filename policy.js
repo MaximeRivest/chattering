@@ -170,6 +170,7 @@ const ROUTES = {
   '/api/artifacts/widget': 'guest',
   '/api/artifacts/blob': 'guest',
   '/api/artifacts/declare': 'guest',
+  'POST /api/artifacts/browser-link': 'member',
   // Shared links (design/92): sharing outward is the household's, never a
   // guest's; the handler checks the file and who made each link.
   'GET /api/public-links': 'member',
@@ -266,6 +267,7 @@ const ROUTES = {
   '/api/file/media': 'guest',
   '/api/file/read': 'guest',
   '/api/file/save': 'guest',
+  '/api/ink/live': 'guest', // read / edit checked on the note, again for each edit
   '/api/files/browse': 'guest',
   '/api/files/activity': 'guest',
   '/api/files/op': 'guest', // rename, duplicate, delete, restore: act on the path
@@ -461,7 +463,7 @@ const ROUTES = {
 const BEFORE_SIGN_IN = ['/api/sync/join', '/api/file/preview-assets/*',
   // A computer's hotkey helper (design/93): asking for a code, then its own credential.
   '/api/hotkeys/pair', '/api/hotkeys/pair/poll', '/api/hotkeys/device', '/api/hotkeys/device/*', '/api/hotkeys/device/status', '/api/hotkeys/device/run',
-  '/api/hotkeys/device/ask', '/api/hotkeys/device/rate', '/api/hotkeys/device/frog',
+  '/api/hotkeys/device/ask', '/api/hotkeys/device/rate', '/api/hotkeys/device/frog', '/api/hotkeys/device/notifications', '/api/hotkeys/device/open',
   // The browser extension (design/111): asking for a code, then its own credential.
   '/api/browser/pair', '/api/browser/pair/poll', '/api/browser/device', '/api/browser/device/*',
   '/api/browser/device/save', '/api/browser/device/upload', '/api/browser/device/update'];
@@ -555,7 +557,7 @@ const ACCOUNT_ROUTES = {
   // the index's.
   'GET /api/shares': 'theirs', 'POST /api/shares': 'theirs', 'POST /api/shares/change': 'theirs', 'POST /api/shares/revoke': 'theirs',
   '/api/shares/scan': 'index', 'POST /api/publications/preview': 'theirs', '/api/publications/price': 'index',
-  '/api/collab/*': 'theirs',
+  '/api/collab/*': 'theirs', '/api/ink/live': 'theirs',
   // Delegated work: their workers' records are their own Pi's, read and
   // controlled by their process; a process is stopped only if it is theirs.
   '/api/delegations/detail': 'theirs', '/api/delegations/control': 'theirs', '/api/delegations/resume': 'theirs', '/api/agents/kill': 'theirs',
@@ -589,7 +591,7 @@ const ACCOUNT_ROUTES = {
   // address reads as the person its capability names. A widget is the
   // conversation's own text.
   '/api/artifacts/config': 'index', '/api/artifacts/widget': 'index',
-  '/api/artifacts/resolve': 'theirs', '/api/artifacts/blob': 'theirs', '/api/artifacts/declare': 'theirs',
+  '/api/artifacts/resolve': 'theirs', '/api/artifacts/blob': 'theirs', '/api/artifacts/declare': 'theirs', '/api/artifacts/browser-link': 'theirs',
   // A conversation's pictures and recorded edits are read from the
   // conversation as kept (server.js readTranscriptText: a file of theirs,
   // never a link). What its steps changed, the file as it is now and the

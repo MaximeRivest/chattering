@@ -254,4 +254,28 @@ function wakeCommand({ distro, user }, systemRoot = process.env.SystemRoot || 'C
   return { file: path.win32.join(systemRoot, 'System32', 'wsl.exe'), args: ['-d', distro, '-u', user, '--exec', 'bash', '-c', 'echo ' + b64 + ' | base64 -d | bash'] };
 }
 
-module.exports = { linuxSidesToWake, wakeCommand, CARD_VERSION, FOLDER, MAX_AGE_MS, installId, folderIn, cardFileName, makeCard, normalizeCard, readCards, writeCard, wslLocalAppData, decodeCmdOutput, createLocalMachines, portsTaken };
+// Start that command so that it outlives whoever starts it and shows no
+// window. Both matter on Windows: Node ends its own children when it exits
+// unless they are detached, and a detached console program (wsl.exe) has no
+// console, so Windows ignores "hidden" and what it starts gets a visible
+// black window (seen on Lilly's PC, 2026-12-06: one window per holder, back
+// a minute after it was closed). So a small Node program is detached
+// instead (win-hide.js: "detach only Node programs that load this module"):
+// it has no console and no window, starts wsl.exe hidden, and lasts exactly
+// as long as it.
+function holderCommand(cmd, { node = require('./runtime.js').nodePath(), hide = require('./win-hide.js').file } = {}) {
+  const source = `require(${JSON.stringify(hide)}).install();` +
+    `const c=require('child_process').spawn(${JSON.stringify(cmd.file)},${JSON.stringify(cmd.args)},{stdio:'ignore',windowsHide:true});` +
+    `c.on('error',()=>process.exit(1));c.on('exit',code=>process.exit(code||0));`;
+  return { file: node, args: ['-e', source] };
+}
+// hub-own: wakes this computer's own WSL Chattering service via a detached hidden holder
+function startWake(side, { spawn = require('child_process').spawn } = {}) {
+  const h = holderCommand(wakeCommand(side));
+  const c = spawn(h.file, h.args, { detached: true, windowsHide: true, stdio: 'ignore' });
+  c.on('error', () => {});
+  c.unref();
+  return c;
+}
+
+module.exports = { linuxSidesToWake, wakeCommand, holderCommand, startWake, CARD_VERSION, FOLDER, MAX_AGE_MS, installId, folderIn, cardFileName, makeCard, normalizeCard, readCards, writeCard, wslLocalAppData, decodeCmdOutput, createLocalMachines, portsTaken };

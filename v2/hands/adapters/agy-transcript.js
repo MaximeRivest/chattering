@@ -61,9 +61,10 @@ const { fileURLToPath } = require('node:url');
 const MAX_TEXT = 4000;
 const STATUS = { PENDING: 1, RUNNING: 2, DONE: 3, CANCELED: 6, ERROR: 7, GENERATING: 8, WAITING: 9, QUEUED: 11, INTERRUPTED: 12 };
 const UNFINISHED = new Map([[STATUS.PENDING, 'queued'], [STATUS.QUEUED, 'queued'], [STATUS.RUNNING, 'running'], [STATUS.GENERATING, 'generating'], [STATUS.WAITING, 'waiting']]);
-const TYPE = { USER_INPUT: 14, PLANNER_RESPONSE: 15, ERROR_MESSAGE: 17, SYSTEM_MESSAGE: 101 };
+const TYPE = { USER_INPUT: 14, PLANNER_RESPONSE: 15, ERROR_MESSAGE: 17, CHECKPOINT: 23, SYSTEM_MESSAGE: 101 };
 const { switchOf } = require('../../../agent-modes.js');
 const { contextOf } = require('./agy-instructions.js');
+const { summarizeFileToolChange } = require('./base.js');
 
 function isAgyConversation(relPath) { return /^[0-9a-f-]{36}\.db$/i.test(String(relPath || '')); }
 function agyConversationsDir(home = require('node:os').homedir()) { return path.join(home, '.gemini', 'antigravity-cli', 'conversations'); }
@@ -240,6 +241,15 @@ function toolMessageOf(call, genericArgs, cwd, opts = {}) {
   const brainArt = brainArtifactOf(name, args, target, opts.brainDir || null);
   if (brainArt) out.artifact = brainArt;
   if (writes.length) out.writes = writes;
+  if (WRITING.test(name)) {
+    const change = summarizeFileToolChange(name, args, opts.resultText || '');
+    if (change) {
+      if (change.diff) out.diff = change.diff;
+      out.diffStats = { add: change.add, del: change.del };
+      if (change.overwrite) out.overwrite = true;
+      if (change.append) out.append = true;
+    }
+  }
   return out;
 }
 // call_mcp_tool's arguments: { ServerName, ToolName, Arguments } (Arguments
@@ -265,23 +275,348 @@ function chatteringToolMessage(call, mcp, abs) {
 function callOf(v) { const c = msg(v); return { id: str(one(c, 1)), name: str(one(c, 2)), args: str(one(c, 3)) }; }
 function errorText(v) { const e = msg(v); return str(one(e, 1)) || str(one(e, 2)) || ''; }
 
+function parseCheckpoint(f, md) {
+  const c30 = msg(one(f, 30));
+  if (!c30.size) return null;
+  const summary = str(one(c30, 5)).trim();
+  const checkpointStepIdx = num(one(c30, 12));
+  const preservedUserIntents = all(c30, 19).map(str).map(s => s.trim()).filter(Boolean);
+  const backgroundTasks = all(c30, 21).length;
+  const extras = all(c30, 26);
+  let fileDiffsCount = 0;
+  for (const ex of extras) {
+    const t = str(ex);
+    if (t.includes('file_diffs')) {
+      const m = t.match(/file:\/\/\//g);
+      fileDiffsCount += m ? m.length : 1;
+    }
+  }
+  const usageWrap = msg(one(md, 28));
+  const u = msg(one(usageWrap, 2));
+  const compInput = num(one(u, 2)), compCache = num(one(u, 5)), compOut = num(one(u, 3));
+  const beforeTokens = compInput + compCache > 0 ? compInput + compCache : 0;
+  return {
+    summary,
+    checkpointStepIdx,
+    preservedUserIntents,
+    tasksCount: backgroundTasks,
+    fileDiffsCount,
+    beforeTokens,
+    compactionOutputTokens: compOut,
+  };
+}
+
+function decodeGenMetadataRow(buf) {
+  if (!buf) return null;
+  const top = fields(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
+  const f1 = msg(one(top, 1));
+  const f3 = msg(one(top, 3));
+  const model = str(one(f1, 19)) || null;
+  const concreteModel = str(one(f3, 28)) || null;
+  const u = msg(one(f1, 4));
+  const f1_9 = msg(one(f1, 9));
+  const f1_9_10 = msg(one(f1_9, 10));
+  const estTokens = num(one(f1_9_10, 1)) || null;
+  const contextWindow = num(one(f1_9_10, 4)) || null;
+  const maxOutput = num(one(f3, 6)) || null;
+  const input = num(one(u, 2));
+  const output = num(one(u, 3));
+  const cacheRead = num(one(u, 5));
+  const thinking = num(one(u, 9));
+
+  const promptSections = [];
+  const middlewares = [];
+  const f46 = msg(one(f3, 46));
+  if (f46.size) {
+    for (const v of all(f46, 2)) {
+      const nm = str(one(msg(v), 2));
+      if (nm && !promptSections.includes(nm)) promptSections.push(nm);
+    }
+    for (const mwField of [3, 4, 5, 6, 7, 8, 11]) {
+      for (const v of all(f46, mwField)) {
+        const nm = str(one(msg(v), 1));
+        if (nm && !middlewares.includes(nm)) middlewares.push(nm);
+      }
+    }
+  }
+  const skills = [];
+  const subagents = [];
+  const f57 = msg(one(f3, 57));
+  if (f57.size) {
+    const sk = msg(one(f57, 1));
+    for (const k of [5, 6]) {
+      for (const v of all(sk, k)) {
+        const nm = str(v);
+        if (nm && !skills.includes(nm)) skills.push(nm);
+      }
+    }
+    const sa = msg(one(f57, 2));
+    for (const v of all(sa, 2)) {
+      const nm = str(v);
+      if (nm && !subagents.includes(nm)) subagents.push(nm);
+    }
+  }
+  const workspaceRoots = [];
+  const f42 = msg(one(f3, 42));
+  for (const v of all(f42, 11)) {
+    const p = str(one(msg(v), 1));
+    if (p && !workspaceRoots.includes(p)) workspaceRoots.push(p);
+  }
+
+  return {
+    model,
+    concreteModel,
+    estTokens,
+    contextWindow,
+    maxOutput,
+    usage: input + output + cacheRead > 0
+      ? { input, output, cacheRead, thinking, contextTokens: input + cacheRead }
+      : null,
+    manifest: (promptSections.length || skills.length || subagents.length || middlewares.length)
+      ? { promptSections, skills, subagents, middlewares, workspaceRoots }
+      : null,
+  };
+}
+
+// Decode the complete verbatim prompt snapshot stored in Antigravity's latest
+// `gen_metadata` row (`f1[1]` full system prompt, `f1[16]` named system sections,
+// `f1[8]` full tool JSON schemas, `f1[2]` every wire message with exact Google
+// token count & thought signatures, and `f1[9][10][3]` hierarchical token budget).
+function decodeFullGenMetadataRow(buf) {
+  if (!buf) return null;
+  const base = decodeGenMetadataRow(buf);
+  const top = fields(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
+  const f1 = msg(one(top, 1));
+  if (!f1.size) return base;
+
+  const systemPrompt = str(one(f1, 1));
+
+  // f1[16]: named system prompt sections (1: name, 2: exact text)
+  const systemSections = [];
+  for (const sb of all(f1, 16)) {
+    const sf = msg(sb);
+    const name = str(one(sf, 1));
+    const text = str(one(sf, 2));
+    if (name || text) systemSections.push({ name: name || `section_${systemSections.length}`, text });
+  }
+
+  // f1[8]: tool declarations (1: name, 2: description, 3: JSON Schema string)
+  const tools = [];
+  for (const tb of all(f1, 8)) {
+    const tf = msg(tb);
+    const name = str(one(tf, 1));
+    const description = str(one(tf, 2));
+    const schemaRaw = str(one(tf, 3));
+    let parameters = null;
+    if (schemaRaw) {
+      parameters = parseJson(schemaRaw);
+    }
+    if (name) {
+      tools.push({
+        name,
+        description,
+        parameters: parameters || (schemaRaw ? { _raw: schemaRaw } : {}),
+      });
+    }
+  }
+
+  // f1[9][10][3]: exact hierarchical token breakdown tree (System Prompt / Tools / Chat Messages)
+  const tokenTree = { totalTokens: 0, categories: [] };
+  const f9_10 = msg(one(msg(one(f1, 9)), 10));
+  const f9_10_3 = msg(one(f9_10, 3));
+  if (f9_10_3.size) {
+    tokenTree.totalTokens = num(one(f9_10_3, 2)) || num(one(f9_10, 1)) || 0;
+    for (const catBuf of all(f9_10_3, 1)) {
+      const cf = msg(catBuf);
+      const name = str(one(cf, 1));
+      const tokens = num(one(cf, 4));
+      const children = all(cf, 5).map(childBuf => {
+        const ch = msg(childBuf);
+        return {
+          name: str(one(ch, 1)),
+          tokens: num(one(ch, 3)),
+        };
+      });
+      tokenTree.categories.push({ name, tokens, children });
+    }
+  }
+
+  // Map exact token counts from tokenTree onto systemSections and tools
+  const sysTokMap = new Map();
+  const toolTokMap = new Map();
+  for (const cat of tokenTree.categories) {
+    if (/system/i.test(cat.name)) {
+      for (const ch of cat.children) sysTokMap.set(ch.name, ch.tokens);
+    } else if (/tool/i.test(cat.name)) {
+      for (const ch of cat.children) toolTokMap.set(ch.name, ch.tokens);
+    }
+  }
+  for (const sec of systemSections) {
+    if (sysTokMap.has(sec.name)) sec.tokens = sysTokMap.get(sec.name);
+  }
+  for (const t of tools) {
+    if (toolTokMap.has(t.name)) t.tokens = toolTokMap.get(t.name);
+  }
+
+  // f1[2]: exact wire messages sent to the model
+  const wireMessages = [];
+  for (let i = 0; i < all(f1, 2).length; i++) {
+    const mb = all(f1, 2)[i];
+    const mf = msg(mb);
+    const roleCode = num(one(mf, 2)); // 1 = user, 2 = model/bot, 4 = tool_response
+    const role = roleCode === 1 ? 'user' : roleCode === 2 ? 'model' : roleCode === 4 ? 'tool_response' : `role_${roleCode}`;
+    const botId = str(one(mf, 1)) || null;
+    const text = str(one(mf, 3));
+    const tokens = num(one(mf, 4));
+    const toolCallId = str(one(mf, 7)) || null;
+    const thinking = str(one(mf, 11));
+    const stepIdxRaw = one(mf, 18);
+    const stepIdx = typeof stepIdxRaw === 'number' ? stepIdxRaw : null;
+    const thoughtSigBuf = one(mf, 20);
+    const thoughtSignatureB64 = Buffer.isBuffer(thoughtSigBuf) && thoughtSigBuf.length
+      ? thoughtSigBuf.toString('base64')
+      : null;
+
+    const toolCalls = [];
+    for (const tcb of all(mf, 6)) {
+      const tcf = msg(tcb);
+      const id = str(one(tcf, 1));
+      const name = str(one(tcf, 2));
+      const argsRaw = str(one(tcf, 3));
+      const args = parseJson(argsRaw);
+      const tcSigBuf = one(tcf, 7);
+      const tcSigB64 = Buffer.isBuffer(tcSigBuf) && tcSigBuf.length ? tcSigBuf.toString('base64') : null;
+      if (name || id) {
+        toolCalls.push({
+          id,
+          name,
+          args: args && typeof args === 'object' ? args : argsRaw,
+          argsRaw,
+          ...(tcSigB64 ? { thoughtSignature: tcSigB64 } : {}),
+        });
+      }
+    }
+
+    wireMessages.push({
+      idx: i,
+      botId,
+      roleCode,
+      role,
+      text,
+      tokens,
+      thinking,
+      toolCalls,
+      toolCallId,
+      stepIdx,
+      ...(thoughtSignatureB64 ? { thoughtSignature: thoughtSignatureB64 } : {}),
+    });
+  }
+
+  return {
+    ...(base || {}),
+    hasFullPrompt: Boolean(systemPrompt || systemSections.length || wireMessages.length),
+    systemPrompt,
+    systemSections,
+    tools,
+    wireMessages,
+    tokenTree,
+  };
+}
+
+function readFullGenMetadata(absPath) {
+  let db;
+  try {
+    db = openDb(absPath);
+    const totalRow = db.prepare('select count(*) as c from gen_metadata').get();
+    const rowCount = Number((totalRow && totalRow.c) || 0);
+    const bigRow = db.prepare('select idx, data from gen_metadata where length(data) > 2000 order by idx desc limit 1').get()
+      || db.prepare('select idx, data from gen_metadata order by idx desc limit 1').get();
+    if (!bigRow || !bigRow.data) return null;
+    const decoded = decodeFullGenMetadataRow(bigRow.data);
+    if (!decoded) return null;
+    decoded.genMetadataIdx = Number(bigRow.idx);
+    decoded.genMetadataCount = rowCount;
+    return decoded;
+  } catch {
+    return null;
+  } finally {
+    try { db && db.close(); } catch {}
+  }
+}
+
+function latestGenMetadataFromDb(db) {
+  try {
+    // Newest rows have the latest model/window; scan up to last 4 rows to find
+    // one that carries the full config manifest (`f3`) as well as `contextWindow`.
+    const rows = db.prepare('select idx, data from gen_metadata order by idx desc limit 4').all();
+    let merged = null;
+    for (const r of rows) {
+      if (!r || !r.data) continue;
+      const dec = decodeGenMetadataRow(r.data);
+      if (!dec) continue;
+      if (!merged) {
+        merged = { ...dec };
+      } else {
+        if (!merged.model && dec.model) merged.model = dec.model;
+        if (!merged.concreteModel && dec.concreteModel) merged.concreteModel = dec.concreteModel;
+        if (!merged.contextWindow && dec.contextWindow) merged.contextWindow = dec.contextWindow;
+        if (!merged.maxOutput && dec.maxOutput) merged.maxOutput = dec.maxOutput;
+        if (!merged.manifest && dec.manifest) merged.manifest = dec.manifest;
+      }
+      if (merged.model && merged.contextWindow && merged.manifest) break;
+    }
+    return merged;
+  } catch {
+    return null;
+  }
+}
+
+function classifySystemMessage(text) {
+  const s = String(text || '');
+  if (!s.trim()) return { kind: 'notice', label: 'System message' };
+  const given = contextOf(s);
+  if (given) return { kind: 'context-given', label: 'Attached context', given };
+  const mode = switchOf(s);
+  if (mode) return { kind: 'mode-switch', label: mode.key ? `Mode: ${mode.label || mode.key}` : 'No prompt mode', mode };
+  if (/PreInvocation hook:/i.test(s)) return { kind: 'hook', label: 'PreInvocation hook (Chattering)' };
+  const subM = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/([^\s]+))?/i.exec(s);
+  if (subM) {
+    return {
+      kind: subM[2] ? 'task-notice' : 'subagent-report',
+      label: subM[2] ? `Background task (${subM[2]})` : `Subagent report (${subM[1].slice(0, 8)})`,
+      senderId: subM[1],
+    };
+  }
+  if (/sender=system\b/i.test(s)) return { kind: 'notice', label: 'Antigravity notice' };
+  return { kind: 'system', label: 'System message' };
+}
+
 // media: Map(step index → [{ n, mime }]), the pictures each step looked at
 // (agy-media.js reads them, as the account that keeps the conversation).
-function parseAgyConversation(absPath, { mtimeMs = null, media = new Map() } = {}) {
+function parseAgyConversation(absPath, { mtimeMs = null, media = new Map(), includeAllSystem = false } = {}) {
   const messages = [];
   const sessionId = path.basename(absPath).replace(/\.db$/i, '');
   const brainDir = path.join(path.dirname(path.dirname(absPath)), 'brain', sessionId);
   const meta = { sessionId, cwd: null, gitBranch: null, firstTs: null, lastTs: null, rootId: null, parentSession: null, ctx: null,
-    agy: { parentId: null, helper: false } };
+    agy: { parentId: null, helper: false, model: null, concreteModel: null, contextWindow: null, manifest: null } };
   const order = [];
   let db;
   try { db = openDb(absPath); } catch (e) { throw new Error('cannot open this Antigravity conversation: ' + e.message); }
   let steps;
+  let gm = null;
   try {
     const t = trajectoryMeta(db);
     meta.cwd = t.cwd; meta.gitBranch = t.gitBranch; meta.firstTs = t.createdAt;
     meta.agy.parentId = t.parentId; meta.agy.helper = !!t.parentId || t.nesting > 0;
     meta.rootId = 'agy:' + (t.rootId || meta.sessionId);
+    gm = latestGenMetadataFromDb(db);
+    if (gm) {
+      meta.agy.model = gm.model;
+      meta.agy.concreteModel = gm.concreteModel;
+      meta.agy.contextWindow = gm.contextWindow;
+      meta.agy.maxOutput = gm.maxOutput;
+      meta.agy.manifest = gm.manifest;
+    }
     steps = stepsOf(db);
   } finally { try { db.close(); } catch {} }
 
@@ -290,6 +625,8 @@ function parseAgyConversation(absPath, { mtimeMs = null, media = new Map() } = {
   const stepped = new Set();
   for (const s of steps) { const c = callOf(one(msg(one(s.f, 5)), 4)); if (c.id) stepped.add(c.id); }
   let lastTs = null;
+  let lastContextTokens = 0;
+  let pendingCompactionMsg = null;
   for (const s of steps) {
     const f = s.f, type = num(one(f, 1)), status = num(one(f, 4)), md = msg(one(f, 5));
     const ts = isoOf(one(md, 1));
@@ -307,26 +644,72 @@ function parseAgyConversation(absPath, { mtimeMs = null, media = new Map() } = {
       if (text.trim() || images.length) push({ role: 'user', text, images });
     } else if (type === TYPE.PLANNER_RESPONSE || one(f, 20)) {
       const p = msg(one(f, 20));
-      const thinking = str(one(p, 3));
-      if (thinking.trim()) push({ role: 'thinking', text: cap(thinking, 8000) });
-      const text = str(one(p, 8)) || str(one(p, 1));
-      if (text.trim()) push({ role: 'assistant', text, provider: 'agy' });
-      for (const v of all(p, 7)) { const c = callOf(v); if (c.name && !stepped.has(c.id)) push(toolMessageOf(c, null, meta.cwd, { brainDir })); }
-      // What this model call read and wrote. `input` leaves out what the
-      // provider had cached (stream-json's total says so too), so what the
-      // model had before it is input + cached; until 2026-11-20 the cached
-      // part was left out and a long conversation looked almost empty.
       const usage = usageOf(md);
-      if (usage) meta.ctx = { used: usage.input + usage.cacheRead + usage.output, provider: 'agy', model: null, window: null, input: usage.input, cacheRead: usage.cacheRead, output: usage.output };
+      const stepModel = (gm && (gm.concreteModel || gm.model)) || null;
+      const stepWin = (gm && gm.contextWindow) || null;
+      let stepUsage = null;
+      if (usage) {
+        const ctxTok = usage.input + usage.cacheRead;
+        if (pendingCompactionMsg && !pendingCompactionMsg.afterTokens && ctxTok > 0) {
+          pendingCompactionMsg.afterTokens = ctxTok;
+          pendingCompactionMsg = null;
+        }
+        const delta = lastContextTokens > 0 ? ctxTok - lastContextTokens : null;
+        lastContextTokens = ctxTok;
+        stepUsage = {
+          contextTokens: ctxTok,
+          ...(stepWin ? { contextWindow: stepWin } : {}),
+          input: ctxTok,
+          inputNew: usage.input,
+          cacheRead: usage.cacheRead,
+          cacheWrite: 0,
+          output: usage.output,
+          ...(usage.thinking > 0 ? { thinking: usage.thinking } : {}),
+          ...(delta != null ? { contextDelta: delta } : {}),
+          stepIdx: s.idx,
+          source: 'agy-db',
+        };
+        meta.ctx = { used: ctxTok + usage.output, contextTokens: ctxTok, provider: 'agy', model: stepModel, window: stepWin, input: usage.input, cacheRead: usage.cacheRead, output: usage.output, thinking: usage.thinking };
+      }
+      const thinking = str(one(p, 3));
+      if (thinking.trim()) push({ role: 'thinking', text: cap(thinking, 8000), ...(stepUsage ? { usage: stepUsage } : {}), ...(stepModel ? { model: stepModel } : {}) });
+      const text = str(one(p, 8)) || str(one(p, 1));
+      if (text.trim()) push({ role: 'assistant', text, provider: 'agy', ...(stepModel ? { model: stepModel } : {}), ...(stepUsage ? { usage: stepUsage } : {}) });
+      else if (stepUsage && !thinking.trim()) {
+        // Tool-only planner response: still record usage marker for accurate per-turn tracking
+        push({ role: 'usage', usage: stepUsage, ...(stepModel ? { model: stepModel } : {}) });
+      }
+      for (const v of all(p, 7)) { const c = callOf(v); if (c.name && !stepped.has(c.id)) push(toolMessageOf(c, null, meta.cwd, { brainDir })); }
+    } else if (type === TYPE.CHECKPOINT || one(f, 30)) {
+      const cp = parseCheckpoint(f, md);
+      if (cp && (cp.summary || cp.beforeTokens > 0)) {
+        const beforeTok = cp.beforeTokens || lastContextTokens || 0;
+        const cMsg = {
+          role: 'compaction',
+          text: cp.summary || 'Antigravity compacted earlier conversation steps.',
+          stepIdx: s.idx,
+          beforeTokens: beforeTok,
+          afterTokens: 0,
+          preservedUserIntents: cp.preservedUserIntents,
+          preservedUserCount: cp.preservedUserIntents.length,
+          tasksCount: cp.tasksCount,
+          fileDiffsCount: cp.fileDiffsCount,
+          source: 'agy-checkpoint',
+        };
+        push(cMsg);
+        pendingCompactionMsg = cMsg;
+      }
     } else if (type === TYPE.SYSTEM_MESSAGE || one(f, 114)) {
-      // Only what Chattering's hook gave is shown (agy-instructions.js):
-      // the context attached on the draft, and prompt-mode switches.
-      // Antigravity's own notices are its bookkeeping.
       const said = str(one(msg(one(f, 114)), 1));
-      const given = contextOf(said);
-      const mode = given ? undefined : switchOf(said);
-      if (given) push({ role: 'event', customType: 'context-given', text: given.text, labels: given.labels, tokens: given.tokens });
-      else if (mode) { push({ role: 'event', customType: 'mode-switch', text: mode.key ? 'mode: ' + (mode.label || mode.key) : 'no prompt mode', mode }); meta.agy.mode = mode; }
+      const cls = classifySystemMessage(said);
+      if (cls.kind === 'context-given') {
+        push({ role: 'event', customType: 'context-given', text: cls.given.text, labels: cls.given.labels, tokens: cls.given.tokens });
+      } else if (cls.kind === 'mode-switch') {
+        push({ role: 'event', customType: 'mode-switch', text: cls.mode.key ? 'mode: ' + (cls.mode.label || cls.mode.key) : 'no prompt mode', mode: cls.mode });
+        meta.agy.mode = cls.mode;
+      } else if (includeAllSystem && said.trim()) {
+        push({ role: 'event', customType: 'agy-' + cls.kind, label: cls.label, text: said, ...(cls.senderId ? { senderId: cls.senderId } : {}) });
+      }
     } else if (type === TYPE.ERROR_MESSAGE || one(f, 24)) {
       const text = errorText(one(msg(one(f, 24)), 3));
       push({ role: 'abort', text: cap('stopped' + (text ? ': ' + text : ''), 500) });
@@ -363,7 +746,10 @@ function parseAgyConversation(absPath, { mtimeMs = null, media = new Map() } = {
 function usageOf(md) {
   const u = msg(one(md, 9));
   const input = num(one(u, 2)), output = num(one(u, 3)), cacheRead = num(one(u, 5));
-  return input + output + cacheRead > 0 ? { input, output, cacheRead } : null;
+  const thinking = num(one(u, 9)), textOut = num(one(u, 10));
+  return input + output + cacheRead > 0
+    ? { input, output, cacheRead, thinking, textOut, contextTokens: input + cacheRead }
+    : null;
 }
 
 // ---- the step in progress ----
@@ -377,19 +763,28 @@ function usageOf(md) {
 const LIVE_TEXT = 6000, LIVE_OUT = 4000;
 const tail = (t, n) => { const v = String(t || ''); return v.length > n ? '\u2026' + v.slice(v.length - n) : v; };
 function liveStep(absPath) {
-  let db, rows = [], total = 0;
+  let db, rows = [], total = 0, gm = null;
   try {
     db = openDb(absPath);
-    rows = db.prepare('select idx, step_type, status, step_payload from steps order by idx desc limit 6').all();
+    rows = db.prepare('select idx, step_type, status, step_payload from steps order by idx desc limit 8').all();
     total = rows.length ? Number(rows[0].idx) + 1 : 0;
-  } catch (e) { return { steps: 0, step: null, last: null, error: e.message }; }
+    gm = latestGenMetadataFromDb(db);
+  } catch (e) { return { steps: 0, step: null, last: null, contextWindow: null, model: null, checkpoint: null, error: e.message }; }
   finally { try { db && db.close(); } catch {} }
-  let step = null, last = null;
+  let step = null, last = null, checkpoint = null;
   for (const r of rows) {
     const f = fields(r.step_payload ? Buffer.from(r.step_payload) : null), md = msg(one(f, 5));
     const status = Number(r.status), state = UNFINISHED.get(status) || null;
-    const planner = Number(r.step_type) === TYPE.PLANNER_RESPONSE || one(f, 20);
-    if (planner && !last && !state) { const u = usageOf(md); if (u) last = { idx: Number(r.idx), ...u }; }
+    const stepType = Number(r.step_type);
+    const planner = stepType === TYPE.PLANNER_RESPONSE || one(f, 20);
+    if (!checkpoint && (stepType === TYPE.CHECKPOINT || one(f, 30)) && !state) {
+      const cp = parseCheckpoint(f, md);
+      if (cp) checkpoint = { idx: Number(r.idx), ...cp };
+    }
+    if (planner && !last && !state) {
+      const u = usageOf(md);
+      if (u) last = { idx: Number(r.idx), ...u, contextWindow: (gm && gm.contextWindow) || null };
+    }
     if (!state || step) continue;
     // Only the newest step counts as "now": an older unfinished row is a
     // step the program left behind.
@@ -409,7 +804,161 @@ function liveStep(absPath) {
       step = { idx: Number(r.idx), callId: call.id || ('s' + r.idx), rawName: call.name, rawArgs: parseJson(call.args) || args, state, kind: 'tool', tool: { name: t.name, summary: t.summary || '', text: tail(t.text, 2000) }, out: tail(str(one(msg(one(g, 2)), 1)), LIVE_OUT), startedAt };
     }
   }
-  return { steps: total, step, last };
+  return {
+    steps: total,
+    step,
+    last,
+    contextWindow: (gm && gm.contextWindow) || null,
+    model: (gm && (gm.concreteModel || gm.model)) || null,
+    checkpoint,
+  };
+}
+
+// Read exact per-call context usage & compactions from an Antigravity SQLite DB
+// starting after `afterStepIdx` (used at turn completion by `agy.js` so `node.usage`
+// always holds the true last-call context fill instead of stream-json's cumulative sum).
+function readTurnTelemetry(absPath, afterStepIdx = -1) {
+  let db;
+  try {
+    db = openDb(absPath);
+    const gm = latestGenMetadataFromDb(db);
+    const rows = db.prepare('select idx, step_type, status, step_payload from steps where idx > ? order by idx').all(Number(afterStepIdx));
+    let prevCtx = 0;
+    if (afterStepIdx >= 0) {
+      const prevRow = db.prepare('select step_payload from steps where idx <= ? and step_type = ? order by idx desc limit 1').get(Number(afterStepIdx), TYPE.PLANNER_RESPONSE);
+      if (prevRow && prevRow.step_payload) {
+        const pu = usageOf(msg(one(fields(Buffer.from(prevRow.step_payload)), 5)));
+        if (pu) prevCtx = pu.contextTokens;
+      }
+    }
+    const calls = [];
+    const compactions = [];
+    let turnOutputTotal = 0;
+    let turnThinkingTotal = 0;
+    let lastUsage = null;
+    let runningPrev = prevCtx;
+    let lastResponseIdx = -1;
+    let lastTurnErrorIdx = -1;
+    let lastTurnErrorText = '';
+    for (const r of rows) {
+      if (!r || !r.step_payload) continue;
+      const idx = Number(r.idx);
+      const status = Number(r.status);
+      const f = fields(Buffer.from(r.step_payload));
+      const md = msg(one(f, 5));
+      const st = Number(r.step_type);
+      if (st === TYPE.PLANNER_RESPONSE || one(f, 20)) {
+        const p = msg(one(f, 20));
+        const respText = (str(one(p, 8)) || str(one(p, 1)) || '').trim();
+        const toolCalls = all(p, 7).map(callOf).filter(c => c.name);
+        if (status === STATUS.DONE && (respText.length > 0 || toolCalls.length === 0)) {
+          lastResponseIdx = idx;
+        } else if (status === STATUS.ERROR) {
+          lastTurnErrorIdx = idx;
+          lastTurnErrorText = errorText(one(f, 31)) || lastTurnErrorText;
+        } else if (status === STATUS.CANCELED || status === STATUS.INTERRUPTED) {
+          lastTurnErrorIdx = idx;
+        }
+        const u = usageOf(md);
+        if (!u) continue;
+        const delta = runningPrev > 0 ? u.contextTokens - runningPrev : null;
+        if (compactions.length && !compactions[compactions.length - 1].afterTokens) {
+          compactions[compactions.length - 1].afterTokens = u.contextTokens;
+        }
+        runningPrev = u.contextTokens;
+        turnOutputTotal += u.output;
+        turnThinkingTotal += u.thinking;
+        calls.push({
+          idx,
+          contextTokens: u.contextTokens,
+          inputNew: u.input,
+          cacheRead: u.cacheRead,
+          output: u.output,
+          thinking: u.thinking,
+          ...(delta != null ? { delta } : {}),
+        });
+        lastUsage = u;
+      } else if (st === TYPE.CHECKPOINT || one(f, 30)) {
+        const cp = parseCheckpoint(f, md);
+        if (cp) {
+          compactions.push({
+            stepIdx: idx,
+            summary: cp.summary,
+            beforeTokens: cp.beforeTokens || runningPrev || 0,
+            afterTokens: 0,
+            preservedUserIntents: cp.preservedUserIntents,
+            preservedUserCount: cp.preservedUserIntents.length,
+            tasksCount: cp.tasksCount,
+            fileDiffsCount: cp.fileDiffsCount,
+          });
+        }
+      } else if (st === TYPE.ERROR_MESSAGE || one(f, 24)) {
+        lastTurnErrorIdx = idx;
+        lastTurnErrorText = errorText(one(msg(one(f, 24)), 3)) || lastTurnErrorText;
+      } else if (status === STATUS.ERROR && !one(md, 4)) {
+        lastTurnErrorIdx = idx;
+        lastTurnErrorText = errorText(one(f, 31)) || lastTurnErrorText;
+      } else if (status === STATUS.CANCELED || status === STATUS.INTERRUPTED) {
+        lastTurnErrorIdx = idx;
+      }
+    }
+    const turnHealth = {
+      stepCount: rows.length,
+      lastResponseIdx,
+      lastTurnErrorIdx,
+      lastTurnErrorText: lastTurnErrorText || null,
+      cleanCompletion: lastResponseIdx >= 0 && lastTurnErrorIdx < lastResponseIdx,
+    };
+    if (!lastUsage) return { usage: null, compactions, genMeta: gm, turnHealth };
+    const ctxWin = (gm && gm.contextWindow) || 0;
+    const contextDelta = prevCtx > 0 ? lastUsage.contextTokens - prevCtx : null;
+    return {
+      usage: {
+        contextTokens: lastUsage.contextTokens,
+        ...(ctxWin > 0 ? { contextWindow: ctxWin } : {}),
+        input: lastUsage.contextTokens,
+        inputNew: lastUsage.input,
+        cacheRead: lastUsage.cacheRead,
+        cacheWrite: 0,
+        output: turnOutputTotal || lastUsage.output,
+        ...(turnThinkingTotal > 0 ? { thinking: turnThinkingTotal } : {}),
+        ...(contextDelta != null ? { contextDelta } : {}),
+        ...(compactions.length ? { compacted: true } : {}),
+        source: 'agy-db',
+        calls: calls.slice(-40),
+      },
+      compactions,
+      genMeta: gm,
+      turnHealth,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db && db.close(); } catch {}
+  }
+}
+
+// Subagent conversation IDs that have delivered a `[Message] ... sender=<uuid>`
+// system_message step back to a parent Antigravity conversation DB.
+const SENDER_UUID_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+function subagentReportSenders(absPath) {
+  const senders = new Set();
+  let db;
+  try {
+    db = openDb(absPath);
+    const rows = db.prepare('select step_payload from steps where step_type = ? order by idx').all(TYPE.SYSTEM_MESSAGE);
+    for (const r of rows) {
+      if (!r || !r.step_payload) continue;
+      const text = Buffer.from(r.step_payload).toString('utf8');
+      SENDER_UUID_RE.lastIndex = 0;
+      let m;
+      while ((m = SENDER_UUID_RE.exec(text)) !== null) {
+        senders.add(m[1].toLowerCase());
+      }
+    }
+  } catch {}
+  finally { try { db && db.close(); } catch {} }
+  return senders;
 }
 
 // The pictures of a message, in one numbering: those given as base64
@@ -458,12 +1007,57 @@ function agyToolArgs(absPath, entry, callId) {
       const call = calls.find(c => c.id && c.id === String(callId))
         || (synthM ? calls.find(c => c.name) : null);
       if (!call) continue;
-      const args = parseJson(call.args) || {};
+      const g = msg(one(f, 140));
+      let args = parseJson(call.args);
+      if (!args || typeof args !== 'object') {
+        const genericArgs = {};
+        for (const v of all(g, 1)) {
+          const kv = msg(v);
+          const k = str(one(kv, 1));
+          if (k) genericArgs[k] = str(one(kv, 2));
+        }
+        args = genericArgs;
+      }
+      const result = str(one(msg(one(g, 2)), 1));
       const mcp = call.name === 'call_mcp_tool' ? mcpCallOf(args) : null;
-      return mcp ? { server: mcp.server, tool: mcp.tool, args: mcp.args } : { tool: call.name, args };
+      return mcp
+        ? { server: mcp.server, tool: mcp.tool, args: mcp.args, ...(result ? { result } : {}) }
+        : { tool: call.name, args, ...(result ? { result } : {}) };
     }
     return null;
   } catch { return null; } finally { try { db && db.close(); } catch {} }
 }
 
-module.exports = { parseAgyConversation, agyImageAt, agyToolArgs, isAgyConversation, agyConversationsDir, fields, one, all, str, msg, num, isoOf, openDb, trajectoryMeta, stepsOf, callOf, errorText, toolMessageOf, liveStep, STATUS, UNFINISHED };
+module.exports = {
+  parseAgyConversation,
+  agyImageAt,
+  agyToolArgs,
+  isAgyConversation,
+  agyConversationsDir,
+  fields,
+  one,
+  all,
+  str,
+  msg,
+  num,
+  isoOf,
+  openDb,
+  trajectoryMeta,
+  stepsOf,
+  callOf,
+  errorText,
+  toolMessageOf,
+  usageOf,
+  parseCheckpoint,
+  decodeGenMetadataRow,
+  decodeFullGenMetadataRow,
+  latestGenMetadataFromDb,
+  readFullGenMetadata,
+  classifySystemMessage,
+  liveStep,
+  readTurnTelemetry,
+  subagentReportSenders,
+  TYPE,
+  STATUS,
+  UNFINISHED,
+};

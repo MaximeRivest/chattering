@@ -15,6 +15,8 @@ function defaultSemanticNs() {
   catch { return 'default'; }
 }
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const SINGLE_TURN_HARNESSES = ['pi', 'agy', 'claude', 'codex'];
+const ACCOUNT_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 // What the speakers do when a web run finishes with a reply. One ordered
 // ladder, quietest first:
 //   off     — nothing
@@ -47,8 +49,11 @@ const BACKGROUND_AI_UNDECIDED = { decidedAt: null, names: false, memory: false }
 const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
   // The model for notes, titles and memory: Pi's own default until the
-  // person picks one.
+  // person picks one. May also be a non-Pi harness+model pair (agy, claude,
+  // codex) with an optional named account.
   usePiDefault: true,
+  harness: 'pi',
+  account: 'default',
   provider: '',
   model: '',
   thinking: 'off',
@@ -111,9 +116,12 @@ const DEFAULT_SETTINGS = {
   // small fast one; empty: the model above (notes and titles).
   plainSteps: { on: false, provider: '', model: '' },
   // Summaries of conversations attached to another one (design/110,
-  // context-finder.js). provider/model: the model that writes them, best a
-  // small fast one; empty: the model above.
+  // context-finder.js). provider/model (or harness/model): the model that
+  // writes them, best a small fast one; empty: the model above.
   contextSummary: { provider: '', model: '' },
+  // AI commands in documents/notebooks/code (ai-commands.js) and notebook
+  // derivation (notebook-derive.js). Empty: follows the model above.
+  aiCommands: { provider: '', model: '' },
   // Plan limits (design/109): the share of a plan's tightest window kept
   // for people. Work nobody asked for in that moment (titles, memory, plain
   // steps) waits once a plan has less than this left. 0: never waits.
@@ -439,25 +447,78 @@ function normalizeUsageBilling(raw) {
   return { providerModes, monthlyFees };
 }
 
-// A model of its own needs both halves; half a choice is the settings model.
-function normalizePlainSteps(raw) {
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const provider = String(src.provider || '').trim(), model = String(src.model || '').trim();
-  const own = MODEL_NAME.test(provider) && MODEL_NAME.test(model);
-  return { on: src.on === true, provider: own ? provider : '', model: own ? model : '' };
+function normalizeHarness(raw) {
+  const h = String(raw || '').trim().toLowerCase();
+  return SINGLE_TURN_HARNESSES.includes(h) ? h : 'pi';
 }
 
-// A model chosen for one job, or none (the settings model).
-function normalizeModelChoice(raw) {
+function normalizeAccount(raw) {
+  const a = String(raw || '').trim().toLowerCase();
+  return a && a !== 'default' && ACCOUNT_NAME.test(a) ? a : 'default';
+}
+
+// A model choice for one job, or none (follows the main settings model).
+// For Pi: requires both provider and model (returns `{ provider, model }`).
+// For a non-Pi harness (agy, claude, codex): requires model (returns
+// `{ harness, [account], provider: '', model }`).
+function normalizeModelChoice(raw, { allowThinking = false } = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const provider = String(src.provider || '').trim(), model = String(src.model || '').trim();
+  const harness = normalizeHarness(src.harness);
+  const account = normalizeAccount(src.account);
+  const provider = String(src.provider || '').trim();
+  const model = String(src.model || '').trim();
+  const thinking = allowThinking && THINKING_LEVELS.includes(src.thinking) ? src.thinking : '';
+  if (harness !== 'pi') {
+    if (!MODEL_NAME.test(model)) return { provider: '', model: '' };
+    return {
+      harness,
+      ...(account !== 'default' ? { account } : {}),
+      provider: '',
+      model,
+      ...(thinking ? { thinking } : {}),
+    };
+  }
   const own = MODEL_NAME.test(provider) && MODEL_NAME.test(model);
-  return { provider: own ? provider : '', model: own ? model : '' };
+  if (!own) return { provider: '', model: '' };
+  return { provider, model, ...(thinking ? { thinking } : {}) };
+}
+
+// A model of its own needs both halves for Pi, or harness+model for non-Pi.
+function normalizePlainSteps(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return { on: src.on === true, ...normalizeModelChoice(src) };
+}
+
+function normalizeAiCommands(raw) {
+  return normalizeModelChoice(raw, { allowThinking: true });
+}
+
+function targetHasModel(target) {
+  if (!target || typeof target !== 'object') return false;
+  const h = normalizeHarness(target.harness);
+  if (h !== 'pi') return Boolean(String(target.model || '').trim());
+  return Boolean(String(target.provider || '').trim() && String(target.model || '').trim());
+}
+
+function targetLabel(target, fallback = '') {
+  if (!target || typeof target !== 'object') return fallback;
+  const h = normalizeHarness(target.harness);
+  const model = String(target.model || '').trim();
+  if (h !== 'pi') {
+    if (!model) return fallback;
+    const acct = normalizeAccount(target.account);
+    return acct !== 'default' ? `${h}(${acct})/${model}` : `${h}/${model}`;
+  }
+  const provider = String(target.provider || '').trim();
+  if (provider && model) return `${provider}/${model}`;
+  return model || fallback;
 }
 
 function normalizeSettings(input) {
   const src = input && typeof input === 'object' ? input : {};
   const thinking = THINKING_LEVELS.includes(src.thinking) ? src.thinking : DEFAULT_SETTINGS.thinking;
+  const rawHarness = normalizeHarness(src.harness);
+  const rawAccount = normalizeAccount(src.account);
   const provider = String(src.provider || '').trim();
   const model = String(src.model || '').trim();
   const contextTokens = Number(src.contextTokens) > 0
@@ -487,6 +548,7 @@ function normalizeSettings(input) {
   const simplifyPrompt = typeof src.simplifyPrompt === 'string' && src.simplifyPrompt.trim() ? src.simplifyPrompt : DEFAULT_SIMPLIFY_PROMPT;
   const plainSteps = normalizePlainSteps(src.plainSteps);
   const contextSummary = normalizeModelChoice(src.contextSummary);
+  const aiCommands = normalizeAiCommands(src.aiCommands);
   const autoResumeNetwork = src.autoResumeNetwork === true;
   const planReserve = Number.isFinite(Number(src.planReserve)) && src.planReserve !== null && src.planReserve !== '' ? Math.max(0, Math.min(50, Math.round(Number(src.planReserve)))) : DEFAULT_SETTINGS.planReserve;
   const resumePrompt = typeof src.resumePrompt === 'string' && src.resumePrompt.trim() ? src.resumePrompt.trim().slice(0, 4000) : DEFAULT_RESUME_PROMPT;
@@ -507,12 +569,17 @@ function normalizeSettings(input) {
   const anywhere = normalizeAnywhere(src.anywhere);
   const publicLinks = normalizePublicLinks(src.publicLinks);
   const liveTerminal = normalizeLiveTerminal(src.liveTerminal);
-  // A fixed model needs both halves; half a choice is Pi's default.
-  const piDefault = src.usePiDefault === true || !provider || !model;
+  // A non-Pi harness needs a valid model id; Pi needs both provider & model.
+  const nonPi = rawHarness !== 'pi' && src.usePiDefault !== true && MODEL_NAME.test(model);
+  const harness = nonPi ? rawHarness : 'pi';
+  const account = nonPi ? rawAccount : 'default';
+  const piDefault = !nonPi && (src.usePiDefault === true || !provider || !model);
   return {
     settingsVersion: SETTINGS_VERSION,
     usePiDefault: piDefault,
-    provider: piDefault ? '' : provider,
+    harness,
+    account,
+    provider: piDefault || nonPi ? '' : provider,
     model: piDefault ? '' : model,
     thinking,
     contextTokens,
@@ -540,6 +607,7 @@ function normalizeSettings(input) {
     simplifyPrompt,
     plainSteps,
     contextSummary,
+    aiCommands,
     planReserve,
     autoResumeNetwork,
     resumePrompt,
@@ -656,6 +724,9 @@ function buildPiArgs(settings, options = {}) {
 
 function modelLabel(settings, piDefault) {
   const s = normalizeSettings(settings);
+  if (s.harness && s.harness !== 'pi' && s.model) {
+    return targetLabel(s);
+  }
   if (s.usePiDefault) {
     if (piDefault && (piDefault.provider || piDefault.model)) {
       return 'pi default (' + [piDefault.provider, piDefault.model].filter(Boolean).join('/') + ')';
@@ -667,6 +738,13 @@ function modelLabel(settings, piDefault) {
 
 function resolveContextTokens(settings, models, piDefault) {
   const s = normalizeSettings(settings);
+  if (s.harness && s.harness !== 'pi') {
+    const m = String(s.model || '').toLowerCase();
+    if (/gemini/.test(m)) return 1_000_000;
+    if (/gpt-5|codex/.test(m)) return 272_000;
+    if (/claude|opus|sonnet|haiku/.test(m)) return 200_000;
+    return s.contextTokens || DEFAULT_CONTEXT_TOKENS;
+  }
   if (s.usePiDefault) {
     const hit = findModel(models, piDefault && piDefault.provider, piDefault && piDefault.model);
     if (hit && hit.context) return hit.context;
@@ -708,6 +786,7 @@ module.exports = {
   DEFAULT_RESUME_PROMPT,
   DEFAULT_SETTINGS,
   THINKING_LEVELS,
+  SINGLE_TURN_HARNESSES,
   DONE_SOUND_MODES,
   SETTINGS_VERSION,
   LEGACY_DEFAULTS,
@@ -715,6 +794,12 @@ module.exports = {
   migrateSettings,
   normalizeBackgroundAi,
   normalizeWelcome,
+  normalizeHarness,
+  normalizeAccount,
+  normalizeModelChoice,
+  normalizeAiCommands,
+  targetHasModel,
+  targetLabel,
   settingsInputError,
   hasClaudeCodeCredential,
   parseTokenCount,

@@ -59,13 +59,20 @@ class EventBus {
         client.conversationId = wantConv;
         const afterSeq = Number(msg.afterSeq || 0);
         if (client.conversationId) {
-          const missed = this.notebook.eventsSince(afterSeq, { conversationId: client.conversationId, limit: 400 });
+          const prunedFloor = typeof this.notebook.prunedFloorSeq === 'function'
+            ? this.notebook.prunedFloorSeq()
+            : 0;
           const latest = this.notebook.latestSeq(client.conversationId);
-          if (afterSeq > 0 && missed.length === 400 && missed[missed.length - 1].seq < latest) {
-            // Gap too large: tell client to fetch clean snapshot.
+          if (afterSeq > 0 && prunedFloor > 0 && afterSeq < prunedFloor) {
             this._send(ws, { type: 'resync_required', conversationId: client.conversationId, latestSeq: latest });
           } else {
-            this._send(ws, { type: 'subscribed', conversationId: client.conversationId, latestSeq: latest, events: missed });
+            const missed = this.notebook.eventsSince(afterSeq, { conversationId: client.conversationId, limit: 400 });
+            if (afterSeq > 0 && missed.length === 400 && missed[missed.length - 1].seq < latest) {
+              // Gap too large: tell client to fetch clean snapshot.
+              this._send(ws, { type: 'resync_required', conversationId: client.conversationId, latestSeq: latest });
+            } else {
+              this._send(ws, { type: 'subscribed', conversationId: client.conversationId, latestSeq: latest, events: missed });
+            }
           }
         } else {
           this._send(ws, { type: 'subscribed', conversationId: null, latestSeq: this.notebook.latestSeq() });
@@ -92,7 +99,9 @@ class EventBus {
       evt.type === 'approval_requested' ||
       evt.type === 'approval_resolved' ||
       evt.type === 'node_status' ||
-      evt.type === 'node_created'
+      evt.type === 'node_created' ||
+      evt.type === 'delegation_created' ||
+      evt.type === 'delegation_updated'
     );
     const wire = JSON.stringify({ type: 'event', event: evt });
     for (const c of this.clients) {

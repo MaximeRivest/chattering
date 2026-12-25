@@ -164,6 +164,11 @@
     '--mrmd-button-border': 'var(--border)',
     '--mrmd-button-hover': 'var(--surface-3)',
     '--mrmd-button-active': 'var(--surface-3)',
+    '--mrmd-comment-bg': 'color-mix(in srgb, var(--warn) 14%, var(--bg))',
+    '--mrmd-comment-border': 'color-mix(in srgb, var(--warn) 50%, var(--border))',
+    '--mrmd-comment-span-bg': 'color-mix(in srgb, var(--warn) 16%, transparent)',
+    '--mrmd-comment-span-active-bg': 'color-mix(in srgb, var(--warn) 28%, transparent)',
+    '--mrmd-comment-span-border': 'color-mix(in srgb, var(--warn) 65%, transparent)',
 
     // binary e-ink: no half-tones — selection and brackets go solid
     ...(binary ? {
@@ -176,6 +181,12 @@
       // changes under review: no tinted grounds; bars, strike-through and underline say it
       '--mrmd-review-inserted': 'transparent',
       '--mrmd-review-deleted': 'transparent',
+      // comments: crisp borders and underlines, zero translucent wash
+      '--mrmd-comment-bg': 'var(--bg)',
+      '--mrmd-comment-border': 'var(--text)',
+      '--mrmd-comment-span-bg': 'transparent',
+      '--mrmd-comment-span-active-bg': 'transparent',
+      '--mrmd-comment-span-border': 'var(--text)',
     } : {}),
   };
   }

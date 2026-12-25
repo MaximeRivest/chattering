@@ -66,8 +66,10 @@
     askName();
   }
 
+  const roleLabel = role => role === 'edit' ? 'can edit' : role === 'comment' ? 'can comment' : 'can view';
+
   function askName() {
-    const verb = info.role === 'edit' ? 'can edit' : 'can view';
+    const verb = roleLabel(info.role);
     card(`<h1>${esc(info.owner.name)} shared “${esc(info.title)}” with you</h1>
       <p>You ${verb} it, live, with everyone who has the link.</p>
       <form id="nameForm"><label for="nameInput">Your name, shown to the others here</label>
@@ -95,12 +97,16 @@
   }
 
   let myName = 'Someone';
+  function updateSub() {
+    const hint = info.role === 'comment' ? ' · select text to comment' : '';
+    $('sub').textContent = 'Shared by ' + info.owner.name + ' · you ' + roleLabel(info.role) + hint + (info.expiresAt ? ' · until ' + new Date(info.expiresAt).toLocaleDateString() : '');
+  }
   async function begin(name) {
     myName = name;
     card('<p class="sh-wait">Opening…</p>');
     $('head').hidden = false;
     $('title').textContent = info.title;
-    $('sub').textContent = 'Shared by ' + info.owner.name + ' · you ' + (info.role === 'edit' ? 'can edit' : 'can view') + (info.expiresAt ? ' · until ' + new Date(info.expiresAt).toLocaleDateString() : '');
+    updateSub();
     let bundle;
     try { bundle = await loadBundle(); } catch (e) { return stop('Could not open the document', e.message); }
     connect(bundle);
@@ -156,8 +162,32 @@
     if (got.offline) { setState(info.owner.name + '’s computer is not reachable · trying again', 'warn'); retryTimer = setTimeout(() => recheck(bundle, 0), 8000); return; }
     if (got.error) return stop('This link has ended', got.error);
     info = got.info;
-    $('sub').textContent = 'Shared by ' + info.owner.name + ' · you ' + (info.role === 'edit' ? 'can edit' : 'can view');
+    updateSub();
     retryTimer = setTimeout(() => connect(bundle), code === 1008 ? 5000 : 200);
+  }
+
+  async function postComment(payload) {
+    const r = await fetch(base + '/comment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, name: myName }),
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || 'Could not post comment.');
+    return body;
+  }
+
+  function updateCommentsHead(threads) {
+    const btn = $('commentsBtn');
+    if (btn) {
+      const n = (threads || []).length;
+      btn.hidden = n === 0;
+      btn.textContent = `💬 ${n}`;
+    }
+    const addBtn = $('addCommentBtn');
+    if (addBtn) addBtn.hidden = !(info && (info.role === 'comment' || info.role === 'edit'));
   }
 
   function mount(bundle, s) {
@@ -167,19 +197,41 @@
     host.innerHTML = '<div id="editor"></div>';
     $('card').hidden = true;
     host.hidden = false;
+    const isEdit = info.role === 'edit';
+    const isComment = info.role === 'comment';
+    const serverBackedComments = isComment ? {
+      onAdd: ({ pos, quote, text }) => postComment({ op: 'add', pos, quote, text }),
+      onReply: ({ thread, text }) => postComment({ op: 'reply', threadStart: thread.start, threadRaw: thread.raw, text }),
+      onDelete: ({ thread, messageIndex }) => {
+        const msg = thread.messages && thread.messages[messageIndex];
+        if (!msg) return Promise.resolve();
+        return postComment({ op: 'delete', threadStart: thread.start, markerRaw: msg.raw });
+      },
+    } : {};
     editor = bundle.createDocumentEditor($('editor'), {
       doc: s.ytext.toString(),
       extensions: [bundle.collab.yCollab(s.ytext, s.provider.awareness)],
       filename: info.fileName,
+      readonly: !isEdit,
       theme: theme(),
-      placeholder: info.role === 'edit' ? 'Start writing…' : '',
+      placeholder: isEdit ? 'Start writing…' : '',
       lineGutter: false,
       diagrams: DocumentLook.diagrams,
       assetResolver: url => /^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('//') ? url : base + '/asset?src=' + encodeURIComponent(url),
+      comments: {
+        author: () => myName + ' (via link)',
+        canComment: isEdit || isComment,
+        canEdit: isEdit,
+        canResolve: isEdit,
+        onThreadsChange: updateCommentsHead,
+        ...serverBackedComments,
+      },
     });
-    if (info.role !== 'edit') { try { editor.setReadonly(true); } catch {} }
+    if ($('commentsBtn')) $('commentsBtn').onclick = () => editor && editor.comments && editor.comments.togglePanel();
+    if ($('addCommentBtn')) $('addCommentBtn').onclick = () => editor && editor.comments && editor.comments.startAtSelection();
+    updateCommentsHead(editor.comments ? editor.comments.list() : []);
     window.scrollTo(0, scroll);
-    if (info.role === 'edit') { try { editor.focus(); } catch {} }
+    if (isEdit) { try { editor.focus(); } catch {} }
   }
 
   function drawPeople(s) {

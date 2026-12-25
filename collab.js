@@ -399,18 +399,51 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
     d.ydoc.transact(() => { if (diff.remove) yt.delete(diff.index, diff.remove); if (diff.insert) yt.insert(diff.index, diff.insert); }, 'host');
     return true;
   }
+  // A server-enforced edit on a person's behalf (for example, a comment-only
+  // shared link adding or replying to a `<!--! ... !-->` marker without raw
+  // Yjs write access). `mutate(currentText)` returns `{ index, remove, insert }`
+  // or null. Broadcasts over Yjs, attributes the contributor (so disk saves
+  // keep the right owner/audit trail), and flushes immediately if no browser
+  // is currently connected.
+  function applyUserEdit(name, { initialText, user, mutate }) {
+    const wasOpen = docs.has(name);
+    const d = open(name, { initialText });
+    const yt = d.ydoc.getText(TEXT_KEY);
+    const edit = mutate(yt.toString());
+    if (!edit) {
+      if (!wasOpen && !d.conns.size && isFile(name)) close(name);
+      return { changed: false, text: yt.toString() };
+    }
+    const ins = String(edit.insert || '');
+    const rem = Math.max(0, Number(edit.remove) || 0);
+    const idx = Math.max(0, Math.min(yt.length, Number(edit.index) || 0));
+    d.ydoc.transact(() => {
+      if (rem) yt.delete(idx, Math.min(rem, yt.length - idx));
+      if (ins) yt.insert(idx, ins);
+    }, 'server-user');
+    if (user && user.id) {
+      const prev = d.contributors.get(user.id);
+      d.contributors.set(user.id, { user, chars: (prev?.chars || 0) + Math.max(1, ins.length), at: Date.now() });
+    }
+    const nextText = yt.toString();
+    if (!d.conns.size && isFile(name)) close(name);
+    return { changed: true, text: nextText };
+  }
   const shaOf = text => crypto.createHash('sha256').update(text).digest('hex');
   const SAVED_SHAS_KEPT = 64;
+  const SAVED_ECHO_MS = 10000;
   // The host wrote `text` to disk on this document's behalf (the quiet
-  // save, or a person's Ctrl+S). Remembered so the watcher's echo of it is
-  // recognized; several may be in flight, hence a list, not one value.
+  // save, or a person's Ctrl+S). Remembered briefly so a delayed watcher
+  // echo of an in-flight write is recognized, while a later external revert
+  // to an earlier version still lands.
   function markSaved(name, text) {
     const d = docs.get(name);
     text = String(text ?? '');
     if (!d) return markSavedClosed(name, text);
+    const now = Date.now();
     d.diskText = text;
-    d.savedShas.push(shaOf(text));
-    if (d.savedShas.length > SAVED_SHAS_KEPT) d.savedShas.splice(0, d.savedShas.length - SAVED_SHAS_KEPT);
+    d.savedShas.push({ sha: shaOf(text), at: now });
+    while (d.savedShas.length > SAVED_SHAS_KEPT || (d.savedShas.length && now - d.savedShas[0].at > SAVED_ECHO_MS)) d.savedShas.shift();
     scheduleSave(d); // the saved history names the disk text it matches
   }
   // The write finished after the document left memory (its last viewer
@@ -440,8 +473,14 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
     const d = docs.get(name);
     if (!d) return false;
     next = String(next ?? '');
-    if (d.savedShas.includes(shaOf(next))) return false; // our own write, back through the watcher
-    return reconcileDisk(d, next);
+    if (next === d.diskText) return false; // disk matches our last known disk text (typing not yet written stays)
+    const now = Date.now();
+    while (d.savedShas.length && now - d.savedShas[0].at > SAVED_ECHO_MS) d.savedShas.shift();
+    const sha = shaOf(next);
+    if (d.savedShas.some(e => e.sha === sha)) return false; // our own recent write, back through the watcher
+    const changed = reconcileDisk(d, next);
+    if (changed) d.savedShas.length = 0; // disk moved to an outside version; past self-writes are no longer in-flight echoes
+    return changed;
   }
   // Bring the shared text up to the disk's `next`: only what changed on
   // disk since the last disk text known (d.diskText), placed around what
@@ -501,7 +540,7 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
   function has(name) { return docs.has(name); }
   function closeAll() { for (const name of [...docs.keys()]) close(name); }
 
-  return { open, join, text, setText, markSaved, fromDisk, clear, close, closeAll, flushAll, lineageOf: name => docs.get(name)?.lineage || null, people, contributors, stats, has, on: events.on.bind(events), off: events.off.bind(events), textDiff, TEXT_KEY };
+  return { open, join, text, setText, applyUserEdit, markSaved, fromDisk, clear, close, closeAll, flushAll, lineageOf: name => docs.get(name)?.lineage || null, people, contributors, stats, has, on: events.on.bind(events), off: events.off.bind(events), textDiff, TEXT_KEY };
 }
 
 module.exports = { createCollab, textDiff, MSG_LINEAGE, MSG_RESET, MSG_RESET_DONE, CLOSE_STALE };

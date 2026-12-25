@@ -77,3 +77,84 @@ test('text size, wrapping, document width and font', { timeout: 60000 }, async t
   assert.equal(await ev(`document.querySelector('.settings-pane [data-fv="wrap"]').checked`), false);
   assert.deepEqual(b.exceptions, []);
 });
+
+test('wide markdown tables stay inside the reading column without clipping unwrapped code', { timeout: 60000 }, async t => {
+  const b = await viewerBrowser(t);
+  const { evaluate: ev, until } = b;
+  const wideTableMd = [
+    '# Wide Table',
+    '',
+    'This prose paragraph must wrap inside the reading column even when a wide multi-column table appears below it.',
+    '',
+    '| System (40 never-before-seen online stores) | Clarity Ranking (0 = random, 1 = perfect) | Average Star Miss (1–4 scale, lower is better) | Appeal Ranking (higher is better) | Cost for 40 Stores |',
+    '|---|---|---|---|---|',
+    '| **Two random halves of real shoppers (human ceiling)** | **0.82** | **0.30 stars** | **0.30** | Hundreds of $ |',
+    '| **Local Qwen4B Crowd → 1-Call Opus (combined)** | **0.83** | **0.24 stars** | **0.60** | **$0.62 (1.5¢/store)** |',
+    '',
+    'Closing note.',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(b.work, 'table.md'), wideTableMd);
+  fs.writeFileSync(path.join(b.work, 'unwrapped.py'), 'x = "' + 'long_token_'.repeat(40) + '"\n');
+
+  await until(`sessions.length && nav.current()`);
+  await ev(`localStorage.removeItem('chattering.fileView.v1'); applyFileViewStyle()`);
+  await b.open('table.md', { project: null });
+  await until(`docState && docState.editor && document.querySelector('.cm-table')`, 'table did not render');
+
+  const measure = () => ev(`(() => {
+    const host = document.querySelector('.doc-editor-host');
+    const content = document.querySelector('.cm-content');
+    const widget = document.querySelector('.cm-table-widget');
+    const th = document.querySelector('.cm-table th');
+    const td = document.querySelector('.cm-table td');
+    const prose = [...document.querySelectorAll('.cm-line')].find(l => l.textContent.includes('This prose paragraph'));
+    return {
+      hostClientW: host.clientWidth,
+      hostScrollW: host.scrollWidth,
+      contentW: Math.round(content.getBoundingClientRect().width),
+      proseW: Math.round(prose.getBoundingClientRect().width),
+      widgetW: Math.round(widget.getBoundingClientRect().width),
+      widgetScrollW: widget.scrollWidth,
+      widgetOverflowX: getComputedStyle(widget).overflowX,
+      thWhiteSpace: getComputedStyle(th).whiteSpace,
+      tdWhiteSpace: getComputedStyle(td).whiteSpace,
+      thWordBreak: getComputedStyle(th).wordBreak,
+      thOverflowWrap: getComputedStyle(th).overflowWrap,
+    };
+  })()`);
+
+  // Desktop reading column: no horizontal blowout on the host or prose lines.
+  const desktop = await measure();
+  assert.ok(desktop.hostScrollW <= desktop.hostClientW + 1, `desktop host overflowed: ${JSON.stringify(desktop)}`);
+  assert.ok(desktop.proseW <= desktop.hostClientW, `desktop prose blew out: ${JSON.stringify(desktop)}`);
+  assert.equal(desktop.widgetOverflowX, 'auto');
+  assert.equal(desktop.thWhiteSpace, 'normal');
+  assert.equal(desktop.tdWhiteSpace, 'normal');
+  assert.equal(desktop.thWordBreak, 'normal');
+  assert.equal(desktop.thOverflowWrap, 'break-word');
+
+  // Narrow viewport (<=768px mobile media query): prose still fits, table scrolls inside its widget.
+  await b.size(390, 800, true);
+  await new Promise(r => setTimeout(r, 150));
+  const narrow = await measure();
+  assert.ok(narrow.hostScrollW <= narrow.hostClientW + 1, `narrow host overflowed: ${JSON.stringify(narrow)}`);
+  assert.ok(narrow.proseW <= narrow.hostClientW, `narrow prose blew out: ${JSON.stringify(narrow)}`);
+  assert.ok(narrow.widgetScrollW > narrow.widgetW, `wide table should scroll inside .cm-table-widget on 390px: ${JSON.stringify(narrow)}`);
+  assert.equal(narrow.thWhiteSpace, 'normal');
+  assert.equal(narrow.tdWhiteSpace, 'normal');
+
+  // Unwrapped code files must keep full-width .cm-content (not clamped to 100%).
+  await b.size(1280, 800, false);
+  await b.open('unwrapped.py', { project: null });
+  await until(`fileWs && fileWs.kind === 'code' && fileWs.editor`, 'code file did not open');
+  await ev(`fileWs.editor.setLineWrapping(false)`);
+  await new Promise(r => setTimeout(r, 150));
+  const code = await ev(`(() => {
+    const sc = document.querySelector('.code-host .cm-scroller');
+    const ct = document.querySelector('.code-host .cm-content');
+    return { scClientW: sc.clientWidth, scScrollW: sc.scrollWidth, ctW: Math.round(ct.getBoundingClientRect().width) };
+  })()`);
+  assert.ok(code.ctW > code.scClientW + 200, `unwrapped code .cm-content was clamped: ${JSON.stringify(code)}`);
+  assert.deepEqual(b.exceptions, []);
+});

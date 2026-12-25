@@ -85,7 +85,7 @@ async function connect(args) {
     await sleep(2000);
     let r;
     try { r = await call({ server: address }, 'POST', '/api/hotkeys/pair/poll', { pairing: start.pairing }); }
-    catch (e) { if (e.status) throw e; continue; } // the network blinked: ask again
+    catch (e) { if (e.status && e.status < 500) throw e; continue; } // the network or proxy blinked: ask again
     if (r.state === 'waiting') continue;
     if (r.state === 'denied') throw new Error('The code was refused on the page.');
     if (r.state === 'expired') throw new Error('The code expired. Run connect again.');
@@ -225,8 +225,53 @@ function createHelper({ desk, readLink = () => readJson(linkFile()) }) {
     }
   }
 
+  // Long-poll conversation notifications and show them natively on this desktop
+  // (e.g. mako on niri) so they appear across all workspaces. Clicking one
+  // focuses Chattering and navigates it to that conversation.
+  async function followNotifications({ stop }) {
+    let since = -1, wait = 2000;
+    const tagIds = new Map(); // tag → notify-send id
+    while (!stop.stopped) {
+      const cur = link || readLink();
+      if (!cur) { await sleep(5000); since = -1; continue; }
+      try {
+        const r = await call(cur, 'GET', `/api/hotkeys/device/notifications?since=${since}&wait=${LONG_POLL_S}`, null, { timeoutMs: (LONG_POLL_S + 10) * 1000 });
+        wait = 2000;
+        if (typeof r.seq === 'number') since = r.seq;
+        for (const n of (r.notifications || [])) {
+          const replace = n.tag ? (tagIds.get(n.tag) || 0) : 0;
+          const id = await desk.notify(n.title || 'Chattering', n.body || '', {
+            replace,
+            ms: 10000,
+            action: 'Open',
+            onClick: async () => {
+              let delivered = 0;
+              try {
+                const res = await call(cur, 'POST', '/api/hotkeys/device/open', { key: n.key || null, url: n.url || '/' });
+                delivered = res && res.delivered ? res.delivered : 0;
+              } catch {}
+              const focused = desk.focusChattering ? await desk.focusChattering().catch(() => false) : false;
+              if (!delivered && !focused) {
+                const url = typeof n.url === 'string' && n.url.startsWith('/') ? n.url : '/';
+                openInBrowser(cur.server.replace(/\/+$/, '') + url);
+              }
+            },
+          });
+          if (n.tag && id) {
+            tagIds.set(n.tag, id);
+            if (tagIds.size > 50) tagIds.delete(tagIds.keys().next().value);
+          }
+        }
+      } catch (e) {
+        if (e.status === 401 || e.status === 404) { await sleep(15000); since = -1; continue; }
+        await sleep(wait);
+        wait = Math.min(wait * 2, 60000);
+      }
+    }
+  }
+
   return {
-    press, follow, applyAll, reportStatus,
+    press, follow, followNotifications, applyAll, reportStatus,
     get bindings() { return bindings; }, get spells() { return spells; }, get frog() { return frogSettings; },
     get link() { return link; }, get person() { return person; },
     get busy() { return busy; }, set busy(v) { busy = v; },
@@ -643,6 +688,7 @@ async function runHelper() {
   process.on('SIGTERM', quit);
   process.on('SIGINT', quit);
   log(`running on ${desk.label}`);
+  if (desk.supported && desk.notify) helper.followNotifications({ stop }).catch(() => {});
   await helper.follow({ stop });
 }
 

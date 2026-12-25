@@ -7,6 +7,10 @@ const fsp = fs.promises;
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { homeDir } = require('./sandbox.js');
+const {
+  DEFAULT_MEMORY_BUDGET_CHARS,
+  assembleProjectMemory,
+} = require('../protocol/project-memory.js');
 
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', '.venv', 'venv', 'target', 'dist', 'build', '.next',
@@ -123,12 +127,18 @@ async function ensureLooseDir(convId, env = process.env) {
 
 // Load project memory for ANY folder — works identically for EVERY AI agent!
 // Combines ~/notes/chattering/projects/<slug>-*/{overview,intent,environment,status}.md
-// and local AGENTS.md / CLAUDE.md when present.
-async function loadProjectMemory(cwd, env = process.env, { skipHubNotes = false } = {}) {
+// and local AGENTS.md / CLAUDE.md when present, with section- and tier-aware
+// budgeting (never slicing mid-word or letting Intent evidence starve status/env).
+async function loadProjectMemory(cwd, env = process.env, {
+  skipHubNotes = false,
+  budgetChars = DEFAULT_MEMORY_BUDGET_CHARS,
+  raw = false,
+} = {}) {
   if (!cwd || !path.isAbsolute(cwd)) return null;
   const name = path.basename(cwd);
-  const sections = [];
-  const sources = [];
+  const hubDocs = [];
+  const localRules = [];
+  let readme = null;
 
   // 1. Chattering notes project memory (skipped when the hub already loaded shared NOTES_DIR memory)
   if (!skipHubNotes) {
@@ -143,8 +153,7 @@ async function loadProjectMemory(cwd, env = process.env, { skipHubNotes = false 
           try {
             const txt = (await fsp.readFile(fp, 'utf8')).trim();
             if (txt) {
-              sections.push(`## ${fname.replace(/\.md$/, '')}\n${txt}`);
-              sources.push(fp);
+              hubDocs.push({ kind: fname.replace(/\.md$/, ''), text: txt, path: fp });
             }
           } catch {}
         }
@@ -158,35 +167,36 @@ async function loadProjectMemory(cwd, env = process.env, { skipHubNotes = false 
     try {
       const txt = (await fsp.readFile(fp, 'utf8')).trim();
       if (txt) {
-        sections.push(`## ${fname}\n${txt.slice(0, 8000)}`);
-        sources.push(fp);
+        localRules.push({ name: fname, text: txt, path: fp });
       }
     } catch {}
   }
 
-  if (!sections.length) {
-    // Fallback: README.md snippet so every project still has useful quick context
-    const readme = path.join(cwd, 'README.md');
+  // 3. Fallback: README.md snippet ONLY when neither hub docs nor local rules exist.
+  // When `raw` is true (bridged mode), we still read README if no localRules exist so
+  // the bridge can use it strictly as a fallback when hubDocs is also empty.
+  if (!hubDocs.length && !localRules.length) {
+    const readmePath = path.join(cwd, 'README.md');
     try {
-      const txt = (await fsp.readFile(readme, 'utf8')).trim();
+      const txt = (await fsp.readFile(readmePath, 'utf8')).trim();
       if (txt) {
-        sections.push(`## README.md\n${txt.slice(0, 6000)}`);
-        sources.push(readme);
+        readme = { name: 'README.md', text: txt, path: readmePath };
       }
     } catch {}
   }
 
-  if (!sections.length) return null;
-  const fullText = sections.join('\n\n').slice(0, 24000);
-  return {
-    id: `mem_${name}`,
-    kind: 'project-memory',
-    label: `Project Memory · ${name}`,
+  if (raw) {
+    if (!hubDocs.length && !localRules.length && !readme) return null;
+    return { projectName: name, hubDocs, localRules, readme };
+  }
+
+  return assembleProjectMemory({
     projectName: name,
-    sources,
-    charCount: fullText.length,
-    text: fullText,
-  };
+    hubDocs,
+    localRules,
+    readme,
+    budgetChars,
+  });
 }
 
 function confinePath(cwd, relPath) {

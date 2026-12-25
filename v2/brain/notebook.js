@@ -13,6 +13,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { providerErrorText } = require('../protocol/schema.js');
 
 function makeId(prefix = '') {
   return (prefix ? prefix + '_' : '') + crypto.randomBytes(8).toString('hex');
@@ -25,6 +26,72 @@ function nowIso() {
 function safeParse(str, fallback) {
   if (str == null || str === '') return fallback;
   try { return JSON.parse(str); } catch { return fallback; }
+}
+
+// Keep FTS5 focused on the real message body when an imported external session
+// carries an inline `<project_memory>` block at the front of Turn 1.
+function ftsBodyOf(text) {
+  const s = String(text || '');
+  const stripped = s.includes('<project_memory')
+    ? s.replace(/<project_memory\b[^>]*>[\s\S]*?<\/project_memory>\s*/g, '').trim()
+    : s;
+  return (stripped || s).slice(0, 20000);
+}
+
+function externalizeNodeImages(conversationId, node) {
+  if (!node || !Array.isArray(node.parts) || !node.parts.length || !conversationId || !node.id) return node;
+  let changed = false;
+  const parts = node.parts.map((part, idx) => {
+    if (!part || part.kind !== 'image') return part;
+    const hasInlineData = typeof part.data === 'string' && part.data.length > 0;
+    const hasDataPreview = typeof part.preview === 'string' && part.preview.startsWith('data:');
+    if (!hasInlineData && !hasDataPreview) return part;
+    changed = true;
+    const { data: _omit, ...rest } = part;
+    return {
+      ...rest,
+      preview: `/api/v2/conversations/${encodeURIComponent(conversationId)}/nodes/${encodeURIComponent(node.id)}/images/${idx}`,
+    };
+  });
+  return changed ? { ...node, parts } : node;
+}
+
+function externalizeSnapshotImages(snap) {
+  if (!snap || !snap.conversation || !Array.isArray(snap.nodes)) return snap;
+  const convId = snap.conversation.id;
+  let anyChanged = false;
+  const nodes = snap.nodes.map(n => {
+    const ext = externalizeNodeImages(convId, n);
+    if (ext !== n) anyChanged = true;
+    return ext;
+  });
+  return anyChanged ? { ...snap, nodes } : snap;
+}
+
+function externalizeEventPayload(conversationId, payload) {
+  if (!payload || typeof payload !== 'object') return payload || {};
+  if (payload.node && typeof payload.node === 'object') {
+    const extNode = externalizeNodeImages(conversationId, payload.node);
+    if (extNode !== payload.node) return { ...payload, node: extNode };
+  }
+  return payload;
+}
+
+function extractNodeImage(node, idx) {
+  if (!node || !Array.isArray(node.parts)) return null;
+  const part = node.parts[Number(idx)];
+  if (!part || part.kind !== 'image') return null;
+  if (typeof part.data === 'string' && part.data.length > 0) {
+    const mimeType = typeof part.mimeType === 'string' && part.mimeType.startsWith('image/')
+      ? part.mimeType
+      : 'image/png';
+    return { mimeType, buffer: Buffer.from(part.data, 'base64') };
+  }
+  if (typeof part.preview === 'string' && part.preview.startsWith('data:')) {
+    const m = /^data:([^;,]+);base64,(.+)$/s.exec(part.preview);
+    if (m) return { mimeType: m[1], buffer: Buffer.from(m[2], 'base64') };
+  }
+  return null;
 }
 
 class MasterNotebook {
@@ -41,9 +108,22 @@ class MasterNotebook {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this._migrate();
     this._listeners = new Set();
+    this._lastStreamingSeq = new Map();
+    this._eventsSincePrune = 0;
+    this._prunedUpToSeq = 0;
+    this._pruneTimer = null;
+    this._closed = false;
+    if (dbPath !== ':memory:') {
+      this._scheduleStartupPrune();
+    }
   }
 
   close() {
+    this._closed = true;
+    if (this._pruneTimer) {
+      clearTimeout(this._pruneTimer);
+      this._pruneTimer = null;
+    }
     this.db.close();
   }
 
@@ -192,6 +272,45 @@ class MasterNotebook {
         body,
         tokenize = 'unicode61'
       );
+
+      CREATE TABLE IF NOT EXISTS delegations (
+        id TEXT PRIMARY KEY,
+        root_conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        parent_node_id TEXT,
+        parent_tool_call_id TEXT,
+        parent_delegation_id TEXT,
+        child_conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        child_node_id TEXT,
+        depth INTEGER NOT NULL DEFAULT 1,
+        title TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT '',
+        prompt TEXT NOT NULL DEFAULT '',
+        parent_agent_id TEXT NOT NULL DEFAULT '',
+        agent_id TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        model_id TEXT,
+        model_label TEXT,
+        effort TEXT NOT NULL DEFAULT 'normal',
+        access_mode TEXT NOT NULL DEFAULT 'full',
+        cwd TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'running',
+        review TEXT NOT NULL DEFAULT 'unreviewed',
+        review_note TEXT,
+        paused INTEGER NOT NULL DEFAULT 0,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        result_summary TEXT,
+        error_text TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_deleg_root ON delegations(root_conversation_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_deleg_parent ON delegations(parent_conversation_id, created_at ASC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_deleg_child ON delegations(child_conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_deleg_parent_del ON delegations(parent_delegation_id);
     `);
 
     // Additive multi-user + prompt-mode columns (idempotent on existing DBs).
@@ -239,28 +358,100 @@ class MasterNotebook {
   // ---- Timeline Events (strictly monotonic seq) ----
   appendEvent(conversationId, type, payload) {
     const ts = nowIso();
+    const wirePayload = externalizeEventPayload(conversationId, payload || {});
     const stmt = this.db.prepare(
       'INSERT INTO timeline_events (conversation_id, type, payload_json, created_at) VALUES (?, ?, ?, ?)'
     );
-    const info = stmt.run(conversationId, type, JSON.stringify(payload || {}), ts);
+    const info = stmt.run(conversationId, type, JSON.stringify(wirePayload), ts);
+    const seq = Number(info.lastInsertRowid);
+
+    // Coalesce ephemeral streaming `node_updated` snapshots for the same node so
+    // a 35ms streaming flush loop never writes hundreds of megabytes of redundant
+    // intermediate rows into `timeline_events`. Each `node_updated` / `node_status`
+    // carries the complete current node state, so removing the superseded streaming
+    // row preserves exact monotonic `seq` ordering and lossless `afterSeq` catch-up.
+    const nodeId = wirePayload && wirePayload.node && wirePayload.node.id ? wirePayload.node.id : null;
+    if (nodeId && type === 'node_updated') {
+      const prevSeq = this._lastStreamingSeq.get(nodeId);
+      if (prevSeq && prevSeq < seq) {
+        try { this.db.prepare('DELETE FROM timeline_events WHERE seq = ?').run(prevSeq); } catch {}
+      }
+      this._lastStreamingSeq.set(nodeId, seq);
+    } else if (nodeId && type === 'node_status') {
+      const prevSeq = this._lastStreamingSeq.get(nodeId);
+      if (prevSeq && prevSeq < seq) {
+        try { this.db.prepare('DELETE FROM timeline_events WHERE seq = ?').run(prevSeq); } catch {}
+      }
+      this._lastStreamingSeq.delete(nodeId);
+    }
+
+    this._eventsSincePrune += 1;
+    if (this._eventsSincePrune >= 200) {
+      this._eventsSincePrune = 0;
+      try { this.pruneEvents({ maxTotal: 2000, batchLimit: 2000 }); } catch {}
+    }
+
     const evt = {
-      seq: Number(info.lastInsertRowid),
+      seq,
       conversationId,
       type,
-      payload: payload || {},
+      payload: wirePayload,
       createdAt: ts,
     };
     this._emit(evt);
     return evt;
   }
 
+  prunedFloorSeq() {
+    return Number(this._prunedUpToSeq || 0);
+  }
+
+  pruneEvents({ maxTotal = 2000, batchLimit = 2000 } = {}) {
+    const keep = Math.max(100, Number(maxTotal) || 2000);
+    const limit = Math.max(100, Number(batchLimit) || 2000);
+    const cutoffRow = this.db.prepare(
+      'SELECT seq FROM timeline_events ORDER BY seq DESC LIMIT 1 OFFSET ?'
+    ).get(keep);
+    if (!cutoffRow || !cutoffRow.seq) return { deleted: 0, more: false };
+    const cutoffSeq = Number(cutoffRow.seq);
+    const batchMaxRow = this.db.prepare(
+      'SELECT MAX(seq) AS maxSeq, COUNT(*) AS cnt FROM (SELECT seq FROM timeline_events WHERE seq <= ? ORDER BY seq ASC LIMIT ?)'
+    ).get(cutoffSeq, limit);
+    if (!batchMaxRow || !batchMaxRow.cnt) return { deleted: 0, more: false };
+    const maxDelSeq = Number(batchMaxRow.maxSeq);
+    const info = this.db.prepare('DELETE FROM timeline_events WHERE seq <= ?').run(maxDelSeq);
+    const deleted = Number(info.changes || 0);
+    if (maxDelSeq > this._prunedUpToSeq) this._prunedUpToSeq = maxDelSeq;
+    return { deleted, more: maxDelSeq < cutoffSeq };
+  }
+
+  _scheduleStartupPrune() {
+    // Drain any historical `timeline_events` backlog in small non-blocking slices
+    // so server startup stays instantaneous even on multi-GB legacy databases.
+    const step = () => {
+      this._pruneTimer = null;
+      if (this._closed) return;
+      try {
+        const res = this.pruneEvents({ maxTotal: 2000, batchLimit: 1500 });
+        if (res.more) {
+          this._pruneTimer = setTimeout(step, 50);
+          if (this._pruneTimer.unref) this._pruneTimer.unref();
+        }
+      } catch {}
+    };
+    this._pruneTimer = setTimeout(step, 1500);
+    if (this._pruneTimer.unref) this._pruneTimer.unref();
+  }
+
   latestSeq(conversationId = null) {
     if (conversationId) {
       const row = this.db.prepare('SELECT MAX(seq) AS s FROM timeline_events WHERE conversation_id = ?').get(conversationId);
-      return Number(row && row.s ? row.s : 0);
+      const s = Number(row && row.s ? row.s : 0);
+      return Math.max(s, this._prunedUpToSeq || 0);
     }
     const row = this.db.prepare('SELECT MAX(seq) AS s FROM timeline_events').get();
-    return Number(row && row.s ? row.s : 0);
+    const s = Number(row && row.s ? row.s : 0);
+    return Math.max(s, this._prunedUpToSeq || 0);
   }
 
   eventsSince(afterSeq = 0, { conversationId = null, limit = 500 } = {}) {
@@ -369,6 +560,179 @@ class MasterNotebook {
     this.appendEvent(id, 'conversation_deleted', { id });
   }
 
+  // Duplicate a conversation up to `nodeId` (or its current head) into a new,
+  // independent v2 conversation. Native bindings are copied ONLY when
+  // `copyNativeBindings` is true (same OS account) and are tagged `forkOnly` so
+  // the fork never mutates the source conversation's native session in place —
+  // its first turn will cleanly `nativeFork` (Pi/Claude/Codex/Muse) or hand off
+  // via Master Notebook (Antigravity / cross-account).
+  forkConversation(sourceConvId, {
+    nodeId = null,
+    title = null,
+    cwd = undefined,
+    projectId = undefined,
+    ownerId = undefined,
+    ownerAccount = undefined,
+    copyNativeBindings = true,
+  } = {}) {
+    const source = this.getConversation(sourceConvId);
+    if (!source) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+
+    const cutNodeId = nodeId || source.headNodeId || null;
+    let pathNodes = [];
+    if (cutNodeId) {
+      const targetNode = this.getNode(cutNodeId);
+      if (!targetNode || targetNode.conversationId !== sourceConvId) {
+        throw Object.assign(new Error('Message not found in this conversation.'), { status: 404 });
+      }
+      pathNodes = this.getPathToNode(sourceConvId, cutNodeId);
+    }
+
+    const cleanBaseTitle = String(source.title || 'New conversation').replace(/^⤔\s*/, '').trim() || 'New conversation';
+    const forkTitle = title != null && String(title).trim()
+      ? String(title).trim()
+      : `⤔ ${cleanBaseTitle}`;
+    const forkCwd = cwd !== undefined ? String(cwd || '') : String(source.cwd || '');
+    const forkProjectId = projectId !== undefined ? String(projectId || '') : String(source.projectId || '');
+    const forkOwnerId = ownerId !== undefined ? String(ownerId || '') : String(source.ownerId || '');
+    const forkOwnerAccount = ownerAccount !== undefined ? String(ownerAccount || '') : String(source.ownerAccount || '');
+
+    const newConvId = makeId('conv');
+    const ts = nowIso();
+    const forkMeta = {
+      forkedFrom: {
+        conversationId: source.id,
+        nodeId: cutNodeId,
+        title: source.title || 'New conversation',
+        forkedAt: ts,
+      },
+    };
+
+    const nodeIdMap = new Map();
+    let newHeadNodeId = null;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`
+        INSERT INTO conversations (id, title, cwd, project_id, head_node_id, source_origin, source_key, owner_id, owner_account, mode_key, meta_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, NULL, 'v2', NULL, ?, ?, ?, ?, ?, ?)
+      `).run(
+        newConvId,
+        forkTitle,
+        forkCwd,
+        forkProjectId,
+        forkOwnerId,
+        forkOwnerAccount,
+        String(source.modeKey || ''),
+        JSON.stringify(forkMeta),
+        ts,
+        ts
+      );
+      this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)')
+        .run(newConvId, '', forkTitle, '');
+
+      const insertNodeStmt = this.db.prepare(`
+        INSERT INTO nodes (
+          id, conversation_id, parent_id, kind, status, author,
+          agent_id, account_id, model_id, model_label, effort, access_mode,
+          text, parts_json, blocks_json, usage_json, handoff_receipt_json, native_bookmark_json, error_text,
+          created_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const insertFtsStmt = this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)');
+
+      let prevNewId = null;
+      for (const n of pathNodes) {
+        const nextId = makeId('n');
+        nodeIdMap.set(n.id, nextId);
+        const wasLive = n.status === 'running' || n.status === 'waiting_approval';
+        const status = wasLive ? 'incomplete' : n.status;
+        const errorText = wasLive ? (n.errorText || 'Forked while in progress.') : n.errorText;
+        const finishedAt = wasLive ? ts : (n.finishedAt || null);
+        const bookmark = (copyNativeBindings && n.nativeBookmark && typeof n.nativeBookmark === 'object')
+          ? { ...n.nativeBookmark, forkOnly: true }
+          : null;
+
+        insertNodeStmt.run(
+          nextId,
+          newConvId,
+          prevNewId,
+          n.kind,
+          status,
+          n.author,
+          n.agentId,
+          n.accountId,
+          n.modelId,
+          n.modelLabel,
+          n.effort,
+          n.accessMode,
+          String(n.text || ''),
+          JSON.stringify(n.parts || []),
+          JSON.stringify(n.blocks || []),
+          n.usage ? JSON.stringify(n.usage) : null,
+          n.handoffReceipt ? JSON.stringify(n.handoffReceipt) : null,
+          bookmark ? JSON.stringify(bookmark) : null,
+          errorText,
+          n.createdAt || ts,
+          n.updatedAt || ts,
+          finishedAt
+        );
+        if (String(n.text || '').trim()) {
+          insertFtsStmt.run(newConvId, nextId, '', ftsBodyOf(n.text));
+        }
+        prevNewId = nextId;
+        newHeadNodeId = nextId;
+      }
+
+      if (newHeadNodeId) {
+        this.db.prepare('UPDATE conversations SET head_node_id = ? WHERE id = ?').run(newHeadNodeId, newConvId);
+      }
+
+      if (copyNativeBindings && nodeIdMap.size > 0) {
+        const srcBindings = this.db.prepare('SELECT * FROM native_bindings WHERE conversation_id = ?').all(sourceConvId);
+        const insertBindStmt = this.db.prepare(`
+          INSERT INTO native_bindings (conversation_id, agent_id, account_id, os_account, synced_node_id, native_session_id, native_session_path, meta_json, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const b of srcBindings) {
+          const mappedNodeId = nodeIdMap.get(b.synced_node_id);
+          if (!mappedNodeId) continue;
+          const origMeta = safeParse(b.meta_json, {});
+          const nextMeta = {
+            ...(origMeta && typeof origMeta === 'object' ? origMeta : {}),
+            forkOnly: true,
+            forkedFromConversationId: sourceConvId,
+          };
+          insertBindStmt.run(
+            newConvId,
+            b.agent_id,
+            b.account_id || 'default',
+            String(b.os_account || ''),
+            mappedNodeId,
+            b.native_session_id,
+            b.native_session_path || null,
+            JSON.stringify(nextMeta),
+            b.updated_at || ts
+          );
+        }
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+
+    const conversation = this.getConversation(newConvId);
+    this.appendEvent(newConvId, 'conversation_created', { conversation });
+    return {
+      conversation,
+      headNodeId: newHeadNodeId,
+      copiedNodes: pathNodes.length,
+      nodeIdMap: Object.fromEntries(nodeIdMap),
+    };
+  }
+
   listConversations({ projectId = null, ownerId = null, includeLegacyUnowned = false, includeArchived = false, limit = 200 } = {}) {
     const where = [];
     const params = [];
@@ -387,8 +751,17 @@ class MasterNotebook {
         (SELECT COUNT(*) FROM nodes n WHERE n.conversation_id = c.id) AS node_count,
         (SELECT COUNT(*) FROM nodes n WHERE n.conversation_id = c.id AND n.status IN ('running', 'waiting_approval')) AS active_runs,
         (SELECT COUNT(*) FROM approvals a WHERE a.conversation_id = c.id AND a.state = 'pending') AS pending_approvals,
-        (SELECT n.text FROM nodes n WHERE n.conversation_id = c.id AND n.text != '' ORDER BY n.created_at DESC LIMIT 1) AS last_preview
+        (SELECT n.text FROM nodes n WHERE n.conversation_id = c.id AND n.text != '' ORDER BY n.created_at DESC LIMIT 1) AS last_preview,
+        d.id AS delegation_id,
+        d.root_conversation_id AS delegation_root_id,
+        d.parent_conversation_id AS delegation_parent_id,
+        d.depth AS delegation_depth,
+        d.status AS delegation_status,
+        (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id) AS delegation_count,
+        (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id AND cd.status IN ('running', 'waiting_approval')) AS active_delegations,
+        (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id AND cd.status = 'waiting_approval') AS waiting_delegation_approvals
       FROM conversations c
+      LEFT JOIN delegations d ON d.child_conversation_id = c.id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY c.pinned DESC, c.updated_at DESC
       LIMIT ?
@@ -400,12 +773,23 @@ class MasterNotebook {
       activeRuns: Number(row.active_runs || 0),
       pendingApprovals: Number(row.pending_approvals || 0),
       preview: String(row.last_preview || '').slice(0, 140),
+      isDelegated: !!row.delegation_id,
+      delegationId: row.delegation_id || null,
+      delegationRootId: row.delegation_root_id || null,
+      delegationParentId: row.delegation_parent_id || null,
+      delegationDepth: Number(row.delegation_depth || 0),
+      delegationStatus: row.delegation_status || null,
+      delegationCount: Number(row.delegation_count || 0),
+      activeDelegations: Number(row.active_delegations || 0),
+      waitingDelegationApprovals: Number(row.waiting_delegation_approvals || 0),
     }));
   }
 
   // ---- Nodes (the branching tree) ----
   _hydrateNode(row) {
     if (!row) return null;
+    // Older runs may hold a whole gateway page. Leave the record intact.
+    const errorText = providerErrorText(row.error_text) || null;
     return {
       id: row.id,
       conversationId: row.conversation_id,
@@ -425,14 +809,14 @@ class MasterNotebook {
       usage: safeParse(row.usage_json, null),
       handoffReceipt: safeParse(row.handoff_receipt_json, null),
       nativeBookmark: safeParse(row.native_bookmark_json, null),
-      errorText: row.error_text || null,
+      errorText,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       finishedAt: row.finished_at || null,
       // snake_case aliases for handoff projector convenience
       agent_id: row.agent_id || null,
       model_label: row.model_label || null,
-      error_text: row.error_text || null,
+      error_text: errorText,
     };
   }
 
@@ -486,7 +870,7 @@ class MasterNotebook {
     }
 
     if (String(text || '').trim()) {
-      this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(conversationId, nodeId, '', String(text).slice(0, 20000));
+      this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(conversationId, nodeId, '', ftsBodyOf(text));
     }
 
     const node = this.getNode(nodeId);
@@ -534,7 +918,7 @@ class MasterNotebook {
     if (patch.text !== undefined && ['completed', 'incomplete', 'cancelled', 'failed'].includes(status)) {
       this.db.prepare('DELETE FROM search_fts WHERE conversation_id = ? AND node_id = ?').run(cur.conversationId, id);
       if (text.trim()) {
-        this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(cur.conversationId, id, '', text.slice(0, 20000));
+        this.db.prepare('INSERT INTO search_fts (conversation_id, node_id, title, body) VALUES (?, ?, ?, ?)').run(cur.conversationId, id, '', ftsBodyOf(text));
       }
     }
 
@@ -604,6 +988,7 @@ class MasterNotebook {
       const conv = this.getConversation(conversationId);
       if (osAccount !== null && String((conv && conv.ownerAccount) || '') !== String(osAccount || '')) return null;
       if (onlyIfTip) {
+        if (bm.forkOnly) return null;
         if (bm.entryId && !bm.sessionId) return null;
         const latest = this.db.prepare(`
           SELECT synced_node_id, updated_at FROM native_bindings
@@ -624,6 +1009,7 @@ class MasterNotebook {
         nativeSessionId: bmSessionId,
         nativeSessionPath: bm.sessionPath || null,
         meta: {
+          ...(bm.forkOnly ? { forkOnly: true } : {}),
           ...(bm.turnId ? { nativeTurnId: bm.turnId } : {}),
           ...(Number.isInteger(bm.lineCount) ? { nativeLineCount: bm.lineCount } : {}),
           ...(bm.entryId ? { nativeEntryId: bm.entryId } : {}),
@@ -635,7 +1021,13 @@ class MasterNotebook {
       // Never drive another OS account's native session file (design/108).
       return null;
     }
+    const rowMeta = safeParse(row.meta_json, {});
     if (onlyIfTip) {
+      if (rowMeta && rowMeta.forkOnly) {
+        // Forked conversations must never mutate their source conversation's
+        // native session in place; they fork natively or hand off instead.
+        return null;
+      }
       const latest = this.db.prepare(`
         SELECT synced_node_id FROM native_bindings
         WHERE conversation_id = ? AND agent_id = ? AND account_id = ? AND native_session_id = ?
@@ -657,12 +1049,12 @@ class MasterNotebook {
       syncedNodeId: row.synced_node_id,
       nativeSessionId: row.native_session_id,
       nativeSessionPath: row.native_session_path || null,
-      meta: safeParse(row.meta_json, {}),
+      meta: rowMeta,
       updatedAt: row.updated_at,
     };
   }
 
-  getLatestNativeBinding(conversationId, { agentId = null, osAccount = null } = {}) {
+  getLatestNativeBinding(conversationId, { agentId = null, osAccount = null, includeForkOnly = false } = {}) {
     const rows = this.db.prepare(`
       SELECT * FROM native_bindings
       WHERE conversation_id = ?
@@ -671,6 +1063,8 @@ class MasterNotebook {
     for (const row of rows) {
       if (agentId && row.agent_id !== agentId) continue;
       if (osAccount !== null && String(row.os_account || '') !== String(osAccount || '')) continue;
+      const meta = safeParse(row.meta_json, {});
+      if (!includeForkOnly && meta && meta.forkOnly) continue;
       return {
         conversationId: row.conversation_id,
         agentId: row.agent_id,
@@ -679,7 +1073,7 @@ class MasterNotebook {
         syncedNodeId: row.synced_node_id,
         nativeSessionId: row.native_session_id,
         nativeSessionPath: row.native_session_path || null,
-        meta: safeParse(row.meta_json, {}),
+        meta,
         updatedAt: row.updated_at,
       };
     }
@@ -693,8 +1087,9 @@ class MasterNotebook {
     `).all(conversationId);
     const out = new Set();
     for (const r of rows) {
-      if (r.native_session_path) out.add(r.native_session_path);
       const m = safeParse(r.meta_json, {});
+      if (m && m.forkOnly) continue;
+      if (r.native_session_path) out.add(r.native_session_path);
       if (Array.isArray(m && m.altPaths)) {
         for (const p of m.altPaths) if (p) out.add(p);
       }
@@ -759,8 +1154,9 @@ class MasterNotebook {
       SELECT conversation_id, native_session_path, meta_json FROM native_bindings
     `).all();
     for (const b of bindRows) {
-      if (b.native_session_path) byPath.set(b.native_session_path, b.conversation_id);
       const m = safeParse(b.meta_json, {});
+      if (m && m.forkOnly) continue;
+      if (b.native_session_path) byPath.set(b.native_session_path, b.conversation_id);
       if (Array.isArray(m && m.altPaths)) {
         for (const p of m.altPaths) if (p) byPath.set(p, b.conversation_id);
       }
@@ -1008,6 +1404,26 @@ class MasterNotebook {
     };
   }
 
+  markNativePathSynced(conversationId, sourcePath, mtimeMs) {
+    if (!conversationId || !sourcePath) return;
+    const ms = Number(mtimeMs || 0);
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const conv = this.getConversation(conversationId);
+    if (!conv) return;
+    const prevMeta = conv.meta || {};
+    const prevMtimes = (prevMeta.syncedMtimes && typeof prevMeta.syncedMtimes === 'object')
+      ? { ...prevMeta.syncedMtimes }
+      : {};
+    if (Number(prevMtimes[sourcePath] || 0) >= ms) return;
+    prevMtimes[sourcePath] = ms;
+    const nextMeta = {
+      ...prevMeta,
+      syncedMtimes: prevMtimes,
+      syncedMtimeMs: Math.max(Number(prevMeta.syncedMtimeMs || 0), ms),
+    };
+    this.updateConversation(conversationId, { meta: nextMeta });
+  }
+
   // Import parsed session (preserving branching trees for Pi!) into Master Notebook.
   importParsedConversation(entry, parsed, { ownerId = '', ownerAccount = '' } = {}) {
     const existing = this.getConversationBySourceKey(entry.sourceKey);
@@ -1024,6 +1440,7 @@ class MasterNotebook {
       const slash = s.indexOf('/');
       return slash > 0 ? s.slice(slash + 1) : s;
     };
+    const mtimeMs = Number(entry.mtimeMs || 0);
     const conv = this.createConversation({
       title: entry.title || (parsed.meta && parsed.meta.title) || 'Imported conversation',
       cwd,
@@ -1038,7 +1455,8 @@ class MasterNotebook {
         sourcePath: entry.sourcePath,
         v1Key: entry.v1Key || null,
         accountId,
-        syncedMtimeMs: Number(entry.mtimeMs || 0),
+        syncedMtimeMs: mtimeMs,
+        ...(entry.sourcePath && mtimeMs > 0 ? { syncedMtimes: { [entry.sourcePath]: mtimeMs } } : {}),
       },
     });
 
@@ -1113,7 +1531,11 @@ class MasterNotebook {
         syncedNodeId: headNodeId,
         nativeSessionId: parsed.meta.sessionId,
         nativeSessionPath: entry.sourcePath,
-        meta: { imported: true, altPaths: entry.altPaths || [] },
+        meta: {
+          imported: true,
+          altPaths: entry.altPaths || [],
+          ...(parsed.meta.headEntryId ? { nativeEntryId: parsed.meta.headEntryId } : {}),
+        },
       });
     }
 
@@ -1126,43 +1548,119 @@ class MasterNotebook {
     const conv = this.getConversation(conversationId);
     if (!conv || !parsed) return { added: 0 };
     const existingNodes = this.getConversationNodes(conversationId);
+    const existingById = new Map(existingNodes.map(n => [n.id, n]));
     const accountId = entry.accountId || (conv.meta && conv.meta.accountId) || (parsed.meta && parsed.meta.accountId) || 'default';
+    const parsedSessionId = (parsed.meta && parsed.meta.sessionId) || null;
+    const shortModel = id => {
+      const s = String(id || '').trim();
+      const slash = s.indexOf('/');
+      return slash > 0 ? s.slice(slash + 1) : s;
+    };
+    const isSyntheticCarriedOver = m => String((m && m.modelId) || '').trim() === 'chattering/carried-over';
+    const bindingRows = this.db.prepare(`
+      SELECT * FROM native_bindings
+      WHERE conversation_id = ? AND agent_id = ?
+      ORDER BY updated_at DESC, rowid DESC
+    `).all(conversationId, entry.harness);
+    const sessionBindings = bindingRows.filter(r => {
+      if (entry.sourcePath && r.native_session_path && r.native_session_path === entry.sourcePath) return true;
+      if (parsedSessionId && r.native_session_id && r.native_session_id === parsedSessionId) return true;
+      return false;
+    });
+
     let added = 0;
     let headNodeId = conv.headNodeId || null;
 
     if (parsed.isTree && Array.isArray(parsed.nodes)) {
+      // Build native entryId -> notebook nodeId map, prioritizing bookmarks/bindings from this session.
       const idMap = new Map();
       for (const n of existingNodes) {
-        if (n.nativeBookmark && n.nativeBookmark.entryId) {
-          idMap.set(n.nativeBookmark.entryId, n.id);
+        const bm = n.nativeBookmark;
+        if (!bm || !bm.entryId) continue;
+        const sameSession =
+          (entry.sourcePath && bm.sessionPath && bm.sessionPath === entry.sourcePath)
+          || (parsedSessionId && bm.sessionId && bm.sessionId === parsedSessionId);
+        if (sameSession) idMap.set(bm.entryId, n.id);
+      }
+      for (const b of sessionBindings) {
+        const bm = safeParse(b.meta_json, {});
+        if (bm && bm.nativeEntryId && !idMap.has(bm.nativeEntryId) && existingById.has(b.synced_node_id)) {
+          idMap.set(bm.nativeEntryId, b.synced_node_id);
         }
       }
-      // Also match existing linear tail by role+text so turns sent from v2 itself aren't re-added!
-      const activePath = headNodeId ? this.getPathToNode(conversationId, headNodeId) : existingNodes;
-      let pathCursor = 0;
+      for (const n of existingNodes) {
+        const bm = n.nativeBookmark;
+        if (bm && bm.entryId && !idMap.has(bm.entryId)) {
+          idMap.set(bm.entryId, n.id);
+        }
+      }
+
+      // Any entry that is an ancestor of (or equal to) a known synced entryId in this session
+      // is already represented in MasterNotebook — including intermediate multi-step tool-call
+      // entries and seeded `chattering/carried-over` handoff prefixes written by v2 itself.
+      const parsedById = new Map();
       for (const m of parsed.nodes) {
-        if (m.entryId && idMap.has(m.entryId)) {
+        if (m && m.entryId) parsedById.set(m.entryId, m);
+      }
+      const alreadySynced = new Set();
+      for (const [knownEntryId, nbNodeId] of [...idMap.entries()]) {
+        if (!parsedById.has(knownEntryId)) continue;
+        let cur = knownEntryId;
+        let mappedUserForAssistant = false;
+        const nbNode = existingById.get(nbNodeId);
+        while (cur && parsedById.has(cur) && !alreadySynced.has(cur)) {
+          alreadySynced.add(cur);
+          const rec = parsedById.get(cur);
+          if (!mappedUserForAssistant && cur !== knownEntryId && rec && rec.role === 'user'
+            && nbNode && nbNode.kind === 'assistant' && nbNode.parentId) {
+            const pNode = existingById.get(nbNode.parentId);
+            if (pNode && pNode.kind === 'user' && !idMap.has(cur)) {
+              idMap.set(cur, pNode.id);
+            }
+            mappedUserForAssistant = true;
+          }
+          cur = (rec && rec.parentEntryId) || null;
+        }
+      }
+
+      const latestSessionNodeId = sessionBindings.length && existingById.has(sessionBindings[0].synced_node_id)
+        ? sessionBindings[0].synced_node_id
+        : headNodeId;
+      const activePath = latestSessionNodeId ? this.getPathToNode(conversationId, latestSessionNodeId) : existingNodes;
+      let pathCursor = 0;
+      let attachParentId = latestSessionNodeId || headNodeId || null;
+      for (const m of parsed.nodes) {
+        if (m.entryId && alreadySynced.has(m.entryId)) {
           const matchedId = idMap.get(m.entryId);
-          const idx = activePath.findIndex(x => x.id === matchedId);
-          if (idx >= 0) pathCursor = idx + 1;
+          if (matchedId) {
+            const idx = activePath.findIndex(x => x.id === matchedId);
+            if (idx >= 0) pathCursor = Math.max(pathCursor, idx + 1);
+            attachParentId = matchedId;
+          }
+          continue;
+        }
+        if (isSyntheticCarriedOver(m)) {
           continue;
         }
         const expectedKind = m.role === 'user' ? 'user' : 'assistant';
         const mClean = String(m.text || '').trim();
         let matchedExisting = null;
-        for (let i = pathCursor; i < activePath.length; i++) {
-          const cand = activePath[i];
-          if (cand.kind === expectedKind && String(cand.text || '').trim() === mClean) {
-            matchedExisting = cand;
-            pathCursor = i + 1;
-            break;
+        if (mClean) {
+          for (let i = pathCursor; i < activePath.length; i++) {
+            const cand = activePath[i];
+            if (cand.kind === expectedKind && String(cand.text || '').trim() === mClean) {
+              matchedExisting = cand;
+              pathCursor = i + 1;
+              break;
+            }
           }
         }
         if (matchedExisting) {
           if (m.entryId) idMap.set(m.entryId, matchedExisting.id);
+          attachParentId = matchedExisting.id;
           continue;
         }
-        const mappedParent = (m.parentEntryId && idMap.get(m.parentEntryId)) || headNodeId || null;
+        const mappedParent = (m.parentEntryId && idMap.get(m.parentEntryId)) || attachParentId || headNodeId || null;
         const node = this.createNode({
           conversationId,
           parentId: mappedParent,
@@ -1172,26 +1670,41 @@ class MasterNotebook {
           agentId: m.role === 'assistant' ? entry.harness : null,
           accountId: m.role === 'assistant' ? accountId : null,
           modelId: m.modelId || null,
-          modelLabel: m.modelId || entry.harness,
+          modelLabel: shortModel(m.modelId) || entry.harness,
+          effort: m.effort || (parsed.meta && parsed.meta.effort) || 'normal',
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
+          usage: m.usage || null,
           nativeBookmark: m.entryId
-            ? { sessionId: (parsed.meta && parsed.meta.sessionId) || path.basename(entry.sourcePath || '', '.jsonl') || null, entryId: m.entryId, sessionPath: entry.sourcePath }
+            ? { sessionId: parsedSessionId || path.basename(entry.sourcePath || '', '.jsonl') || null, entryId: m.entryId, sessionPath: entry.sourcePath }
             : null,
           setHead: true,
         });
         if (m.entryId) idMap.set(m.entryId, node.id);
+        attachParentId = node.id;
         headNodeId = node.id;
         added++;
       }
     } else if (Array.isArray(parsed.messages) && parsed.messages.length) {
-      const activePath = headNodeId ? this.getPathToNode(conversationId, headNodeId) : existingNodes;
-      // Match prefix of parsed.messages against activePath nodes so only truly new tail messages are appended.
+      const latestSessionNodeId = sessionBindings.length && existingById.has(sessionBindings[0].synced_node_id)
+        ? sessionBindings[0].synced_node_id
+        : headNodeId;
+      const basePath = latestSessionNodeId ? this.getPathToNode(conversationId, latestSessionNodeId) : existingNodes;
+      let maxNativeIdx = -1;
+      for (const n of existingNodes) {
+        const bm = n.nativeBookmark;
+        if (!bm || !Number.isInteger(bm.nativeIdx)) continue;
+        const sameSession =
+          (entry.sourcePath && bm.sessionPath && bm.sessionPath === entry.sourcePath)
+          || (parsedSessionId && bm.sessionId && bm.sessionId === parsedSessionId);
+        if (sameSession && bm.nativeIdx > maxNativeIdx) maxNativeIdx = bm.nativeIdx;
+      }
+      // Match prefix of parsed.messages against basePath nodes so only truly new tail messages are appended.
       let pIdx = 0;
       let aIdx = 0;
-      while (pIdx < parsed.messages.length && aIdx < activePath.length) {
+      while (pIdx < parsed.messages.length && aIdx < basePath.length) {
         const pm = parsed.messages[pIdx];
-        const an = activePath[aIdx];
+        const an = basePath[aIdx];
         const expectedKind = pm.role === 'user' ? 'user' : 'assistant';
         if (an.kind === expectedKind) {
           pIdx++;
@@ -1200,28 +1713,35 @@ class MasterNotebook {
           aIdx++;
         }
       }
+      if (maxNativeIdx + 1 > pIdx) pIdx = maxNativeIdx + 1;
+
+      let attachParentId = latestSessionNodeId || headNodeId || null;
       for (; pIdx < parsed.messages.length; pIdx++) {
         const m = parsed.messages[pIdx];
+        if (isSyntheticCarriedOver(m)) continue;
         const expectedKind = m.role === 'user' ? 'user' : 'assistant';
-        const lastNode = headNodeId ? this.getNode(headNodeId) : null;
+        const lastNode = attachParentId ? this.getNode(attachParentId) : null;
         if (lastNode && lastNode.kind === expectedKind && String(lastNode.text || '').trim() === String(m.text || '').trim()) {
           continue;
         }
         const node = this.createNode({
           conversationId,
-          parentId: headNodeId,
+          parentId: attachParentId,
           kind: expectedKind,
           status: 'completed',
           author: m.role === 'user' ? 'user' : entry.harness,
           agentId: m.role === 'assistant' ? entry.harness : null,
           accountId: m.role === 'assistant' ? accountId : null,
           modelId: m.modelId || null,
-          modelLabel: m.modelId || entry.harness,
+          modelLabel: shortModel(m.modelId) || entry.harness,
+          effort: m.effort || (parsed.meta && parsed.meta.effort) || 'normal',
           text: m.text || '',
           blocks: m.blocks || (m.text && m.role === 'assistant' ? [{ kind: 'text', text: m.text }] : []),
-          nativeBookmark: { nativeIdx: pIdx, sessionPath: entry.sourcePath },
+          usage: m.usage || null,
+          nativeBookmark: { nativeIdx: pIdx, sessionId: parsedSessionId, sessionPath: entry.sourcePath },
           setHead: true,
         });
+        attachParentId = node.id;
         headNodeId = node.id;
         added++;
       }
@@ -1236,11 +1756,25 @@ class MasterNotebook {
         syncedNodeId: headNodeId,
         nativeSessionId: parsed.meta.sessionId,
         nativeSessionPath: entry.sourcePath,
-        meta: { syncedDelta: true, altPaths: entry.altPaths || [] },
+        meta: {
+          syncedDelta: true,
+          altPaths: entry.altPaths || [],
+          ...(parsed.meta.headEntryId ? { nativeEntryId: parsed.meta.headEntryId } : {}),
+        },
       });
     }
     if (entry.mtimeMs) {
-      const nextMeta = { ...(conv.meta || {}), syncedMtimeMs: Number(entry.mtimeMs) };
+      const freshConv = this.getConversation(conversationId) || conv;
+      const prevMeta = freshConv.meta || {};
+      const nextMtimes = (prevMeta.syncedMtimes && typeof prevMeta.syncedMtimes === 'object')
+        ? { ...prevMeta.syncedMtimes }
+        : {};
+      if (entry.sourcePath) nextMtimes[entry.sourcePath] = Number(entry.mtimeMs);
+      const nextMeta = {
+        ...prevMeta,
+        syncedMtimeMs: Math.max(Number(prevMeta.syncedMtimeMs || 0), Number(entry.mtimeMs)),
+        syncedMtimes: nextMtimes,
+      };
       this.updateConversation(conversationId, { meta: nextMeta });
     }
     return { added, headNodeId };
@@ -1286,6 +1820,422 @@ class MasterNotebook {
     return { conversations: convHits, imported: importedHits };
   }
 
+  // ---- Universal Cross-Harness Delegations (inter-conversation graph) ----
+  _hydrateDelegation(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      rootConversationId: row.root_conversation_id,
+      parentConversationId: row.parent_conversation_id,
+      parentNodeId: row.parent_node_id || null,
+      parentToolCallId: row.parent_tool_call_id || null,
+      parentDelegationId: row.parent_delegation_id || null,
+      childConversationId: row.child_conversation_id,
+      childNodeId: row.child_node_id || null,
+      depth: Number(row.depth || 1),
+      title: row.title,
+      role: row.role || '',
+      prompt: row.prompt || '',
+      parentAgentId: row.parent_agent_id || '',
+      agentId: row.agent_id,
+      accountId: row.account_id || 'default',
+      modelId: row.model_id || null,
+      modelLabel: row.model_label || null,
+      effort: row.effort || 'normal',
+      accessMode: row.access_mode || 'full',
+      cwd: row.cwd || '',
+      status: row.status || 'running',
+      review: row.review || 'unreviewed',
+      reviewNote: row.review_note || null,
+      paused: !!row.paused,
+      cancelRequested: !!row.cancel_requested,
+      resultSummary: row.result_summary || null,
+      errorText: providerErrorText(row.error_text) || null,
+      meta: safeParse(row.meta_json, {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      finishedAt: row.finished_at || null,
+    };
+  }
+
+  _emitDelegationEvent(type, delegation) {
+    if (!delegation) return;
+    const targets = new Set([
+      delegation.rootConversationId,
+      delegation.parentConversationId,
+      delegation.childConversationId,
+    ].filter(Boolean));
+    for (const cid of targets) {
+      this.appendEvent(cid, type, { delegation });
+    }
+  }
+
+  createDelegation({
+    id = null,
+    rootConversationId,
+    parentConversationId,
+    parentNodeId = null,
+    parentToolCallId = null,
+    parentDelegationId = null,
+    childConversationId,
+    childNodeId = null,
+    depth = 1,
+    title,
+    role = '',
+    prompt = '',
+    parentAgentId = '',
+    agentId,
+    accountId = 'default',
+    modelId = null,
+    modelLabel = null,
+    effort = 'normal',
+    accessMode = 'full',
+    cwd = '',
+    status = 'running',
+    meta = {},
+  }) {
+    const delId = id || makeId('del');
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO delegations (
+        id, root_conversation_id, parent_conversation_id, parent_node_id, parent_tool_call_id,
+        parent_delegation_id, child_conversation_id, child_node_id, depth,
+        title, role, prompt, parent_agent_id, agent_id, account_id, model_id, model_label,
+        effort, access_mode, cwd, status, review, review_note, paused, cancel_requested,
+        result_summary, error_text, meta_json, created_at, updated_at, finished_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unreviewed', NULL, 0, 0, NULL, NULL, ?, ?, ?, NULL)
+    `).run(
+      delId,
+      rootConversationId,
+      parentConversationId,
+      parentNodeId || null,
+      parentToolCallId || null,
+      parentDelegationId || null,
+      childConversationId,
+      childNodeId || null,
+      Math.max(1, Number(depth) || 1),
+      String(title || 'Delegated task').slice(0, 200),
+      String(role || '').slice(0, 120),
+      String(prompt || ''),
+      String(parentAgentId || ''),
+      String(agentId || ''),
+      String(accountId || 'default'),
+      modelId || null,
+      modelLabel || null,
+      String(effort || 'normal'),
+      String(accessMode || 'full'),
+      String(cwd || ''),
+      String(status || 'running'),
+      JSON.stringify(meta || {}),
+      ts,
+      ts
+    );
+    const created = this.getDelegation(delId);
+    this._emitDelegationEvent('delegation_created', created);
+    return created;
+  }
+
+  getDelegation(id) {
+    const row = this.db.prepare('SELECT * FROM delegations WHERE id = ?').get(id);
+    return this._hydrateDelegation(row);
+  }
+
+  getDelegationByChild(childConversationId) {
+    const row = this.db.prepare('SELECT * FROM delegations WHERE child_conversation_id = ?').get(childConversationId);
+    return this._hydrateDelegation(row);
+  }
+
+  updateDelegation(id, patch = {}, { emitEvent = true } = {}) {
+    const cur = this.getDelegation(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    const childNodeId = patch.childNodeId !== undefined ? patch.childNodeId : cur.childNodeId;
+    const modelId = patch.modelId !== undefined ? patch.modelId : cur.modelId;
+    const modelLabel = patch.modelLabel !== undefined ? patch.modelLabel : cur.modelLabel;
+    const status = patch.status !== undefined ? patch.status : cur.status;
+    const review = patch.review !== undefined ? patch.review : cur.review;
+    const reviewNote = patch.reviewNote !== undefined ? patch.reviewNote : cur.reviewNote;
+    const paused = patch.paused !== undefined ? (patch.paused ? 1 : 0) : (cur.paused ? 1 : 0);
+    const cancelRequested = patch.cancelRequested !== undefined ? (patch.cancelRequested ? 1 : 0) : (cur.cancelRequested ? 1 : 0);
+    const resultSummary = patch.resultSummary !== undefined ? patch.resultSummary : cur.resultSummary;
+    const errorText = patch.errorText !== undefined ? patch.errorText : cur.errorText;
+    const meta = patch.meta !== undefined ? { ...cur.meta, ...patch.meta } : cur.meta;
+    const isTerminal = ['completed', 'failed', 'cancelled', 'incomplete'].includes(status);
+    const finishedAt = patch.finishedAt !== undefined
+      ? patch.finishedAt
+      : (isTerminal ? (cur.finishedAt || ts) : (status === 'running' ? null : cur.finishedAt));
+
+    this.db.prepare(`
+      UPDATE delegations SET
+        child_node_id = ?, model_id = ?, model_label = ?, status = ?,
+        review = ?, review_note = ?, paused = ?, cancel_requested = ?,
+        result_summary = ?, error_text = ?, meta_json = ?, updated_at = ?, finished_at = ?
+      WHERE id = ?
+    `).run(
+      childNodeId, modelId, modelLabel, status,
+      review, reviewNote, paused, cancelRequested,
+      resultSummary, errorText, JSON.stringify(meta), ts, finishedAt, id
+    );
+    const updated = this.getDelegation(id);
+    if (emitEvent) this._emitDelegationEvent('delegation_updated', updated);
+    return updated;
+  }
+
+  listDelegationsForRoot(rootConversationId) {
+    const rows = this.db.prepare(
+      'SELECT * FROM delegations WHERE root_conversation_id = ? ORDER BY depth ASC, created_at ASC, rowid ASC'
+    ).all(rootConversationId);
+    return rows.map(r => this._hydrateDelegation(r));
+  }
+
+  listDelegationsForParent(parentConversationId) {
+    const rows = this.db.prepare(
+      'SELECT * FROM delegations WHERE parent_conversation_id = ? ORDER BY created_at ASC, rowid ASC'
+    ).all(parentConversationId);
+    return rows.map(r => this._hydrateDelegation(r));
+  }
+
+  getDelegationAncestors(convIdOrDelegationId) {
+    let cur = this.getDelegation(convIdOrDelegationId) || this.getDelegationByChild(convIdOrDelegationId);
+    const chain = [];
+    const seen = new Set();
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      chain.push(cur);
+      cur = cur.parentDelegationId
+        ? this.getDelegation(cur.parentDelegationId)
+        : this.getDelegationByChild(cur.parentConversationId);
+    }
+    chain.reverse();
+    return chain;
+  }
+
+  getDelegationDescendantIds(delegationId) {
+    const seed = this.getDelegation(delegationId);
+    if (!seed) return [];
+    const all = this.listDelegationsForRoot(seed.rootConversationId);
+    const byParentDel = new Map();
+    const byParentConv = new Map();
+    for (const d of all) {
+      if (d.parentDelegationId) {
+        if (!byParentDel.has(d.parentDelegationId)) byParentDel.set(d.parentDelegationId, []);
+        byParentDel.get(d.parentDelegationId).push(d);
+      }
+      if (!byParentConv.has(d.parentConversationId)) byParentConv.set(d.parentConversationId, []);
+      byParentConv.get(d.parentConversationId).push(d);
+    }
+    const out = [];
+    const seen = new Set([seed.id]);
+    const queue = [seed];
+    while (queue.length) {
+      const cur = queue.shift();
+      const kids = [
+        ...(byParentDel.get(cur.id) || []),
+        ...(byParentConv.get(cur.childConversationId) || []),
+      ];
+      for (const k of kids) {
+        if (seen.has(k.id)) continue;
+        seen.add(k.id);
+        out.push(k.id);
+        queue.push(k);
+      }
+    }
+    return out;
+  }
+
+  isDelegationGateBlocked(conversationId) {
+    const ancestors = this.getDelegationAncestors(conversationId);
+    for (const a of ancestors) {
+      if (a.cancelRequested) return { blocked: true, reason: 'cancelled', by: a };
+      if (a.paused) return { blocked: true, reason: 'paused', by: a };
+    }
+    return { blocked: false, reason: null, by: null };
+  }
+
+  _enrichDelegationStats(d) {
+    const nodes = this.getConversationNodes(d.childConversationId);
+    const approvals = this.listApprovals(d.childConversationId);
+    const pendingApprovals = approvals.filter(a => a && a.state === 'pending');
+    let toolCount = 0;
+    let thinkingChars = 0;
+    const filesTouched = new Set();
+    const recentSteps = [];
+    let latestSnippet = '';
+    let contextTokens = 0;
+    let outputTokens = 0;
+    let totalCost = 0;
+
+    for (const n of nodes) {
+      if (!n || (n.kind !== 'assistant' && n.kind !== 'merge')) continue;
+      if (n.text && n.text.trim()) latestSnippet = n.text.trim();
+      if (n.usage && typeof n.usage === 'object') {
+        const ctxTok = Number(n.usage.contextTokens || n.usage.input || 0);
+        if (ctxTok > contextTokens) contextTokens = ctxTok;
+        outputTokens += Number(n.usage.output || 0);
+        const c = typeof n.usage.cost === 'number' ? n.usage.cost : Number((n.usage.cost && n.usage.cost.total) || 0);
+        if (Number.isFinite(c) && c > 0) totalCost += c;
+      }
+      for (const b of (Array.isArray(n.blocks) ? n.blocks : [])) {
+        if (!b) continue;
+        if (b.kind === 'thinking' && b.text) thinkingChars += b.text.length;
+        if (b.kind === 'tool') {
+          toolCount++;
+          const nm = String(b.name || 'tool').replace(/^mcp__chattering__/, '');
+          const sum = b.summary ? `${nm}: ${b.summary}` : nm;
+          recentSteps.push({
+            name: nm,
+            summary: String(b.summary || '').slice(0, 120),
+            done: !!b.done,
+            isError: !!b.isError,
+          });
+          const a = b.args && typeof b.args === 'object' ? b.args : {};
+          const lower = nm.toLowerCase();
+          if (['write', 'write_file', 'edit', 'edit_file', 'replace', 'create_file', 'write_to_file', 'apply_patch', 'multi_edit'].includes(lower)) {
+            const fp = a.path || a.Path || a.file_path || a.TargetFile || a.AbsolutePath;
+            if (typeof fp === 'string' && fp.trim()) filesTouched.add(fp.trim());
+            if (Array.isArray(a.changes)) {
+              for (const ch of a.changes) if (ch && typeof ch.path === 'string' && ch.path.trim()) filesTouched.add(ch.path.trim());
+            }
+          }
+          if (!latestSnippet && sum) latestSnippet = sum;
+        }
+      }
+    }
+
+    return {
+      ...d,
+      stats: {
+        turnCount: nodes.filter(n => n && n.kind === 'user').length,
+        nodeCount: nodes.length,
+        toolCount,
+        thinkingChars,
+        filesTouched: [...filesTouched].slice(0, 40),
+        filesTouchedCount: filesTouched.size,
+        recentSteps: recentSteps.slice(-8),
+        pendingApprovals: pendingApprovals.map(a => ({
+          id: a.id,
+          kind: a.kind,
+          subject: a.subject,
+          nodeId: a.nodeId,
+        })),
+        pendingApprovalCount: pendingApprovals.length,
+        contextTokens,
+        outputTokens,
+        totalCost,
+        latestSnippet: String(d.resultSummary || latestSnippet || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+      },
+    };
+  }
+
+  getDelegationGraphForConversation(conversationId) {
+    if (!conversationId) return null;
+    const asChild = this.getDelegationByChild(conversationId);
+    const rootId = asChild ? asChild.rootConversationId : conversationId;
+    const all = this.listDelegationsForRoot(rootId);
+    if (!all.length) return null;
+    const rootConv = this.getConversation(rootId);
+    const enriched = all.map(d => this._enrichDelegationStats(d));
+    const breadcrumbs = [];
+    if (rootConv) {
+      breadcrumbs.push({
+        conversationId: rootConv.id,
+        title: rootConv.title,
+        isRoot: true,
+        delegationId: null,
+        agentId: null,
+      });
+    }
+    if (asChild) {
+      for (const anc of this.getDelegationAncestors(asChild.id)) {
+        breadcrumbs.push({
+          conversationId: anc.childConversationId,
+          title: anc.title,
+          isRoot: false,
+          delegationId: anc.id,
+          parentNodeId: anc.parentNodeId,
+          agentId: anc.agentId,
+          modelLabel: anc.modelLabel || anc.modelId || anc.agentId,
+          role: anc.role,
+          status: anc.status,
+        });
+      }
+    }
+    let running = 0;
+    let waitingApproval = 0;
+    let completed = 0;
+    let failed = 0;
+    let cancelled = 0;
+    let unreviewed = 0;
+    let totalOutputTokens = 0;
+    let totalTools = 0;
+    const harnesses = new Set();
+    for (const d of enriched) {
+      if (d.agentId) harnesses.add(d.agentId);
+      if (d.status === 'running') running++;
+      else if (d.status === 'waiting_approval') waitingApproval++;
+      else if (d.status === 'completed') {
+        completed++;
+        if (d.review === 'unreviewed') unreviewed++;
+      } else if (d.status === 'failed' || d.status === 'incomplete') failed++;
+      else if (d.status === 'cancelled') cancelled++;
+      totalOutputTokens += Number((d.stats && d.stats.outputTokens) || 0);
+      totalTools += Number((d.stats && d.stats.toolCount) || 0);
+    }
+    const rootNodes = rootConv ? this.getConversationNodes(rootConv.id) : [];
+    const rootLastAsst = [...rootNodes].reverse().find(n => n && (n.kind === 'assistant' || n.kind === 'merge'));
+    const rootActive = rootNodes.some(n => n && (n.status === 'running' || n.status === 'waiting_approval'));
+    return {
+      rootConversationId: rootId,
+      rootConversation: rootConv ? {
+        id: rootConv.id,
+        title: rootConv.title,
+        cwd: rootConv.cwd,
+        projectId: rootConv.projectId,
+        agentId: (rootLastAsst && rootLastAsst.agentId) || '',
+        modelLabel: (rootLastAsst && (rootLastAsst.modelLabel || rootLastAsst.modelId)) || '',
+        active: rootActive,
+        nodeCount: rootNodes.length,
+      } : null,
+      currentConversationId: conversationId,
+      currentDelegation: asChild ? enriched.find(d => d.id === asChild.id) || asChild : null,
+      breadcrumbs,
+      delegations: enriched,
+      summary: {
+        total: enriched.length,
+        running,
+        waitingApproval,
+        live: running + waitingApproval,
+        completed,
+        failed,
+        cancelled,
+        unreviewed,
+        totalTools,
+        totalOutputTokens,
+        harnesses: [...harnesses],
+      },
+    };
+  }
+
+  findConversationByNativeSession({ sessionId = null, sessionPath = null } = {}) {
+    if (sessionId) {
+      const row = this.db.prepare(
+        'SELECT conversation_id FROM native_bindings WHERE native_session_id = ? ORDER BY updated_at DESC LIMIT 1'
+      ).get(String(sessionId));
+      if (row && row.conversation_id) return this.getConversation(row.conversation_id);
+    }
+    if (sessionPath) {
+      const row = this.db.prepare(
+        'SELECT conversation_id FROM native_bindings WHERE native_session_path = ? ORDER BY updated_at DESC LIMIT 1'
+      ).get(String(sessionPath));
+      if (row && row.conversation_id) return this.getConversation(row.conversation_id);
+      const byKey = this.db.prepare(
+        'SELECT * FROM conversations WHERE source_key LIKE ? ORDER BY updated_at DESC LIMIT 1'
+      ).get(`%:${sessionPath}`);
+      if (byKey) return this._hydrateConversation(byKey);
+    }
+    return null;
+  }
+
   // ---- Crash recovery on server startup ----
   recoverInterruptedRuns() {
     const running = this.db.prepare("SELECT id, conversation_id FROM nodes WHERE status IN ('running', 'waiting_approval')").all();
@@ -1299,24 +2249,38 @@ class MasterNotebook {
     for (const a of pending) {
       this.resolveApproval(a.id, { state: 'expired', resolution: { reason: 'server_restarted' } });
     }
+    const staleDeleg = this.db.prepare("SELECT id FROM delegations WHERE status IN ('running', 'waiting_approval')").all();
+    for (const d of staleDeleg) {
+      this.updateDelegation(d.id, {
+        status: 'incomplete',
+        errorText: 'Server restarted while this delegated run was in progress.',
+      });
+    }
     return running.length;
   }
 
   // Full snapshot of a conversation for initial load or resync.
-  getConversationSnapshot(conversationId) {
+  getConversationSnapshot(conversationId, { externalizeImages = false } = {}) {
     const conversation = this.getConversation(conversationId);
     if (!conversation) return null;
-    return {
+    const delegationGraph = this.getDelegationGraphForConversation(conversationId);
+    const snap = {
       conversation,
       nodes: this.getConversationNodes(conversationId),
       approvals: this.listApprovals(conversationId),
       queue: this.listQueue(conversationId),
       latestSeq: this.latestSeq(conversationId),
+      delegation: delegationGraph ? delegationGraph.currentDelegation : null,
+      delegationGraph,
     };
+    return externalizeImages ? externalizeSnapshotImages(snap) : snap;
   }
 }
 
 module.exports = {
   MasterNotebook,
   makeId,
+  externalizeNodeImages,
+  externalizeSnapshotImages,
+  extractNodeImage,
 };

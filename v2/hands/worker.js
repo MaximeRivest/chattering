@@ -13,6 +13,8 @@
 const files = require('./files.js');
 const registry = require('./adapters/registry.js');
 const externalSessions = require('./external-sessions.js');
+const contextInspector = require('./context-inspector.js');
+const traceEngine = require('./trace-engine.js');
 
 const activeRuns = new Map(); // runId -> { abort, respondApproval }
 
@@ -95,6 +97,18 @@ const OPS = {
     return externalSessions.resolveSubagentSessionFile(agentId, sessionId, process.env);
   },
 
+  async inspectConversationContext(spec = {}) {
+    return contextInspector.inspectConversationContext({ ...spec, env: process.env });
+  },
+
+  async inspectConversationTrace(spec = {}) {
+    return traceEngine.inspectConversationTrace({ ...spec, env: process.env });
+  },
+
+  async inspectConversationTraceWire(spec = {}) {
+    return traceEngine.inspectConversationTraceWire({ ...spec, env: process.env });
+  },
+
   // Start an AI turn via the requested adapter and stream canonical events back.
   async runStart(spec) {
     const adapter = registry.getAdapter(spec.agentId);
@@ -102,7 +116,14 @@ const OPS = {
       throw Object.assign(new Error(`Unknown agent adapter: ${spec.agentId}`), { status: 400, code: 'UNKNOWN_AGENT' });
     }
     const runId = spec.runId;
-    const handle = adapter.runTurn({ ...spec, env: process.env }, ev => {
+    const runEnv = (spec.chatteringPort || spec.chatteringToken)
+      ? {
+          ...process.env,
+          ...(!process.env.CHATTERING_PORT && spec.chatteringPort ? { CHATTERING_PORT: String(spec.chatteringPort) } : {}),
+          ...(!process.env.CHATTERING_TOKEN && !process.env.CHATTERING_TOKEN_FILE && spec.chatteringToken ? { CHATTERING_TOKEN: String(spec.chatteringToken) } : {}),
+        }
+      : process.env;
+    const handle = adapter.runTurn({ ...spec, env: runEnv }, ev => {
       send({ type: 'run_event', runId, event: ev });
     });
     activeRuns.set(runId, handle);
@@ -133,6 +154,14 @@ const OPS = {
     return { ok: !!ok };
   },
 
+  async runSteer(runId, promptText, images = []) {
+    const h = activeRuns.get(runId);
+    if (!h) return { ok: false, reason: 'Run is no longer active.' };
+    if (typeof h.steer !== 'function') return { ok: false, reason: 'This agent does not support mid-turn steering.' };
+    const ok = await Promise.resolve(h.steer(promptText, images));
+    return { ok: !!ok };
+  },
+
   // Tucked-away fallback command generator (never opens a terminal automatically).
   async rawTerminalCommand({ agentId, cwd, nativeSessionId }) {
     const safeCwd = cwd || process.env.HOME || '/';
@@ -149,7 +178,7 @@ const OPS = {
 process.on('message', async msg => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'shutdown') {
-    for (const h of activeRuns.values()) { try { h.abort(); } catch {} }
+    for (const h of activeRuns.values()) { try { h.abort({ immediate: true }); } catch {} }
     process.exit(0);
   }
   const { id, op, args } = msg;
@@ -164,7 +193,7 @@ process.on('message', async msg => {
 });
 
 process.on('disconnect', () => {
-  for (const h of activeRuns.values()) { try { h.abort(); } catch {} }
+  for (const h of activeRuns.values()) { try { h.abort({ immediate: true }); } catch {} }
   process.exit(0);
 });
 

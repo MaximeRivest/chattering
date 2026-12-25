@@ -63,3 +63,111 @@ test('MasterNotebook: branching tree, monotonic seq, FTS5 search, bindings, queu
     nb.close();
   }
 });
+
+test('MasterNotebook: forkConversation duplicates root->node cleanly with forkOnly binding isolation', () => {
+  const nb = new MasterNotebook(':memory:');
+  try {
+    const src = nb.createConversation({
+      title: 'Design sprint',
+      cwd: '/tmp/proj',
+      projectId: 'proj',
+      ownerId: 'maxime',
+      ownerAccount: 'maxime',
+      modeKey: 'strict',
+      meta: { v1Key: 'pi:old.jsonl', sourcePath: '/tmp/old.jsonl' },
+    });
+    const u1 = nb.createNode({
+      conversationId: src.id,
+      parentId: null,
+      kind: 'user',
+      text: 'Question one with attachment',
+      parts: [{ kind: 'image', mimeType: 'image/png', data: 'aGVsbG8=' }],
+      setHead: true,
+    });
+    const a1 = nb.createNode({
+      conversationId: src.id,
+      parentId: u1.id,
+      kind: 'assistant',
+      agentId: 'codex',
+      accountId: 'default',
+      modelId: 'gpt-5.4',
+      modelLabel: 'GPT-5.4',
+      text: 'Answer one',
+      nativeBookmark: { sessionId: 'thr_src', sessionPath: '/tmp/thr_src.jsonl', turnId: 'turn_1' },
+      setHead: true,
+    });
+    nb.setNativeBinding({
+      conversationId: src.id,
+      agentId: 'codex',
+      accountId: 'default',
+      osAccount: 'maxime',
+      syncedNodeId: a1.id,
+      nativeSessionId: 'thr_src',
+      nativeSessionPath: '/tmp/thr_src.jsonl',
+      meta: { nativeTurnId: 'turn_1' },
+    });
+    const u2 = nb.createNode({ conversationId: src.id, parentId: a1.id, kind: 'user', text: 'Turn two secret', setHead: true });
+    const a2 = nb.createNode({ conversationId: src.id, parentId: u2.id, kind: 'assistant', status: 'running', text: 'Streaming…', setHead: true });
+    // Sibling branch off u1 that must NOT leak into a fork at a1
+    nb.createNode({ conversationId: src.id, parentId: u1.id, kind: 'assistant', text: 'Other sibling branch', setHead: false });
+
+    // 1. Fork at earlier turn a1 (same OS account)
+    const f1 = nb.forkConversation(src.id, { nodeId: a1.id, ownerId: 'maxime', ownerAccount: 'maxime', copyNativeBindings: true });
+    assert.notEqual(f1.conversation.id, src.id);
+    assert.equal(f1.conversation.title, '⤔ Design sprint');
+    assert.equal(f1.conversation.cwd, '/tmp/proj');
+    assert.equal(f1.conversation.projectId, 'proj');
+    assert.equal(f1.conversation.modeKey, 'strict');
+    assert.equal(f1.conversation.sourceKey, null);
+    assert.equal(f1.conversation.meta.v1Key, undefined, 'fork must not inherit source v1Key');
+    assert.equal(f1.conversation.meta.forkedFrom.conversationId, src.id);
+    assert.equal(f1.conversation.meta.forkedFrom.nodeId, a1.id);
+    assert.equal(f1.copiedNodes, 2);
+
+    const f1Nodes = nb.getConversationNodes(f1.conversation.id);
+    assert.equal(f1Nodes.length, 2);
+    assert.deepEqual(f1Nodes.map(n => n.text), ['Question one with attachment', 'Answer one']);
+    assert.notEqual(f1Nodes[0].id, u1.id);
+    assert.notEqual(f1Nodes[1].id, a1.id);
+    assert.equal(f1Nodes[1].parentId, f1Nodes[0].id);
+    assert.equal(f1.conversation.headNodeId, f1Nodes[1].id);
+    assert.equal(f1Nodes[0].parts[0].data, 'aGVsbG8=', 'raw image payload preserved in fork');
+
+    // Fork-only binding safety: never resume source session in-place, never steal path ownership
+    assert.equal(nb.getNativeBinding(f1.conversation.id, 'codex', 'default', f1Nodes[1].id, { osAccount: 'maxime', onlyIfTip: true }), null);
+    const forkBind = nb.getNativeBinding(f1.conversation.id, 'codex', 'default', f1Nodes[1].id, { osAccount: 'maxime', onlyIfTip: false });
+    assert.ok(forkBind);
+    assert.equal(forkBind.nativeSessionId, 'thr_src');
+    assert.equal(forkBind.meta.forkOnly, true);
+    assert.equal(forkBind.meta.nativeTurnId, 'turn_1');
+    assert.equal(nb.getLatestNativeBinding(f1.conversation.id, { osAccount: 'maxime' }), null);
+    assert.deepEqual(nb.listNativePathsForConversation(f1.conversation.id), []);
+    const owned = nb.getOwnedNativePathMap();
+    assert.equal(owned.byPath.get('/tmp/thr_src.jsonl'), src.id, 'source conversation keeps sole ownership of native path');
+
+    // 2. Forking a fork does not double-prefix ⤔, and freezes running nodes to incomplete
+    const fRunning = nb.forkConversation(src.id, { nodeId: a2.id });
+    const fRunNodes = nb.getConversationNodes(fRunning.conversation.id);
+    assert.equal(fRunNodes.length, 4);
+    assert.equal(fRunNodes[3].status, 'incomplete');
+    const fOfF = nb.forkConversation(f1.conversation.id);
+    assert.equal(fOfF.conversation.title, '⤔ Design sprint');
+
+    // 3. Cross-account fork strips native bindings & bookmarks completely
+    const fOther = nb.forkConversation(src.id, {
+      nodeId: a1.id,
+      cwd: '',
+      projectId: '',
+      ownerId: 'lilly',
+      ownerAccount: 'lilly',
+      copyNativeBindings: false,
+    });
+    const fOtherNodes = nb.getConversationNodes(fOther.conversation.id);
+    assert.equal(fOther.conversation.ownerId, 'lilly');
+    assert.equal(fOther.conversation.ownerAccount, 'lilly');
+    assert.equal(fOtherNodes[1].nativeBookmark, null);
+    assert.equal(nb.getNativeBinding(fOther.conversation.id, 'codex', 'default', fOtherNodes[1].id, { osAccount: 'lilly', onlyIfTip: false }), null);
+  } finally {
+    nb.close();
+  }
+});

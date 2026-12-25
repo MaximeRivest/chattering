@@ -56,8 +56,10 @@ const ENTRY = 'server.js';
 // agy-live-hook.js is run by the person's own Antigravity (its hook), never
 // by the hub (design/115); harness/agy-host.js runs and reads the person's
 // Antigravity turns and menus through person-ops.js ('agy.*'), never required
-// by the hub.
-const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js', 'harness/guest-host.js', 'google-cloud-host.js', 'harness/agy-media.js', 'harness/agy-live-hook.js', 'harness/agy-host.js']);
+// by the hub; harness/single-turn.js and harness/agy-single-turn-hook.js run
+// single-turn harness calls through person-ops.js ('model.turn.*'), never
+// required by the hub.
+const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js', 'harness/guest-host.js', 'google-cloud-host.js', 'harness/agy-media.js', 'harness/agy-live-hook.js', 'harness/agy-host.js', 'harness/single-turn.js', 'harness/agy-single-turn-hook.js']);
 const FS_MODULES = new Set(['fs', 'node:fs']);
 const FSP_MODULES = new Set(['fs/promises', 'node:fs/promises']);
 const CP_MODULES = new Set(['child_process', 'node:child_process']);

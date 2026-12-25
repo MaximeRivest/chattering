@@ -11,8 +11,15 @@
 //   - Smooth delta coalescing (~35ms) into Master Notebook SQLite + WebSocket EventBus
 
 const crypto = require('node:crypto');
-const { ACCESS_IDS, normalizeTextForDisplay } = require('../protocol/schema.js');
-const { buildHandoffContext, renderUserPartsIntoPrompt } = require('../protocol/handoff.js');
+const { ACCESS_IDS, normalizeTextForDisplay, normalizeUsage, inferModelContextWindow, providerErrorText } = require('../protocol/schema.js');
+const { buildHandoffContext, handoffBudgetForContextWindow, renderUserPartsIntoPrompt } = require('../protocol/handoff.js');
+const {
+  MIN_MEMORY_BUDGET_CHARS,
+  memoryBudgetForContextWindow,
+  maxPromptBytesForAgent,
+  utf8ByteLength,
+  fitProjectMemoryPart,
+} = require('../protocol/project-memory.js');
 const { makeId } = require('./notebook.js');
 
 const FLUSH_INTERVAL_MS = 35;
@@ -27,6 +34,21 @@ function autoTitleFromText(text) {
   return s.length > 68 ? s.slice(0, 67) + '…' : s;
 }
 
+function buildStoredParts(parts, images) {
+  const stored = [...(parts || [])];
+  for (let i = 0; i < (images || []).length; i++) {
+    const img = images[i];
+    if (!img) continue;
+    stored.push({
+      kind: 'image',
+      label: img.label || `Image ${i + 1}`,
+      mimeType: img.mimeType || 'image/png',
+      preview: img.preview || (img.data ? `data:${img.mimeType || 'image/png'};base64,${img.data}` : null),
+    });
+  }
+  return stored;
+}
+
 class AgentCoordinator {
   constructor({
     notebook,
@@ -38,6 +60,8 @@ class AgentCoordinator {
     onUsage = null,
     onConversationSynced = null,
     onRunStateChange = null,
+    chatteringPort = null,
+    chatteringToken = null,
   }) {
     this.notebook = notebook;
     this.hands = hands;
@@ -48,9 +72,27 @@ class AgentCoordinator {
     this.onUsage = onUsage;
     this.onConversationSynced = onConversationSynced;
     this.onRunStateChange = onRunStateChange;
+    this.chatteringPort = chatteringPort ? Number(chatteringPort) : null;
+    this.chatteringToken = chatteringToken ? String(chatteringToken) : null;
     this.activeRuns = new Map();       // runId -> runState
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
+  }
+
+  setServerEndpoint({ port = null, token = null } = {}) {
+    if (port != null) this.chatteringPort = Number(port) || null;
+    if (token != null) this.chatteringToken = String(token || '') || null;
+  }
+
+  getActiveNodeForConversation(conversationId) {
+    const set = this.activeByConv.get(conversationId);
+    if (!set || !set.size) return null;
+    let latest = null;
+    for (const runId of set) {
+      const r = this.activeRuns.get(runId);
+      if (r && r.nodeId) latest = r;
+    }
+    return latest ? this.notebook.getNode(latest.nodeId) : null;
   }
 
   _notifySynced(conversationId) {
@@ -74,6 +116,58 @@ class AgentCoordinator {
   _connectionFor(agentId, accountId = 'default') {
     if (!Array.isArray(this.catalogCache)) return null;
     return this.catalogCache.find(c => c.agentId === agentId && (c.account || 'default') === (accountId || 'default')) || null;
+  }
+
+  _resolveTargetContextWindow(target, conn) {
+    const modelId = (target && target.modelId) || (conn && conn.defaultModelId) || '';
+    const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
+    if (conn && Array.isArray(conn.models) && modelId) {
+      const hit = conn.models.find(m => m && (m.id === modelId || m.modelId === modelId));
+      if (hit && Number(hit.contextWindow) > 0) return Math.round(Number(hit.contextWindow));
+    }
+    return inferModelContextWindow(modelId, agentId);
+  }
+
+  _fitPartsForTarget(parts, target, conn, { promptText = '', modePrefix = '' } = {}) {
+    if (!Array.isArray(parts) || !parts.length) return [];
+    const targetWin = this._resolveTargetContextWindow(target, conn);
+    const memBudget = memoryBudgetForContextWindow(targetWin);
+    const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
+    const maxPromptBytes = maxPromptBytesForAgent(agentId);
+
+    let maxMemBytes = null;
+    if (maxPromptBytes != null && parts.some(p => p && p.kind === 'project-memory' && p.text)) {
+      const nonMemParts = parts.filter(p => !(p && p.kind === 'project-memory'));
+      const nonMemRendered = String(modePrefix || '') + renderUserPartsIntoPrompt(promptText, nonMemParts);
+      const memCount = parts.filter(p => p && p.kind === 'project-memory' && p.text).length;
+      // Reserve bytes for `<project_memory label="...">...</project_memory>` wrapper + separators
+      const wrapperReserve = memCount * 220 + 512;
+      const avail = maxPromptBytes - utf8ByteLength(nonMemRendered) - wrapperReserve;
+      maxMemBytes = Math.floor(avail / Math.max(1, memCount));
+    }
+
+    let changed = false;
+    const fitted = [];
+    for (const p of parts) {
+      if (p && p.kind === 'project-memory' && p.text) {
+        if (maxMemBytes != null && maxMemBytes < 2048) {
+          // User's own prompt/attachments already fill the harness's single-message byte cap:
+          // omit project-memory rather than letting the harness truncate the user's request.
+          changed = true;
+          continue;
+        }
+        const needFit = p.text.length > memBudget || (maxMemBytes != null && utf8ByteLength(p.text) > maxMemBytes);
+        if (needFit) {
+          const next = fitProjectMemoryPart(p, memBudget, { maxUtf8Bytes: maxMemBytes });
+          if (next !== p) changed = true;
+          if (next && next.text) fitted.push(next);
+          else changed = true;
+          continue;
+        }
+      }
+      fitted.push(p);
+    }
+    return changed ? fitted : parts;
   }
 
   isConversationBusy(conversationId) {
@@ -164,8 +258,48 @@ class AgentCoordinator {
     }
 
     // If this conversation already has an active run and the user isn't explicitly branching:
-    // queue cleanly below the active turn!
+    // either steer the active run natively (when requested & supported) or queue cleanly below it!
     if (this.isConversationBusy(conversationId) && envelope.intent !== 'branch') {
+      if (envelope.intent === 'steer' && this.hands && typeof this.hands.steerRun === 'function') {
+        const activeIds = [...(this.activeByConv.get(conversationId) || [])];
+        if (activeIds.length === 1) {
+          const runState = this.activeRuns.get(activeIds[0]);
+          const activeNode = runState ? this.notebook.getNode(runState.nodeId) : null;
+          const runConn = runState ? this._connectionFor(runState.agentId, runState.accountId) : null;
+          const steerAllowed = !runConn
+            || !runConn.capabilities
+            || !runConn.capabilities.steer
+            || runConn.capabilities.steer.state === 'supported';
+          if (runState && !runState.aborted && activeNode && activeNode.status === 'running' && steerAllowed) {
+            const steerParts = this._fitPartsForTarget(
+              envelope.parts,
+              { agentId: runState.agentId, modelId: activeNode.modelId },
+              runConn,
+              { promptText: envelope.text },
+            );
+            const steerPrompt = renderUserPartsIntoPrompt(envelope.text, steerParts);
+            const steerRes = await this.hands.steerRun(runState.runId, steerPrompt, envelope.images || []);
+            if (steerRes && steerRes.ok) {
+              if (typeof runState.appendSteerBlock === 'function') {
+                runState.appendSteerBlock({
+                  text: envelope.text,
+                  parts: buildStoredParts(envelope.parts, envelope.images),
+                });
+              }
+              const resp = { steered: true, queued: false, runId: runState.runId, nodeId: runState.nodeId };
+              if (idemKey) this.notebook.recordIdempotency(idemKey, conversationId, hash, resp);
+              return resp;
+            }
+            // If the turn settled while steering was in flight, dispatch immediately instead of queueing.
+            if (!this.isConversationBusy(conversationId)) {
+              const latestConv = this.notebook.getConversation(conversationId) || conv;
+              const resp = await this._dispatchEnvelope(latestConv, { ...envelope, parentId: latestConv.headNodeId });
+              if (idemKey) this.notebook.recordIdempotency(idemKey, conversationId, hash, resp);
+              return resp;
+            }
+          }
+        }
+      }
       const item = this.notebook.enqueueMessage({
         conversationId,
         targetParentId: null, // resolves to latest head when dispatched
@@ -188,8 +322,9 @@ class AgentCoordinator {
 
     // Update default title on first user turn, and persist prompt mode if changed.
     const convPatch = {};
-    if (conv.title === 'New conversation' && envelope.text) {
-      convPatch.title = autoTitleFromText(envelope.text);
+    const titleSource = envelope.text || (envelope.parts || []).find(p => p && p.kind === 'pasted' && p.text)?.text || '';
+    if (conv.title === 'New conversation' && titleSource) {
+      convPatch.title = autoTitleFromText(titleSource);
     }
     const prevModeKey = conv.modeKey || '';
     const nextModeKey = envelope.modeKey !== undefined ? String(envelope.modeKey || '') : prevModeKey;
@@ -220,17 +355,7 @@ class AgentCoordinator {
     }
 
     // Store images metadata in parts (never duplicating huge base64 strings twice).
-    const storedParts = [...(envelope.parts || [])];
-    for (let i = 0; i < (envelope.images || []).length; i++) {
-      const img = envelope.images[i];
-      if (!img) continue;
-      storedParts.push({
-        kind: 'image',
-        label: img.label || `Image ${i + 1}`,
-        mimeType: img.mimeType || 'image/png',
-        preview: img.preview || (img.data ? `data:${img.mimeType || 'image/png'};base64,${img.data}` : null),
-      });
-    }
+    const storedParts = buildStoredParts(envelope.parts, envelope.images);
 
     const userNode = this.notebook.createNode({
       conversationId: conv.id,
@@ -245,7 +370,6 @@ class AgentCoordinator {
     });
     this._notifySynced(conv.id);
 
-    const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, envelope.parts);
     const assistantNodes = [];
 
     // Snapshot which (agentId, accountId) had `parentId` as tip BEFORE any sibling in a
@@ -270,6 +394,11 @@ class AgentCoordinator {
       const accountId = target.accountId || 'default';
       const conn = this._connectionFor(target.agentId, accountId);
       const agentLabel = (conn && conn.accountLabel) || target.agentId;
+      const targetParts = this._fitPartsForTarget(envelope.parts, target, conn, {
+        promptText: envelope.text,
+        modePrefix,
+      });
+      const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, targetParts);
       const {
         canNativeContinue,
         binding,
@@ -285,6 +414,7 @@ class AgentCoordinator {
         conn,
         agentLabel,
         wasTip: wasTipAtDispatch.has(`${target.agentId}:${accountId}`),
+        currentPromptBytes: utf8ByteLength(promptText),
       });
 
       const assistantNode = this.notebook.createNode({
@@ -330,7 +460,7 @@ class AgentCoordinator {
     };
   }
 
-  _resolveTurnContinuity({ conv, parentId, pathBeforeUser, target, accountId, conn, agentLabel, wasTip = false }) {
+  _resolveTurnContinuity({ conv, parentId, pathBeforeUser, target, accountId, conn, agentLabel, wasTip = false, currentPromptBytes = 0 }) {
     const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
       ? true
       : conn.capabilities.nativeContinue.state === 'supported';
@@ -368,8 +498,26 @@ class AgentCoordinator {
     let handoffTurns = null;
     let handoffReceipt = null;
     if (!binding && pathBeforeUser.length > 0) {
+      const targetWin = this._resolveTargetContextWindow(target, conn);
+      let budgetChars = handoffBudgetForContextWindow(targetWin);
+      let projectMemoryBudgetChars = memoryBudgetForContextWindow(targetWin);
+      const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
+      const maxPromptBytes = maxPromptBytesForAgent(agentId);
+      if (maxPromptBytes != null) {
+        // Harnesses like Antigravity flatten `handoffTurns` + `promptText` into a single
+        // USER_INPUT step capped at 192,000 UTF-8 bytes; size handoff history to stay
+        // safely below `maxPromptBytes` while reserving space for the current prompt & headers.
+        const availForHistory = Math.max(8000, Math.floor((maxPromptBytes - Number(currentPromptBytes || 0) - 2048) * 0.92));
+        budgetChars = Math.min(budgetChars, availForHistory);
+        projectMemoryBudgetChars = Math.min(
+          projectMemoryBudgetChars,
+          Math.max(MIN_MEMORY_BUDGET_CHARS, Math.floor(budgetChars * 0.72)),
+        );
+      }
       const h = buildHandoffContext(pathBeforeUser, {
         targetAgentName: agentLabel,
+        budgetChars,
+        projectMemoryBudgetChars,
         targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
       });
       handoffTurns = h.turns;
@@ -399,6 +547,22 @@ class AgentCoordinator {
     let nativeEntryId = null;
     let nativeAltPaths = Array.isArray(binding && binding.meta && binding.meta.altPaths) ? [...binding.meta.altPaths] : [];
     let latestUsage = null;
+    let sawCompaction = false;
+    // Find previous assistant context fill on this branch so we can compute exact per-turn contextDelta.
+    const prevContextTokens = (() => {
+      if (!node || !node.parentId) return null;
+      const chain = this.notebook.getPathToNode(conv.id, node.parentId);
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const n = chain[i];
+        if (!n) continue;
+        if (n.kind === 'compact') return null; // reset after compaction
+        if ((n.kind === 'assistant' || n.kind === 'merge') && n.usage) {
+          const nu = normalizeUsage(n.usage, { agentId: n.agentId || '', modelId: n.modelId || '' });
+          if (nu && !nu.isCumulative && nu.contextTokens > 0) return nu.contextTokens;
+        }
+      }
+      return null;
+    })();
 
     const buildBindingMeta = () => ({
       ...(nativeAltPaths.length ? { altPaths: nativeAltPaths } : {}),
@@ -431,13 +595,14 @@ class AgentCoordinator {
 
     persistBindingNow();
 
+    let retryStatus = '';
     const flush = (forceType = 'node_updated') => {
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
       if (!dirty && forceType === 'node_updated') return;
       dirty = false;
       this.notebook.updateNode(node.id, {
         text: fullText,
-        blocks: [...blocks],
+        blocks: retryStatus ? [...blocks, { kind: 'retry', text: retryStatus }] : [...blocks],
         usage: latestUsage,
         nativeBookmark: buildBookmark(),
       }, { eventType: forceType });
@@ -457,6 +622,16 @@ class AgentCoordinator {
       agentId: target.agentId,
       accountId,
       aborted: false,
+      appendSteerBlock: ({ text = '', parts = [] } = {}) => {
+        blocks.push({
+          kind: 'steer',
+          text: String(text || ''),
+          parts: Array.isArray(parts) ? parts : [],
+          ts: new Date().toISOString(),
+        });
+        dirty = true;
+        flush('node_updated');
+      },
     };
     this._trackRun(conv.id, runState);
     this._notifySynced(conv.id);
@@ -497,6 +672,29 @@ class AgentCoordinator {
         }
         return;
       }
+      if (ev.kind === 'retry') {
+        // Retract just the failed attempt's streamed fragments. Preserve
+        // completed steps, including any intervening steering messages.
+        const remaining = { text: ev.textChars || 0, thinking: ev.thinkingChars || 0 };
+        if (remaining.text) fullText = fullText.slice(0, -remaining.text);
+        for (let i = blocks.length - 1; i >= 0 && (remaining.text || remaining.thinking); i--) {
+          const b = blocks[i];
+          if ((b.kind !== 'text' && b.kind !== 'thinking') || !remaining[b.kind]) continue;
+          const count = Math.min(b.text.length, remaining[b.kind]);
+          remaining[b.kind] -= count;
+          b.text = b.text.slice(0, b.text.length - count);
+          if (!b.text) blocks.splice(i, 1);
+        }
+        retryStatus = `Retrying ${ev.attempt} of ${ev.maxAttempts}${ev.reason ? ' · ' + ev.reason : ''}`;
+        dirty = true;
+        flush();
+        this._notifyRunState({ runId, conversationId: conv.id, status: 'running', statusText: retryStatus });
+        return;
+      }
+      if (retryStatus && ['thinking_delta', 'text_delta', 'tool_start'].includes(ev.kind)) {
+        retryStatus = '';
+        this._notifyRunState({ runId, conversationId: conv.id, status: 'running', statusText: 'working' });
+      }
       if (ev.kind === 'thinking_delta' && ev.delta) {
         const last = blocks[blocks.length - 1];
         if (last && last.kind === 'thinking') last.text += ev.delta;
@@ -521,7 +719,8 @@ class AgentCoordinator {
           summary: ev.summary || '',
           output: '',
           isError: false,
-          diff: null,
+          diff: ev.diff || null,
+          ...(ev.diffStats ? { diffStats: ev.diffStats } : {}),
           done: false,
         };
         toolIndexById.set(block.callId, blocks.length);
@@ -553,6 +752,7 @@ class AgentCoordinator {
           blocks[idx].output = String(ev.output || blocks[idx].output || '').slice(-16000);
           blocks[idx].isError = !!ev.isError;
           if (ev.diff) blocks[idx].diff = ev.diff;
+          if (ev.diffStats) blocks[idx].diffStats = ev.diffStats;
           blocks[idx].done = true;
         } else {
           blocks.push({
@@ -564,6 +764,7 @@ class AgentCoordinator {
             output: String(ev.output || '').slice(-16000),
             isError: !!ev.isError,
             diff: ev.diff || null,
+            ...(ev.diffStats ? { diffStats: ev.diffStats } : {}),
             done: true,
           });
         }
@@ -649,12 +850,45 @@ class AgentCoordinator {
           conversationId: conv.id,
           status: 'waiting_approval',
           statusText: 'waiting for your OK',
+          subject: ev.subject || 'Approval requested',
         });
         this._notifySynced(conv.id);
         return;
       }
+      if (ev.kind === 'compaction') {
+        sawCompaction = true;
+        blocks.push({
+          kind: 'compaction',
+          summary: String(ev.summary || 'Compacted earlier conversation history.'),
+          beforeTokens: Number(ev.beforeTokens || 0),
+          afterTokens: Number(ev.afterTokens || 0),
+          ...(ev.stepIdx != null ? { stepIdx: Number(ev.stepIdx) } : {}),
+          ...(ev.preservedUserCount ? { preservedUserCount: Number(ev.preservedUserCount) } : {}),
+          ...(ev.tasksCount ? { tasksCount: Number(ev.tasksCount) } : {}),
+          ...(ev.fileDiffsCount ? { fileDiffsCount: Number(ev.fileDiffsCount) } : {}),
+          source: ev.source || `${target.agentId}-compact`,
+        });
+        dirty = true;
+        flush('node_updated');
+        return;
+      }
       if (ev.kind === 'usage' && ev.usage) {
-        latestUsage = ev.usage;
+        const norm = normalizeUsage(ev.usage, {
+          agentId: target.agentId,
+          modelId: node.modelId || '',
+          prevContextTokens,
+        });
+        latestUsage = norm ? { ...norm, ...(sawCompaction ? { compacted: true } : {}) } : ev.usage;
+        // Backfill afterTokens on the latest compaction block once the post-compaction call reports usage.
+        if (sawCompaction && latestUsage && latestUsage.contextTokens > 0) {
+          for (let bi = blocks.length - 1; bi >= 0; bi--) {
+            if (blocks[bi] && blocks[bi].kind === 'compaction' && !blocks[bi].afterTokens) {
+              blocks[bi].afterTokens = latestUsage.contextTokens;
+              break;
+            }
+          }
+        }
+        scheduleFlush();
       }
     };
 
@@ -671,7 +905,14 @@ class AgentCoordinator {
       if (outcome && Array.isArray(outcome.altPaths)) {
         for (const p of outcome.altPaths) if (p && !nativeAltPaths.includes(p)) nativeAltPaths.push(p);
       }
-      if (outcome && outcome.usage) latestUsage = outcome.usage;
+      if (outcome && outcome.usage) {
+        const norm = normalizeUsage(outcome.usage, {
+          agentId: target.agentId,
+          modelId: node.modelId || '',
+          prevContextTokens,
+        });
+        latestUsage = norm ? { ...norm, ...(sawCompaction ? { compacted: true } : {}) } : outcome.usage;
+      }
 
       const finalStatus = (outcome && outcome.status) || (runState.aborted ? 'cancelled' : 'completed');
       const finalCleanText = (fullText || (outcome && outcome.text) || '').replace(/\n+$/, '');
@@ -694,10 +935,21 @@ class AgentCoordinator {
         blocks,
         usage: latestUsage,
         nativeBookmark: buildBookmark(),
+        ...(outcome && outcome.errorText ? { errorText: providerErrorText(outcome.errorText) } : {}),
       }, { eventType: 'node_status' });
 
       if ((finalStatus === 'completed' || finalStatus === 'cancelled' || finalStatus === 'incomplete') && nativeSessionId) {
         persistBindingNow();
+        if (nativeSessionPath && this.hands && typeof this.hands.call === 'function') {
+          const syncPath = nativeSessionPath;
+          this.hands.call('statExternalSession', [syncPath], 3000)
+            .then(st => {
+              if (st && st.exists && st.mtimeMs) {
+                this.notebook.markNativePathSynced(conv.id, syncPath, st.mtimeMs);
+              }
+            })
+            .catch(() => {});
+        }
       }
 
       if (finalStatus === 'completed' && latestUsage && typeof this.onUsage === 'function') {
@@ -718,10 +970,12 @@ class AgentCoordinator {
         runId,
         conversationId: conv.id,
         status: finalStatus,
+        errorText: outcome?.errorText ? providerErrorText(outcome.errorText) : undefined,
+        lastAssistantText: finalCleanText,
         final: true,
       });
 
-      if (finalStatus === 'cancelled') {
+      if (finalStatus === 'cancelled' || finalStatus === 'incomplete' || finalStatus === 'failed') {
         this.notebook.holdQueue(conv.id);
       } else {
         this._maybeDrainQueue(conv.id);
@@ -733,7 +987,7 @@ class AgentCoordinator {
       this._untrackRun(runState);
       this.notebook.cancelPendingApprovalsForRun(runId);
 
-      const errMsg = runState.aborted ? 'Stopped by you.' : String((err && err.message) || err || 'Run failed');
+      const errMsg = runState.aborted ? 'Stopped by you.' : providerErrorText((err && err.message) || err || 'Run failed');
       for (const b of blocks) {
         if (b && Array.isArray(b.subagents)) {
           for (const s of b.subagents) {
@@ -745,6 +999,7 @@ class AgentCoordinator {
         status: runState.aborted ? 'cancelled' : 'failed',
         text: fullText.replace(/\n+$/, ''),
         blocks,
+        ...(latestUsage ? { usage: latestUsage } : {}),
         errorText: errMsg,
       }, { eventType: 'node_status' });
 
@@ -772,6 +1027,9 @@ class AgentCoordinator {
         runId,
         chatteringKey: 'v2:' + conv.id,
         conversationId: conv.id,
+        nodeId: node.id,
+        ...(this.chatteringPort ? { chatteringPort: this.chatteringPort } : {}),
+        ...(this.chatteringToken ? { chatteringToken: this.chatteringToken } : {}),
         agentId: target.agentId,
         accountId,
         modelId: node.modelId,
@@ -981,6 +1239,13 @@ class AgentCoordinator {
         onlyIfTip: true,
       })
     );
+    const regenParts = this._fitPartsForTarget(
+      (userNode.parts || []).filter(p => p.kind !== 'image'),
+      chosen,
+      conn,
+      { promptText: userNode.text },
+    );
+    const promptText = renderUserPartsIntoPrompt(userNode.text, regenParts);
     const {
       canNativeContinue,
       binding,
@@ -996,6 +1261,7 @@ class AgentCoordinator {
       conn,
       agentLabel,
       wasTip,
+      currentPromptBytes: utf8ByteLength(promptText),
     });
 
     const assistantNode = this.notebook.createNode({
@@ -1016,7 +1282,6 @@ class AgentCoordinator {
       setHead: true,
     });
 
-    const promptText = renderUserPartsIntoPrompt(userNode.text, (userNode.parts || []).filter(p => p.kind !== 'image'));
     await this._launchRun({
       conv,
       node: assistantNode,
@@ -1076,7 +1341,17 @@ class AgentCoordinator {
       effort: 'normal',
     } : { agentId: 'agy', accountId: 'default', modelId: null, modelLabel: 'AI', effort: 'normal' });
 
-    const h = buildHandoffContext(pathNodes, { targetAgentName: chosen.modelLabel || chosen.agentId });
+    const chosenConn = this._connectionFor(chosen.agentId, chosen.accountId || 'default');
+    const chosenWin = this._resolveTargetContextWindow(chosen, chosenConn);
+    const chosenMaxBytes = maxPromptBytesForAgent(chosen.agentId);
+    const compactBudget = chosenMaxBytes != null
+      ? Math.min(handoffBudgetForContextWindow(chosenWin), Math.max(12000, Math.floor((chosenMaxBytes - 2048) * 0.92)))
+      : handoffBudgetForContextWindow(chosenWin);
+    const h = buildHandoffContext(pathNodes, {
+      targetAgentName: chosen.modelLabel || chosen.agentId,
+      budgetChars: compactBudget,
+      projectMemoryBudgetChars: Math.min(memoryBudgetForContextWindow(chosenWin), Math.floor(compactBudget * 0.5)),
+    });
     const transcript = h.turns.map(t => `${t.role === 'user' ? 'USER' : 'ASSISTANT'}:\n${t.text}`).join('\n\n---\n\n');
     const extra = instructions && String(instructions).trim() ? `\nExtra focus requested by user: ${String(instructions).trim()}\n` : '';
     const promptText = `Summarize this conversation so another AI can seamlessly pick up right where it left off. Keep: key goals, decisions made, files modified or inspected (exact paths), commands/tests run and their results, and open next steps. Be concise, accurate, and structured.${extra}\n\n${transcript}`;

@@ -41,7 +41,7 @@ const PORT_BASE = 7461;
 const MAX_BODY = 64 * 1024 * 1024;
 // Hop-by-hop, or this install's to decide: never sent through.
 const DROP_IN = new Set(['host', 'connection', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'cookie', 'authorization', 'content-length']);
-const DROP_OUT = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-length']);
+const DROP_OUT = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-length', 'set-cookie']);
 // What a preview request carries of the browser's headers: what a page needs
 // to be read, nothing about who asks (the phone's shell sends the same).
 const PREVIEW_HEADERS = new Set(['accept', 'accept-language', 'range', 'if-range', 'if-none-match', 'if-modified-since']);
@@ -54,6 +54,8 @@ function createAnywhereLinks(opts) {
     rtc,                                   // { RTCPeerConnection, error }
     iceForNode = x => x,
     authorize,                             // (req, link) → true when this person may use this link
+    refreshCookie = () => [],              // (req, link) → Set-Cookie header(s) to renew this install's cookie
+    signInUrl = null,                      // (req, link) → local sign-in URL on the same host
     // (req, res, link) → true when this install answered the request
     // itself (its own paths under /_chattering/, never carried): the way
     // back from the other computer to this one's own installs.
@@ -195,9 +197,17 @@ function createAnywhereLinks(opts) {
     }
     return out;
   }
-  const notHere = (link, why) => `<!doctype html><meta charset="utf-8"><title>${link.name}</title><body style="font:16px/1.5 system-ui;padding:3em;max-width:40em;margin:auto">
-<h1 style="font-size:1.3em">${link.name.replace(/[<>&]/g, '')} cannot be reached right now</h1><p>${String(why || '').replace(/[<>&]/g, '')}</p>
+  const escHtml = s => String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const notHere = (link, why) => `<!doctype html><meta charset="utf-8"><title>${escHtml(link.name)}</title><body style="font:16px/1.5 system-ui;padding:3em;max-width:40em;margin:auto">
+<h1 style="font-size:1.3em">${escHtml(link.name)} cannot be reached right now</h1><p>${escHtml(why)}</p>
 <p>It may be asleep, turned off, or without internet. <a href="">Try again</a></p>`;
+  const signInNeeded = (link, target) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in — ${escHtml(link.name)}</title>
+<style>html,body{margin:0;background:#fff;color:#000;font:18px/1.45 monospace}main{max-width:30rem;margin:12vh auto;padding:1rem}h1{font-size:1.3rem;margin:0 0 .8rem}p{margin:0 0 1rem}.actions{display:flex;gap:.6rem;flex-wrap:wrap;margin:1.2rem 0}.btn{display:inline-block;padding:.6rem 1rem;border:2px solid #000;background:#000;color:#fff;text-decoration:none;font-weight:700}.btn.ghost{background:#fff;color:#000}small{display:block;color:#444;margin-top:.8rem}</style></head>
+<body><main><h1>Sign in to Chattering on this computer</h1>
+<p>To open <b>${escHtml(link.name)}</b>, sign in to Chattering on this computer as the person who linked it, then reload.</p>
+<div class="actions">${target ? `<a class="btn" href="${escHtml(target)}">Sign in on this computer</a>` : ''}<a class="btn ghost" href="">Reload</a></div>
+<small>Or open Chattering from your Start menu or desktop icon — this window will reload automatically once you are signed in.</small></main>
+<script>(function(){var last=0;function check(){var now=Date.now();if(now-last<2000)return;last=now;fetch('/_chattering/here',{cache:'no-store'}).then(function(r){if(r.ok)location.reload();}).catch(function(){});}window.addEventListener('focus',check);document.addEventListener('visibilitychange',function(){if(!document.hidden)check();});})();</script></body></html>`;
 
   async function serve(link) {
     const e = entry(link);
@@ -207,7 +217,22 @@ function createAnywhereLinks(opts) {
       if (crossSite(req)) return refuse(res, 403, 'Requests from other sites are refused.');
       let ok = false;
       try { ok = await authorize(req, link); } catch {}
-      if (!ok) return refuse(res, 401, `Sign in to Chattering on this computer as the person who linked ${link.name}, then reload.`);
+      if (!ok) {
+        const wantsHtml = req.method === 'GET' && /text\/html/.test(String(req.headers.accept || '')) && !req.url.startsWith('/api/') && !req.url.startsWith('/_chattering/');
+        if (wantsHtml) {
+          let target = null;
+          try { target = typeof signInUrl === 'function' ? signInUrl(req, link) : null; } catch {}
+          try {
+            res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+            res.end(signInNeeded(link, target));
+          } catch {}
+          return;
+        }
+        return refuse(res, 401, `Sign in to Chattering on this computer as the person who linked ${link.name}, then reload.`);
+      }
+      let renewed = [];
+      try { renewed = [].concat(refreshCookie(req, link) || []).filter(Boolean); } catch {}
+      if (renewed.length) res.setHeader('Set-Cookie', renewed);
       if (req.url.startsWith('/_chattering/')) {
         try { if (await local(req, res, link)) return; } catch (err) { return refuse(res, 500, err.message); }
         return refuse(res, 404, 'Not here.');

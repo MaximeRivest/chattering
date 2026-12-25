@@ -199,3 +199,27 @@ test('publicUser never leaks credentials; glyphs and colors are stable', () => {
   assert.equal(users.colorFor('abc'), users.colorFor('abc'));
   assert.ok(users.PALETTE.includes(users.colorFor('abc')));
 });
+
+test('session eviction drops least-recently-used sessions, keeping active browsers signed in', () => {
+  const r = users.createRoster({ ownerName: 'Maxime' });
+  const u = users.addUser(r, { name: 'Lilly' });
+  const issued = [];
+  for (let i = 0; i < 6; i++) {
+    const c = users.issueCredential(r, u.id, { kind: 'session', label: 's' + i });
+    // Give deterministic ascending creation timestamps.
+    c.credential.createdAt = new Date(1000 + i * 1000).toISOString();
+    issued.push(c);
+  }
+  // Actively use the oldest session (s0) so it becomes the most recently used.
+  assert.ok(users.identify({ roster: r, installToken: 'tok', isLocal: false, cookie: issued[0].secret }));
+  // Issuing a 7th session evicts s1 (least recently used), NOT the active s0.
+  const s6 = users.issueCredential(r, u.id, { kind: 'session', label: 's6' });
+  assert.equal(u.credentials.filter(c => c.kind === 'session').length, 6);
+  assert.ok(users.identify({ roster: r, installToken: 'tok', isLocal: false, cookie: issued[0].secret }), 'active s0 survives');
+  assert.equal(users.identify({ roster: r, installToken: 'tok', isLocal: false, cookie: issued[1].secret }), null, 'idle s1 evicted');
+  assert.ok(users.identify({ roster: r, installToken: 'tok', isLocal: false, cookie: s6.secret }), 'new s6 works');
+  // Expiring credentials surface expiresAt on identify so cookie renewal does not extend them.
+  const sso = users.issueCredential(r, u.id, { kind: 'session', label: 'sso', ttlMs: 3600e3 });
+  const id = users.identify({ roster: r, installToken: 'tok', isLocal: false, cookie: sso.secret });
+  assert.equal(id.expiresAt, sso.credential.expiresAt);
+});

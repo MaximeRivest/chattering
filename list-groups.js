@@ -702,14 +702,28 @@ const ListGroups = (() => {
   const dragOn = () => !matchMedia('(pointer: coarse)').matches && arrange() === 'groups';
   let drag = null;
   function wireDrag(host) {
+    let downInfo = null;
+    host.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || e.target.closest('button, a, input, summary')) { downInfo = null; return; }
+      const row = e.target.closest('.ag-row[data-key]');
+      downInfo = row && row.dataset.key
+        ? { key: row.dataset.key, unread: row.classList.contains('unread'), x: e.clientX, y: e.clientY, t: Date.now() }
+        : null;
+    }, true);
     host.addEventListener('dragstart', e => {
       if (!dragOn() || tidy) return;
       const row = e.target.closest('.ag-row[data-key]'), head = e.target.closest('.ag-ghead[data-key]');
       if (row && sessions.some(s => s.key === row.dataset.key)) {
         const k = row.dataset.key;
-        drag = { keys: selection.has(k) && selection.size > 1 ? [...selection] : [k] };
+        drag = {
+          keys: selection.has(k) && selection.size > 1 ? [...selection] : [k],
+          originKey: k,
+          originUnread: row.classList.contains('unread'),
+          down: downInfo && downInfo.key === k ? downInfo : { x: e.clientX, y: e.clientY, t: Date.now() },
+          dropped: false,
+        };
         document.body.classList.toggle('ag-dragging-grouped', drag.keys.some(x => memberOf(agentReadState)[x]));
-      } else if (head && headId(head.dataset.key)) drag = { group: headId(head.dataset.key) };
+      } else if (head && headId(head.dataset.key)) drag = { group: headId(head.dataset.key), dropped: false };
       else return;
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', drag.keys ? drag.keys.map(titleOf).join('\n') : '');
@@ -741,6 +755,7 @@ const ListGroups = (() => {
     host.addEventListener('drop', e => {
       if (!drag) return;
       const t = target(e), d = drag;
+      d.dropped = true;
       end();
       if (!t) return;
       e.preventDefault();
@@ -756,7 +771,24 @@ const ListGroups = (() => {
         if (!local && input) modelName(keys).then(n => { if (n && input.isConnected && input.value === 'New group') { input.value = n; input.select(); } });
       }
     });
-    const end = () => { drag = null; clear(); document.body.classList.remove('ag-dragging', 'ag-dragging-grouped'); };
+    const end = e => {
+      const d = drag;
+      drag = null;
+      downInfo = null;
+      clear();
+      document.body.classList.remove('ag-dragging', 'ag-dragging-grouped');
+      // Native HTML5 `draggable="true"` can hijack a fast click when the mouse/trackpad
+      // shifts a few pixels between pointerdown and pointerup, suppressing `click`.
+      // If a row drag ended with no drop within a tiny distance & short duration, open it.
+      if (e && d && d.originKey && !d.dropped && d.down
+        && (!e.dataTransfer || e.dataTransfer.dropEffect === 'none')
+        && (Date.now() - d.down.t) < 350
+        && Math.hypot((e.clientX || 0) - d.down.x, (e.clientY || 0) - d.down.y) < 14
+        && typeof openPanelConversation === 'function') {
+        if (typeof toggleAgents === 'function') toggleAgents(false);
+        openPanelConversation(d.originKey, d.originUnread ? 'reply' : undefined);
+      }
+    };
     host.addEventListener('dragend', end);
   }
 

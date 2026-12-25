@@ -74,11 +74,15 @@
           <span class="folder-badge" id="folderBadge" title="Workspace folder"></span>
         </div>
         <div class="hdr-right">
+          <button type="button" class="ghost-btn v2-graph-btn" id="graphBtn" hidden title="Open cross-harness delegation graph"></button>
+          <button type="button" class="ghost-btn" id="traceBtn" hidden title="Inspect complete conversation trace &amp; exact provider wire payload (Shift+X)">◫ Trace</button>
           <button type="button" class="ghost-btn" id="toggleTreeBtn" title="Conversation branches and tree (Shift+T)">⑂ Tree</button>
           <button type="button" class="ghost-btn" id="toggleFilesBtn" title="Open workspace files beside chat (Ctrl+B)">◫ Files</button>
           <div class="menu-wrap">
             <button type="button" class="icon-btn" id="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false">⋯</button>
             <div class="popover-menu" id="moreMenu" hidden>
+              <button type="button" data-action="open-trace">Trace &amp; wire inspector (Shift+X)</button>
+              <button type="button" data-action="fork-conv">Fork conversation</button>
               <button type="button" data-action="git-diff">Inspect git changes</button>
               <button type="button" data-action="export-md">Copy conversation as Markdown</button>
               <button type="button" data-action="refresh-agents">Refresh AI models &amp; quotas</button>
@@ -89,6 +93,8 @@
           </div>
         </div>
       </header>
+
+      <div class="v2-deleg-banner" id="delegationBanner" hidden></div>
 
       <!-- ONE Single Live Timeline (never two competing boxes!) -->
       <section class="timeline-scroll" id="timelineScroll" aria-label="Conversation timeline">
@@ -133,6 +139,9 @@
       </div>
       <div class="rp-body" id="rpBody"></div>
     </aside>
+
+    <!-- Full-Workspace & Split-Dockable Trace Studio -->
+    <section class="ts-studio" id="traceStudio" hidden aria-label="Conversation trace and wire inspector"></section>
   </div>
 
   <!-- Modal Host (memory viewer, raw terminal fallback, floating Ctrl+K Ask box) -->

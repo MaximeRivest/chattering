@@ -48,6 +48,13 @@ class InkOverlay @JvmOverloads constructor(
     }
 
     var listener: Listener? = null
+    // Optional, transient pen motion for another screen. The ordinary
+    // Listener still gets the full, unsplit line, even if a preview is lost.
+    var onPreview: ((Int, Boolean, String) -> Unit)? = null
+    var previewSession = 0
+    private var lineSession = 0
+    private var sentPoints = 0
+    private var previewAt = 0L
     var erase = false
     /**
      * Where the pen writes, in the page's css pixels (= dp), as the page
@@ -202,6 +209,7 @@ class InkOverlay @JvmOverloads constructor(
     /** Off: the overlay is cleared and handed back (focus lost, page gone). */
     fun clearAll() {
         if (pendingUp) sendPending()
+        if (drawing) cancelPreview()
         drawing = false
         stylusId = MotionEvent.INVALID_POINTER_ID
         n = 0
@@ -273,6 +281,7 @@ class InkOverlay @JvmOverloads constructor(
                     val from = n - 1
                     add(x0, y0, event.getPressure(stylusIndex), event.eventTime)
                     draw(from, pendingErase)
+                    preview(event.eventTime)
                     return true
                 }
                 if (pendingUp) sendPending()
@@ -291,6 +300,9 @@ class InkOverlay @JvmOverloads constructor(
                 if (erasing && nibDirty) { EbcNib.clear(nib); nibDirty = false }
                 add(event.getX(stylusIndex), event.getY(stylusIndex), event.getPressure(stylusIndex), event.eventTime)
                 draw(0, erasing)
+                lineSession = if (erasing || strokePen == "lasso") 0 else previewSession
+                sentPoints = 0
+                preview(event.eventTime)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
@@ -303,6 +315,7 @@ class InkOverlay @JvmOverloads constructor(
                 }
                 add(event.getX(index), event.getY(index), event.getPressure(index), event.eventTime)
                 draw(from, erase || event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER)
+                preview(event.eventTime)
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
@@ -319,7 +332,8 @@ class InkOverlay @JvmOverloads constructor(
                 }
                 drawing = false
                 stylusId = MotionEvent.INVALID_POINTER_ID
-                if (event.actionMasked == MotionEvent.ACTION_CANCEL) { n = 0; wipeNow(); return true }
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) { cancelPreview(); n = 0; wipeNow(); return true }
+                preview(event.eventTime, force = true) // other screens need not wait for JOIN_MS
                 // Held a moment: the pen landing again right here is the same line.
                 pendingUp = true
                 pendingErase = erasing
@@ -330,6 +344,31 @@ class InkOverlay @JvmOverloads constructor(
             }
         }
         return drawing
+    }
+
+    // First contact immediately, then at most one small batch per ~8 ms.
+    // Draw on the panel FIRST. No synchronous calls into the WebView, no
+    // locale formatter on the move path. One overlapping sample lets the
+    // receiver draw each batch independently. Units: 1/10 CSS px, 1/100 p.
+    private fun preview(time: Long, force: Boolean = false) {
+        if (lineSession == 0 || lineSession != previewSession || n <= sentPoints) return
+        if (!force && sentPoints > 0 && time - previewAt < 8L) return
+        val first = max(max(0, sentPoints - 1), n - 128)
+        val buf = StringBuilder((n - first) * 16)
+        for (i in first until n) {
+            if (i > first) buf.append(',')
+            buf.append((xs[i] * 10 / cssPx).roundToInt()).append(',')
+                .append((ys[i] * 10 / cssPx).roundToInt()).append(',')
+                .append((ps[i].coerceIn(0f, 1f) * 100).roundToInt())
+        }
+        onPreview?.invoke(lineSession, sentPoints == 0, buf.toString())
+        sentPoints = n
+        previewAt = time
+    }
+
+    private fun cancelPreview() {
+        if (lineSession != 0 && sentPoints > 0) onPreview?.invoke(lineSession, false, "")
+        lineSession = 0
     }
 
     private fun sendPending() {

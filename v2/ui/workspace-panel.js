@@ -6,13 +6,17 @@ import { esc, renderDiffHtml } from './markdown.js';
 import { ComposerController } from './composer.js';
 
 export class WorkspacePanel {
-  constructor(hostEl, store, { onAttachPart, onOpenModal, onCloseModal, onToast }) {
+  constructor(hostEl, store, { onAttachPart, onOpenModal, onCloseModal, onToast, onInspectImage = null, onModalComposerChange = null, getSnippetTrigger = null, onOpenSnippetForm = null }) {
     this.hostEl = hostEl;
     this.store = store;
     this.onAttachPart = onAttachPart;
     this.onOpenModal = onOpenModal;
     this.onCloseModal = onCloseModal;
     this.onToast = onToast;
+    this.onInspectImage = onInspectImage;
+    this.onModalComposerChange = onModalComposerChange;
+    this.getSnippetTrigger = getSnippetTrigger;
+    this.onOpenSnippetForm = onOpenSnippetForm;
 
     this.curDir = '';
     this.openFile = null; // { path, content, dirty }
@@ -176,13 +180,21 @@ export class WorkspacePanel {
         allowDestinationToggle: true,
         initialParts: [part],
         onToast: this.onToast,
+        onInspectImage: this.onInspectImage,
+        getSnippetTrigger: this.getSnippetTrigger,
+        onOpenSnippetForm: this.onOpenSnippetForm,
         onSubmitted: () => {
+          if (typeof this.onModalComposerChange === 'function') this.onModalComposerChange(null);
           if (compactComposer) compactComposer.dispose();
           this.onCloseModal();
         },
       });
+      if (typeof this.onModalComposerChange === 'function') this.onModalComposerChange(compactComposer);
       compactComposer.focus();
-      return () => { if (compactComposer) compactComposer.dispose(); };
+      return () => {
+        if (typeof this.onModalComposerChange === 'function') this.onModalComposerChange(null);
+        if (compactComposer) compactComposer.dispose();
+      };
     });
   }
 

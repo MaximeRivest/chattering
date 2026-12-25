@@ -15,6 +15,7 @@ const path = require('node:path');
 const agyTranscript = require('./adapters/agy-transcript.js');
 const codexTranscript = require('./adapters/codex-transcript.js');
 const museTranscript = require('./adapters/muse-transcript.js');
+const { normalizeUsage } = require('../protocol/schema.js');
 
 function homeDir(env = process.env) {
   return (env && env.HOME) || process.env.HOME || os.homedir();
@@ -26,13 +27,30 @@ function projectNameOf(cwd) {
   return m ? m[1] : path.basename(cwd);
 }
 
+function stripInjectedXmlWrappers(text) {
+  let s = String(text || '');
+  // Strip auto-injected v2 prompt wrappers so external-session titles & previews
+  // reflect the user's actual message rather than `<project_memory>` XML headers.
+  s = s.replace(/<!--\s*chattering-mode\b[\s\S]*?<!--\s*\/chattering-mode\s*-->/g, ' ');
+  s = s.replace(/<!--\s*chattering-v2-history\s*-->[\s\S]*?<!--\s*\/chattering-v2-history\s*-->/g, ' ');
+  s = s.replace(/<(project_memory|attached_context|attached_file|attached_note|parallel_answers_context)\b[^>]*>[\s\S]*?<\/\1>/g, ' ');
+  s = s.replace(/<!--[\s\S]*?-->/g, ' ');
+  return s;
+}
+
 function cleanTitle(text, fallback = 'Untitled conversation') {
-  const s = String(text || '')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
+  const s = stripInjectedXmlWrappers(text)
     .replace(/\s+/g, ' ')
     .trim();
   if (!s) return fallback;
   return s.length > 76 ? s.slice(0, 75) + '…' : s;
+}
+
+function cleanPreview(text, max = 160) {
+  const s = stripInjectedXmlWrappers(text)
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s ? s.slice(0, max) : String(text || '').slice(0, max);
 }
 
 function extractTextContent(content) {
@@ -68,51 +86,66 @@ async function collectFiles(dir, matchFn, { maxDepth = 4, limit = 500 } = {}) {
   return found.slice(0, limit);
 }
 
-async function peekPiJsonl(file) {
+// Read JSONL records incrementally from the start of a session file up to
+// `maxBytes` (2 MB default), stopping as soon as `onRecord(rec)` returns true.
+// Unlike a fixed 16 KB buffer, this handles Turn 1 lines carrying a ~100K-token
+// `<project_memory>` (~400 KB) cleanly without truncating mid-JSON.
+async function scanJsonlHead(file, onRecord, { maxBytes = 2 * 1024 * 1024, chunkSize = 65536 } = {}) {
   const fh = await fsp.open(file, 'r');
   try {
-    const buf = Buffer.alloc(16384);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    const lines = buf.subarray(0, bytesRead).toString('utf8').split('\n');
-    let cwd = '', firstUser = '', sessionId = path.basename(file, '.jsonl');
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let rec;
-      try { rec = JSON.parse(line); } catch { continue; }
-      if (rec.type === 'session') {
-        if (rec.cwd) cwd = rec.cwd;
-        if (rec.id) sessionId = rec.id;
-      } else if (rec.type === 'message' && rec.message && rec.message.role === 'user' && !firstUser) {
-        firstUser = extractTextContent(rec.message.content);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let pos = 0;
+    let partial = '';
+    while (pos < maxBytes) {
+      const want = Math.min(chunkSize, maxBytes - pos);
+      const { bytesRead } = await fh.read(buf, 0, want, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      partial += buf.subarray(0, bytesRead).toString('utf8');
+      let nl;
+      while ((nl = partial.indexOf('\n')) >= 0) {
+        const line = partial.slice(0, nl).replace(/\r$/, '');
+        partial = partial.slice(nl + 1);
+        if (!line.trim()) continue;
+        let rec;
+        try { rec = JSON.parse(line); } catch { continue; }
+        if (onRecord(rec) === true) return;
       }
+      if (bytesRead < want) break;
     }
-    return { cwd, title: cleanTitle(firstUser, path.basename(file, '.jsonl')), preview: firstUser.slice(0, 160), sessionId };
+    if (partial.trim()) {
+      try { onRecord(JSON.parse(partial)); } catch {}
+    }
   } finally {
     await fh.close();
   }
 }
 
-async function peekClaudeJsonl(file) {
-  const fh = await fsp.open(file, 'r');
-  try {
-    const buf = Buffer.alloc(16384);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    const lines = buf.subarray(0, bytesRead).toString('utf8').split('\n');
-    let cwd = '', firstUser = '', sessionId = path.basename(file, '.jsonl');
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let rec;
-      try { rec = JSON.parse(line); } catch { continue; }
-      if (rec.cwd && !cwd) cwd = rec.cwd;
-      if (rec.sessionId) sessionId = rec.sessionId;
-      if (rec.type === 'user' && !rec.isMeta && rec.message && !firstUser) {
-        firstUser = extractTextContent(rec.message.content);
-      }
+async function peekPiJsonl(file) {
+  let cwd = '', firstUser = '', sessionId = path.basename(file, '.jsonl');
+  await scanJsonlHead(file, rec => {
+    if (rec.type === 'session') {
+      if (rec.cwd) cwd = rec.cwd;
+      if (rec.id) sessionId = rec.id;
+    } else if (rec.type === 'message' && rec.message && rec.message.role === 'user' && !firstUser) {
+      firstUser = extractTextContent(rec.message.content);
     }
-    return { cwd, title: cleanTitle(firstUser, 'Claude conversation'), preview: firstUser.slice(0, 160), sessionId };
-  } finally {
-    await fh.close();
-  }
+    return Boolean(cwd && firstUser);
+  });
+  return { cwd, title: cleanTitle(firstUser, path.basename(file, '.jsonl')), preview: cleanPreview(firstUser, 160), sessionId };
+}
+
+async function peekClaudeJsonl(file) {
+  let cwd = '', firstUser = '', sessionId = path.basename(file, '.jsonl');
+  await scanJsonlHead(file, rec => {
+    if (rec.cwd && !cwd) cwd = rec.cwd;
+    if (rec.sessionId) sessionId = rec.sessionId;
+    if (rec.type === 'user' && !rec.isMeta && rec.message && !firstUser) {
+      firstUser = extractTextContent(rec.message.content);
+    }
+    return Boolean(cwd && firstUser);
+  });
+  return { cwd, title: cleanTitle(firstUser, 'Claude conversation'), preview: cleanPreview(firstUser, 160), sessionId };
 }
 
 // Incremental scan: skips re-parsing files whose (mtimeMs, sizeBytes) match `knownMap`.
@@ -178,7 +211,7 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
           mtimeMs: f.mtimeMs,
           sizeBytes: f.sizeBytes,
           messageCount: (parsed.messages || []).length,
-          preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
+          preview: firstUser ? cleanPreview(firstUser.text, 160) : '',
           updatedAt: new Date(f.mtimeMs).toISOString(),
         });
       } catch {}
@@ -214,7 +247,7 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
           mtimeMs: f.mtimeMs,
           sizeBytes: f.sizeBytes,
           messageCount: (parsed.messages || []).length,
-          preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
+          preview: firstUser ? cleanPreview(firstUser.text, 160) : '',
           updatedAt: new Date(f.mtimeMs).toISOString(),
         });
       } catch {}
@@ -284,7 +317,7 @@ async function scanExternalFiles(env = process.env, { perAgentLimit = 500, known
           mtimeMs: f.mtimeMs,
           sizeBytes: f.sizeBytes,
           messageCount: (parsed.messages || []).length,
-          preview: firstUser ? String(firstUser.text).slice(0, 160) : '',
+          preview: firstUser ? cleanPreview(firstUser.text, 160) : '',
           updatedAt: new Date(f.mtimeMs).toISOString(),
         });
       } catch {}
@@ -353,6 +386,27 @@ async function parsePiFullTree(file) {
       continue;
     }
 
+    if (rec.type === 'compaction') {
+      const parentEntryId = hasExplicitParent ? resolveParentMessage(rec.parentId) : lastKeptEntryId;
+      const summary = String(rec.summary || rec.text || 'Pi compacted earlier conversation history.').trim();
+      const node = {
+        entryId,
+        parentEntryId,
+        role: 'assistant',
+        text: '',
+        blocks: [{
+          kind: 'compaction',
+          summary,
+          beforeTokens: Number(rec.tokensBefore || 0),
+          source: 'pi-compaction',
+        }],
+      };
+      nodes.push(node);
+      keptById.set(entryId, node);
+      lastKeptEntryId = entryId;
+      continue;
+    }
+
     if (rec.type !== 'message' || !rec.message) continue;
     const m = rec.message;
     const parentEntryId = hasExplicitParent ? resolveParentMessage(rec.parentId) : lastKeptEntryId;
@@ -379,20 +433,17 @@ async function parsePiFullTree(file) {
         }
       }
       if (fullText || blocks.length) {
-        let usage = null;
-        if (m.usage && typeof m.usage === 'object') {
-          const inp = Number(m.usage.input || m.usage.inputTokens || 0) + Number(m.usage.cacheRead || 0) + Number(m.usage.cacheWrite || 0);
-          const out = Number(m.usage.output || m.usage.outputTokens || 0);
-          const cost = Number((m.usage.cost && typeof m.usage.cost === 'object' ? m.usage.cost.total : m.usage.cost) || 0);
-          if (inp > 0 || out > 0 || cost > 0) usage = { input: inp, output: out, ...(cost > 0 ? { cost } : {}) };
-        }
+        const fullModelId = m.provider && m.model ? `${m.provider}/${m.model}` : m.model || null;
+        const usage = m.usage && typeof m.usage === 'object'
+          ? normalizeUsage(m.usage, { agentId: 'pi', modelId: fullModelId, source: 'pi-jsonl' })
+          : null;
         const node = {
           entryId,
           parentEntryId,
           role: 'assistant',
           text: fullText,
           blocks,
-          modelId: m.provider && m.model ? `${m.provider}/${m.model}` : m.model || null,
+          modelId: fullModelId,
           ...(currentThinking ? { effort: currentThinking } : {}),
           ...(usage ? { usage } : {}),
         };
@@ -411,6 +462,9 @@ async function parsePiFullTree(file) {
         if (tool) {
           tool.output = extractTextContent(m.content).slice(0, 6000);
           tool.isError = !!m.isError;
+          if (m.details && typeof m.details.diff === 'string' && m.details.diff) {
+            tool.diff = m.details.diff.slice(0, 16000);
+          }
         }
       }
     }
@@ -440,7 +494,31 @@ async function parseClaudeFull(file) {
     try { rec = JSON.parse(line); } catch { continue; }
     if (rec.cwd && !cwd) cwd = rec.cwd;
     if (rec.sessionId) sessionId = rec.sessionId;
+    if (rec.type === 'system' && rec.subtype === 'compact_boundary') {
+      const preTok = Number((rec.compactMetadata && rec.compactMetadata.preTokens) || 0);
+      const prev = messages[messages.length - 1];
+      const block = {
+        kind: 'compaction',
+        summary: String(rec.summary || 'Claude Code compacted earlier conversation history.'),
+        beforeTokens: preTok,
+        source: 'claude-compact',
+      };
+      if (prev && prev.role === 'assistant') {
+        prev.blocks = [...(prev.blocks || []), block];
+      } else {
+        messages.push({ role: 'assistant', text: '', blocks: [block], modelId: null });
+      }
+      continue;
+    }
     if (rec.type === 'user' && !rec.isMeta && rec.message) {
+      if (rec.isCompactSummary) {
+        const sumText = extractTextContent(rec.message.content).trim();
+        const prev = messages[messages.length - 1];
+        if (sumText && prev && prev.role === 'assistant' && Array.isArray(prev.blocks)) {
+          const cb = [...prev.blocks].reverse().find(b => b && b.kind === 'compaction');
+          if (cb) { cb.summary = sumText; continue; }
+        }
+      }
       const content = rec.message.content;
       if (Array.isArray(content) && content.every(c => c && c.type === 'tool_result')) {
         const prev = messages[messages.length - 1];
@@ -471,7 +549,20 @@ async function parseClaudeFull(file) {
           blocks.push({ kind: 'tool', callId: c.id, name: c.name, args: c.input || {}, output: '', done: true });
         }
       }
-      if (fullText || blocks.length) messages.push({ role: 'assistant', text: fullText, blocks, modelId: m.model || null });
+      if (fullText || blocks.length) {
+        const callUsage = m.usage && typeof m.usage === 'object'
+          ? normalizeUsage(m.usage, { agentId: 'claude', modelId: m.model || null, source: 'claude-jsonl' })
+          : null;
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === 'assistant') {
+          if (fullText) prev.text = prev.text ? `${prev.text}\n\n${fullText}` : fullText;
+          prev.blocks = [...(prev.blocks || []), ...blocks];
+          if (m.model) prev.modelId = m.model;
+          if (callUsage) prev.usage = callUsage;
+        } else {
+          messages.push({ role: 'assistant', text: fullText, blocks, modelId: m.model || null, ...(callUsage ? { usage: callUsage } : {}) });
+        }
+      }
     }
   }
   return { meta: { cwd, sessionId }, isTree: false, messages };
@@ -481,18 +572,52 @@ function collapseFlatMessages(flatMessages, harness) {
   const turns = [];
   let curAssistant = null;
   const toolById = new Map();
+  let prevTurnCtx = 0;
   const flush = () => {
     if (!curAssistant) return;
+    if (curAssistant.usage && curAssistant.usage.contextTokens > 0) {
+      if (prevTurnCtx > 0 && curAssistant.usage.contextDelta == null) {
+        curAssistant.usage = { ...curAssistant.usage, contextDelta: curAssistant.usage.contextTokens - prevTurnCtx };
+      }
+      prevTurnCtx = curAssistant.usage.contextTokens;
+    }
     turns.push(curAssistant);
     curAssistant = null;
+  };
+  const applyUsage = (target, rawU, modelId) => {
+    if (!rawU || typeof rawU !== 'object') return;
+    const norm = normalizeUsage(rawU, { agentId: harness, modelId: modelId || target.modelId || null });
+    if (norm) target.usage = norm;
   };
   for (const m of flatMessages || []) {
     if (!m) continue;
     if (m.role === 'user') {
       flush();
       if (String(m.text || '').trim()) turns.push({ role: 'user', text: String(m.text) });
+    } else if (m.role === 'compaction' || (m.role === 'event' && m.customType === 'compaction')) {
+      curAssistant ||= { role: 'assistant', text: '', blocks: [], modelId: m.model || null };
+      curAssistant.blocks.push({
+        kind: 'compaction',
+        summary: String(m.text || 'Compacted earlier conversation history.'),
+        beforeTokens: Number(m.beforeTokens || 0),
+        afterTokens: Number(m.afterTokens || 0),
+        stepIdx: m.stepIdx != null ? Number(m.stepIdx) : undefined,
+        preservedUserCount: Number(m.preservedUserCount || 0),
+        tasksCount: Number(m.tasksCount || 0),
+        fileDiffsCount: Number(m.fileDiffsCount || 0),
+        source: m.source || `${harness}-compact`,
+      });
+    } else if (m.role === 'usage') {
+      if (curAssistant) {
+        if (m.model && !curAssistant.modelId) curAssistant.modelId = m.model;
+        applyUsage(curAssistant, m.usage, m.model);
+      } else if (turns.length && turns[turns.length - 1].role === 'assistant') {
+        applyUsage(turns[turns.length - 1], m.usage, m.model);
+      }
     } else if (m.role === 'thinking') {
       curAssistant ||= { role: 'assistant', text: '', blocks: [], modelId: m.model || null };
+      if (m.model && !curAssistant.modelId) curAssistant.modelId = m.model;
+      if (m.usage) applyUsage(curAssistant, m.usage, m.model);
       if (m.text) curAssistant.blocks.push({ kind: 'thinking', text: String(m.text) });
     } else if (m.role === 'tool') {
       curAssistant ||= { role: 'assistant', text: '', blocks: [], modelId: m.model || null };
@@ -510,13 +635,19 @@ function collapseFlatMessages(flatMessages, harness) {
         synthName = 'show';
         synthArgs = { title: m.artifact.title || '' };
       } else if (m.path) {
-        synthArgs = { path: m.path };
+        synthArgs = {
+          path: m.path,
+          ...(m.overwrite ? { Overwrite: true } : {}),
+          ...(m.append ? { Append: true } : {}),
+        };
       }
       const b = {
         kind: 'tool',
         callId: m.id || '',
         name: synthName,
         args: synthArgs,
+        ...(m.diff ? { diff: m.diff } : {}),
+        ...(m.diffStats ? { diffStats: m.diffStats } : {}),
         ...(m.artifact ? { artifact: m.artifact } : {}),
         ...(m.subagent ? {
           subagents: [{
@@ -546,6 +677,7 @@ function collapseFlatMessages(flatMessages, harness) {
     } else if (m.role === 'assistant') {
       curAssistant ||= { role: 'assistant', text: '', blocks: [], modelId: m.model || null };
       if (m.model) curAssistant.modelId = m.model;
+      if (m.usage) applyUsage(curAssistant, m.usage, m.model);
       if (m.text) {
         curAssistant.text += (curAssistant.text ? '\n\n' : '') + String(m.text);
         curAssistant.blocks.push({ kind: 'text', text: String(m.text) });
@@ -688,6 +820,9 @@ module.exports = {
   parseExternalSessionFile,
   resolveSubagentSessionFile,
   parsePiFullTree,
+  peekPiJsonl,
+  peekClaudeJsonl,
+  stripInjectedXmlWrappers,
   projectNameOf,
   cleanTitle,
 };

@@ -125,5 +125,19 @@ test('the Windows app wakes every Linux side it has known, however long ago, and
   assert.deepEqual(cmd.args.slice(0, 7), ['-d', 'Ubuntu-24.04', '-u', 'lilly', '--exec', 'bash', '-c']);
   const b64 = /^echo ([A-Za-z0-9+/=]+) \| base64 -d \| bash$/.exec(cmd.args[7])[1];
   assert.equal(Buffer.from(b64, 'base64').toString(), 'systemctl --user start chattering.service && exec flock -n "$XDG_RUNTIME_DIR/chattering-launcher.lock" sleep infinity');
+  // Never wsl.exe detached (a visible window on Windows): a detached Node
+  // program that loads win-hide and starts it hidden, not detached.
+  const h = lm.holderCommand(cmd, { node: 'C:\\app\\node.exe', hide: 'C:\\app\\win-hide.js' });
+  assert.equal(h.file, 'C:\\app\\node.exe');
+  assert.equal(h.args[0], '-e');
+  assert.match(h.args[1], /^require\("C:\\\\app\\\\win-hide\.js"\)\.install\(\);/);
+  assert.ok(h.args[1].includes(JSON.stringify(cmd.args)) && h.args[1].includes('windowsHide:true') && !h.args[1].includes('detached'));
+  new Function('require', 'process', h.args[1]); // it parses
+  const started = [];
+  lm.startWake({ distro: 'Ubuntu-24.04', user: 'lilly' }, { spawn: (file, args, opts) => { started.push({ file, args, opts }); return { on() {}, unref() {} }; } });
+  assert.equal(started.length, 1);
+  assert.equal(started[0].args[0], '-e');
+  assert.ok(!/wsl\.exe$/.test(started[0].file));
+  assert.equal(started[0].opts.detached, true);
   fs.rmSync(local, { recursive: true, force: true });
 });

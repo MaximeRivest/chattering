@@ -19,13 +19,20 @@ const {
   makeAdapterDescriptor,
   capabilitySupported,
   mapEffortToNative,
+  normalizeUsage,
 } = require('../../protocol/schema.js');
+const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
 const {
   resolveRealAndAlt,
   chatteringMcpScript,
+  chatteringMcpEnv,
   chatteringToolNote,
   listNamedAccountDirs,
+  USE_PROCESS_GROUP,
+  isProcessGroupAlive,
+  terminateProcessTree,
+  createAbortEscalator,
 } = require('./base.js');
 
 function accountEnv(account, env = process.env) {
@@ -64,6 +71,7 @@ const APPROVAL_METHODS = new Set([
   'item/tool/requestUserInput',
 ]);
 const catalogCache = new Map();
+const catalogInflight = new Map();
 
 function findCodex(env = process.env) {
   const override = env.CHATTERING_CODEX || process.env.CHATTERING_CODEX;
@@ -80,11 +88,13 @@ function startRpcClient(launchFile, launchArgs, env, cwd, extraEnv = {}) {
     cwd: cwd || homeDir(env),
     env: cleanChildEnv(env, extraEnv),
     stdio: ['pipe', 'pipe', 'pipe'],
+    detached: USE_PROCESS_GROUP,
   });
   let nextId = 1;
   let buf = '';
   let stderr = '';
   let alive = true;
+  let killTerminator = null;
   const pending = new Map();
   let onNotification = () => {};
   let onServerRequest = () => {};
@@ -98,6 +108,10 @@ function startRpcClient(launchFile, launchArgs, env, cwd, extraEnv = {}) {
   const cleanup = why => {
     if (!alive) return;
     alive = false;
+    if (killTerminator && !isProcessGroupAlive(child)) {
+      killTerminator.cancel();
+      killTerminator = null;
+    }
     for (const p of pending.values()) {
       clearTimeout(p.timer);
       p.reject(why);
@@ -108,7 +122,7 @@ function startRpcClient(launchFile, launchArgs, env, cwd, extraEnv = {}) {
 
   child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
   child.on('error', e => cleanup(e));
-  child.on('exit', code => cleanup(new Error(`Codex exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`)));
+  child.on('close', code => cleanup(new Error(`Codex exited (code ${code})${stderr ? ': ' + stderr.trim().split('\n').pop() : ''}`)));
 
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', chunk => {
@@ -154,7 +168,18 @@ function startRpcClient(launchFile, launchArgs, env, cwd, extraEnv = {}) {
   const notify = (method, params) => write({ jsonrpc: '2.0', method, ...(params ? { params } : {}) });
   const respond = (id, result) => write({ jsonrpc: '2.0', id, result });
   const respondError = (id, message) => write({ jsonrpc: '2.0', id, error: { code: -32601, message } });
-  const kill = () => { try { if (!child.killed) child.kill('SIGTERM'); } catch {} };
+  const kill = () => {
+    if (killTerminator) killTerminator.cancel();
+    if (!isProcessGroupAlive(child)) return;
+    killTerminator = terminateProcessTree(child, {
+      isSettled: () => !isProcessGroupAlive(child),
+      signals: [
+        { signal: 'SIGTERM', delayMs: 0 },
+        { signal: 'SIGKILL', delayMs: 2000 },
+      ],
+      forceSettleDelayMs: 0,
+    });
+  };
 
   return {
     child,
@@ -185,13 +210,12 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
 
   const accounts = listNamedAccountDirs('.codex-accounts', env);
   const hasBwrap = !!findBwrap(env);
-  const out = [];
 
-  for (const account of accounts) {
-    const slot = `${homeDir(env)}:${account}`;
-    const now = Date.now();
-    let hit = catalogCache.get(slot);
-    if (!hit || refresh || now - hit.at > MODEL_CACHE_MS) {
+  const fetchAccount = (account, slot) => {
+    const existing = catalogInflight.get(slot);
+    if (existing) return existing;
+    const p = (async () => {
+      const at = Date.now();
       const mergedEnv = { ...env, ...accountEnv(account, env) };
       const version = await new Promise(res => execFile(bin, ['--version'], { env: cleanChildEnv(mergedEnv), timeout: 5000 }, (e, so) => res(e ? null : String(so || '').trim().split('\n')[0]))).catch(() => null);
       let models = [];
@@ -208,10 +232,12 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
           const efforts = Array.isArray(m.supportedReasoningEfforts) && m.supportedReasoningEfforts.length
             ? m.supportedReasoningEfforts.map(e => typeof e === 'string' ? e : (e && e.reasoningEffort) || '').filter(Boolean)
             : EFFORTS;
+          const cw = Number(m.contextWindow ?? m.context_window ?? m.maxContextTokens ?? m.max_context_tokens ?? m.modelContextWindow ?? 0);
           return {
             id,
             label: m.displayName || m.name || id,
             group: 'Codex',
+            ...(Number.isFinite(cw) && cw > 0 ? { contextWindow: Math.round(cw) } : {}),
             efforts,
             supportsImages: true,
           };
@@ -231,11 +257,30 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
       if (!models.length && !error) {
         models = [{ id: 'gpt-5.4', label: 'GPT-5.4', group: 'Codex', efforts: EFFORTS, supportsImages: true }];
       }
-      hit = { at: now, version, models, quota, error };
-      catalogCache.set(slot, hit);
+      const prev = catalogCache.get(slot);
+      const entry = (error && prev && prev.models && prev.models.length)
+        ? { ...prev, at }
+        : { at, version, models, quota, error };
+      catalogCache.set(slot, entry);
+      return entry;
+    })().finally(() => {
+      if (catalogInflight.get(slot) === p) catalogInflight.delete(slot);
+    });
+    catalogInflight.set(slot, p);
+    return p;
+  };
+
+  const out = await Promise.all(accounts.map(async account => {
+    const slot = `${homeDir(env)}:${account}`;
+    const now = Date.now();
+    let hit = catalogCache.get(slot);
+    if (refresh || !hit) {
+      hit = await fetchAccount(account, slot);
+    } else if (now - hit.at > MODEL_CACHE_MS) {
+      fetchAccount(account, slot).catch(() => {});
     }
 
-    out.push(makeAdapterDescriptor({
+    return makeAdapterDescriptor({
       id: 'codex',
       name: 'Codex',
       maker: 'OpenAI',
@@ -256,9 +301,10 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
         full: capabilitySupported('codex-full-access'),
         nativeContinue: capabilitySupported('codex-thread-resume'),
         nativeFork: capabilitySupported('codex-thread-fork'),
+        steer: capabilitySupported('codex-turn-steer'),
       },
-    }));
-  }
+    });
+  }));
 
   return out;
 }
@@ -335,7 +381,7 @@ function runTurn(req, emit) {
   const codexExtraArgs = [];
   const codexExtraEnv = {};
   if (mcpScript) {
-    codexExtraEnv.CHATTERING_SESSION = req.chatteringKey || '';
+    Object.assign(codexExtraEnv, chatteringMcpEnv(req, mergedEnv));
     codexExtraArgs.push(
       '-c', `mcp_servers.chattering.command=${JSON.stringify(process.execPath)}`,
       '-c', `mcp_servers.chattering.args=[${JSON.stringify(mcpScript)}]`
@@ -363,9 +409,25 @@ function runTurn(req, emit) {
   let turnId = null;
   let aborted = false;
   let settled = false;
+  let forceCancel = null;
   let finalText = '';
   let usage = null;
   const toolOut = new Map();
+  const aborter = createAbortEscalator({
+    getChild: () => rpc.child,
+    isSettled: () => settled,
+    onGraceful: () => {
+      if (threadId && turnId) {
+        rpc.request('turn/interrupt', { threadId, turnId }, 4000).catch(() => {});
+      }
+    },
+    signals: [
+      { signal: 'SIGTERM', delayMs: 800 },
+      { signal: 'SIGKILL', delayMs: 2800 },
+    ],
+    forceSettleDelayMs: 3800,
+    onForceSettle: () => { if (forceCancel) forceCancel(); },
+  });
 
   const sandbox = req.accessMode === 'look' ? 'read-only' : req.accessMode === 'full' ? 'danger-full-access' : 'workspace-write';
   const approvalPolicy = req.accessMode === 'ask' ? 'on-request' : 'never';
@@ -374,9 +436,23 @@ function runTurn(req, emit) {
     const finish = (outcome, err) => {
       if (settled) return;
       settled = true;
+      aborter.cancel();
       rpc.kill();
       if (err) reject(err);
       else resolve(outcome);
+    };
+
+    forceCancel = () => {
+      const rp = resolveRealAndAlt(threadPath || findCodexRolloutFile(mergedEnv, threadId));
+      finish({
+        status: 'cancelled',
+        nativeSessionId: threadId,
+        nativeSessionPath: rp.sessionPath,
+        nativeTurnId: turnId,
+        altPaths: rp.altPaths,
+        text: finalText.trimEnd(),
+        usage,
+      });
     };
 
     rpc.setHandlers({
@@ -514,10 +590,29 @@ function runTurn(req, emit) {
             }
             break;
           }
-          case 'thread/tokenUsage/updated':
-            usage = p.tokenUsage || p.usage || usage;
-            if (usage) emit({ kind: 'usage', usage });
+          case 'thread/compacted':
+            emit({
+              kind: 'compaction',
+              summary: String(p.summary || 'Codex compacted earlier conversation history.'),
+              beforeTokens: Number((usage && usage.contextTokens) || 0),
+              source: 'codex-compact',
+            });
             break;
+          case 'thread/tokenUsage/updated': {
+            const rawUsage = p.tokenUsage || p.usage || null;
+            const prevCtx = usage && usage.contextTokens ? usage.contextTokens : null;
+            const norm = rawUsage ? normalizeUsage(rawUsage, {
+              agentId: 'codex',
+              modelId: req.modelId,
+              prevContextTokens: prevCtx,
+              source: 'codex-rpc',
+            }) : null;
+            if (norm) {
+              usage = norm;
+              emit({ kind: 'usage', usage });
+            }
+            break;
+          }
           case 'turn/completed': {
             const turn = p.turn || {};
             if (turn.id) turnId = turn.id;
@@ -591,6 +686,7 @@ function runTurn(req, emit) {
           usedNativeThread = true;
         }
 
+        let promptBody = String(req.promptText || '');
         if (!usedNativeThread) {
           const r = await rpc.request('thread/start', {
             ...baseOpts,
@@ -610,11 +706,20 @@ function runTurn(req, emit) {
               role: t.role === 'user' ? 'user' : 'assistant',
               content: [{ type: t.role === 'user' ? 'input_text' : 'output_text', text: t.text }],
             }));
-            await rpc.request('thread/inject_items', { threadId, items }, 15000).catch(() => {});
+            let injectedOk = false;
+            try {
+              await rpc.request('thread/inject_items', { threadId, items }, 15000);
+              injectedOk = true;
+            } catch {}
+            if (!injectedOk) {
+              // Never silently drop handed-off history (or Turn 1 project memory) if
+              // thread/inject_items is unsupported or rejects an oversized batch.
+              promptBody = renderPromptWithHistory(req.handoffTurns, promptBody, 'Codex');
+            }
           }
         }
 
-        const input = [{ type: 'text', text: String(req.promptText || '') }];
+        const input = [{ type: 'text', text: promptBody }];
         for (const img of req.images || []) {
           if (img && img.data) {
             input.push({ type: 'image', url: `data:${img.mimeType || 'image/png'};base64,${img.data}` });
@@ -629,18 +734,16 @@ function runTurn(req, emit) {
         }, 20000);
         if (turnRes && turnRes.turn && turnRes.turn.id) turnId = turnRes.turn.id;
       } catch (e) {
-        finish(null, e);
+        if (aborted) forceCancel();
+        else finish(null, e);
       }
     })();
   });
 
   return {
-    abort() {
+    abort(opts = {}) {
       aborted = true;
-      if (threadId && turnId) {
-        rpc.request('turn/interrupt', { threadId, turnId }, 4000).catch(() => {});
-      }
-      setTimeout(() => rpc.kill(), 800).unref();
+      aborter.trigger(opts);
     },
     respondApproval(nativeRequestId, choiceId, extra = {}) {
       const msg = pendingApprovals.get(String(nativeRequestId));
@@ -656,6 +759,21 @@ function runTurn(req, emit) {
       }
       const decision = choiceId === 'acceptForSession' ? 'acceptForSession' : choiceId === 'accept' ? 'accept' : 'decline';
       return rpc.respond(msg.id, { decision });
+    },
+    async steer(text, images = []) {
+      if (aborted || settled || !threadId || !turnId) return false;
+      const input = [{ type: 'text', text: String(text || '') }];
+      for (const img of images || []) {
+        if (img && img.data) {
+          input.push({ type: 'image', url: `data:${img.mimeType || 'image/png'};base64,${img.data}` });
+        }
+      }
+      try {
+        await rpc.request('turn/steer', { threadId, expectedTurnId: turnId, input }, 10000);
+        return true;
+      } catch {
+        return false;
+      }
     },
     done,
   };

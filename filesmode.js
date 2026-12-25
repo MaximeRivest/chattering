@@ -302,7 +302,10 @@ async function fileWsResumeCode(ws, parked, opts = {}) {
   fileWsAfterMount(ws, { ...opts, resumed: true, preview });
   // A detached element forgets its scroll offset; a line asked for wins.
   if (parked.scroll && !opts.line) requestAnimationFrame(() => { if (fileWs === ws && ws.editor?.view) ws.editor.view.scrollDOM.scrollTop = parked.scroll; });
-  if (!ws.collab && !ws.readOnly) fileWsCheckDiskAfterPark(ws);
+  if (!ws.readOnly) {
+    if (ws.collab) fetch('/api/file/read?' + new URLSearchParams({ path: ws.path }), { cache: 'no-store' }).catch(() => {});
+    else fileWsCheckDiskAfterPark(ws);
+  }
 }
 async function fileWsCheckDiskAfterPark(ws) {
   const asked = ws.editor.getContent();
@@ -760,6 +763,7 @@ function fileWsFileActivity(d) {
   fbActivity(d);
   const ws = fileWs;
   if (!ws || !ws.path || d.path !== ws.path) return;
+  if (ws.inkView) return ws.inkView.diskChanged?.();
   if (ws.collab) return; // the shared text already carries the disk change
   if (ws.run) return; // the run's own settle handles the reload
   if (ws.mode === 'write' && ws.editor) liveFileActivity(ws);

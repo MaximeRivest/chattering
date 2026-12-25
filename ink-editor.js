@@ -32,11 +32,10 @@
 //   - on the Android app the app's nib draws the live line (on the e-ink
 //     panel's overlay where there is one) and the page only settles it.
 //
-// Saving: on its own, a moment after the pen stops, on leaving, and when
-// the tab hides. If another device saved the note meanwhile, the two are
-// merged (strokes added on both sides kept, strokes erased on either side
-// gone), never one over the other. A save that cannot reach the computer
-// keeps the note on this device and tries again.
+// While another screen watches, it gets a temporary line as the pen moves.
+// The finished edit goes straight to the other screens (ink-live-client.js).
+// The server batches those changes into the SVG; on an older server the
+// page still saves and merges whole notes. Offline edits stay on the device.
 //
 // Later layers (design/98 "what comes next") plug in here: the page as a
 // picture (pageImage) for reading the writing and for AI commands on a
@@ -105,6 +104,7 @@
       <header class="live-file-head ink-head">
         <button id="liveBack" title="${e(liveBackLabel(ws).slice(2))}: return to the previous view"><span class="lf-back-arrow">←</span><span class="lf-wide">${e(liveBackLabel(ws).slice(2))}</span></button>
         ${liveFileNameHtml(ws)}
+        <button type="button" id="inkConnection" title="Ink sharing on this note">Connecting…</button>
         <span id="docStatus" role="status">Opening…</span>
         <div class="ink-tools" role="toolbar" aria-label="Writing tools">
           <span class="ink-slots" role="group" aria-label="Your pens">${[0, 1, 2].map(i => `<button type="button" class="ink-slot" data-ink-slot="${i}" aria-pressed="false"></button>`).join('')}</span>
@@ -138,6 +138,8 @@
           ${ws.project ? '<button type="button" id="liveBrowse">Browse this folder</button>' : ''}
           <span class="ink-menu-hint">Pen writes · finger scrolls · keys type · Alt+W pen · Alt+T text · ${e(modKey('Z'))} undoes</span>
           <span class="ink-menu-hint" id="inkPenMode"></span>
+          <span class="ink-menu-hint" id="inkShareMode"></span>
+          <button type="button" id="inkWebPen" hidden></button>
         </div>
       </header>
       <div class="fw-banner" id="fwBanner" hidden></div>
@@ -152,7 +154,9 @@
       ws, root, disposed: false, note: null, base: null, baseSha: '', rev: 0, savedRev: 0, saving: false, again: false, timer: 0,
       tool: 'pen', slots, slot: slotNow, width: 2.6, penId: 'ballpoint', color: '', finger: pref('finger', '0') === '1', undo: [], redo: [], pages: [], pageW: 0,
       scroll: root.querySelector('.ink-scroll'), pagesEl: root.querySelector('.ink-pages'), canvas: root.querySelector('.ink-live:not(.ink-predict)'), predict: root.querySelector('.ink-predict'),
-      status: $('docStatus'), cleanups: [], draw: null, pan: null, lastPen: 0, scale: 1,
+      status: $('docStatus'), connection: $('inkConnection'), cleanups: [], draw: null, pan: null, lastPen: 0, scale: 1,
+      wet: new Map(), previewId: 1 + Math.floor(Math.random() * 0x7ffffffe),
+      bridgePreview: typeof nativeInk()?.setInkPreview === 'function', webPen: false,
       dispose() { disposeView(v); },
     };
     $('liveBack').onclick = () => liveFileGoBack(ws);
@@ -165,8 +169,15 @@
     if (d.error) return fail(v, 'Could not open the note. ' + d.error);
     let note;
     try { note = F.parse(d.text); } catch (err) { return fail(v, 'This file is not a note Chattering can read: ' + err.message + '. It opens as text from Browse.'); }
-    v.base = F.parse(d.text); v.baseSha = d.sha; v.note = note;
-    restoreDraft(v, d);
+    ws.readOnly = d.canAct === false;
+    if (ws.readOnly) lockTools(v);
+    // A page loaded while the hub was waiting to restart could have the
+    // editor but not its two new scripts. Retry before falling back silently.
+    if (d.inkLive && !window.InkLive) await loadInkStream();
+    if (v.disposed || fileWs !== ws) return;
+    const live = d.inkLive && note.format === F.FORMAT && window.InkLive;
+    v.base = live ? note : F.parse(d.text); v.baseSha = d.sha; v.note = note;
+    if (!ws.readOnly) restoreDraft(v, d);
     showTitle(v);
     ensureTrail(v);
     layout(v);
@@ -176,7 +187,21 @@
     watchHoles(v);
     startLog(v);
     paintTools(v);
-    setStatus(v, v.rev !== v.savedRev ? 'Unsaved' : 'Saved');
+    setStatus(v, ws.readOnly ? 'Read only' : v.rev !== v.savedRev ? 'Unsaved' : 'Saved');
+    if (live) {
+      const restored = v.rev !== v.savedRev;
+      v.live = live.start({ path: d.path, sha: d.sha, note: v.base, writable: !ws.readOnly,
+        created: /\bdata-created\s*=/.test(d.text) ? note.created : '',
+        show: (next, page) => showRemote(v, next, page),
+        busy: () => !!(v.draw?.erase || v.drag || v.converting),
+        status: state => liveStatus(v, state),
+        wet: m => wetLine(v, m), dry: source => clearWet(v, source),
+      });
+      // A draft from a page before streaming ink: publish its changes once.
+      if (restored) for (let i = 0; i < v.note.pages.length; i++) v.live.local(v.note, i);
+      v.base = null; // the stream now owns the disk checkpoint
+    } else v.connection.textContent = 'Save only';
+    v.diskChanged = () => v.live ? v.live.diskChanged() : refreshFromDisk(v);
     if (typeof liveFileRememberOpen === 'function') liveFileRememberOpen(ws);
     if (typeof liveFilePlaced === 'function' && ws.placement === 'beside') liveFilePlaced(ws);
     // Opening a note puts you where you left it, else on its last page.
@@ -190,6 +215,16 @@
     native(v, true);
   }
 
+  async function loadInkStream() {
+    for (const [name, src] of [['InkChanges', '/ink-changes.js'], ['InkLive', '/ink-live-client.js']]) {
+      if (window[name]) continue;
+      await new Promise(done => {
+        const s = document.createElement('script'); s.src = src;
+        s.onload = s.onerror = done; document.head.appendChild(s);
+      });
+    }
+  }
+
   // The note's own name (its <title>) instead of the file's; a tap renames
   // it. The file keeps its dated name, so links to it never break.
   function showTitle(v) {
@@ -199,10 +234,12 @@
     el.classList.add('ink-title');
     el.title = (v.note.title ? v.note.title + '\n' : '') + v.ws.path + '\nClick to rename';
     el.onclick = () => {
+      if (v.ws.readOnly) return;
       const name = prompt('Name this note', v.note.title || '');
       if (name == null || !name.trim() || name.trim() === v.note.title) return;
-      commit(v, { type: 'title', from: v.note.title, to: name.trim().slice(0, 200) });
+      const from = v.note.title;
       v.note.title = name.trim().slice(0, 200);
+      commit(v, { type: 'title', from, to: v.note.title });
       showTitle(v);
     };
   }
@@ -210,7 +247,34 @@
     v.status.textContent = 'Could not open';
     v.pagesEl.innerHTML = `<p class="ink-message" role="alert">${e(text)}</p>`;
   }
-  function setStatus(v, text) { if (!v.disposed && v.status) v.status.textContent = text; }
+  function setStatus(v, text) { if (!v.disposed && v.status && v.status.textContent !== text) v.status.textContent = text; }
+  function lockTools(v) {
+    for (const b of v.root.querySelectorAll('.ink-tools button:not(#inkPageBtn), [data-ink-paper], #inkClearPage, #inkAddPage')) b.disabled = true;
+    native(v, false);
+  }
+  function liveStatus(v, state) {
+    const { ready, writable, dirty, unsaved, error, screens, previews, legacy } = state;
+    if (v.disposed) return;
+    if (!writable && !v.ws.readOnly) { v.ws.readOnly = true; lockTools(v); }
+    if (!dirty) {
+      v.savedRev = v.rev;
+      if (v.oldDraft && ready) { dropDraft(v); v.oldDraft = false; }
+    }
+    v.sync = state;
+    const badge = !ready ? 'Reconnecting' : legacy ? 'Save only' : screens ? 'Live · ' + screens : 'On lift';
+    if (v.connection.textContent !== badge) {
+      v.connection.textContent = badge;
+      logLine(v, { event: 'stream', ready, screens, previews, legacy });
+    }
+    const sendMotion = ready && writable && previews > 0;
+    if (v.bridgePreview && sendMotion !== v.sendingMotion) {
+      v.sendingMotion = sendMotion;
+      try { window.ChatteringInk.setInkPreview(sendMotion ? v.previewId : 0); } catch {}
+    }
+    const label = !writable ? 'Read only' : dirty ? 'Unsaved' : unsaved ? 'Live' : 'Saved';
+    setStatus(v, error ? '⚠ ' + error : label);
+    if (!$('inkPageMenu')?.hidden) paintShareMode(v);
+  }
 
   // ---- header ----
   function icon(name) {
@@ -283,7 +347,12 @@
       if (v.tool === 'eraser') return togglePop(v, 'inkEraseMenu');
       setTool(v, 'eraser');
     };
-    $('inkPageBtn').onclick = () => togglePop(v, 'inkPageMenu');
+    $('inkPageBtn').onclick = v.connection.onclick = () => togglePop(v, 'inkPageMenu');
+    $('inkWebPen').onclick = () => {
+      v.webPen = !v.webPen;
+      closePops(v);
+      if (v.webPen) toastSafe('Streaming the pen tip. The tablet draws more slowly until you switch back.');
+    };
     $('inkTypeNote').onclick = () => { closePops(v); toTyped(v); };
     root.querySelector('[data-ink-tool=lasso]').onclick = () => { closePops(v); setTool(v, 'lasso'); };
     root.querySelector('[data-ink-tool=text]').onclick = () => { closePops(v); setTool(v, 'text'); };
@@ -310,7 +379,7 @@
     const outside = ev => {
       const open = v.root.querySelector('.ink-pop:not([hidden])');
       if (!open || v.disposed) return;
-      if (open.contains(ev.target) || ev.target.closest?.('.ink-tools')) return;
+      if (open.contains(ev.target) || ev.target === v.connection || ev.target.closest?.('.ink-tools')) return;
       closePops(v);
       if (v.root.querySelector('.ink-stage')?.contains(ev.target)) { ev.preventDefault(); ev.stopPropagation(); }
     };
@@ -335,7 +404,7 @@
     closePops(v);
     if (!open) return;
     el.hidden = false;
-    if (id === 'inkPageMenu') { $('inkPageBtn').setAttribute('aria-expanded', 'true'); paintPenMode(); }
+    if (id === 'inkPageMenu') { $('inkPageBtn').setAttribute('aria-expanded', 'true'); paintPenMode(v); paintShareMode(v); }
     if (id === 'inkPalette') paintPalette(v);
     // The app's pen layer must not take the pen while a pop-up is over the page.
     native(v, false);
@@ -386,9 +455,25 @@
     offerUndo(v, op);
   }
   // Which pen draws here, said plainly: the way to tell an app update took.
-  function paintPenMode() {
+  function paintShareMode(v) {
+    const s = v.sync, nativePen = nativeInk();
+    const detail = $('inkShareMode'), toggle = $('inkWebPen');
+    if (!detail || !toggle) return;
+    toggle.hidden = !nativePen || v.bridgePreview || !v.live || v.ws.readOnly;
+    toggle.textContent = v.webPen ? 'Use the fast tablet pen again' : 'Stream pen tip · slower on this tablet';
+    const canStream = !nativePen || v.bridgePreview || v.webPen;
+    const message = !v.live ? 'Save only. Reload Chattering on both screens to use live ink.'
+      : !s?.ready ? 'No live connection yet. Finished marks are kept and retried.'
+      : s.legacy ? 'Receiving whole saves. Reload Chattering on the writing device, not just the note.'
+      : !s.screens ? 'Live on pen lift. Reload both screens after the server update for moving ink.'
+      : s.screens === 1 ? 'Only this screen is connected. Open this note on the same server on the other screen, or reload it.'
+      : `${s.screens} screens connected. ` + (!s.previews ? 'Reload the other screen to see the moving pen.' : canStream ? 'The other screen sees the pen as it moves.' : 'This app sends finished lines on lift. Update the app for the moving pen with fast tablet ink.');
+    detail.textContent = message + (s?.lastAckMs != null ? ` Last round trip to the server: ${s.lastAckMs} ms.` : '');
+  }
+  function paintPenMode(v) {
     const el = $('inkPenMode');
     if (!el) return;
+    if (v.webPen) { el.textContent = 'Pen drawn by the page for this visit'; return; }
     const n = nativeInk();
     let fast = false;
     try { fast = !!(n && typeof n.fastNib === 'function' && n.fastNib()); } catch {}
@@ -416,8 +501,8 @@
     paintPalette(v);
     v.root.querySelectorAll('[data-ink-paper]').forEach(b => b.setAttribute('aria-pressed', String(v.note && b.dataset.inkPaper === v.note.paper)));
     const f = $('inkFinger'); if (f) { f.setAttribute('aria-pressed', String(v.finger)); f.textContent = v.finger ? 'Draw with a finger: on' : 'Draw with a finger: off'; }
-    if ($('inkUndo')) $('inkUndo').disabled = !v.undo.length;
-    if ($('inkRedo')) $('inkRedo').disabled = !v.redo.length;
+    if ($('inkUndo')) $('inkUndo').disabled = v.ws.readOnly || !v.undo.length;
+    if ($('inkRedo')) $('inkRedo').disabled = v.ws.readOnly || !v.redo.length;
   }
 
   // ---- pages on screen ----
@@ -480,6 +565,7 @@
     v.liveDirty = false; v.tail = null;
   }
   function renderAll(v) {
+    clearWet(v);
     v.sel = null;
     v.observer?.disconnect();
     // Text being typed stays where it is, focused, across a redraw (another
@@ -491,6 +577,49 @@
     v.note.pages.forEach((page, i) => v.pagesEl.appendChild(pageEl(v, page, i)));
     if (E) { v.pages[E.page].el.appendChild(E.ta); placeEdit(v); if (had) E.ta.focus({ preventScroll: true }); E.moving = false; }
     paintTools(v);
+    paintEmpty(v);
+  }
+  // Install a remote edit without rebuilding the note, scrolling it, taking
+  // focus, or touching the pen's wet layer. A normal line costs one fill.
+  function showRemote(v, next, page) {
+    if (v.disposed) return;
+    const all = page == null, paper = v.note.paper !== next.paper;
+    const title = v.note.title !== next.title;
+    Object.assign(v.note, { title: next.title, paper: next.paper, rest: next.rest, created: next.created });
+    const from = all ? 0 : page, end = all ? Math.max(v.note.pages.length, next.pages.length) : page + 1;
+    while (v.note.pages.length < end) v.note.pages.push(F.blankPage());
+    for (let i = from; i < end; i++) {
+      const a = v.note.pages[i], b = next.pages[i] || F.blankPage();
+      const sel = v.sel;
+      if (sel?.page === i && (sel.list.some(s => !b.strokes.includes(s)) || sel.tlist.some(t => !b.texts.includes(t)))) clearSel(v);
+      v.note.pages[i] = InkChanges.copyPage(b);
+      const pg = v.pages[i];
+      if (!pg) continue;
+      if (all && JSON.stringify(a.extra) !== JSON.stringify(b.extra)) {
+        const layer = pg.el.querySelector('.ink-extra');
+        layer.replaceChildren(...b.extra.map(n => safeSvg(n, v.ws.path)).filter(Boolean));
+      }
+      if (a.texts.length !== b.texts.length || a.texts.some((t, k) => b.texts[k] !== t)) renderTexts(v, i);
+      if (!pg.backed) continue;
+      let k = 0;
+      while (k < a.strokes.length && a.strokes[k] === b.strokes[k]) k++;
+      if (k === a.strokes.length && k === b.strokes.length) continue;
+      if (pg.slicing) { back(v, i, { slices: true }); continue; }
+      if (k === a.strokes.length) {
+        for (; k < b.strokes.length; k++) paintStroke(v, i, b.strokes[k]);
+      } else {
+        const old = new Set(a.strokes), now = new Set(b.strokes);
+        const diff = a.strokes.filter(s => !now.has(s)).concat(b.strokes.filter(s => !old.has(s)));
+        if (diff.length) repaint(v, i, unionBox(diff)); else back(v, i);
+      }
+    }
+    if (title) showTitle(v);
+    if (paper) { for (const pg of v.pages) pg.el.querySelector('.ink-paper').replaceWith(paperEl(next.paper)); paintTools(v); }
+    ensureTrail(v);
+    while (v.pages.length < v.note.pages.length) {
+      const i = v.pages.length;
+      v.pagesEl.appendChild(pageEl(v, v.note.pages[i], i));
+    }
     paintEmpty(v);
   }
   function pageEl(v, page, i) {
@@ -790,7 +919,7 @@
     v.pendingUndo = setTimeout(() => { v.pendingUndo = 0; gesture(v, 'undo'); }, DOUBLE_TAP_MS);
   }
   function gesture(v, kind) {
-    if (!v || v.disposed || !v.note) return;
+    if (!v || v.disposed || !v.note || v.ws.readOnly) return;
     const list = kind === 'undo' ? v.undo : v.redo;
     if (!list.length) return toastSafe(kind === 'undo' ? 'Nothing to undo.' : 'Nothing to redo.');
     kind === 'undo' ? undo(v) : redo(v);
@@ -800,6 +929,7 @@
 
   function pointerDown(v, ev) {
     if (v.disposed || !v.note) return;
+    if (v.ws.readOnly) { if (ev.pointerType === 'touch') startPan(v, ev); return; }
     tapTrack(v, ev, 'down');
     if (ev.target.closest && ev.target.closest('.ink-sel-bar')) return; // the selection's buttons
     // Typing on the page: a tap in the text places the caret; a click or a
@@ -907,7 +1037,92 @@
       d.pts.push(x, y, p);
       d.last = [x, y, c.clientX, c.clientY];
     }
-    if (!d.erase) predictTail(v, d, ev);
+    if (!d.erase) {
+      predictTail(v, d, ev);
+      if (v.live?.streaming) previewPoints(v, d, ev.type === 'pointerup');
+    }
+  }
+  // Share a small, overlapping segment, not the whole line so far. Work
+  // only for another viewer. The final edit always uses all original points.
+  function previewPoints(v, d, force) {
+    const now = performance.now(), end = d.pts.length;
+    if (end === d.sent || !end || (!force && d.sent && now - d.previewAt < 8)) return;
+    const pts = [];
+    for (let i = Math.max(0, (d.sent || 0) - 3, end - 384); i < end; i += 3) {
+      const p = d.kind === 'mouse' ? 0.5 : normP(d.pts[i + 2]);
+      pts.push(Math.round(d.pts[i] * 10) / 10, Math.round(d.pts[i + 1] * 10) / 10, Math.round(p * 100) / 100);
+    }
+    v.live.preview({ page: d.page, pts, start: !d.sent, pen: d.pen, color: d.color, w: d.width });
+    d.sent = end; d.previewAt = now;
+  }
+  // Newer Android overlays can also hand over samples while drawing. Only
+  // the first batch needs a layout read. Reject callbacks from a past view.
+  window.fileInkPreview = (session, start, samples) => {
+    const v = view;
+    if (!v || v.disposed || session !== v.previewId || !v.live?.streaming) return;
+    if (!samples.length) { v.preview = null; v.live.preview(null); return; }
+    if (start) {
+      const [ox, oy] = frameOffset() || [0, 0];
+      const page = pageAt(v, samples[1] / 10 - oy);
+      const rect = v.pages[page].el.getBoundingClientRect();
+      v.preview = { page, ox, oy, rect, pen: v.penId, color: v.color, width: v.width, kind: 'pen' };
+    }
+    const d = v.preview;
+    if (!d || !d.rect.width || !d.rect.height) return;
+    // Subsequent segments start with the previous endpoint.
+    d.pts = []; d.sent = start ? 0 : 3;
+    for (let k = 0; k < samples.length; k += 3) {
+      const [x, y] = toPage(d.rect, samples[k] / 10 - d.ox, samples[k + 1] / 10 - d.oy);
+      d.pts.push(x, y, samples[k + 2] / 100 || 0.5);
+    }
+    previewPoints(v, d, true);
+  };
+
+  // One transparent canvas per moving pen, attached to the paper (so it
+  // scrolls with the note). Never mix previews with our own pen, saved
+  // layer, undo or drafts. Reuse it for a burst of handwriting, then free it.
+  function clearWet(v, source, release = false) {
+    if (source == null) {
+      for (const id of v.wet.keys()) clearWet(v, id, true);
+      return;
+    }
+    const layer = v.wet.get(source);
+    if (!layer) return;
+    if (release) {
+      clearTimeout(layer.timer); layer.canvas.remove(); v.wet.delete(source);
+    } else layer.canvas.hidden = true;
+  }
+  function wetLine(v, m) {
+    const pg = v.pages[m.page];
+    if (!pg || !pg.backed || !pg.canvas.width) return;
+    let layer = v.wet.get(m.source);
+    if (layer && layer.canvas.parentNode !== pg.el) { clearWet(v, m.source, true); layer = null; }
+    if (!layer) {
+      const canvas = document.createElement('canvas');
+      canvas.className = 'ink-remote'; canvas.setAttribute('aria-hidden', 'true');
+      canvas.width = pg.canvas.width; canvas.height = pg.canvas.height;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(canvas.width / F.PAGE_W, canvas.height / F.PAGE_H);
+      ctx.lineCap = ctx.lineJoin = 'round';
+      pg.el.appendChild(canvas);
+      layer = { canvas, ctx }; v.wet.set(m.source, layer);
+    }
+    const { canvas, ctx } = layer, pen = F.penOf(m), pts = m.pts;
+    if (m.start || canvas.hidden || !layer.timer) {
+      ctx.clearRect(0, 0, F.PAGE_W, F.PAGE_H); canvas.hidden = false;
+      canvas.style.opacity = pen.fill === 'highlight' && !lightPaper(v) ? '0.4' : pen.fill === 'grain' ? '0.8' : '';
+      canvas.style.mixBlendMode = pen.fill === 'highlight' && lightPaper(v) ? 'multiply' : '';
+      ctx.fillStyle = ctx.strokeStyle = liveColor(v, m);
+    }
+    for (let k = pts.length === 3 ? 0 : 3; k < pts.length; k += 3) {
+      const x = pts[k], y = pts[k + 1], px = k ? pts[k - 3] : x, py = k ? pts[k - 2] : y;
+      const width = Math.max(1 / v.scale, m.w * pen.factor(pts[k + 2], Math.atan2(y - py, x - px)));
+      ctx.beginPath();
+      if (!k) { ctx.arc(x, y, width / 2, 0, Math.PI * 2); ctx.fill(); }
+      else { ctx.lineWidth = width; ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke(); }
+    }
+    clearTimeout(layer.timer);
+    layer.timer = setTimeout(() => clearWet(v, m.source, true), 2000);
   }
   // The live line: raw samples, round ends, width from pressure as the
   // finished line will have it (smoothed the same way), so the settle is a
@@ -1008,7 +1223,7 @@
     v.draw = null;
     clearTail(v);
     if (d.erase) { finishErase(v, d.page, d.erased); return; }
-    if (cancelled || !d.pts.length) { settleLive(v, true); return; }
+    if (cancelled || !d.pts.length) { if (d.sent) v.live?.preview(null); settleLive(v, true); return; }
     d.end = performance.now();
     if (d.kind !== 'pen') return finishStroke(v, d);
     // Held a moment: if the pen lands again right here, it is the same line.
@@ -1031,7 +1246,7 @@
   function finishStroke(v, d) {
     const dur = Math.round((d.end || performance.now()) - d.start);
     // One point, shorter than a person can tap: the digitiser's, not the hand's.
-    if (d.pts.length === 3 && dur < TAP_MIN_MS) { logStroke(v, d, 'page', { dropped: 'tap ' + dur + ' ms' }); settleLive(v, true); return; }
+    if (d.pts.length === 3 && dur < TAP_MIN_MS) { if (d.sent) v.live?.preview(null); logStroke(v, d, 'page', { dropped: 'tap ' + dur + ' ms' }); settleLive(v, true); return; }
     const raw = d.pts.filter((_, i) => i % 3 === 2);
     const stroke = penStroke(d, { pts: F.settle(normalise(d.pts, d.kind), { minStep: 0.6 / v.scale }), w: d.width, t0: d.t0, dur });
     addStroke(v, d.page, stroke);
@@ -1050,7 +1265,8 @@
       const n = window.ChatteringInk;
       logLine(v, { event: 'open', note: v.ws.path.split('/').pop(), ua: navigator.userAgent, dpr: devicePixelRatio, secure: isSecureContext, rawupdate: RAW,
         app: !!n, appRegion: !!(n && n.setRegion), appStrokeDrawn: !!(n && n.strokeDrawn), framed: window.top !== window,
-        appPen: !!nativeInk(), eink: einkNow(), scale: +v.scale.toFixed(3), typicalP });
+        appPen: !!nativeInk(), eink: einkNow(), scale: +v.scale.toFixed(3), typicalP,
+        live: !!v.live, bridgePreview: v.bridgePreview, screens: v.sync?.screens });
     } catch {}
   }
   function logLine(v, o) {
@@ -1078,6 +1294,7 @@
     let fast = null;
     try { fast = n && typeof n.fastNib === 'function' ? n.fastNib() : null; } catch {}
     logLine(v, { event: 'stroke', path, type: d.kind, samples: d.pts.length / 3, dur: extra.dur, dropped: extra.dropped,
+      live: !!v.live?.ready, screens: v.sync?.screens, previousAckMs: v.sync?.lastAckMs, motion: !!v.live?.streaming && (path === 'page' || v.bridgePreview),
       rateHz: extra.dur ? Math.round(d.pts.length / 3 / extra.dur * 1000) : null, joined: d.joined || 0,
       p: sorted.length ? [sorted[0], sorted[sorted.length >> 1], sorted[sorted.length - 1]].map(x => +x.toFixed(3)) : null,
       typicalP: +(typicalP || 0).toFixed(3), fastNib: fast });
@@ -1195,7 +1412,7 @@
   const ALT_TOOLS = { KeyW: 'pen', KeyE: 'eraser', KeyS: 'lasso', KeyT: 'text' };
   function keyDown(v, ev) {
     if (ev.target.closest && ev.target.closest('input, textarea, select, [contenteditable="true"]')) return;
-    if (v.converting) return;
+    if (v.converting || v.ws.readOnly) return;
     const mod = ev.ctrlKey || ev.metaKey;
     const k = ev.key.toLowerCase();
     const typed = ev.target.closest && ev.target.closest('.ink-typed [data-ink-typed]');
@@ -1326,7 +1543,7 @@
   // own text wins: copying lines here puts a picture there, never text, so
   // text in it was copied after.
   function pasteEvent(v, ev) {
-    if (v.disposed || !v.note || v.converting) return;
+    if (v.disposed || !v.note || v.converting || v.ws.readOnly) return;
     if (ev.target.closest && ev.target.closest('input, textarea, select, [contenteditable="true"]')) return;
     const text = ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
     if (text && text.trim()) {
@@ -1334,7 +1551,7 @@
       if (v.tool !== 'text' && F.isBlankNote(v.note) && !v.edit) return toTyped(v, text);
       const at = typeSpot(v);
       startEdit(v, at.page, null, at);
-      if (v.edit) { v.edit.ta.value = text.replace(/\r\n?/g, '\n'); v.edit.typed = true; v.edit.ta.setSelectionRange(v.edit.ta.value.length, v.edit.ta.value.length); sizeEdit(v); changed(v); }
+      if (v.edit) { v.edit.ta.value = text.replace(/\r\n?/g, '\n'); v.edit.ta.setSelectionRange(v.edit.ta.value.length, v.edit.ta.value.length); editInput(v); }
       return;
     }
     const c = readClip();
@@ -1388,17 +1605,17 @@
     ta.spellcheck = true;
     ta.setAttribute('aria-label', `Typed text on page ${i + 1}. Esc when done.`);
     v.pages[i].el.appendChild(ta);
-    const E = v.edit = { page: i, block: block || null, draft, ta, dot: (spot && spot.dot) || null, moving: false, typed: false };
+    const E = v.edit = { page: i, block: block || null, current: block || null, draft, ta, dot: (spot && spot.dot) || null, moving: false };
     // The tap that placed the text gives way to it (back if nothing is typed).
     if (E.dot) {
       const list = v.note.pages[E.dot.page].strokes, k = list.indexOf(E.dot.stroke);
       if (k >= 0) { list.splice(k, 1); repaint(v, E.dot.page, boxOf(E.dot.stroke)); }
       if (v.undo[v.undo.length - 1] === E.dot) v.undo.pop();
-      changed(v);
+      changed(v, E.dot.page);
     }
     placeEdit(v);
     renderTexts(v, i);
-    ta.addEventListener('input', () => { E.typed = true; sizeEdit(v); changed(v); });
+    ta.addEventListener('input', () => editInput(v));
     ta.addEventListener('keydown', ev => {
       if (ev.key === 'Escape' || ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter')) {
         ev.preventDefault(); ev.stopPropagation();
@@ -1430,47 +1647,42 @@
     ta.style.height = ta.scrollHeight + 'px';
     holesSoon(v);
   }
-  // The text as one block (or none, if it was emptied), one undo step.
+  // Keep the in-progress block in the same model as the strokes. The textarea
+  // draws it here; other screens draw it like any text, even before blur.
+  function editInput(v) {
+    const E = v.edit;
+    if (!E) return;
+    sizeEdit(v);
+    const value = E.ta.value.replace(/\s+$/, '');
+    if (value === (E.current?.text || '')) return;
+    const texts = v.note.pages[E.page].texts;
+    const at = E.current ? texts.indexOf(E.current) : -1;
+    if (at >= 0) { E.index = at; texts.splice(at, 1); }
+    E.current = !value ? null : E.block?.text === value ? E.block : makeBlock(E.draft, value);
+    if (E.current) texts.splice(E.index ?? texts.length, 0, E.current);
+    changed(v, E.page);
+  }
+  // Finishing the text is one undo step, not another copy of the block.
   function commitEdit(v) {
     const E = v.edit;
     if (!E) return false;
     v.edit = null;
-    const text = E.ta.value.replace(/\s+$/, '');
     E.ta.remove();
-    const page = E.page, old = E.block;
-    // Every copy of this block goes: the one being changed, and one that
-    // came back from disk meanwhile (this text, saved while typing, then
-    // merged with another device's writing).
-    const copies = v.note.pages[page].texts.filter(b => b === old || b.id === E.draft.id);
-    let op = null;
-    if (text && (!old || text !== old.text || copies.length > 1)) op = { type: 'texts', page, from: copies, to: [makeBlock(E.draft, text)] };
-    else if (!text && copies.length) op = { type: 'texts', page, from: copies, to: [] };
-    if (!text && E.dot) { // nothing typed after all: the tap's dot is back
+    const page = E.page;
+    if (!E.current && E.dot) { // nothing typed after all: the tap's dot is back
       v.note.pages[E.dot.page].strokes.push(E.dot.stroke);
       paintStroke(v, E.dot.page, E.dot.stroke);
       v.undo.push(E.dot);
+      changed(v, E.dot.page);
     }
-    if (op) { apply(v, op, false); commit(v, op); trailAfter(v, page); }
-    else {
-      renderTexts(v, page);
-      if (E.typed || E.dot) changed(v); // saves the note as it is now
+    renderTexts(v, page);
+    if (E.current !== E.block) {
+      commit(v, { type: 'texts', page, from: E.block ? [E.block] : [], to: E.current ? [E.current] : [] });
+      trailAfter(v, page);
     }
     paintEmpty(v);
     holesSoon(v);
     return true;
-  }
-  // What a save writes: the note, with the text being typed as it stands.
-  function noteToSave(v) {
-    const E = v.edit;
-    const text = E ? E.ta.value.replace(/\s+$/, '') : '';
-    if (!E || !text || (E.block && text === E.block.text)) return v.note;
-    const blk = makeBlock(E.draft, text);
-    return { ...v.note, pages: v.note.pages.map((p, i) => {
-      if (i !== E.page) return p;
-      const texts = p.texts.slice(), k = E.block ? texts.indexOf(E.block) : -1;
-      if (k >= 0) texts[k] = blk; else texts.push(blk);
-      return { ...p, texts };
-    }) };
   }
   function focusedBlock(v, el) {
     const i = Number(el.closest('.ink-page')?.dataset.page);
@@ -1516,7 +1728,7 @@
     v.emptyEl = el;
   }
   function toTyped(v, initial = '') {
-    if (v.converting || v.disposed || !window.Notes) return false;
+    if (v.ws.readOnly || v.converting || v.disposed || !window.Notes) return false;
     v.converting = true;
     native(v, false);
     paintEmpty(v);
@@ -1546,7 +1758,7 @@
       if (!text) return;
       const at = typeSpot(v);
       startEdit(v, at.page, null, at);
-      if (v.edit) { v.edit.ta.value = text; v.edit.typed = true; sizeEdit(v); changed(v); }
+      if (v.edit) { v.edit.ta.value = text; editInput(v); }
     });
     return true;
   }
@@ -1569,7 +1781,7 @@
     v.undo.push(op);
     if (v.undo.length > 500) v.undo.shift();
     v.redo = [];
-    changed(v);
+    changed(v, op.page);
   }
   function apply(v, op, back) {
     if (op.type === 'add') {
@@ -1624,12 +1836,13 @@
       showTitle(v);
     }
   }
-  function undo(v) { const op = v.undo.pop(); if (!op) return; clearSel(v); apply(v, op, true); v.redo.push(op); changed(v); }
-  function redo(v) { const op = v.redo.pop(); if (!op) return; clearSel(v); apply(v, op, false); v.undo.push(op); changed(v); }
+  function undo(v) { const op = v.undo.pop(); if (!op) return; clearSel(v); apply(v, op, true); v.redo.push(op); changed(v, op.page); }
+  function redo(v) { const op = v.redo.pop(); if (!op) return; clearSel(v); apply(v, op, false); v.undo.push(op); changed(v, op.page); }
   function setPaper(v, paper) {
     if (!v.note || v.note.paper === paper) return;
-    commit(v, { type: 'paper', from: v.note.paper, to: paper });
+    const from = v.note.paper;
     v.note.paper = paper;
+    commit(v, { type: 'paper', from, to: paper });
     setPref('paper', paper);
     renderAll(v);
   }
@@ -1641,16 +1854,22 @@
   }
 
   // ---- saving ----
-  function changed(v) {
+  function changed(v, page) {
     v.rev++;
-    paintTools(v);
+    // Ship the line before toolbar, history and sidebar work. A new line
+    // changes the undo buttons, not all the pen samples in the palette.
+    v.live?.local(v.note, page);
+    $('inkUndo').disabled = v.ws.readOnly || !v.undo.length;
+    $('inkRedo').disabled = v.ws.readOnly || !v.redo.length;
     paintEmpty(v);
+    if (typeof OpenFiles !== 'undefined') OpenFiles.edited(v.ws.path, v.ws.project || '');
+    if (v.live) return;
     setStatus(v, 'Unsaved');
     clearTimeout(v.timer);
     v.timer = setTimeout(() => save(v), SAVE_AFTER_MS);
-    if (typeof OpenFiles !== 'undefined') OpenFiles.edited(v.ws.path, v.ws.project || '');
   }
   async function save(v) {
+    if (v.live) return v.live.flush();
     clearTimeout(v.timer);
     if (!v.note || v.rev === v.savedRev) return;
     // Never while a line is being drawn: the pen gets every millisecond.
@@ -1661,7 +1880,7 @@
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
         const rev = v.rev;
-        const text = F.serialize(noteToSave(v));
+        const text = F.serialize(v.note);
         let out;
         try { out = await postJson('/api/file/save', { path: v.ws.path, baseSha: v.baseSha, text, actor: 'human', input: 'pen', project: v.ws.project || '' }); }
         catch { out = { error: 'offline' }; }
@@ -1724,15 +1943,19 @@
     if (!draft || !draft.text || draft.text === disk.text) { if (draft) dropDraft(v); return; }
     let mine; try { mine = F.parse(draft.text); } catch { dropDraft(v); return; }
     v.note = draft.sha === disk.sha ? mine : F.merge(null, mine, F.parse(disk.text));
-    v.rev++;
-    setTimeout(() => save(v), 300);
+    v.rev++; v.oldDraft = true;
+    setTimeout(() => { if (!v.disposed) save(v); }, 300);
     toastOnce(v, 'Writing from this device that had not been saved is back in the note.');
   }
 
   function wireLifecycle(v) {
-    const hide = () => { if (document.visibilityState === 'hidden') flush(v); else refreshFromDisk(v); };
-    const unload = () => flush(v, true);
-    const online = () => { if (v.rev !== v.savedRev) save(v); };
+    const hide = () => {
+      if (document.visibilityState === 'hidden') { finishPending(v); flush(v); }
+      else if (v.live) v.live.wake();
+      else refreshFromDisk(v);
+    };
+    const unload = () => { finishPending(v); flush(v, true); };
+    const online = () => { if (v.live) v.live.wake(); else if (v.rev !== v.savedRev) save(v); };
     document.addEventListener('visibilitychange', hide);
     window.addEventListener('pagehide', unload);
     window.addEventListener('online', online);
@@ -1741,8 +1964,9 @@
   // Leaving: the last strokes are kept on this device first (that never
   // fails), then sent; a page that is closing sends what fits in a beacon.
   function flush(v, closing = false) {
+    if (v.live) return v.live.flush(closing);
     if (!v.note || v.rev === v.savedRev) return;
-    const text = F.serialize(noteToSave(v));
+    const text = F.serialize(v.note);
     keepDraft(v, text);
     if (closing) {
       const body = JSON.stringify({ path: v.ws.path, baseSha: v.baseSha, text, actor: 'human', input: 'pen', project: v.ws.project || '' });
@@ -1765,7 +1989,9 @@
     finishPending(v);
     commitEdit(v);
     flushLog(v);
-    flush(v);
+    flush(v, !!v.live);
+    v.live?.close();
+    if (v.bridgePreview) { try { window.ChatteringInk.setInkPreview(0); } catch {} }
     v.disposed = true;
     native(v, false);
     v.observer?.disconnect();
@@ -2203,7 +2429,7 @@
   }
   function nativeWanted(v) {
     const n = nativeInk();
-    if (!n) return false;
+    if (!n || v.webPen || v.ws.readOnly) return false;
     const precise = typeof n.setHoles === 'function';
     return !v.root.querySelector('.ink-pop:not([hidden])') && v.tool !== 'text' && !v.converting && (precise || (v.tool !== 'lasso' && !(v.holes && v.holes.length)));
   }
@@ -2374,7 +2600,7 @@
       const precise = typeof n.setHoles === 'function';
       // The Text tool's taps are the page's (where the text goes), and so is
       // the pen while an empty note becomes a typed one.
-      const on = want && !v.disposed && !!v.note && v.tool !== 'text' && !v.converting && (precise || (v.tool !== 'lasso' && !(v.holes && v.holes.length)));
+      const on = want && !v.webPen && !v.disposed && !v.ws.readOnly && !!v.note && v.tool !== 'text' && !v.converting && (precise || (v.tool !== 'lasso' && !(v.holes && v.holes.length)));
       v.nativeOn = on;
       if (!on) { if (!regionOnly) { n.setEnabled(false); } return; }
       const r = v.scroll.getBoundingClientRect(), [ox, oy] = frameOffset();
@@ -2413,7 +2639,7 @@
   // pen: the pen the app drew it with (0.3.8); "lasso" is a selection loop.
   function acceptPacked(packed, erase, pen) {
     const v = view;
-    if (!v || v.disposed || !v.note) return;
+    if (!v || v.disposed || !v.note || v.ws.readOnly) return;
     const pts = [], [ox, oy] = frameOffset() || [0, 0];
     for (const part of String(packed || '').split(' ')) {
       const n = part.split(',').map(Number);
@@ -2449,7 +2675,7 @@
       const t = pts[pts.length - 1][3];
       const dur = Number.isFinite(t) ? t : 0;
       const d = { kind: 'pen', pts: flat };
-      if (flat.length === 3 && dur < TAP_MIN_MS) logStroke(v, d, 'app', { dropped: 'tap ' + dur + ' ms', dur });
+      if (flat.length === 3 && dur < TAP_MIN_MS) { if (v.preview) v.live?.preview(null); logStroke(v, d, 'app', { dropped: 'tap ' + dur + ' ms', dur }); }
       else {
         const raw = flat.filter((_, k) => k % 3 === 2);
         const stroke = penStroke(v, { pts: F.settle(normalise(flat.slice(), 'pen'), { minStep: 0.6 / v.scale }), w: v.width, t0: Date.now() - dur, dur });
@@ -2458,6 +2684,7 @@
         try { nativeInk()?.setPressureTypical?.(typicalP); } catch {}
       }
     }
+    v.preview = null;
     // Once the page has shown it, the app may wipe its own copy.
     requestAnimationFrame(() => requestAnimationFrame(() => {
       const n = nativeInk();

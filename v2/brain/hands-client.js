@@ -138,6 +138,10 @@ class HandsClient {
     return this.call('runRespondApproval', [runId, nativeRequestId, choiceId, extra], 10000);
   }
 
+  steerRun(runId, promptText, images = []) {
+    return this.call('runSteer', [runId, promptText, images], 12000).catch(() => ({ ok: false }));
+  }
+
   close() {
     this.closing = true;
     if (this.child) {

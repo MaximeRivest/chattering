@@ -729,6 +729,20 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   })()`);
   assert.equal(ctxBridgeOk, true, 'Context Finder bridge attaches chips to v2 composer');
 
+  // Verify v1 mdRender lazy-loads vendored KaTeX and typesets $...$ / $$...$$ inside embedded v2!
+  await evalJs(`(() => {
+    const s = window.__chatteringV2.store;
+    const a1 = s.nodes.get('a1');
+    const md = '### 1. Eval ($K = 50$) & Propensity ($\\\\pi_{u,s}$)\\n- $35\\\\text{–}40$ stores at $25 AOV\\n\\n$$\\\\hat{\\\\tau} = \\\\sum_{u,s} Y_{u,s} / \\\\pi_{u,s}$$';
+    s.nodes.set('a1', { ...a1, text: md, blocks: [{ kind: 'text', text: md }], updatedAt: '2026-11-23T10:00:05Z' });
+    s.emit('timeline');
+  })()`);
+  await until(
+    () => evalJs(`window.__katexReady === true && document.querySelectorAll('[data-node-id="a1"] .md-math[data-math-done="1"] .katex').length === 4`),
+    10000,
+    'v1 mdRender lazy-loaded KaTeX and rendered all 4 equations inside embedded v2'
+  );
+
   // Verify /api/made works cleanly for v2 conversations without crashing!
   const madeRes = await get(`/api/made?key=${encodeURIComponent('v2:' + ownerConv.id)}`);
   assert.equal(madeRes.status, 200, '/api/made succeeds for v2 conversation');
@@ -949,6 +963,70 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const askTargetRes = await (await get('/api/files/ask-target?path=' + encodeURIComponent(path.join(sharedProjDir, 'AGENTS.md')))).json();
   assert.equal(askTargetRes.error, undefined, '/api/files/ask-target succeeds');
 
+  // Verify v2 composer snippets: project + global /api/snippets resolution, inline `;;` autofill,
+  // tab-stop walking ($1 -> $2), Escape preserving typed text, and Alt+; detached picker!
+  fs.mkdirSync(path.join(agentDir, 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(agentDir, 'prompts', 'brief.md'), '---\ndescription: Keep it short\nkind: snippet\n---\nCompare $1 with $2.\n');
+  fs.mkdirSync(path.join(sharedProjDir, '.pi', 'prompts'), { recursive: true });
+  fs.writeFileSync(path.join(sharedProjDir, '.pi', 'prompts', 'proj-check.md'), '---\ndescription: Project lint\nkind: snippet\n---\nRun project checks.\n');
+  const snipApi = await (await get(`/api/snippets?id=${encodeURIComponent('v2:' + ownerConv.id)}`)).json();
+  assert.equal(snipApi.trigger, ';;', '/api/snippets returns configured trigger');
+  assert.ok(snipApi.items.some(s => s.name === 'brief' && s.scope === 'global'), '/api/snippets lists global snippet');
+  const snipCwdApi = await (await get(`/api/snippets?cwd=${encodeURIComponent(sharedProjDir)}`)).json();
+  assert.ok(snipCwdApi.items.some(s => s.name === 'proj-check' && s.scope === 'project'), '/api/snippets resolves project snippets from cwd');
+
+  await evalJs(`open(${JSON.stringify('v2:' + ownerConv.id)})`);
+  await until(() => evalJs(`activeRel === ${JSON.stringify('v2:' + ownerConv.id)} && !!document.querySelector('.v2-chat-root [data-input]')`), 5000, 'reopened ownerConv for snippet check');
+  // 1. Inline `;;br` opens popover, Enter inserts snippet and selects first blank ($1), Tab selects $2.
+  await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.focus();
+    ta.value = 'Please ;;br';
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await until(() => evalJs(`(() => {
+    const pop = document.querySelector('.v2-chat-root [data-snippet]');
+    return Boolean(pop && !pop.hidden && pop.querySelector('.snippet-row .snippet-name')?.textContent === 'brief');
+  })()`), 5000, 'typing ;;br opens v2 snippet popover with ranked match');
+  const snipAfterEnter = await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const firstSel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    const secondSel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    const popHidden = document.querySelector('.v2-chat-root [data-snippet]').hidden;
+    return { value: ta.value, firstSel, secondSel, popHidden };
+  })()`);
+  assert.equal(snipAfterEnter.popHidden, true, 'snippet popover closes after insert');
+  assert.equal(snipAfterEnter.value, 'Please Compare $1 with $2. ', ';;br expanded into snippet body');
+  assert.equal(snipAfterEnter.firstSel, '$1', 'first blank $1 selected automatically');
+  assert.equal(snipAfterEnter.secondSel, '$2', 'Tab advances to second blank $2');
+
+  // 2. Escape closes inline popover while keeping typed text; Alt+; opens detached picker.
+  await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.value = ';;br';
+    ta.setSelectionRange(4, 4);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await until(() => evalJs(`!document.querySelector('.v2-chat-root [data-snippet]').hidden`), 5000, 'inline snippet popover opens again');
+  const escAndAlt = await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root [data-input]');
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const afterEscHidden = document.querySelector('.v2-chat-root [data-snippet]').hidden;
+    const afterEscVal = ta.value;
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ';', code: 'Semicolon', altKey: true, bubbles: true, cancelable: true }));
+    const detachedOpen = !document.querySelector('.v2-chat-root [data-snippet]').hidden && !!document.querySelector('.v2-chat-root [data-snip-search]');
+    const inp = document.querySelector('.v2-chat-root [data-snip-search]');
+    if (inp) inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    ta.value = '';
+    return { afterEscHidden, afterEscVal, detachedOpen };
+  })()`);
+  assert.equal(escAndAlt.afterEscHidden, true, 'Escape closes inline snippet popover');
+  assert.equal(escAndAlt.afterEscVal, ';;br', 'Escape keeps typed trigger text intact');
+  assert.equal(escAndAlt.detachedOpen, true, 'Alt+; opens detached snippet picker in v2');
+
   // Verify shadowed native SSE updates & interrupted recovery entries never pop a duplicate row into the Left Side Panel!
   const noShadowDup = await evalJs(`(() => {
     const v2Key = ${JSON.stringify('v2:' + ownerConv.id)};
@@ -1056,6 +1134,46 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     return !!window.__wFrame0 && f1 === window.__wFrame0;
   })()`);
   assert.equal(survivedMoveBefore, true, 'loaded widget iframe survives live row re-render via atomic moveBefore without reloading');
+
+  // First-class v2 conversation fork (API + /api/fork delegation + Chromium turn button + Shift+T tree toggle)
+  const forkViaLegacy = await post('/api/fork', { id: 'v2:' + wConv.id });
+  assert.equal(forkViaLegacy.status, 200, 'legacy /api/fork delegates v2:* keys cleanly');
+  const legacyForkBody = await forkViaLegacy.json();
+  assert.ok(legacyForkBody.conversation && legacyForkBody.conversation.id !== wConv.id);
+  assert.match(legacyForkBody.conversation.title, /^⤔ /);
+
+  // Shift+T inside v2 opens v2's right-panel tree (never falls through to Classic /api/tree 404)
+  const shiftTDiag = await evalJs(`(() => {
+    document.body.focus();
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'T', shiftKey: true, bubbles: true, cancelable: true }));
+    const rp = document.querySelector('.v2-chat-root [data-v2="rightPanel"]');
+    return {
+      viewKind,
+      hasHandle: !!window._v2ChatHandle,
+      hasToggle: typeof window._v2ChatHandle?.toggleTreePanel,
+      agentsTray: typeof agentsTrayOpen === 'function' ? agentsTrayOpen() : null,
+      rpFound: !!rp,
+      rpHidden: rp ? rp.hidden : null,
+      treeForks: rp ? rp.querySelectorAll('[data-tree-fork]').length : 0,
+      nodesSize: window._v2ChatHandle?.store?.nodes?.size ?? null,
+    };
+  })()`);
+  assert.equal(shiftTDiag.rpHidden, false, 'Shift+T opens v2 tree drawer: ' + JSON.stringify(shiftTDiag));
+  assert.ok(shiftTDiag.treeForks > 0, 'v2 tree drawer has fork buttons: ' + JSON.stringify(shiftTDiag));
+
+  // Click the per-turn `fork` button in the v2 timeline -> creates & opens a separate forked conversation
+  const forkedConvId = await evalJs(`(async () => {
+    const prevId = window.__chatteringV2.store.activeConvId;
+    const btn = document.querySelector('.v2-chat-root [data-fork-node]');
+    if (!btn) return null;
+    btn.click();
+    return prevId;
+  })()`);
+  assert.equal(forkedConvId, wConv.id);
+  await until(() => evalJs(`(() => {
+    const st = window.__chatteringV2 && window.__chatteringV2.store;
+    return !!st && !!st.activeConvId && st.activeConvId !== ${JSON.stringify(wConv.id)} && !!document.querySelector('.v2-chat-root .v2-fork-origin');
+  })()`), 8000, 'clicking turn fork button creates and opens independent forked conversation with provenance banner');
 
   assert.deepEqual(consoleErrors, [], 'Zero uncaught runtime errors in Chromium: ' + consoleErrors.join('; ') + '\n--- server log ---\n' + log.slice(-1500));
   cdp.close();

@@ -15,6 +15,7 @@
 //   { kind: 'tool_end', callId, name, output, isError, diff? }
 //   { kind: 'subagent_event', subagentId, parentCallId?, title?, role?, status?, textDelta?, thinkingDelta?, toolSummary?, summary?, sessionId? }
 //   { kind: 'approval_request', nativeRequestId, approvalKind: 'permission'|'question', subject, detail, choices }
+//   { kind: 'compaction', summary, beforeTokens?, afterTokens?, stepIdx?, preservedUserCount?, source? }
 //   { kind: 'usage', usage }
 
 const fs = require('node:fs');
@@ -109,12 +110,46 @@ function chatteringMcpScript() {
   return fs.existsSync(p) ? p : null;
 }
 
+const CHATTERING_MCP_TOOLS = Object.freeze([
+  'artifact',
+  'show',
+  'records_search',
+  'records_show',
+  'delegate_agents',
+  'delegate',
+  'delegate_status',
+  'delegate_wait',
+  'delegate_send',
+  'delegate_read',
+  'delegate_control',
+  'delegate_review',
+]);
+
+function chatteringMcpAllowedTools(prefix = 'mcp__chattering__') {
+  return CHATTERING_MCP_TOOLS.map(name => prefix + name).join(',');
+}
+
+function chatteringMcpEnv(req = {}, env = process.env, fallbackSession = '') {
+  return {
+    CHATTERING_SESSION: (req && req.chatteringKey) || fallbackSession || '',
+    CHATTERING_DELEGATION: '1',
+    ...(req && req.conversationId ? { CHATTERING_CONV_ID: String(req.conversationId) } : {}),
+    ...(req && req.nodeId ? { CHATTERING_NODE_ID: String(req.nodeId) } : {}),
+    ...(req && req.agentId ? { CHATTERING_AGENT_ID: String(req.agentId) } : {}),
+    ...(req && req.accessMode ? { CHATTERING_ACCESS_MODE: String(req.accessMode) } : {}),
+    ...(env && env.CHATTERING_PORT ? { CHATTERING_PORT: String(env.CHATTERING_PORT) } : {}),
+    ...(env && env.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(env.CHATTERING_TOKEN) } : {}),
+    ...(env && env.CHATTERING_TOKEN_FILE ? { CHATTERING_TOKEN_FILE: String(env.CHATTERING_TOKEN_FILE) } : {}),
+  };
+}
+
 function chatteringToolNote(prefix = 'mcp__chattering__') {
   return [
     'This session runs inside Chattering (read on laptop, phone or e-ink tablet).',
     `- To show a page, app, slides, PDF, image or document you wrote, save the files first and call \`${prefix}artifact\` with their path so it opens beside the conversation.`,
     `- For a small self-contained visual inline in your reply (chart, diagram, interactive), call \`${prefix}show\`.`,
     `- Before asking what was decided or tried earlier, search past conversations and project memory with \`${prefix}records_search\` and \`${prefix}records_show\`.`,
+    `- To delegate subagent work to ANY available AI harness (Antigravity, Claude Code, Codex, Pi, or Muse) as a live, user-inspectable child conversation in Chattering's delegation graph, call \`${prefix}delegate_agents\`, \`${prefix}delegate\`, \`${prefix}delegate_wait\`, \`${prefix}delegate_status\`, \`${prefix}delegate_send\`, \`${prefix}delegate_read\`, \`${prefix}delegate_control\`, and \`${prefix}delegate_review\`.`,
   ].join('\n');
 }
 
@@ -133,7 +168,7 @@ function chatteringPiExtensionArgs(env = process.env) {
       break;
     }
   }
-  const names = ['delegation.ts', 'records.ts', 'artifacts.ts', 'frog.ts', 'image-budget.ts', 'plan-limits.ts'];
+  const names = ['v2-delegation.ts', 'records.ts', 'artifacts.ts', 'frog.ts', 'image-budget.ts', 'plan-limits.ts', 'prompt-capture.ts'];
   for (const name of names) {
     const extPath = path.join(root, 'extensions', name);
     if (fs.existsSync(extPath)) out.push('-e', extPath);
@@ -158,15 +193,295 @@ function listNamedAccountDirs(dotDirName, env = process.env) {
   return accounts;
 }
 
+// Spawn agent processes in their own process group on POSIX so wrappers
+// (`bwrap`, `lm15-gateway`, shell shims) cannot orphan the real agent when
+// killed. Never enable `detached` on Windows (it pops up a console window).
+const USE_PROCESS_GROUP = process.platform !== 'win32';
+
+function isProcessGroupAlive(child) {
+  if (!child) return false;
+  if (USE_PROCESS_GROUP && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, 0);
+      return true;
+    } catch (e) {
+      if (e && e.code === 'EPERM') return true;
+      return false;
+    }
+  }
+  return child.exitCode === null && child.signalCode === null;
+}
+
+function signalProcessTree(child, signal) {
+  if (!child) return false;
+  if (USE_PROCESS_GROUP && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch {}
+  }
+  try {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill(signal);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+// Escalate termination across a child's entire process group based on whether
+// the turn has settled (NOT `child.signalCode === null` or `!child.killed`,
+// which flip immediately when a wrapper like `bwrap` exits while its child
+// keeps running). Optionally force-settle if a detached grandchild holds stdio
+// pipes open past SIGKILL.
+function terminateProcessTree(child, {
+  isSettled = () => false,
+  signals = [
+    { signal: 'SIGINT', delayMs: 0 },
+    { signal: 'SIGTERM', delayMs: 1000 },
+    { signal: 'SIGKILL', delayMs: 3000 },
+  ],
+  forceSettleDelayMs = 4000,
+  onForceSettle = null,
+} = {}) {
+  if (!child) return { cancel() {} };
+  const timers = [];
+  let cancelled = false;
+
+  const runStep = signal => {
+    if (cancelled || isSettled()) return;
+    signalProcessTree(child, signal);
+  };
+
+  for (const step of signals) {
+    if (!step || !step.signal) continue;
+    const delay = Math.max(0, Number(step.delayMs) || 0);
+    if (delay === 0) {
+      runStep(step.signal);
+    } else {
+      const t = setTimeout(() => runStep(step.signal), delay);
+      if (t.unref) t.unref();
+      timers.push(t);
+    }
+  }
+
+  if (typeof onForceSettle === 'function' && forceSettleDelayMs > 0) {
+    const ft = setTimeout(() => {
+      if (cancelled || isSettled()) return;
+      signalProcessTree(child, 'SIGKILL');
+      try { child.stdout && child.stdout.destroy(); } catch {}
+      try { child.stderr && child.stderr.destroy(); } catch {}
+      try { child.stdin && child.stdin.destroy(); } catch {}
+      try { onForceSettle(); } catch {}
+    }, forceSettleDelayMs);
+    if (ft.unref) ft.unref();
+    timers.push(ft);
+  }
+
+  return {
+    cancel() {
+      cancelled = true;
+      for (const t of timers) clearTimeout(t);
+      timers.length = 0;
+    },
+  };
+}
+
+// Monotonic repeat-abort escalator shared by all adapters:
+// - 1st call: graceful interrupt + scheduled SIGTERM -> SIGKILL -> force-settle.
+// - Rapid double-click (< debounceMs): ignored without pushing back pending timers.
+// - 2nd call (>= debounceMs): immediately escalates to SIGTERM -> SIGKILL -> force-settle.
+// - 3rd call (>= debounceMs): immediately escalates to SIGKILL -> quick force-settle.
+function createAbortEscalator({
+  getChild,
+  isSettled,
+  onGraceful = null,
+  onForceSettle = null,
+  signals = [
+    { signal: 'SIGTERM', delayMs: 800 },
+    { signal: 'SIGKILL', delayMs: 2800 },
+  ],
+  forceSettleDelayMs = 3800,
+  debounceMs = 400,
+}) {
+  let terminator = null;
+  let stage = 0; // 0=idle, 1=graceful, 2=sigterm, 3=sigkill
+  let lastTriggerAt = 0;
+
+  return {
+    trigger(opts = {}) {
+      const child = getChild();
+      if (!child || isSettled()) return;
+      if (opts && opts.immediate) {
+        if (terminator) { terminator.cancel(); terminator = null; }
+        signalProcessTree(child, 'SIGTERM');
+        return;
+      }
+      const now = Date.now();
+      if (stage === 0) {
+        stage = 1;
+        lastTriggerAt = now;
+        if (typeof onGraceful === 'function') {
+          try { onGraceful(); } catch {}
+        }
+        terminator = terminateProcessTree(child, {
+          isSettled,
+          signals,
+          forceSettleDelayMs,
+          onForceSettle,
+        });
+      } else if (stage === 1 && now - lastTriggerAt >= debounceMs) {
+        stage = 2;
+        lastTriggerAt = now;
+        if (terminator) terminator.cancel();
+        terminator = terminateProcessTree(child, {
+          isSettled,
+          signals: [
+            { signal: 'SIGTERM', delayMs: 0 },
+            { signal: 'SIGKILL', delayMs: 1000 },
+          ],
+          forceSettleDelayMs: 2000,
+          onForceSettle,
+        });
+      } else if (stage === 2 && now - lastTriggerAt >= debounceMs) {
+        stage = 3;
+        lastTriggerAt = now;
+        if (terminator) terminator.cancel();
+        terminator = terminateProcessTree(child, {
+          isSettled,
+          signals: [
+            { signal: 'SIGKILL', delayMs: 0 },
+          ],
+          forceSettleDelayMs: 500,
+          onForceSettle,
+        });
+      }
+    },
+    cancel() {
+      if (terminator) {
+        terminator.cancel();
+        terminator = null;
+      }
+    },
+  };
+}
+
+// Compact, accurate diff + line-count summary for file-writing tool calls.
+// Keeps v2-notebook.db free of multi-hundred-KB raw file payloads while
+// preserving exact line counts (even for large files or multi-occurrence edits).
+function splitFileLines(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const norm = text.replace(/\r\n/g, '\n');
+  return (norm.endsWith('\n') ? norm.slice(0, -1) : norm).split('\n');
+}
+
+function diffTextPair(oldStr, newStr, maxPerSide = 80) {
+  const oldLines = splitFileLines(oldStr);
+  const newLines = splitFileLines(newStr);
+  let p = 0;
+  while (p < oldLines.length && p < newLines.length && oldLines[p] === newLines[p]) p++;
+  let oEnd = oldLines.length - 1;
+  let nEnd = newLines.length - 1;
+  while (oEnd >= p && nEnd >= p && oldLines[oEnd] === newLines[nEnd]) { oEnd--; nEnd--; }
+  const del = Math.max(0, oEnd - p + 1);
+  const add = Math.max(0, nEnd - p + 1);
+  const diff = [
+    ...oldLines.slice(p, oEnd + 1).slice(0, maxPerSide).map(l => '-' + l),
+    ...newLines.slice(p, nEnd + 1).slice(0, maxPerSide).map(l => '+' + l),
+  ].join('\n');
+  return { add, del, diff };
+}
+
+function summarizeFileToolChange(name, args, resultText = '') {
+  const nm = String(name || '').toLowerCase();
+  const isWrite = nm === 'write' || nm === 'write_file' || nm === 'write_to_file' || nm === 'create_file';
+  const isEdit = nm === 'edit' || nm === 'edit_file' || nm === 'replace' || nm === 'replace_file_content' || nm === 'multi_replace_file_content';
+  if (!isWrite && !isEdit) return null;
+  const a = (args && typeof args === 'object') ? args : {};
+  let add = 0;
+  let del = 0;
+  let diff = '';
+  let hasChange = false;
+
+  const chunks = Array.isArray(a.edits)
+    ? a.edits
+    : (Array.isArray(a.ReplacementChunks) ? a.ReplacementChunks : null);
+  if (chunks && chunks.length) {
+    const parts = [];
+    let previewLines = 0;
+    for (const c of chunks) {
+      if (!c || typeof c !== 'object') continue;
+      const oldS = c.oldText ?? c.old_string ?? c.Target ?? c.TargetContent ?? null;
+      const newS = c.newText ?? c.new_string ?? c.Replacement ?? c.ReplacementContent ?? null;
+      if (typeof oldS !== 'string' || typeof newS !== 'string') continue;
+      const d = diffTextPair(oldS, newS, Math.max(10, Math.floor((160 - previewLines) / 2)));
+      add += d.add;
+      del += d.del;
+      hasChange = true;
+      if (d.diff && previewLines < 160) {
+        parts.push(d.diff);
+        previewLines += d.diff.split('\n').length;
+      }
+    }
+    diff = parts.join('\n');
+  } else {
+    const oldStr = a.old_string ?? a.oldText ?? a.Target ?? a.TargetContent ?? null;
+    const newStr = a.new_string ?? a.newText ?? a.Replacement ?? a.ReplacementContent ?? a.content ?? a.Content ?? a.CodeContent ?? null;
+    if (typeof oldStr === 'string' && typeof newStr === 'string') {
+      const d = diffTextPair(oldStr, newStr, 80);
+      add = d.add;
+      del = d.del;
+      diff = d.diff;
+      hasChange = true;
+    } else if (isWrite && (typeof newStr === 'string' || a.EmptyFile === true)) {
+      const lines = typeof newStr === 'string' ? splitFileLines(newStr) : [];
+      add = lines.length;
+      del = 0;
+      diff = lines.slice(0, 120).map(l => '+' + l).join('\n');
+      hasChange = true;
+    }
+  }
+
+  if (isEdit && typeof resultText === 'string' && resultText) {
+    // Antigravity's edit_file result includes exact total line deltas across all
+    // matched occurrences, e.g. "Made 2 replacements in ... (+2/-2 lines)."
+    const m = /\(\+(\d+)\/-(\d+)\s+lines?\)/.exec(resultText);
+    if (m) {
+      add = Number(m[1]);
+      del = Number(m[2]);
+      hasChange = true;
+    }
+  }
+
+  if (!hasChange) return null;
+  if (diff.length > 16000) diff = diff.slice(0, 16000);
+  return {
+    add,
+    del,
+    diff,
+    overwrite: Boolean(a.Overwrite ?? a.overwrite),
+    append: Boolean(a.Append ?? a.append),
+  };
+}
+
 module.exports = {
   uuidv7,
   stageImages,
   summarizeArgs,
+  summarizeFileToolChange,
   resolveRealAndAlt,
   chatteringAppRoot,
   chatteringMcpScript,
+  chatteringMcpEnv,
+  chatteringMcpAllowedTools,
+  CHATTERING_MCP_TOOLS,
   chatteringToolNote,
   chatteringPiExtensionArgs,
   chatteringAskPiExtensionPath,
   listNamedAccountDirs,
+  USE_PROCESS_GROUP,
+  isProcessGroupAlive,
+  signalProcessTree,
+  terminateProcessTree,
+  createAbortEscalator,
 };

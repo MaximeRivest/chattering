@@ -44,7 +44,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ID_RE = /^[a-z2-7]{16}$/;
-const ROLES = ['view', 'edit'];
+const ROLES = ['view', 'comment', 'edit'];
 const KINDS = ['file', 'conversation', 'publication', 'app'];
 const appProxy = require('./app-proxy.js');
 const PUB_TYPES = ['site', 'program'];
@@ -63,6 +63,168 @@ const BUDGET = { bytes: 4 * 1024 * 1024, perMs: 60e3 }; // what one visitor may 
 const ASSET_MAX = 25 * 1024 * 1024;
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.svg', '.bmp', '.ico']);
 const DISPLAY_EXT = new Set(['.html', '.htm']);
+const EMBED_MAX = 64;
+const COMMENT_TEXT_MAX = 2000;
+const COMMENT_QUOTE_MAX = 100;
+const COMMENT_RATE_MAX = 60; // max comment ops per visitor per minute
+
+// Extract standalone relative `<iframe ... src="relative.html"></iframe>`
+// embed paths from Markdown (outside YAML frontmatter and fenced code blocks).
+// Returns unique normalized relative posix paths that stay inside the doc's folder.
+function extractRelativeHtmlEmbeds(markdownText) {
+  const lines = String(markdownText || '').split('\n');
+  let i = 0;
+  if (lines.length >= 3 && lines[0].trim() === '---') {
+    for (let k = 1; k < lines.length; k++) {
+      const t = lines[k].trim();
+      if (t === '---' || t === '...') { i = k + 1; break; }
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  let fence = null;
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    const fm = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (!fence) {
+      if (fm) { fence = fm[1]; continue; }
+    } else {
+      if (fm && fm[1][0] === fence[0] && fm[1].length >= fence.length && !fm[2].trim()) fence = null;
+      continue;
+    }
+    const m = line.match(/^\s*<iframe\b([^>]*)>\s*<\/iframe>\s*$/i);
+    if (!m) continue;
+    const srcMatch = (m[1] || '').match(/\bsrc\s*=\s*(?:"([^"\s]+)"|'([^'\s]+)')/i);
+    const raw = srcMatch ? (srcMatch[1] || srcMatch[2] || '') : '';
+    const norm = normalizeRelativeEmbedPath(raw);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+      if (out.length >= EMBED_MAX) break;
+    }
+  }
+  return out;
+}
+
+function normalizeRelativeEmbedPath(raw) {
+  const clean = String(raw || '').split(/[?#]/)[0];
+  if (!clean || /^[a-z][a-z0-9+.-]*:/i.test(clean) || clean.startsWith('/') || clean.includes('\0') || clean.includes('\\')) return null;
+  let dec;
+  try { dec = decodeURIComponent(clean); } catch { return null; }
+  const norm = path.posix.normalize(dec);
+  if (!norm || norm === '.' || norm === '..' || norm.startsWith('../') || norm.startsWith('/')) return null;
+  const ext = path.posix.extname(norm).toLowerCase();
+  if (!DISPLAY_EXT.has(ext)) return null;
+  return norm;
+}
+
+function normalizeEmbedList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set(), out = [];
+  for (const item of list) {
+    const norm = normalizeRelativeEmbedPath(item);
+    if (norm && !seen.has(norm)) { seen.add(norm); out.push(norm); if (out.length >= EMBED_MAX) break; }
+  }
+  return out;
+}
+
+// ---- server-enforced portable Markdown comments (`<!--! ... !-->`) ----------
+function sanitizeCommentText(raw) {
+  return String(raw || '')
+    .replace(/!-->/g, '!—>')
+    .replace(/<!--/g, '<!—')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim()
+    .slice(0, COMMENT_TEXT_MAX);
+}
+function sanitizeCommentQuote(raw) {
+  return String(raw || '')
+    .replace(/!-->/g, '')
+    .replace(/<!--/g, '')
+    .replace(/["\r\n]+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim()
+    .slice(0, COMMENT_QUOTE_MAX);
+}
+function sanitizeCommentAuthor(raw) {
+  return String(raw || '')
+    .replace(/!-->/g, '')
+    .replace(/<!--/g, '')
+    .replace(/[\[\]:\r\n<>]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .trim()
+    .slice(0, 48) || 'Someone (via link)';
+}
+function formatCommentMarker({ author, quote = '', text }) {
+  const body = sanitizeCommentText(text);
+  if (!body) return '';
+  const who = sanitizeCommentAuthor(author);
+  const q = sanitizeCommentQuote(quote);
+  return q ? `<!--! @${who} [on "${q}"]: ${body} !-->` : `<!--! @${who}: ${body} !-->`;
+}
+function findNearestExact(doc, needle, hintPos) {
+  if (!needle) return -1;
+  let best = -1, bestDist = Infinity, from = 0;
+  for (;;) {
+    const idx = doc.indexOf(needle, from);
+    if (idx < 0) break;
+    const dist = Math.abs(idx - (Number(hintPos) || 0));
+    if (dist < bestDist) { bestDist = dist; best = idx; }
+    from = idx + 1;
+  }
+  return best;
+}
+function markerAuthorOf(markerRaw) {
+  const m = String(markerRaw || '').match(/^<!--!\s*@([^\[\]:\n]{1,48}?)(?:\s+\[on\s+"[^"\n]{1,120}"\])?\s*:/);
+  return m ? m[1].trim() : '';
+}
+// Validate and compute a single surgical Yjs splice for a visitor's comment action.
+// Never touches prose outside `<!--! ... !-->` markers.
+function applyCommentAction(docText, action, pinnedAuthor, { canDeleteAny = false } = {}) {
+  const doc = String(docText || '');
+  const op = String(action && action.op || '');
+  const author = sanitizeCommentAuthor(pinnedAuthor);
+  if (op === 'add') {
+    const marker = formatCommentMarker({ author, quote: action.quote || '', text: action.text || '' });
+    if (!marker) throw httpError(400, 'Comment text cannot be empty.');
+    let pos = Math.max(0, Math.min(doc.length, Math.round(Number(action.pos) || 0)));
+    // Never splice inside an existing `<!--! ... !-->` marker; advance past it.
+    const re = /<!--![\s\S]*?!-->/g;
+    let m;
+    while ((m = re.exec(doc)) !== null) {
+      if (pos > m.index && pos < m.index + m[0].length) { pos = m.index + m[0].length; break; }
+    }
+    return { index: pos, remove: 0, insert: marker };
+  }
+  if (op === 'reply') {
+    const marker = formatCommentMarker({ author, text: action.text || '' });
+    if (!marker) throw httpError(400, 'Reply text cannot be empty.');
+    const raw = String(action.threadRaw || '');
+    if (!raw.startsWith('<!--!') || !raw.endsWith('!-->')) throw httpError(400, 'Invalid comment thread.');
+    const idx = findNearestExact(doc, raw, action.threadStart);
+    if (idx < 0) throw httpError(409, 'That comment thread changed or was resolved.');
+    return { index: idx + raw.length, remove: 0, insert: ' ' + marker };
+  }
+  if (op === 'delete') {
+    const raw = String(action.markerRaw || '');
+    if (!/^<!--![\s\S]*?!-->$/.test(raw) || raw.indexOf('!-->') !== raw.length - 4) throw httpError(400, 'Invalid comment marker.');
+    const idx = findNearestExact(doc, raw, action.threadStart);
+    if (idx < 0) throw httpError(409, 'That comment was already removed.');
+    if (!canDeleteAny) {
+      const owner = markerAuthorOf(raw);
+      if (!owner || owner.toLowerCase() !== author.toLowerCase()) {
+        throw httpError(403, 'You can only delete your own comments.');
+      }
+    }
+    let from = idx, to = idx + raw.length;
+    // Remove one adjacent space if this marker sits right beside another comment marker.
+    if (from > 0 && doc[from - 1] === ' ' && doc.slice(Math.max(0, from - 5), from - 1) === '!-->') from--;
+    else if (to < doc.length && doc[to] === ' ' && doc.slice(to + 1, to + 6) === '<!--!') to++;
+    return { index: from, remove: to - from, insert: '' };
+  }
+  throw httpError(400, 'Unknown comment action.');
+}
 
 const b64u = buf => Buffer.from(buf).toString('base64url');
 function base32(bytes) {
@@ -137,7 +299,7 @@ class ShareStore {
   // An address of its own (publications and apps share the names): taken
   // until its share is turned off.
   slugTaken(slug) { return this.list(s => (s.kind === 'publication' || s.kind === 'app') && !s.revokedAt && s.slug === slug).length > 0; }
-  create({ kind = 'file', path: abs, key, mode, title, role, createdBy, expiresAt = null, publication = null, app = null }) {
+  create({ kind = 'file', path: abs, key, mode, title, role, createdBy, expiresAt = null, publication = null, app = null, embeds = null }) {
     if (!KINDS.includes(kind)) throw httpError(400, 'Files, conversations, publications and running apps can be shared.');
     if (kind === 'publication' || kind === 'app') {
       const p = (kind === 'app' ? app : publication) || {};
@@ -148,7 +310,7 @@ class ShareStore {
       if (kind === 'app') app = { slug: p.slug, ...cleanApp(p) };
       role = 'view';
     } else if (kind === 'file') {
-      if (!ROLES.includes(role)) throw httpError(400, 'A link can view or edit.');
+      if (!ROLES.includes(role)) throw httpError(400, 'A link can view, comment or edit.');
       if (!abs || !path.isAbsolute(abs)) throw httpError(400, 'Which file?');
     } else {
       if (!key) throw httpError(400, 'Which conversation?');
@@ -159,16 +321,28 @@ class ShareStore {
     let id;
     do { id = newShareId(); } while (this.shares.has(id));
     const pub = kind === 'publication' ? { ...publication, versions: [{ root: publication.root, at: this.now(), sig: publication.sig || null }] } : kind === 'app' ? { ...app, access: 'link' } : {};
-    const share = normalizeShare({ id, kind, path: abs, key, mode, ...pub, title: title || (abs ? path.basename(abs) : kind === 'publication' ? publication.slug : kind === 'app' ? app.slug : 'Conversation'), role, createdBy, createdAt: this.now(), expiresAt: cleanExpiry(expiresAt, this.now()), gen: 1, snapshotAt: kind === 'conversation' && mode === 'snapshot' ? this.now() : null });
+    const fileExtra = kind === 'file' ? { embeds: normalizeEmbedList(embeds) } : {};
+    const share = normalizeShare({ id, kind, path: abs, key, mode, ...pub, ...fileExtra, title: title || (abs ? path.basename(abs) : kind === 'publication' ? publication.slug : kind === 'app' ? app.slug : 'Conversation'), role, createdBy, createdAt: this.now(), expiresAt: cleanExpiry(expiresAt, this.now()), gen: 1, snapshotAt: kind === 'conversation' && mode === 'snapshot' ? this.now() : null });
     this.shares.set(id, share);
     this.save();
     return share;
+  }
+  // Update the owner-authorized HTML embeds for a file share. Only saves if changed.
+  setEmbeds(id, embeds) {
+    const s = this.shares.get(id);
+    if (!s || s.revokedAt || s.kind !== 'file') return false;
+    const next = normalizeEmbedList(embeds);
+    const prev = Array.isArray(s.embeds) ? s.embeds : [];
+    if (prev.length === next.length && prev.every((v, i) => v === next[i])) return false;
+    s.embeds = next;
+    this.saveSoon();
+    return true;
   }
   change(id, patch) {
     const s = this.shares.get(id);
     if (!s || s.revokedAt) throw httpError(404, 'This link no longer exists.');
     if (patch.role !== undefined) {
-      if (!ROLES.includes(patch.role) || (s.kind === 'conversation' && patch.role !== 'view')) throw httpError(400, s.kind === 'conversation' ? 'A conversation is shared to read.' : 'A link can view or edit.');
+      if (!ROLES.includes(patch.role) || (s.kind === 'conversation' && patch.role !== 'view')) throw httpError(400, s.kind === 'conversation' ? 'A conversation is shared to read.' : 'A link can view, comment or edit.');
       s.role = patch.role;
     }
     if (patch.mode !== undefined) {
@@ -259,7 +433,7 @@ function normalizeShare(s) {
   if (kind === 'publication' && (!PUB_TYPES.includes(s.type) || !validSlug(s.slug) || !/^[0-9a-f]{64}$/.test(String(s.root || '')))) return null;
   let app = null;
   if (kind === 'app') { if (!validSlug(s.slug)) return null; try { app = cleanApp(s); } catch { return null; } }
-  const where = kind === 'file' ? { path: String(s.path) }
+  const where = kind === 'file' ? { path: String(s.path), embeds: normalizeEmbedList(s.embeds) }
     : kind === 'conversation' ? { key: String(s.key), mode: s.mode, snapshotAt: Number(s.snapshotAt) || null }
     : kind === 'app' ? { slug: s.slug, access: 'link', ...app, openLog: (Array.isArray(s.openLog) ? s.openLog : []).filter(o => o && Number(o.at)).slice(-appProxy.LIMITS.openLog).map(o => ({ at: Number(o.at), ip: String(o.ip || '').slice(0, 64), visitor: String(o.visitor || '').slice(0, 16), via: o.via === 'header' ? 'header' : 'link' })) }
     : { type: s.type, slug: s.slug, root: s.root, access: ACCESS.includes(s.access) ? s.access : 'link',
@@ -432,6 +606,10 @@ function createShareGate(deps) {
         await asset(req, res, sess.share, u.searchParams.get('src') || '');
         return true;
       }
+      if (sess.share.kind === 'file' && rest === '/comment' && req.method === 'POST') {
+        await comment(req, res, sess);
+        return true;
+      }
       if (sess.share.kind === 'conversation' && await conversationRoute(req, res, sess.share, rest, u)) return true;
       send(res, 404, 'Not found');
       return true;
@@ -506,6 +684,44 @@ function createShareGate(deps) {
     }
   }
 
+  // Server-enforced comment actions for `comment` (and `edit`) file shares.
+  // A `comment`-role visitor has read-only Yjs access (`canWrite: false`) and
+  // can only splice valid `<!--! @<pinnedName> ... !-->` markers via this route.
+  const commentRates = new Map(); // shareId:visitorId -> { start, count }
+  function allowCommentRate(key) {
+    const now = Date.now();
+    let rec = commentRates.get(key);
+    if (!rec || now - rec.start > 60e3) { rec = { start: now, count: 0 }; commentRates.set(key, rec); }
+    rec.count++;
+    return rec.count <= COMMENT_RATE_MAX;
+  }
+  async function comment(req, res, sess) {
+    if (!sameOrigin(req)) throw httpError(403, 'Comments must be posted from the shared page.');
+    const share = sess.share;
+    if (share.role !== 'comment' && share.role !== 'edit') throw httpError(403, 'This link is view-only.');
+    const visitor = sess.visitorId || 'anon';
+    if (!allowCommentRate(share.id + ':' + visitor)) throw httpError(429, 'Too many comments in a minute. Please wait a moment.');
+    const body = await readBody(req, 8192);
+    const r = await deps.resolve(share);
+    const docName = 'file:' + r.abs;
+    let initialText;
+    if (!deps.collab.has(docName)) {
+      if (typeof r.readText === 'function') initialText = await r.readText();
+      else if (r.io) initialText = (await r.io.readFile(r.abs)).toString('utf8');
+      else throw httpError(500, 'Document reader is not available.');
+      if (initialText.includes('\0')) throw httpError(415, 'Unsupported Media Type');
+    }
+    const cleanName = cleanVisitorName(body.name);
+    const pinnedName = cleanName + ' (via link)';
+    const user = { id: 'link:' + share.id + ':' + visitor, name: pinnedName, glyph: cleanName.slice(0, 1).toUpperCase(), color: visitorColor(visitor), via: 'link' };
+    const result = deps.collab.applyUserEdit(docName, {
+      initialText,
+      user,
+      mutate: (docText) => applyCommentAction(docText, body, pinnedName, { canDeleteAny: share.role === 'edit' }),
+    });
+    json(res, 200, { ok: true, changed: result.changed });
+  }
+
   // Pictures the document shows, and the pages a notebook's runs saved
   // (```output displays: <iframe class="rat-output" src="_assets/generated/…">):
   // only in the document's own folder or below it, never through a link that
@@ -529,7 +745,12 @@ function createShareGate(deps) {
     let real, stat;
     try { real = io ? await io.realpath(want) : await fs.promises.realpath(want); stat = io ? await io.stat(real) : await fs.promises.stat(real); } catch { throw httpError(404, 'Not found'); }
     if (!(real === dir || real.startsWith(dir + path.sep)) || !stat.isFile()) throw httpError(404, 'Not found');
-    if (display && !path.relative(dir, real).split(path.sep).slice(0, -1).join('/').match(/(^|\/)_assets\/generated$/)) throw httpError(404, 'Not found');
+    if (display) {
+      const relPosix = path.relative(dir, real).split(path.sep).join('/');
+      const inGenerated = /(^|\/)_assets\/generated\/[^/]+$/.test(relPosix);
+      const ownerAuthorized = Array.isArray(share.embeds) && share.embeds.includes(relPosix);
+      if (!inGenerated && !ownerAuthorized) throw httpError(404, 'Not found');
+    }
     if (stat.size > ASSET_MAX) throw httpError(413, 'This picture is too large to share.');
     const headers = { ...strict(), 'Cache-Control': 'private, no-cache' };
     // An SVG opened on its own runs no script (the policy above), and is
@@ -569,9 +790,14 @@ function createShareGate(deps) {
     if (set.size >= MAX_LIVE_PER_SHARE || liveTotal >= MAX_LIVE_TOTAL) return refuse(503, 'Service Unavailable');
     let initialText = '';
     const name = 'file:' + r.abs;
-    if (!deps.collab.has(name)) {
-      try { initialText = r.io ? (await r.io.readFile(r.abs)).toString('utf8') : await fs.promises.readFile(r.abs, 'utf8'); } catch { return refuse(404, 'Not Found'); }
-      if (initialText.includes('\0')) return refuse(415, 'Unsupported Media Type');
+    let diskText;
+    try { diskText = r.io ? (await r.io.readFile(r.abs)).toString('utf8') : await fs.promises.readFile(r.abs, 'utf8'); } catch { return refuse(404, 'Not Found'); }
+    if (diskText.includes('\0')) return refuse(415, 'Unsupported Media Type');
+    if (deps.collab.has(name)) {
+      const changed = deps.collab.fromDisk(name, diskText);
+      if (changed && typeof deps.onDiskText === 'function') deps.onDiskText(r.abs, diskText);
+    } else {
+      initialText = diskText;
     }
     const conn = deps.acceptWebSocket(req, socket, head, { maxPayload: MESSAGE_MAX });
     if (!conn) return true;
@@ -596,10 +822,14 @@ function createShareGate(deps) {
     if (!w) {
       w = { refs: 0, timer: null, watcher: null };
       const name = path.basename(abs);
-      const read = () => (io ? io.readFile(abs).then(b => b.toString('utf8')) : fs.promises.readFile(abs, 'utf8')).then(text => { if (!text.includes('\0')) deps.collab.fromDisk('file:' + abs, text); }).catch(() => {});
+      const read = () => (io ? io.readFile(abs).then(b => b.toString('utf8')) : fs.promises.readFile(abs, 'utf8')).then(text => {
+        if (text.includes('\0')) return;
+        const changed = deps.collab.fromDisk('file:' + abs, text);
+        if (changed && typeof deps.onDiskText === 'function') deps.onDiskText(abs, text);
+      }).catch(() => {});
       if (io) {
         let seen = null;
-        const look = () => io.stat(abs).then(st => { const sig = st.mtimeMs + ':' + st.size; if (seen !== null && sig !== seen) read(); seen = sig; }).catch(() => {});
+        const look = () => io.stat(abs).then(st => { const sig = `${st.mtimeMs}:${st.size}:${st.ino}`; if (seen !== null && sig !== seen) read(); seen = sig; }).catch(e => { if (e && e.code === 'ENOENT') seen = 'ENOENT'; });
         look();
         const poll = setInterval(look, 2000);
         if (poll.unref) poll.unref();
@@ -705,4 +935,4 @@ function makeBudget({ bytes = BUDGET.bytes, perMs = BUDGET.perMs } = {}) {
   return { take(n) { const now = Date.now(); if (now - start > perMs) { start = now; used = 0; } used += n; return used <= bytes; } };
 }
 
-module.exports = { validSlug, normalizePay, PUB_TYPES, ACCESS, ShareStore, createShareGate, newShareId, cleanVisitorName, visitorColor, makeBudget, redactText, redactDeep, ID_RE, ROLES, KINDS, MODES, MESSAGE_MAX, HIDDEN };
+module.exports = { validSlug, normalizePay, PUB_TYPES, ACCESS, ShareStore, createShareGate, newShareId, cleanVisitorName, visitorColor, makeBudget, redactText, redactDeep, extractRelativeHtmlEmbeds, formatCommentMarker, applyCommentAction, ID_RE, ROLES, KINDS, MODES, MESSAGE_MAX, HIDDEN };

@@ -188,8 +188,29 @@ async function parseMuseSession(absPath, { mtimeMs = null } = {}) {
     } else if (ev.kind === 'model_completed') {
       if (ev.model) model = ev.model;
       const u = ev.usage || {};
-      const used = (Number(u.input_tokens) || 0) + (Number(u.output_tokens) || 0);
-      if (used > 0) meta.ctx = { used, provider: 'muse', model: ev.model || model, window: null };
+      const inp = Number(u.input_tokens) || 0;
+      const cacheRead = Number(u.cache_read_tokens ?? u.cached_tokens) || 0;
+      const cacheWrite = Number(u.cache_write_tokens) || 0;
+      const out = Number(u.output_tokens) || 0;
+      const thinking = Number(u.reasoning_tokens) || 0;
+      const used = inp + out;
+      if (used > 0) {
+        meta.ctx = { used, provider: 'muse', model: ev.model || model, window: null };
+        push({
+          role: 'usage',
+          model: ev.model || model || null,
+          usage: {
+            contextTokens: inp,
+            input: inp,
+            inputNew: Math.max(0, inp - cacheRead - cacheWrite),
+            cacheRead,
+            cacheWrite,
+            output: out,
+            ...(thinking > 0 ? { thinking } : {}),
+            source: 'muse-log',
+          },
+        }, r.id, ts);
+      }
     } else if (ev.kind === 'terminal' && ev.terminal && ev.terminal !== 'completed') {
       const reason = typeof ev.reason === 'string' && ev.reason.trim() ? ev.reason.trim() : '';
       const text = ev.terminal === 'failed' ? 'stopped' + (reason ? ': ' + reason : '')

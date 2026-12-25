@@ -37,6 +37,7 @@
         </select>`
       : `<select data-act="role" aria-label="What people with this link can do">
           <option value="view"${s.role === 'view' ? ' selected' : ''}>Can view</option>
+          <option value="comment"${s.role === 'comment' ? ' selected' : ''}>Can comment</option>
           <option value="edit"${s.role === 'edit' ? ' selected' : ''}>Can edit</option>
         </select>`;
     const snap = s.kind === 'conversation' && s.mode === 'snapshot'
@@ -59,19 +60,26 @@
       <h3>Share “${escHtml(current.title)}”</h3>
       ${isConv()
         ? `<p class="sh-ui-hint">Anyone with a link can read this conversation in their browser, as you see it in Chattering, with no account, while this computer is on. They cannot write in it or change anything. <b>Live</b>: new messages appear as they are written. <b>Snapshot</b>: a copy of it as it is now.</p>${secretsHtml()}`
-        : `<p class="sh-ui-hint">Anyone with a link can open this document in their browser, with no account, while this computer is on. They see changes as they happen, from you, from agents and from each other.</p>`}
+        : `<p class="sh-ui-hint">Anyone with a link can open this document in their browser, with no account, while this computer is on. They see changes as they happen, from you, from agents and from each other. <b>Can comment</b> keeps the prose read-only while letting visitors leave and reply to inline comments.</p>${embedsHtml(shares)}`}
       ${shares.length ? `<div class="sh-ui-list">${shares.map(rowHtml).join('')}</div>` : ''}
       <div class="sh-ui-new">
         <span>${shares.length ? 'Another link' : 'Make a link'}:</span>
         ${isConv()
           ? '<select id="shNewMode" aria-label="What people with the new link see"><option value="live">live</option><option value="snapshot">snapshot</option></select>'
-          : '<select id="shNewRole" aria-label="What people with the new link can do"><option value="view">can view</option><option value="edit">can edit</option></select>'}
+          : '<select id="shNewRole" aria-label="What people with the new link can do"><option value="view">can view</option><option value="comment">can comment</option><option value="edit">can edit</option></select>'}
         <select id="shNewEnd" aria-label="When the new link ends"><option value="">no end date</option><option value="1">ends in a day</option><option value="7">ends in a week</option><option value="30">ends in a month</option></select>
         <button id="shCreate" class="primary">Make link</button>
       </div>
       <div class="sh-ui-where" id="shWhere">${whereHtml(shares)}</div>
       <p class="sh-ui-error" id="shError" role="alert" hidden></p>
       <div class="btnrow"><button id="shClose">Done</button></div>`;
+  }
+  function embedsHtml(shares) {
+    const embeds = [...new Set((shares || []).flatMap(s => Array.isArray(s.embeds) ? s.embeds : []))];
+    if (!embeds.length) return '';
+    const shown = embeds.slice(0, 6).map(e => `<code>${escHtml(e)}</code>`).join(', ');
+    const more = embeds.length > 6 ? ` +${embeds.length - 6} more` : '';
+    return `<p class="sh-ui-small">Includes ${embeds.length} embedded visual${embeds.length === 1 ? '' : 's'} (sandboxed): ${shown}${more}.</p>`;
   }
   // What a conversation would carry out, before a link exists: Chattering
   // hides what looks like a secret; the owner reads the rest.

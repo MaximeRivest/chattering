@@ -30,9 +30,10 @@
 //   focus(window)                   give the keyboard back to a window
 //   overlayHost() → {file, args, env} | {reason}   how to start the overlay
 //
-// Hyprland is built. Windows, macOS, GNOME, KDE and X11 are named here so the
-// helper can say what it is on and why it cannot help yet.
+// Hyprland and niri are built. Windows, macOS, GNOME, KDE and X11 are named
+// here so the helper can say what it is on and why it cannot help yet.
 const fs = require('fs');
+const os = require('os');
 const net = require('net');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
@@ -96,22 +97,9 @@ function luaString(s) {
 }
 const shellQuote = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
 
-function hyprland() {
-  const hyprctl = (...args) => run('hyprctl', args);
-  const ok = out => { const o = String(out || '').trim(); return o === '' || o === 'ok'; };
-  async function evalLua(code) {
-    const out = await hyprctl('eval', code);
-    if (!ok(out)) throw new Error('Hyprland refused the hotkeys: ' + String(out).trim());
-  }
-  async function chord(win, mods, key) {
-    const target = 'address:' + win.id;
-    const send = async state => ok(await hyprctl('dispatch', `hl.dsp.send_key_state({ mods = ${JSON.stringify(mods)}, key = ${JSON.stringify(key)}, state = ${JSON.stringify(state)}, window = ${JSON.stringify(target)} })`).catch(() => 'failed'));
-    if (await send('down')) { await sleep(40); await send('up'); return; }
-    // Hyprland before its Lua configuration.
-    const out = await hyprctl('dispatch', 'sendshortcut', `${mods}, ${key}, ${target}`).catch(e => e.message);
-    if (!ok(out)) throw new Error(`could not send ${mods}+${key} to the window: ${String(out).trim()}`);
-  }
+// ---- Shared Wayland primitives (wl-clipboard, layer-shell host, notify) -----
 
+function waylandBase(chord) {
   async function types() {
     try { return String(await run('wl-paste', ['--list-types'], { timeout: 2000 })).split('\n').map(s => s.trim()).filter(Boolean); }
     catch { return []; }
@@ -151,8 +139,128 @@ function hyprland() {
     return t ? String(await run('wl-paste', ['--no-newline', '--type', t], { timeout: 2000 })) : null;
   }
 
+  return {
+    // The primary selection: what is selected, offered by the app the moment
+    // it is selected (GTK, Qt, Chromium, Firefox, terminals). Read through
+    // wl-paste's watch, at most 20,001 bytes each time, base64 on one line.
+    watchSelection(onText) {
+      let stopped = false, child = null, carry = '';
+      const start = () => {
+        if (stopped) return;
+        child = spawn('wl-paste', ['--primary', '--type', 'text', '--watch', 'sh', '-c', 'head -c 20001 | base64 -w0; echo'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        child.stdout.on('data', d => {
+          carry += d;
+          const lines = carry.split('\n');
+          carry = lines.pop();
+          for (const l of lines) { try { onText(Buffer.from(l, 'base64').toString('utf8')); } catch {} }
+        });
+        child.on('exit', () => { child = null; if (!stopped) setTimeout(start, 2000); });
+        child.on('error', () => {});
+      };
+      start();
+      return () => { stopped = true; if (child) child.kill(); };
+    },
+    async primaryText() {
+      return String(await run('wl-paste', ['--primary', '--no-newline', '--type', 'text'], { timeout: 1500 }).catch(() => '')).slice(0, 20001);
+    },
+    // The overlay host: overlay/host-gtk.py with GTK 4, gtk4-layer-shell and
+    // WebKitGTK 6. A packaged install names its own (CHATTERING_OVERLAY_HOST,
+    // a program that runs Python with them); else the system's python3, with
+    // the layer-shell library found in the usual places.
+    overlayHost(script) {
+      if (process.env.CHATTERING_OVERLAY_HOST) return { file: process.env.CHATTERING_OVERLAY_HOST, args: [script], env: {} };
+      const lib = ['/usr/lib/libgtk4-layer-shell.so.0', '/usr/lib64/libgtk4-layer-shell.so.0', '/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0', '/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0']
+        .find(f => fs.existsSync(f));
+      if (!lib) return { reason: 'The frog needs gtk4-layer-shell, WebKitGTK 6 and PyGObject (on Debian or Ubuntu: apt install libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 gir1.2-webkit-6.0 python3-gi python3-gi-cairo).' };
+      return { file: 'python3', args: [script], env: { LD_PRELOAD: lib } };
+    },
+    async selection(win) {
+      const snap = await snapshot();
+      try {
+        await run('wl-copy', ['--clear']).catch(() => {});
+        // Ctrl+C in a terminal interrupts the program running there.
+        await chord(win, 'CTRL', win.terminal ? 'Insert' : 'C');
+        const until = Date.now() + 800;
+        while (Date.now() < until) {
+          await sleep(25);
+          const text = await readText(await types()).catch(() => null);
+          if (text !== null) return text;
+        }
+        return '';
+      } finally { await restore(snap); }
+    },
+    async clipboardText() {
+      const text = await readText(await types()).catch(() => null);
+      if (text === null) throw new Error('There is no text on the clipboard.');
+      return text;
+    },
+    setClipboard: text => copy('text/plain;charset=utf-8', Buffer.from(String(text))),
+    // Through the clipboard: one undo step in the app, no auto-indent or
+    // auto-closed brackets, fast for long text. The clipboard is put back
+    // once the app has had time to read it; nothing says when it has.
+    async paste(win, text) {
+      const snap = await snapshot();
+      await copy('text/plain;charset=utf-8', Buffer.from(String(text)), { sensitive: true });
+      await sleep(30);
+      try { await chord(win, win.terminal ? 'SHIFT' : 'CTRL', win.terminal ? 'Insert' : 'V'); }
+      finally { await sleep(600); await restore(snap); }
+    },
+    async notify(title, body = '', { replace = 0, ms = 4000, action = null, onClick = null } = {}) {
+      const args = ['--app-name=Chattering', '--print-id', '--expire-time=' + ms];
+      if (replace) args.push('--replace-id=' + replace);
+      if (action && onClick) {
+        args.push('--action=default=' + action, '--', String(title), String(body));
+        return new Promise(resolve => {
+          let settled = false, out = '', id = 0;
+          const finish = v => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+          const timer = setTimeout(() => finish(id), 500);
+          let child;
+          try { child = spawn('notify-send', args, { stdio: ['ignore', 'pipe', 'ignore'] }); }
+          catch { return finish(0); }
+          child.stdout.on('data', d => {
+            out += d;
+            if (!settled) {
+              const nl = out.indexOf('\n');
+              if (nl >= 0) { id = Number(out.slice(0, nl).trim()) || 0; finish(id); }
+            }
+          });
+          child.on('exit', () => {
+            const lines = out.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            if (!settled) finish(Number(lines[0]) || 0);
+            if (lines.includes('default')) Promise.resolve(onClick()).catch(() => {});
+          });
+          child.on('error', () => finish(0));
+        });
+      }
+      args.push('--', String(title), String(body));
+      try { return Number(String(await run('notify-send', args)).trim()) || 0; } catch { return 0; }
+    },
+    async dismiss(id) {
+      if (!id) return;
+      await run('busctl', ['--user', 'call', 'org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'CloseNotification', 'u', String(id)]).catch(() => {});
+    },
+  };
+}
+
+function hyprland() {
+  const hyprctl = (...args) => run('hyprctl', args);
+  const ok = out => { const o = String(out || '').trim(); return o === '' || o === 'ok'; };
+  async function evalLua(code) {
+    const out = await hyprctl('eval', code);
+    if (!ok(out)) throw new Error('Hyprland refused the hotkeys: ' + String(out).trim());
+  }
+  async function chord(win, mods, key) {
+    const target = 'address:' + win.id;
+    const send = async state => ok(await hyprctl('dispatch', `hl.dsp.send_key_state({ mods = ${JSON.stringify(mods)}, key = ${JSON.stringify(key)}, state = ${JSON.stringify(state)}, window = ${JSON.stringify(target)} })`).catch(() => 'failed'));
+    if (await send('down')) { await sleep(40); await send('up'); return; }
+    // Hyprland before its Lua configuration.
+    const out = await hyprctl('dispatch', 'sendshortcut', `${mods}, ${key}, ${target}`).catch(e => e.message);
+    if (!ok(out)) throw new Error(`could not send ${mods}+${key} to the window: ${String(out).trim()}`);
+  }
+
   let handles = 0;
   return {
+    ...waylandBase(chord),
     name: 'hyprland', label: 'Hyprland', supported: true,
     missing: () => ['hyprctl', 'wl-copy', 'wl-paste', 'notify-send'].filter(t => !onPath(t)),
 
@@ -187,29 +295,6 @@ function hyprland() {
       await evalLua('local t = _G.chattering_hotkeys or {}\nfor _, h in ipairs(t) do pcall(function() h:unbind() end) end\n_G.chattering_hotkeys = {}').catch(() => {});
       handles = 0;
     },
-    // The primary selection: what is selected, offered by the app the moment
-    // it is selected (GTK, Qt, Chromium, Firefox, terminals). Read through
-    // wl-paste's watch, at most 20,001 bytes each time, base64 on one line.
-    watchSelection(onText) {
-      let stopped = false, child = null, carry = '';
-      const start = () => {
-        if (stopped) return;
-        child = spawn('wl-paste', ['--primary', '--type', 'text', '--watch', 'sh', '-c', 'head -c 20001 | base64 -w0; echo'], { stdio: ['ignore', 'pipe', 'ignore'] });
-        child.stdout.on('data', d => {
-          carry += d;
-          const lines = carry.split('\n');
-          carry = lines.pop();
-          for (const l of lines) { try { onText(Buffer.from(l, 'base64').toString('utf8')); } catch {} }
-        });
-        child.on('exit', () => { child = null; if (!stopped) setTimeout(start, 2000); });
-        child.on('error', () => {});
-      };
-      start();
-      return () => { stopped = true; if (child) child.kill(); };
-    },
-    async primaryText() {
-      return String(await run('wl-paste', ['--primary', '--no-newline', '--type', 'text'], { timeout: 1500 }).catch(() => '')).slice(0, 20001);
-    },
     async pointer() {
       const p = JSON.parse(await hyprctl('cursorpos', '-j'));
       return { x: Math.round(p.x), y: Math.round(p.y) };
@@ -234,17 +319,6 @@ function hyprland() {
     async focus(win) {
       await hyprctl('dispatch', `hl.dsp.focus({ window = "address:${win.id}" })`).catch(() => {});
     },
-    // The overlay host: overlay/host-gtk.py with GTK 4, gtk4-layer-shell and
-    // WebKitGTK 6. A packaged install names its own (CHATTERING_OVERLAY_HOST,
-    // a program that runs Python with them); else the system's python3, with
-    // the layer-shell library found in the usual places.
-    overlayHost(script) {
-      if (process.env.CHATTERING_OVERLAY_HOST) return { file: process.env.CHATTERING_OVERLAY_HOST, args: [script], env: {} };
-      const lib = ['/usr/lib/libgtk4-layer-shell.so.0', '/usr/lib64/libgtk4-layer-shell.so.0', '/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0', '/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0']
-        .find(f => fs.existsSync(f));
-      if (!lib) return { reason: 'The frog needs gtk4-layer-shell, WebKitGTK 6 and PyGObject (on Debian or Ubuntu: apt install libgtk4-layer-shell0 gir1.2-gtk4layershell-1.0 gir1.2-webkit-6.0 python3-gi python3-gi-cairo).' };
-      return { file: 'python3', args: [script], env: { LD_PRELOAD: lib } };
-    },
     watch(onReset, onEvent) {
       const dir = path.join(process.env.XDG_RUNTIME_DIR || '/tmp', 'hypr', process.env.HYPRLAND_INSTANCE_SIGNATURE || '');
       let sock = null, stopped = false, carry = '';
@@ -264,7 +338,6 @@ function hyprland() {
       connect();
       return () => { stopped = true; if (sock) sock.destroy(); };
     },
-
     async focused() {
       let w = null;
       try { w = JSON.parse(await hyprctl('activewindow', '-j')); } catch {}
@@ -272,46 +345,232 @@ function hyprland() {
       const terminal = TERMINAL_CLASSES.has(String(w.class || '').toLowerCase()) || (w.tags || []).some(t => String(t).replace(/\*$/, '') === 'terminal');
       return { id: w.address, app: w.class || '', terminal, fullscreen: !!w.fullscreen };
     },
-    async selection(win) {
-      const snap = await snapshot();
+    get live() { return handles; },
+  };
+}
+
+// ---- niri (Wayland) -----------------------------------------------------------
+// Hotkeys: written to ~/.config/niri/chattering-hotkeys.kdl (included by
+// config.kdl via `include optional=true "chattering-hotkeys.kdl"`), checked
+// with `niri validate` before moving into place, then applied with
+// `niri msg action load-config-file`. Existing binds in config.kdl are read
+// so collisions are reported as "taken" instead of shadowing the user's keys.
+// Copy and paste: virtual keyboard via `wtype` (zwp_virtual_keyboard_v1).
+// Pointer / window coordinates: niri does not expose cursor coordinates or
+// tiled window screen positions; "spot" mode needs neither, and "beside" /
+// summon fall back cleanly to the screen corner.
+
+const NIRI_MODS = { Super: 'Mod', Ctrl: 'Ctrl', Alt: 'Alt', Shift: 'Shift' };
+const NIRI_KEY = {
+  Enter: 'Return', Backspace: 'BackSpace', PageUp: 'Page_Up', PageDown: 'Page_Down',
+  Quote: 'Apostrophe', Backquote: 'Grave',
+};
+const WTYPE_MOD = { CTRL: 'ctrl', SHIFT: 'shift', ALT: 'alt', SUPER: 'logo' };
+
+function niriCombo(text) {
+  const c = keys.parse(text);
+  const key = NIRI_KEY[c.key] || c.key;
+  return {
+    spec: [...c.mods.map(m => NIRI_MODS[m]), key].join('+'),
+    canonical: keys.format(c),
+    key,
+  };
+}
+
+function kdlString(s) {
+  return '"' + String(s)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t') + '"';
+}
+
+// Parse top-level `binds { ... }` entries from niri's config.kdl so already-
+// taken key combinations are reported instead of overwritten.
+function parseNiriBinds(text) {
+  const taken = new Map();
+  const stripped = String(text || '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const blockRe = /\bbinds\s*\{/g;
+  let m;
+  while ((m = blockRe.exec(stripped))) {
+    let i = m.index + m[0].length, depth = 1, inStr = false, esc = false;
+    const start = i;
+    for (; i < stripped.length && depth > 0; i++) {
+      const ch = stripped[i];
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+    }
+    const body = stripped.slice(start, Math.max(start, i - 1));
+    for (const rawLine of body.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const head = line.match(/^([A-Za-z0-9_+]+)\b/);
+      if (!head) continue;
+      const titleMatch = line.match(/hotkey-overlay-title="((?:[^"\\]|\\.)*)"/);
+      const title = titleMatch ? titleMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\') : '';
+      if (title.startsWith(DESCRIPTION_PREFIX)) continue;
+      const normalized = head[1].split('+').map(p => (p.toLowerCase() === 'mod' ? 'Super' : p.replace(/^page_up$/i, 'PageUp').replace(/^page_down$/i, 'PageDown'))).join('+');
+      let canonical;
+      try { canonical = keys.format(keys.parse(normalized)); } catch { continue; }
+      const actionMatch = line.match(/\{([^}]*)\}/);
+      const fallback = actionMatch ? actionMatch[1].trim().replace(/;$/, '') : head[1];
+      taken.set(canonical, title || fallback);
+    }
+  }
+  return taken;
+}
+
+function niri() {
+  const niriMsg = (...args) => run('niri', ['msg', ...args]);
+  const configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'niri');
+  const mainConfig = path.join(configDir, 'config.kdl');
+  const hotkeysConfig = path.join(configDir, 'chattering-hotkeys.kdl');
+
+  async function chord(_win, mods, key) {
+    const mod = WTYPE_MOD[String(mods || '').toUpperCase()];
+    const k = /^[A-Z]$/.test(key) ? key.toLowerCase() : key;
+    const args = mod ? ['-M', mod, '-k', k, '-m', mod] : ['-k', k];
+    await run('wtype', args, { timeout: 2500 });
+  }
+
+  async function writeHotkeysKdl(content) {
+    fs.mkdirSync(configDir, { recursive: true });
+    const tmp = hotkeysConfig + '.' + process.pid + '.tmp.kdl';
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    try {
+      await run('niri', ['validate', '-c', tmp], { timeout: 4000 });
+      fs.renameSync(tmp, hotkeysConfig);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch {}
+      throw new Error('niri refused the hotkeys config: ' + (e.stderr || e.message).trim());
+    }
+    await niriMsg('action', 'load-config-file').catch(() => {});
+  }
+
+  async function outputList() {
+    const [outsRaw, focusedRaw] = await Promise.all([
+      niriMsg('-j', 'outputs'),
+      niriMsg('-j', 'focused-output').catch(() => 'null'),
+    ]);
+    const outs = JSON.parse(outsRaw);
+    const focusedObj = JSON.parse(focusedRaw);
+    const focusedName = focusedObj && focusedObj.name ? focusedObj.name : null;
+    return Object.values(outs).filter(o => o && o.logical).map(o => ({
+      name: o.name, x: o.logical.x, y: o.logical.y, w: o.logical.width, h: o.logical.height,
+      focused: o.name === focusedName,
+    }));
+  }
+
+  let handles = 0;
+  return {
+    ...waylandBase(chord),
+    name: 'niri', label: 'niri', supported: true,
+    missing: () => ['niri', 'wl-copy', 'wl-paste', 'wtype', 'notify-send'].filter(t => !onPath(t)),
+
+    async apply(bindings, pressArgv) {
+      let taken = new Map();
+      try { taken = parseNiriBinds(fs.readFileSync(mainConfig, 'utf8')); } catch {}
+      const report = [];
+      const lines = ['// Managed by Chattering (hotkeys-device.js). Do not edit by hand.'];
+      const activeLines = [];
+      for (const b of bindings) {
+        let c;
+        try { c = niriCombo(b.keys); } catch (e) { report.push({ id: b.id, state: 'bad', by: e.message }); continue; }
+        const by = taken.get(c.canonical);
+        if (by) { report.push({ id: b.id, state: 'taken', by }); continue; }
+        const argv = pressArgv(b.id).map(kdlString).join(' ');
+        const title = kdlString(DESCRIPTION_PREFIX + (b.label || b.program));
+        activeLines.push(`    ${c.spec} hotkey-overlay-title=${title} { spawn ${argv}; }`);
+        report.push({ id: b.id, state: 'on' });
+      }
+      if (activeLines.length) lines.push('binds {', ...activeLines, '}');
+      await writeHotkeysKdl(lines.join('\n') + '\n');
+      handles = report.filter(r => r.state === 'on').length;
+      return report;
+    },
+    async clear() {
+      if (fs.existsSync(hotkeysConfig)) {
+        await writeHotkeysKdl('// Managed by Chattering (hotkeys-device.js).\n').catch(() => {});
+      }
+      handles = 0;
+    },
+    async pointer() {
+      // niri does not expose pointer coordinates; an off-screen point tells
+      // the frog to use corner placement when not in "spot" mode.
+      return { x: -1, y: -1 };
+    },
+    monitors: outputList,
+    async windowRects() {
+      const [mons, winsRaw, wsRaw] = await Promise.all([
+        outputList(),
+        niriMsg('-j', 'windows').catch(() => '[]'),
+        niriMsg('-j', 'workspaces').catch(() => '[]'),
+      ]);
+      const byName = new Map(mons.map(m => [m.name, m]));
+      const wsOutput = new Map(JSON.parse(wsRaw).map(ws => [ws.id, ws.output]));
+      const fallback = mons.find(m => m.focused) || mons[0] || { x: 0, y: 0, w: 1920, h: 1080 };
+      const out = {};
+      for (const w of JSON.parse(winsRaw)) {
+        const mon = byName.get(wsOutput.get(w.workspace_id)) || fallback;
+        out[String(w.id)] = { x: mon.x, y: mon.y, w: mon.w, h: mon.h };
+      }
+      return out;
+    },
+    async windowRect(win) {
+      const rects = await this.windowRects();
+      return rects[String(win.id)] || null;
+    },
+    async focus(win) {
+      await niriMsg('action', 'focus-window', '--id', String(win.id)).catch(() => {});
+    },
+    async focusChattering() {
       try {
-        await run('wl-copy', ['--clear']).catch(() => {});
-        // Ctrl+C in a terminal interrupts the program running there.
-        await chord(win, 'CTRL', win.terminal ? 'Insert' : 'C');
-        const until = Date.now() + 800;
-        while (Date.now() < until) {
-          await sleep(25);
-          const text = await readText(await types()).catch(() => null);
-          if (text !== null) return text;
-        }
-        return '';
-      } finally { await restore(snap); }
+        const wins = JSON.parse(await niriMsg('-j', 'windows'));
+        const match = wins.find(w => /chattering/i.test(String(w.title || '')) || /chattering/i.test(String(w.app_id || '')));
+        if (!match) return false;
+        await niriMsg('action', 'focus-window', '--id', String(match.id));
+        return true;
+      } catch { return false; }
     },
-    async clipboardText() {
-      const text = await readText(await types()).catch(() => null);
-      if (text === null) throw new Error('There is no text on the clipboard.');
-      return text;
+    watch(_onReset, onEvent) {
+      let child = null, stopped = false, carry = '';
+      const start = () => {
+        if (stopped) return;
+        child = spawn('niri', ['msg', '--json', 'event-stream'], { stdio: ['ignore', 'pipe', 'ignore'] });
+        child.stdout.on('data', d => {
+          carry += d;
+          const lines = carry.split('\n');
+          carry = lines.pop();
+          if (!onEvent) return;
+          for (const l of lines) {
+            let ev;
+            try { ev = JSON.parse(l); } catch { continue; }
+            if (ev.WindowFocusChanged) onEvent('activewindowv2', ev.WindowFocusChanged.id != null ? String(ev.WindowFocusChanged.id) : '');
+            else if (ev.WorkspaceActivated && ev.WorkspaceActivated.focused) onEvent('workspacev2', String(ev.WorkspaceActivated.id));
+          }
+        });
+        child.on('exit', () => { child = null; if (!stopped) setTimeout(start, 2000); });
+        child.on('error', () => {});
+      };
+      start();
+      return () => { stopped = true; if (child) child.kill(); };
     },
-    setClipboard: text => copy('text/plain;charset=utf-8', Buffer.from(String(text))),
-    // Through the clipboard: one undo step in the app, no auto-indent or
-    // auto-closed brackets, fast for long text. The clipboard is put back
-    // once the app has had time to read it; nothing says when it has.
-    async paste(win, text) {
-      const snap = await snapshot();
-      await copy('text/plain;charset=utf-8', Buffer.from(String(text)), { sensitive: true });
-      await sleep(30);
-      try { await chord(win, win.terminal ? 'SHIFT' : 'CTRL', win.terminal ? 'Insert' : 'V'); }
-      finally { await sleep(600); await restore(snap); }
-    },
-    async notify(title, body = '', { replace = 0, ms = 4000 } = {}) {
-      const args = ['--app-name=Chattering', '--print-id', '--expire-time=' + ms];
-      if (replace) args.push('--replace-id=' + replace);
-      args.push('--', String(title), String(body));
-      try { return Number(String(await run('notify-send', args)).trim()) || 0; } catch { return 0; }
-    },
-    async dismiss(id) {
-      if (!id) return;
-      await run('busctl', ['--user', 'call', 'org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'CloseNotification', 'u', String(id)]).catch(() => {});
+    async focused() {
+      let w = null;
+      try { w = JSON.parse(await niriMsg('-j', 'focused-window')); } catch {}
+      if (!w || w.id == null) throw new Error('No window has the keyboard focus.');
+      const app = w.app_id || '';
+      const terminal = TERMINAL_CLASSES.has(String(app).toLowerCase());
+      let fullscreen = false;
+      try {
+        const out = JSON.parse(await niriMsg('-j', 'focused-output'));
+        const sz = w.layout && w.layout.window_size;
+        if (out && out.logical && Array.isArray(sz) && sz[0] >= out.logical.width && sz[1] >= out.logical.height) fullscreen = true;
+      } catch {}
+      return { id: String(w.id), app, terminal, fullscreen };
     },
     get live() { return handles; },
   };
@@ -328,15 +587,16 @@ function detect(env = process.env, platform = process.platform) {
   if (platform === 'linux') {
     if (env.HYPRLAND_INSTANCE_SIGNATURE) return hyprland();
     const d = String(env.XDG_CURRENT_DESKTOP || env.DESKTOP_SESSION || '').toLowerCase();
+    if (env.NIRI_SOCKET || d.split(':').includes('niri')) return niri();
     const wayland = !!env.WAYLAND_DISPLAY;
     if (d.includes('gnome')) return unsupported('gnome', 'GNOME', 'GNOME hotkeys are not built yet (they need GNOME\u2019s global shortcuts portal).');
     if (d.includes('kde') || d.includes('plasma')) return unsupported('kde', 'KDE Plasma', 'KDE hotkeys are not built yet (they need KDE\u2019s global shortcuts service).');
     if (!wayland && env.DISPLAY) return unsupported('x11', 'X11', 'X11 desktops are not built yet (they need xdotool and xclip).');
-    return unsupported('linux', 'this Linux desktop', 'Only Hyprland is built so far.');
+    return unsupported('linux', 'this Linux desktop', 'Only Hyprland and niri are built so far.');
   }
   if (platform === 'darwin') return unsupported('macos', 'macOS', 'macOS hotkeys are not built yet (they need a small signed helper for the Accessibility permission).');
   if (platform === 'win32') return unsupported('windows', 'Windows', 'Windows hotkeys are not built yet.');
   return unsupported(platform, platform, 'This system is not supported.');
 }
 
-module.exports = { detect, hyprCombo, luaString, shellQuote, DESCRIPTION_PREFIX };
+module.exports = { detect, hyprCombo, niriCombo, kdlString, parseNiriBinds, luaString, shellQuote, DESCRIPTION_PREFIX };

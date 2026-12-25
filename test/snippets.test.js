@@ -109,3 +109,34 @@ test('project trust follows pi: nearest ancestor entry in trust.json', () => {
   assert.equal(S.projectTrusted(other, trust), false);
   assert.equal(S.listSnippets({ cwd: sub, globalDir: tmpdir(), trustFile: trust }).projectTrusted, true);
 });
+
+test('v2 composer snippet helpers: trigger matching, ranking, and tab-stop walking', async () => {
+  const { snipQueryAt, rankSnippets, findNextSnipStop } = await import('../v2/ui/composer.js');
+  // Mid-sentence trigger works after whitespace/punctuation, not inside words/code.
+  assert.deepEqual(snipQueryAt(';;br', 4, 4, ';;'), { start: 0, end: 4, query: 'br' });
+  assert.deepEqual(snipQueryAt('please ;;br', 11, 11, ';;'), { start: 7, end: 11, query: 'br' });
+  assert.deepEqual(snipQueryAt('(;;br', 5, 5, ';;'), { start: 1, end: 5, query: 'br' });
+  assert.equal(snipQueryAt('a;;br', 5, 5, ';;'), null);
+  assert.equal(snipQueryAt(';;br more', 9, 9, ';;'), null);
+  assert.equal(snipQueryAt(';;br', 2, 4, ';;'), null); // non-collapsed selection
+  assert.deepEqual(snipQueryAt('hello ::go', 10, 10, '::'), { start: 6, end: 10, query: 'go' });
+
+  // Ranking parity with snippets.js.
+  const items = [
+    { name: 'remind', description: 'x', uses: 1, lastUsed: 0 },
+    { name: 'brief', description: 'a reminder to be short', uses: 9, lastUsed: 0 },
+    { name: 'xremx', description: '', uses: 0, lastUsed: 0 },
+  ];
+  assert.deepEqual(rankSnippets(items, 'rem').map(s => s.name), ['remind', 'xremx', 'brief']);
+  assert.deepEqual(rankSnippets(items, '').map(s => s.name), ['brief', 'remind', 'xremx']);
+
+  // Tab-stop walking across $1, ${2:default}, $@.
+  const body = 'Compare $1 with ${2:other} using $@.';
+  const first = findNextSnipStop(body, 0);
+  assert.equal(body.slice(first[0], first[1]), '$1');
+  const second = findNextSnipStop(body, first[1]);
+  assert.equal(body.slice(second[0], second[1]), '${2:other}');
+  const third = findNextSnipStop(body, second[1]);
+  assert.equal(body.slice(third[0], third[1]), '$@');
+  assert.equal(findNextSnipStop('no stops here', 0), null);
+});

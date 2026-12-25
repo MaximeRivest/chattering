@@ -34,14 +34,32 @@
     const status = opts.onStatus || (() => {});
     const wait = opts.wait !== false;
     const timeoutMs = opts.timeoutMs || 30000;
+    const waitHeartbeatMs = opts.waitHeartbeatMs || 20000;
     return new Promise((resolve, reject) => {
-      let ws = null, pc = null, dc = null, mux = null, done = false, timer = null;
+      let ws = null, pc = null, dc = null, mux = null, done = false, timer = null, waitBeat = null;
+      let lastSignalHeard = Date.now();
       let homeHello = null, proof = null, phoneNonce = P.b64u(P.random(16));
       const pendingCandidates = [];
+      let signalChain = Promise.resolve();
+      const stopWaitBeat = () => { clearInterval(waitBeat); waitBeat = null; };
+      const startWaitBeat = () => {
+        stopWaitBeat();
+        lastSignalHeard = Date.now();
+        waitBeat = setInterval(() => {
+          if (done || pc) return stopWaitBeat();
+          if (Date.now() - lastSignalHeard > waitHeartbeatMs * 2.5) {
+            stopWaitBeat();
+            return finish(fail('relay', 'the relay stopped answering'));
+          }
+          if (ws && ws.readyState === 1) send({ t: 'ping' });
+        }, waitHeartbeatMs);
+        if (waitBeat.unref) waitBeat.unref();
+      };
       const finish = (err, tunnel) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        stopWaitBeat();
         if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
         // The relay's part ends once the tunnel stands: nothing more to pass.
         try { ws && ws.close(); } catch {}
@@ -59,28 +77,35 @@
       ws.onerror = () => { if (!pc) finish(fail('relay', 'could not reach the relay')); };
       ws.onclose = () => { if (!mux) finish(fail(pc ? 'failed' : 'relay', pc ? 'the relay closed before your computer answered' : 'the relay closed the connection')); };
       ws.onopen = () => send({ t: 'call', to: opts.homeId, v: P.VERSION });
-      ws.onmessage = async ev => {
+      ws.onmessage = ev => {
+        lastSignalHeard = Date.now();
         let m;
         try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : P.text(P.toBytes(ev.data))); } catch { return; }
+        if (m.t === 'pong') return;
         if (m.t === 'offline') {
           if (!wait) return finish(fail('offline', 'your computer is not connected right now'));
-          clearTimeout(timer); // waiting has no end: the page shows it
+          clearTimeout(timer); // waiting has no end, but pings keep detecting a dead mobile socket
+          startWaitBeat();
           return status('waiting');
         }
-        if (m.t === 'online') { arm(); return send({ t: 'call', to: opts.homeId, v: P.VERSION }); }
+        if (m.t === 'online') { stopWaitBeat(); arm(); return send({ t: 'call', to: opts.homeId, v: P.VERSION }); }
         if (m.t === 'error') return finish(fail('relay', m.why || 'the relay refused'));
-        if (m.t === 'ice') return start(m.servers || []);
+        if (m.t === 'ice') { stopWaitBeat(); return start(m.servers || []); }
         if (m.t === 'gone') return pc && !mux && finish(fail('failed', 'your computer left before the connection was made'));
         if (m.t === 'signal' && pc && m.data) {
-          try {
-            if (m.data.sdp) {
-              await pc.setRemoteDescription(m.data.sdp);
-              for (const c of pendingCandidates.splice(0)) await pc.addIceCandidate(c).catch(() => {});
-            } else if (m.data.candidate) {
-              if (pc.remoteDescription) await pc.addIceCandidate(m.data.candidate).catch(() => {});
-              else pendingCandidates.push(m.data.candidate);
-            }
-          } catch (e) { finish(fail('failed', e.message)); }
+          const data = m.data;
+          signalChain = signalChain.then(async () => {
+            if (done || !pc) return;
+            try {
+              if (data.sdp) {
+                await pc.setRemoteDescription(data.sdp);
+                for (const c of pendingCandidates.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+              } else if (data.candidate && data.candidate.candidate) {
+                if (pc.remoteDescription) await pc.addIceCandidate(data.candidate).catch(() => {});
+                else pendingCandidates.push(data.candidate);
+              }
+            } catch (e) { finish(fail('failed', e.message)); }
+          });
         }
       };
 
@@ -93,8 +118,19 @@
         pc = new RTC({ iceServers: opts.mapIceServers ? opts.mapIceServers(servers) : servers, ...(opts.relayOnly ? { iceTransportPolicy: 'relay' } : {}) });
         dc = pc.createDataChannel('tunnel', { ordered: true });
         dc.binaryType = 'arraybuffer';
-        pc.onicecandidate = e => { if (e.candidate) send({ t: 'signal', data: { candidate: { candidate: String(e.candidate.candidate).replace(/^a=/, ''), sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex } } }); };
+        // Never send ICE candidates before the SDP offer leaves: setLocalDescription()
+        // starts gathering immediately, and candidates arriving before the offer used
+        // to be dropped by the home computer.
+        let offerSent = false;
+        const earlyLocalCandidates = [];
+        pc.onicecandidate = e => {
+          if (!e.candidate || !e.candidate.candidate) return;
+          const payload = { t: 'signal', data: { candidate: { candidate: String(e.candidate.candidate).replace(/^a=/, ''), sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex } } };
+          if (offerSent) send(payload);
+          else earlyLocalCandidates.push(payload);
+        };
         pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') finish(fail('failed', 'no network path to your computer')); };
+        pc.oniceconnectionstatechange = () => { if (pc.iceConnectionState === 'failed' && !mux) finish(fail('failed', 'no network path to your computer')); };
         dc.onopen = () => {
           status('securing');
           mux = new P.Mux(dc, onFrame);
@@ -104,7 +140,10 @@
         dc.onclose = () => finish(fail('failed', 'the connection closed while starting'));
         try {
           await pc.setLocalDescription(await pc.createOffer());
+          if (done) return;
           send({ t: 'signal', data: { sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } } });
+          offerSent = true;
+          for (const c of earlyLocalCandidates.splice(0)) send(c);
         } catch (e) { finish(fail('failed', e.message)); }
       }
 

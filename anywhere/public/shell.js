@@ -54,8 +54,14 @@
   let tunnel = null;       // the live tunnel, or null
   let connecting = null;   // a connect() in flight
   let ctl = null;          // its AbortController
+  let connectStartedAt = 0;
   let retryTimer = null, backoff = 0;
   let frame = null;        // the app's iframe
+  let frameReady = false;  // true once the app frame actually loaded (not a 503 fallback)
+  let frameLoadTimer = null;
+  let frameRetries = 0;
+  let lastWakeAt = 0;
+  let retryHintTimer = null;
   const waiters = new Set();
   const homeOf = id => homes.find(h => h.homeId === id) || null;
   const saveHomes = () => kvSet('homes', homes.map(h => ({ ...h })));
@@ -63,6 +69,7 @@
   /* ---- screens ---- */
   const stage = $('stage');
   function show(html, cls = '') {
+    clearTimeout(retryHintTimer); retryHintTimer = null;
     stage.className = 'stage ' + cls;
     stage.hidden = false;
     $('card').innerHTML = html;
@@ -152,21 +159,28 @@
 
   const STEPS = [['relay', 'Finding'], ['connecting', 'Connecting'], ['securing', 'Securing'], ['ready', 'Ready']];
   function showConnecting(name, step, { pairing = false } = {}) {
+    clearTimeout(retryHintTimer); retryHintTimer = null;
     const idx = Math.max(0, STEPS.findIndex(s => s[0] === step));
     const html = `<div class="link-art ${esc(step)}" aria-hidden="true"><span class="node phone"></span><span class="wire"><i></i><i></i><i></i></span><span class="node computer"></span><span class="lock"></span></div>
       <h1>${pairing ? 'Pairing with' : 'Connecting to'} <b>${esc(name || 'your computer')}</b></h1>
       <ol class="steps">${STEPS.map(([k, label], i) => `<li class="${i < idx ? 'done' : i === idx ? 'now' : ''}">${label}${k === 'relay' ? ' ' + esc(name || 'it') : ''}</li>`).join('')}</ol>
+      ${!pairing ? `<button type="button" class="ghost small" id="retryConnect" hidden>Try again</button>` : ''}
       ${homes.length > 1 && !pairing ? `<button type="button" class="ghost small" id="switchHome">Another computer…</button>` : ''}
       ${pairing ? `<button type="button" class="ghost small" id="cancelPair">Cancel</button>` : ''}`;
     if (stage.dataset.screen === 'connecting' && !stage.hidden && !document.body.classList.contains('app-open')) {
       $('card').innerHTML = html;
     } else show(html, 'connecting');
     stage.dataset.screen = 'connecting';
+    const rc = $('retryConnect');
+    if (rc) {
+      rc.onclick = () => reconnectFresh('manual');
+      retryHintTimer = setTimeout(() => { const b = $('retryConnect'); if (b) b.hidden = false; }, 6000);
+    }
     const sw = $('switchHome'); if (sw) sw.onclick = openSheet;
     const cp = $('cancelPair'); if (cp) cp.onclick = startOver;
   }
   function showWaiting(home, { pairing = false } = {}) {
-    if (frame && !pairing) return pill(`Waiting for <b>${esc(home.name)}</b> to come online…`, 'wait');
+    if (frameReady && !pairing) return pill(`Waiting for <b>${esc(home.name)}</b> to come online…`, 'wait');
     show(`<div class="link-art waiting" aria-hidden="true"><span class="node phone"></span><span class="wire"><i></i><i></i><i></i></span><span class="node computer asleep"></span></div>
       <h1><b>${esc(home.name)}</b> is not online</h1>
       <p class="lead">It may be asleep, turned off, or without internet. This page connects by itself the moment it is back.</p>
@@ -185,11 +199,17 @@
     show(`${mark}<h1>${title}</h1><p class="lead">${text}</p><div class="actions">${all.map(a => link(a[0], a[1], a[2])).join('')}</div>`, cls);
     for (const a of all) { const b = $(a[1]); if (b) b.onclick = a[3]; }
   }
+  function removeFrame() {
+    clearTimeout(frameLoadTimer); frameLoadTimer = null;
+    frameReady = false;
+    frameRetries = 0;
+    if (frame) { frame.remove(); frame = null; }
+  }
   // Back to the beginning: the computer this device uses, or the first screen.
   function startOver() {
     if (pairCtl) { pairCtl.abort(); pairCtl = null; }
     drop();
-    if (frame) { frame.remove(); frame = null; }
+    removeFrame();
     hidePill();
     try { history.replaceState(null, '', '/'); } catch {}
     const h = homeOf(active);
@@ -278,7 +298,7 @@
     drop();
     active = homeId;
     await kvSet('active', active);
-    if (frame) { frame.remove(); frame = null; }
+    removeFrame();
     if (!active) return showWelcome();
     const h = homeOf(active);
     history.replaceState(null, '', '/');
@@ -286,7 +306,10 @@
   }
   function drop() {
     clearTimeout(retryTimer); retryTimer = null;
-    if (ctl) ctl.abort();
+    clearTimeout(frameLoadTimer); frameLoadTimer = null;
+    clearTimeout(retryHintTimer); retryHintTimer = null;
+    if (ctl) { const c = ctl; ctl = null; c.abort(); }
+    connecting = null;
     if (tunnel) { const t = tunnel; tunnel = null; t.close(); }
   }
 
@@ -294,39 +317,41 @@
   async function connect(home) {
     if (connecting) return connecting;
     clearTimeout(retryTimer); retryTimer = null;
-    ctl = new AbortController();
-    if (!frame) showConnecting(home.name, 'relay');
+    const myCtl = ctl = new AbortController();
+    connectStartedAt = Date.now();
+    if (!frameReady) showConnecting(home.name, 'relay');
     else pill(`Reconnecting to <b>${esc(home.name)}</b>…`, 'wait');
-    connecting = C.connect({
-      relay: RELAY, homeId: home.homeId, name: P.deviceLabel(navigator.userAgent), signal: ctl.signal,
+    const p = C.connect({
+      relay: RELAY, homeId: home.homeId, name: P.deviceLabel(navigator.userAgent), signal: myCtl.signal,
       device: { id: home.deviceId, privateKey: home.key.privateKey, spki: home.key.spki },
-      onStatus: s => { if (s === 'waiting') showWaiting(home); else if (!frame) showConnecting(home.name, s); },
+      onStatus: s => { if (myCtl.signal.aborted) return; if (s === 'waiting') showWaiting(home); else if (!frameReady) showConnecting(home.name, s); },
     }).then(t => { adopt(t, home); return t; }, e => { failed(e, home); return null; })
-      .finally(() => { connecting = null; ctl = null; });
-    return connecting;
+      .finally(() => { if (connecting === p) connecting = null; if (ctl === myCtl) ctl = null; });
+    connecting = p;
+    return p;
   }
   function failed(e, home) {
     if (e.code === 'aborted' || home.homeId !== active) return;
     if (e.code === 'refused' && (e.why === 'removed' || e.why === 'unknown')) {
       homes = homes.filter(h => h !== home);
       saveHomes();
-      if (frame) { frame.remove(); frame = null; }
+      removeFrame();
       hidePill();
       return showProblem(`This device was removed from <b>${esc(home.name)}</b>`, 'To use it again, press <b>Add a device</b> in Chattering on that computer (Settings → Machines) and scan the new code.', homes.length ? [['Your other computers', 'others', false, openSheet]] : [], 'problem', { scan: true });
     }
     if (e.code === 'refused' && e.why === 'bad-signature') {
-      if (frame) { frame.remove(); frame = null; }
+      removeFrame();
       hidePill();
       return showProblem(`<b>${esc(home.name)}</b> did not recognise this device`, 'Its key here no longer matches. Forget the computer here, then press <b>Add a device</b> on it and scan the new code.', [['Your computers', 'others', false, openSheet]], 'problem', { scan: true });
     }
     if (e.code === 'forged') {
-      if (frame) { frame.remove(); frame = null; }
+      removeFrame();
       hidePill();
       return showProblem('This connection could not be verified', `Something between this phone and <b>${esc(home.name)}</b> did not prove to be your computer, so nothing was sent. This can happen on a network that tampers with connections. Try again on another network.`, [['Try again', 'retry', true, () => connect(home)]], 'problem danger');
     }
     // Anything else passes: no internet, the relay restarting, no path yet.
     const why = e.code === 'relay' ? (navigator.onLine === false ? 'This phone is offline.' : 'The relay cannot be reached right now.') : e.code === 'refused' ? esc(e.message) : 'No network path to your computer yet.';
-    if (frame) pill(`${why} Retrying…`, 'wait');
+    if (frameReady) pill(`${why} Retrying…`, 'wait');
     else showProblem(`Cannot reach <b>${esc(home.name)}</b> yet`, `${why} This page keeps trying by itself.`, [['Try now', 'retry', true, () => connect(home)]].concat(homes.length > 1 ? [['Another computer…', 'others', false, openSheet]] : []));
     later(home);
   }
@@ -352,8 +377,12 @@
     });
     for (const w of [...waiters]) w(t);
     waiters.clear();
-    const first = !frame;
-    if (first) openApp();
+    if (!frameReady) {
+      showConnecting(home.name, 'ready');
+      if (frame) { frame.remove(); frame = null; }
+      clearTimeout(frameLoadTimer); frameLoadTimer = null;
+      openApp(home);
+    }
     t.path().then(p => {
       const how = p === 'relay' ? 'through the relay (encrypted)' : p === 'direct' ? 'directly' : '';
       pill(`Connected to <b>${esc(home.name)}</b>${how ? ' · ' + how : ''}${homes.length > 1 ? ' <button type="button" data-switch>switch</button>' : ''}`, 'ok', homes.length > 1 ? 5000 : 2600);
@@ -373,21 +402,62 @@
   }
 
   /* ---- the app ---- */
-  function openApp() {
-    frame = document.createElement('iframe');
-    frame.id = 'app';
-    frame.title = 'Chattering';
-    frame.allow = 'microphone; camera; clipboard-read; clipboard-write; fullscreen; autoplay; screen-wake-lock; display-capture; web-share';
-    frame.setAttribute('allowfullscreen', '');
+  function openApp(home) {
+    clearTimeout(frameLoadTimer); frameLoadTimer = null;
+    frameReady = false;
+    const f = document.createElement('iframe');
+    frame = f;
+    f.id = 'app';
+    f.title = 'Chattering';
+    f.allow = 'microphone; camera; clipboard-read; clipboard-write; fullscreen; autoplay; screen-wake-lock; display-capture; web-share';
+    f.setAttribute('allowfullscreen', '');
     const where = location.pathname.startsWith('/_anywhere/') ? '/' : location.pathname + location.search + location.hash;
-    frame.src = where || '/';
-    frame.addEventListener('load', () => {
+    f.src = where || '/';
+    // If the service worker fell back to its 503 error page while the tunnel
+    // was reconnecting, reload once the tunnel is ready instead of hiding the
+    // connecting screen over a broken error document.
+    const isFallbackDoc = () => {
+      try {
+        const doc = f.contentDocument;
+        if (!doc || !doc.body) return false;
+        if (doc.getElementById('view') || doc.querySelector('script[src*="/_anywhere/inside.js"]')) return false;
+        return /Not connected to your computer|One moment/i.test(doc.body.textContent || '');
+      } catch { return false; }
+    };
+    const retryFrame = () => {
+      if (frame !== f || frameReady) return;
+      clearTimeout(frameLoadTimer); frameLoadTimer = null;
+      const h = home || homeOf(active);
+      if (!h || h.homeId !== active) return;
+      if (frameRetries < 2) {
+        frameRetries++;
+        if (tunnel) {
+          tunnel.ping(4000).then(() => {
+            if (frame !== f || frameReady || active !== h.homeId) return;
+            f.remove(); frame = null;
+            openApp(h);
+          }, () => { if (tunnel) tunnel.close(); });
+        } else connect(h);
+        return;
+      }
+      f.remove(); frame = null;
+      frameRetries = 0;
+      showProblem(`Could not open Chattering on <b>${esc(h.name)}</b>`, 'The connection opened, but the app did not finish loading.', [['Try again', 'retry', true, () => reconnectFresh('manual')]]);
+    };
+    frameLoadTimer = setTimeout(retryFrame, 15000);
+    f.addEventListener('load', () => {
+      if (frame !== f) return;
+      if (isFallbackDoc()) { setTimeout(retryFrame, 500); return; }
+      clearTimeout(frameLoadTimer); frameLoadTimer = null;
+      clearTimeout(retryHintTimer); retryHintTimer = null;
+      frameReady = true;
+      frameRetries = 0;
       document.body.classList.add('app-open');
       stage.hidden = true;
       stage.dataset.screen = '';
     }, { once: true });
-    frame.addEventListener('load', fitFrame);
-    document.body.appendChild(frame);
+    f.addEventListener('load', fitFrame);
+    document.body.appendChild(f);
     fitFrame();
   }
   // The safe area (the clock and camera above, the home indicator below).
@@ -637,7 +707,7 @@
         const h = { ...head.headers };
         const gz = /gzip/i.test(h['content-encoding'] || '');
         delete h['content-encoding']; delete h['content-length'];
-        if (page && /text\/html/i.test(h['content-type'] || '')) html = [];
+        if (page && head.status < 500 && /text\/html/i.test(h['content-type'] || '')) html = [];
         if (cacheable && head.status === 200 && h.etag && !/no-store/i.test(h['cache-control'] || '')) { keep = []; keepHeaders = h; }
         post({ type: 'head', status: head.status, headers: h });
         if (gz && typeof DecompressionStream !== 'undefined') {
@@ -646,13 +716,27 @@
           (async () => {
             const r = ds.readable.getReader();
             try { for (;;) { const { done: d, value } = await r.read(); if (d) break; emit(value); } finish(); }
-            catch { post({ type: 'error', message: 'the answer arrived damaged' }); }
+            catch { if (!done) { done = true; post({ type: 'error', message: 'the answer arrived damaged' }); } }
           })();
         }
       },
-      onChunk: b => { received += b.length; if (skip) return; if (writer) writer.write(b.slice()).catch(() => {}); else emit(b); },
+      onChunk: b => {
+        received += b.length;
+        if (skip) return;
+        if (writer) writer.write(b.slice()).catch(() => {});
+        else emit(b);
+        // When buffering HTML to inject inside.js, the service worker stream
+        // has not pulled any chunks yet; return credit directly so responses
+        // larger than P.WINDOW do not stall waiting for a pull.
+        if (html && req) { const owe = received - credited; if (owe > 0) { credited += owe; req.consumed(owe); } }
+      },
       onEnd: () => { if (skip) return; if (writer) writer.close().catch(() => {}); else finish(); },
-      onError: e => { if (!skip) post({ type: 'error', message: e.message }); },
+      onError: e => {
+        if (skip || done) return;
+        done = true;
+        if (writer) { const w = writer; writer = null; w.abort(e).catch(() => {}); }
+        post({ type: 'error', message: e.message });
+      },
     }); } catch (e) { return post({ type: 'error', message: e.message }); }
     port.onmessage = ev => {
       const d = ev.data || {};
@@ -774,7 +858,7 @@
       // again): what it shows belongs to the old connection. A fresh view
       // for the one just paired.
       if (tunnel && tunnel !== t) { const old = tunnel; tunnel = null; old.close(); }
-      if (frame) { frame.remove(); frame = null; }
+      removeFrame();
       adopt(t, home);
       installHint();
     } catch (e) {
@@ -861,15 +945,41 @@
     ], 'ios');
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+  // Wake / network-change / manual recovery: verify an existing tunnel, or
+  // abort a stale connecting attempt from before sleep or a Wi-Fi/5G switch
+  // instead of waiting out a dead 30 s timer.
+  function reconnectFresh(reason) {
+    if (document.hidden && reason !== 'manual') return;
+    if (pairCtl && reason !== 'manual') return;
     const h = homeOf(active);
     if (!h) return;
-    // Back from the background: is the tunnel still there? A quick ping says.
-    if (tunnel) tunnel.ping(4000).catch(() => { if (tunnel) tunnel.close(); });
-    else if (!connecting) { backoff = 0; connect(h); }
-  });
-  addEventListener('online', () => { const h = homeOf(active); if (h && !tunnel && !connecting) { backoff = 0; connect(h); } });
+    const now = Date.now();
+    if (reason !== 'manual' && now - lastWakeAt < 1200) return;
+    lastWakeAt = now;
+    if (tunnel) {
+      tunnel.ping(4000).then(() => {
+        if (!frameReady && active === h.homeId && tunnel) {
+          frameRetries = 0;
+          if (frame) { frame.remove(); frame = null; }
+          openApp(h);
+        }
+      }, () => { if (tunnel) tunnel.close(); });
+      return;
+    }
+    if (connecting) {
+      if (reason !== 'manual' && reason !== 'network' && now - connectStartedAt < 1500) return;
+      const old = ctl;
+      ctl = null;
+      connecting = null;
+      if (old) old.abort();
+    }
+    clearTimeout(retryTimer); retryTimer = null;
+    backoff = 0;
+    connect(h);
+  }
+  window.anywhereWake = reason => { reconnectFresh(reason || 'wake'); return true; };
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) reconnectFresh('visible'); });
+  addEventListener('online', () => reconnectFresh('network'));
 
   (async function boot() {
     const code = P.readPairingLink(location.hash);

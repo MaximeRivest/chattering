@@ -232,6 +232,11 @@ class MainActivity : AppCompatActivity() {
             // turned the lasso's dots into a solid line.
             runOnUiThread { ink.setPen(safe, tone.coerceIn(-1, 0xfff), argb) }
         }
+        /** Only while another screen is watching this note. A zero stops previews. */
+        @JavascriptInterface
+        fun setInkPreview(session: Int) {
+            runOnUiThread { ink.previewSession = session }
+        }
         /** The page's devicePixelRatio: its css pixel in device pixels. */
         @JavascriptInterface
         fun setPixelRatio(ratio: Float) {
@@ -389,6 +394,12 @@ class MainActivity : AppCompatActivity() {
         if (::web.isInitialized) web.onResume()
         if (::listen.isInitialized) listen.onResume()
         if (::mic.isInitialized) mic.onResume()
+        // Coming back from background in Anywhere mode: WebView timers were
+        // paused, so nudge the shell to verify the tunnel or abort a stale
+        // connecting attempt immediately.
+        if (mode == "anywhere" && ::web.isInitialized) {
+            web.evaluateJavascript("window.anywhereWake&&window.anywhereWake('resume')", null)
+        }
         // Coming back to a failed screen: the user may have fixed Wi-Fi or
         // Tailscale in the meantime, so try again without being asked.
         if (conn == Conn.FAILED) autoRetry()
@@ -413,14 +424,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     // A network change (Wi-Fi joined, mobile data, Tailscale up) is the
-    // moment a failed connection becomes possible again. Only failures are
-    // retried: a loaded page keeps its own event stream alive.
+    // moment a failed connection becomes possible again. In Anywhere mode,
+    // also notify the shell so it can drop a stale connecting attempt or
+    // re-check a tunnel bound to the previous interface.
     override fun onStart() {
         super.onStart()
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val registeredAt = SystemClock.uptimeMillis()
+        var currentNet: Network? = null
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                main.post { if (conn == Conn.FAILED) autoRetry() }
+                main.post {
+                    val initial = currentNet == null && (SystemClock.uptimeMillis() - registeredAt) < 1000
+                    val changed = currentNet != network
+                    currentNet = network
+                    if (mode == "anywhere" && ::web.isInitialized && !initial && changed) {
+                        web.evaluateJavascript("window.anywhereWake&&window.anywhereWake('network')", null)
+                    } else if (conn == Conn.FAILED) {
+                        autoRetry()
+                    }
+                }
+            }
+            override fun onLost(network: Network) {
+                main.post { if (currentNet == network) currentNet = null }
             }
         }
         try { cm.registerDefaultNetworkCallback(cb); networkCallback = cb } catch (_: Exception) {}
@@ -460,6 +486,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun configureInk() {
+        ink.onPreview = { session, start, samples ->
+            // Only decimal integers produced by InkOverlay, never page text.
+            PageCall.run(web, "w.fileInkPreview&&w.fileInkPreview($session,$start,[$samples])")
+        }
         ink.listener = InkOverlay.Listener { packed, erase, pen ->
             val safe = packed.replace("'", "")
             val safePen = if (Regex("^[a-z][a-z0-9-]{0,23}$").matches(pen)) pen else "ballpoint"

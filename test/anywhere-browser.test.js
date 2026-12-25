@@ -208,6 +208,34 @@ test('a phone pairs in the browser and runs Chattering from the computer', { ski
   assert.equal(heardBytes - before, await evaluate(`${frame}.__mic.sent`), 'every sample the app sent, the last one too, reached the speech service');
   await evaluate(`delete ${frame}.ChatteringMic; 1`);
 
+  // Android's finished-line call through the shell and the ink socket,
+  // to a second screen on this computer, without a file activity watcher.
+  const inkFile = await evaluate(`${frame}.InkNotes.create('')`);
+  await until(`${frame}.InkNotes.current?.live?.ready`, 'the ink channel through the tunnel');
+  const inkUrl = `ws://127.0.0.1:${port}/api/ink/live?` + new URLSearchParams({ path: inkFile, client: 'anywhere-desktop-1', preview: '1' });
+  const desk = new WebSocket(inkUrl, { headers: { Authorization: 'Bearer install-tok' } });
+  t.after(() => desk.close());
+  const next = type => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('no ink message: ' + type)), 5000);
+    desk.onmessage = e => { const m = JSON.parse(e.data); if (m.type === type) { clearTimeout(timer); resolve(m); } };
+  });
+  await next('sync');
+  await until(`${frame}.InkNotes.current.live.streaming`, 'another screen wants moving ink');
+  const motion = next('wet');
+  await evaluate(open + `w.fileInkPreview(w.InkNotes.current.previewId,true,[1000,2000,30,1300,2000,50])` + close);
+  const wet = await motion;
+  assert.equal(wet.pts.length, 6);
+  const line = next('edit');
+  await evaluate(open + `w.fileInkAcceptPacked('100,200,0.3,0 130,200,0.5,50 160,230,0.4,100',false,'ballpoint')` + close);
+  const edit = await line;
+  assert.equal(edit.type, 'edit');
+  assert.equal(edit.delta.add.length, 1);
+  assert.equal(edit.delta.add[0].value.dur, 100);
+  assert.equal(edit.source, wet.source, 'the settled stroke retires this preview');
+  assert.ok(Math.abs(edit.delta.add[0].value.pts[0] - wet.pts[0]) < .1, 'same page coordinates through the frame');
+  await until(`${frame}.document.getElementById('docStatus')?.textContent==='Saved'`, 'the ink save returns through the tunnel');
+  desk.close();
+
   // Back later, as from the home-screen icon: no code, same phone.
   await send('Page.navigate', { url: relayUrl + '/' }, sid);
   await until(`document.body.classList.contains('app-open') && ${frame}.__anywhereInside === true`, 'reconnected without a code');

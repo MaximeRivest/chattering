@@ -102,11 +102,13 @@ test('lasso: select, move, undo, delete, ask', { timeout: 180000 }, async t => {
   await pen(Array.from({ length: 24 }, (_, i) => { const a = i / 23 * Math.PI * 2; return at(0.38 + 0.26 * Math.cos(a), 0.4 + 0.05 * Math.sin(a)); }));
   await until(`InkNotes.current.sel && InkNotes.current.sel.list.length===1`);
   await run(`document.querySelector('.ink-sel-bar [data-sel=ask]').click()`);
-  await until(`viewKind==='draft' && (window._agentImages||[]).length===1`, 'a new conversation with the picture');
-  const text = await run(`$('agentText').value`);
+  const composer = `window.__chatteringV2?.mainComposer`;
+  const images = `(viewKind==='v2' ? ${composer}?.images : window._agentImages)`;
+  await until(`['v2','draft'].includes(viewKind) && ${images}?.length===1`, 'a new conversation with the picture');
+  const text = await run(`viewKind==='v2' ? ${composer}.getDraftText() : $('agentText').value`);
   assert.match(text, /^About this part of my handwritten note \(.*\.ink\.svg, page 1\): $/);
-  assert.equal(await run(`window._agentImages[0].mime`), 'image/png');
-  const size = await run(`new Promise(r=>{const i=new Image();i.onload=()=>r([i.width,i.height]);i.src=window._agentImages[0].preview})`);
+  assert.equal(await run(`${images}[0].mimeType || ${images}[0].mime`), 'image/png');
+  const size = await run(`new Promise(r=>{const i=new Image();i.onload=()=>r([i.width,i.height]);i.src=${images}[0].preview})`);
   assert.ok(size[0] > 200 && size[1] > 20, 'a picture of the circled line: ' + size);
   // Back to the note after asking: every line is there, on the page and in the file.
   await run(`openLiveFile(${JSON.stringify(file)}, {project:'work'})`);

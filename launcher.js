@@ -147,25 +147,33 @@ function wakeLinuxSides() {
   let n = 0;
   for (const side of lm.linuxSidesToWake(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'))) {
     try {
-      const cmd = lm.wakeCommand(side);
-      const c = spawn(cmd.file, cmd.args, { detached: true, windowsHide: true, stdio: 'ignore' });
-      c.on('error', () => {});
-      c.unref();
+      lm.startWake(side); // hidden, and outlives this launcher
       n++;
     } catch {}
   }
   return n;
 }
+// Canonical loopback address matching windows/launch.ps1 and localmachines.js,
+// so both local installs and encrypted links share the browser's `127.0.0.1` cookie jar
+// without depending on `localhost` DNS / IPv6 resolution.
 function signedInUrl(port) { return `http://127.0.0.1:${port}/?token=${encodeURIComponent(token())}`; }
 
 // ---- the browser ------------------------------------------------------------------------
 // An app window from Chrome, Edge or Chromium when one is installed (its
-// own window, no tabs); else the default browser.
+// own window, no tabs); else the default browser. Chrome comes before Edge on
+// every platform (matching windows/launch.ps1 so both sides open the same browser).
+function windowsBrowserCandidates(env = process.env, pathLib = path) {
+  return [
+    pathLib.join(env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    pathLib.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    pathLib.join(env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    pathLib.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    pathLib.join(env.ProgramFiles || 'C:\\Program Files', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ];
+}
 function appBrowser() {
   const candidates = platform.IS_WIN
-    ? [path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-       path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google', 'Chrome', 'Application', 'chrome.exe'),
-       path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe')]
+    ? windowsBrowserCandidates()
     : platform.IS_MAC
       ? ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/Applications/Chromium.app/Contents/MacOS/Chromium']
       : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'].map(n => platform.findOnPath(n)).filter(Boolean);
@@ -398,4 +406,4 @@ async function main(argv) {
 }
 
 if (require.main === module) main(process.argv.slice(2));
-module.exports = { main, assetName, start, stop, running, newer, INSTALL_HOME };
+module.exports = { main, assetName, start, stop, running, newer, signedInUrl, windowsBrowserCandidates, INSTALL_HOME };

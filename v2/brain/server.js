@@ -13,13 +13,26 @@ const fsp = fs.promises;
 const http = require('node:http');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { URL } = require('node:url');
 const { EventBus } = require('./event-bus.js');
+const { extractNodeImage } = require('./notebook.js');
+const { DelegationManager } = require('./delegation-manager.js');
 const { scanExternalSessions, importExternalConversation } = require('./importer.js');
 const { ACCESS_MODES, EFFORT_LEVELS } = require('../protocol/schema.js');
 
+function requestAbortSignal(req, res) {
+  const ac = new AbortController();
+  const onClose = () => { if (!res.writableEnded) ac.abort(); };
+  req.on('aborted', onClose);
+  res.on('close', onClose);
+  return ac.signal;
+}
+
 const UI_DIR = path.join(__dirname, '..', 'ui');
+const VENDOR_KATEX_DIR = path.join(__dirname, '..', '..', 'vendor', 'katex', '0.19.1');
 const MAX_BODY_BYTES = 25 * 1024 * 1024; // allows pasted screenshots
+const GZIP_THRESHOLD_BYTES = 2048;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -30,6 +43,7 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
 };
 
 function isLoopbackReq(req) {
@@ -80,20 +94,39 @@ function readJsonBody(req) {
 
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
-  res.writeHead(status, {
+  const baseHeaders = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
     ...extraHeaders,
-  });
+  };
+  const acceptEnc = String((res && res.req && res.req.headers && res.req.headers['accept-encoding']) || '');
+  if (body.length >= GZIP_THRESHOLD_BYTES && /\bgzip\b/i.test(acceptEnc)) {
+    return new Promise(resolve => {
+      zlib.gzip(Buffer.from(body, 'utf8'), { level: 4 }, (err, gz) => {
+        if (!res.writableEnded) {
+          if (err) {
+            res.writeHead(status, baseHeaders);
+            res.end(body);
+          } else {
+            res.writeHead(status, { ...baseHeaders, 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding' });
+            res.end(gz);
+          }
+        }
+        resolve();
+      });
+    });
+  }
+  res.writeHead(status, baseHeaders);
   res.end(body);
 }
 
 function createV2Server({ notebook, hands, coordinator, authToken = null, requireTokenOnLocalhost = false, env = process.env } = {}) {
   const token = authToken || crypto.randomBytes(24).toString('hex');
   const eventBus = new EventBus(notebook);
+  const delegations = new DelegationManager({ notebook });
 
   function checkAuth(req, urlObj) {
     if (!requireTokenOnLocalhost && isLoopbackReq(req)) return { ok: true, setCookie: false };
@@ -162,9 +195,13 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
 
     // ---- Static UI files ----
     if (!pathname.startsWith('/api/')) {
-      const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-      const full = path.resolve(UI_DIR, rel);
-      if (!full.startsWith(UI_DIR + path.sep) && full !== UI_DIR) {
+      const isKatex = pathname.startsWith('/vendor/katex/0.19.1/');
+      const baseDir = isKatex ? VENDOR_KATEX_DIR : UI_DIR;
+      const rel = isKatex
+        ? pathname.slice('/vendor/katex/0.19.1/'.length)
+        : (pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, ''));
+      const full = path.resolve(baseDir, rel);
+      if (!full.startsWith(baseDir + path.sep) && full !== baseDir) {
         return sendJson(res, 403, { error: 'Forbidden' });
       }
       try {
@@ -173,7 +210,7 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         res.writeHead(200, {
           ...cookieHeaders,
           'Content-Type': MIME[ext] || 'application/octet-stream',
-          'Cache-Control': 'no-cache',
+          'Cache-Control': isKatex ? 'public, max-age=86400' : 'no-cache',
           'X-Content-Type-Options': 'nosniff',
           'Referrer-Policy': 'no-referrer',
           'X-Frame-Options': 'DENY',
@@ -215,7 +252,9 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
 
       if (method === 'GET' && pathname === '/api/v2/projects/memory') {
         const cwd = urlObj.searchParams.get('cwd') || '';
-        const memory = cwd ? await hands.call('projectMemory', [cwd]) : null;
+        const rawBudget = urlObj.searchParams.get('budgetChars');
+        const callArgs = rawBudget ? [cwd, { budgetChars: Number(rawBudget) }] : [cwd];
+        const memory = cwd ? await hands.call('projectMemory', callArgs) : null;
         return sendJson(res, 200, { memory }, cookieHeaders);
       }
 
@@ -295,6 +334,133 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         return sendJson(res, 200, { conversation: conv }, cookieHeaders);
       }
 
+      // Universal cross-harness delegations (/api/v2/delegations/*)
+      if (method === 'GET' && pathname === '/api/v2/delegations/agents') {
+        const cwd = urlObj.searchParams.get('cwd') || null;
+        const refresh = urlObj.searchParams.get('refresh') === '1';
+        const agents = await delegations.listAvailableAgents(coordinator, { cwd, refresh });
+        return sendJson(res, 200, { agents }, cookieHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/delegations') {
+        const body = await readJsonBody(req);
+        const parentConv = delegations.resolveParentConversation({
+          parentConversationId: body.parentConversationId || body.conversationId || null,
+          session: body.session || null,
+          nativeSessionId: body.nativeSessionId || null,
+        });
+        if (!parentConv) {
+          return sendJson(res, 404, { error: 'Parent conversation not found.' }, cookieHeaders);
+        }
+        const out = await delegations.spawnDelegation({
+          parentConversationId: parentConv.id,
+          parentNodeId: body.parentNodeId || null,
+          parentToolCallId: body.parentToolCallId || null,
+          parentAgentId: body.parentAgentId || '',
+          parentAccessMode: body.parentAccessMode || '',
+          title: body.title || '',
+          role: body.role || '',
+          prompt: body.prompt || '',
+          agentId: body.agentId || body.agent || '',
+          accountId: body.accountId || body.account || 'default',
+          modelId: body.modelId || body.model || null,
+          effort: body.effort || 'normal',
+          accessMode: body.accessMode || body.access_mode || '',
+          cwd: body.cwd || parentConv.cwd || '',
+          projectId: body.projectId || parentConv.projectId || '',
+          modeKey: body.modeKey || '',
+          wait: Boolean(body.wait),
+          timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
+          signal: requestAbortSignal(req, res),
+          coordinator,
+        });
+        return sendJson(res, 201, out, cookieHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/api/v2/delegations') {
+        const qConvId = urlObj.searchParams.get('conversationId') || urlObj.searchParams.get('parentConversationId') || urlObj.searchParams.get('rootConversationId') || '';
+        const qSess = urlObj.searchParams.get('session') || '';
+        const qNative = urlObj.searchParams.get('nativeSessionId') || '';
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: qConvId || null,
+          session: qSess || null,
+          nativeSessionId: qNative || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' }, cookieHeaders);
+        const graph = notebook.getDelegationGraphForConversation(conv.id);
+        return sendJson(res, 200, { graph, text: delegations.formatStatusText(graph) }, cookieHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/delegations/wait') {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String).filter(Boolean) : (body.id ? [String(body.id)] : []);
+        const parentConv = (body.parentConversationId || body.conversationId || body.session || body.nativeSessionId)
+          ? delegations.resolveParentConversation({
+              parentConversationId: body.parentConversationId || body.conversationId || null,
+              session: body.session || null,
+              nativeSessionId: body.nativeSessionId || null,
+            })
+          : null;
+        const out = await delegations.waitForDelegations({
+          ids,
+          parentConversationId: parentConv ? parentConv.id : null,
+          mode: body.mode || 'all',
+          timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
+          signal: requestAbortSignal(req, res),
+        });
+        return sendJson(res, 200, out, cookieHeaders);
+      }
+
+      let dm = /^\/api\/v2\/delegations\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (dm) {
+        const delId = decodeURIComponent(dm[1]);
+        const dsub = dm[2] || '';
+        const del = notebook.getDelegation(delId);
+        if (!del) return sendJson(res, 404, { error: 'Delegation not found.' }, cookieHeaders);
+        if (!dsub && method === 'GET') {
+          const graph = notebook.getDelegationGraphForConversation(del.childConversationId);
+          const enriched = (graph && graph.delegations && graph.delegations.find(x => x.id === del.id))
+            || notebook._enrichDelegationStats(del);
+          return sendJson(res, 200, { delegation: enriched, graph, text: delegations.formatStatusText(graph, del.id) }, cookieHeaders);
+        }
+        if (dsub === 'transcript' && method === 'GET') {
+          const includeTools = urlObj.searchParams.get('includeTools') !== '0';
+          const tail = urlObj.searchParams.get('tail') ? Number(urlObj.searchParams.get('tail')) : 20;
+          return sendJson(res, 200, delegations.readDelegationTranscript(del.id, { includeTools, tail }), cookieHeaders);
+        }
+        if (dsub === 'send' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await delegations.sendToDelegation(del.id, {
+            message: body.message || body.text || body.prompt || '',
+            agentId: body.agentId || body.agent || '',
+            accountId: body.accountId || body.account || '',
+            modelId: body.modelId || body.model || null,
+            effort: body.effort || '',
+            accessMode: body.accessMode || body.access_mode || '',
+            wait: Boolean(body.wait),
+            timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
+            signal: requestAbortSignal(req, res),
+            coordinator,
+          });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (dsub === 'control' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await delegations.controlDelegation(del.id, body.action, {
+            stopConversation: cid => coordinator.stopConversation(cid),
+          });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (dsub === 'review' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = delegations.reviewDelegation(del.id, {
+            review: body.review || body.decision || '',
+            note: body.note || body.evidence || '',
+          });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+      }
+
       // Approvals
       let m = /^\/api\/v2\/approvals\/([^/]+)\/respond$/.exec(pathname);
       if (m && method === 'POST') {
@@ -310,9 +476,27 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         const sub = m[2] || '';
 
         if (!sub && method === 'GET') {
-          const snap = notebook.getConversationSnapshot(convId);
+          const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
           if (!snap) return sendJson(res, 404, { error: 'Conversation not found.' });
           return sendJson(res, 200, snap, cookieHeaders);
+        }
+        const imgMatch = method === 'GET' ? /^nodes\/([^/]+)\/images\/(\d+)$/.exec(sub) : null;
+        if (imgMatch) {
+          const node = notebook.getNode(decodeURIComponent(imgMatch[1]));
+          if (!node || node.conversationId !== convId) {
+            return sendJson(res, 404, { error: 'Image not found.' }, cookieHeaders);
+          }
+          const img = extractNodeImage(node, Number(imgMatch[2]));
+          if (!img) return sendJson(res, 404, { error: 'Image not found.' }, cookieHeaders);
+          res.writeHead(200, {
+            'Content-Type': img.mimeType,
+            'Content-Length': img.buffer.length,
+            'Cache-Control': 'private, max-age=31536000, immutable',
+            'X-Content-Type-Options': 'nosniff',
+            ...cookieHeaders,
+          });
+          res.end(img.buffer);
+          return;
         }
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody(req);
@@ -340,6 +524,23 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           const conv = coordinator.selectHead(convId, body.nodeId);
           return sendJson(res, 200, { conversation: conv }, cookieHeaders);
         }
+        if (sub === 'delegations' && method === 'GET') {
+          const graph = notebook.getDelegationGraphForConversation(convId);
+          return sendJson(res, 200, { graph }, cookieHeaders);
+        }
+        if (sub === 'fork' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const forked = notebook.forkConversation(convId, {
+            nodeId: body.nodeId || body.node || null,
+            title: body.title || null,
+          });
+          return sendJson(res, 201, {
+            conversation: forked.conversation,
+            key: 'v2:' + forked.conversation.id,
+            headNodeId: forked.headNodeId,
+            copiedNodes: forked.copiedNodes,
+          }, cookieHeaders);
+        }
         if (sub === 'merge' && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await coordinator.mergeAnswers(convId, body.userNodeId, body);
@@ -359,6 +560,66 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           const body = await readJsonBody(req);
           const result = await coordinator.compactConversation(convId, body);
           return sendJson(res, 200, result, cookieHeaders);
+        }
+        if (sub === 'context-inspect' && method === 'GET') {
+          const conv = notebook.getConversation(convId);
+          if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+          const pathNodes = conv.headNodeId ? notebook.getPathToNode(convId, conv.headNodeId) : [];
+          const lastAsst = [...pathNodes].reverse().find(n => n && (n.kind === 'assistant' || n.kind === 'merge'));
+          const latestBind = notebook.getLatestNativeBinding(convId);
+          let harness = (lastAsst && lastAsst.agentId) || (latestBind && latestBind.agentId) || '';
+          let nativeSessionId = (latestBind && latestBind.nativeSessionId) || '';
+          let nativeSessionPath = (latestBind && latestBind.nativeSessionPath) || '';
+          if (!nativeSessionPath && conv.sourceKey && conv.sourceKey.includes(':')) {
+            const idx = conv.sourceKey.indexOf(':');
+            if (!harness) harness = conv.sourceKey.slice(0, idx);
+            nativeSessionPath = conv.sourceKey.slice(idx + 1);
+          }
+          const report = await hands.call('inspectConversationContext', [{
+            harness,
+            nativeSessionId,
+            nativeSessionPath,
+            modelId: (lastAsst && (lastAsst.modelId || lastAsst.modelLabel)) || '',
+            modeKey: conv.modeKey || '',
+            notebookNodes: pathNodes,
+          }], 15000);
+          return sendJson(res, 200, { report }, cookieHeaders);
+        }
+        if ((sub === 'trace' || sub === 'trace/wire') && method === 'GET') {
+          const conv = notebook.getConversation(convId);
+          if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+          const pathNodes = conv.headNodeId ? notebook.getPathToNode(convId, conv.headNodeId) : [];
+          const lastAsst = [...pathNodes].reverse().find(n => n && (n.kind === 'assistant' || n.kind === 'merge'));
+          const latestBind = notebook.getLatestNativeBinding(convId);
+          let harness = (lastAsst && lastAsst.agentId) || (latestBind && latestBind.agentId) || '';
+          let nativeSessionId = (latestBind && latestBind.nativeSessionId) || '';
+          let nativeSessionPath = (latestBind && latestBind.nativeSessionPath) || '';
+          if (!nativeSessionPath && conv.sourceKey && conv.sourceKey.includes(':')) {
+            const idx = conv.sourceKey.indexOf(':');
+            if (!harness) harness = conv.sourceKey.slice(0, idx);
+            nativeSessionPath = conv.sourceKey.slice(idx + 1);
+          }
+          const callParam = urlObj.searchParams.get('call');
+          const callIdx = callParam != null && callParam !== '' && Number.isFinite(Number(callParam)) ? Number(callParam) : null;
+          const format = urlObj.searchParams.get('format') || null;
+          const sectionId = urlObj.searchParams.get('section') || null;
+          const spec = {
+            harness,
+            nativeSessionId,
+            nativeSessionPath,
+            modelId: (lastAsst && (lastAsst.modelId || lastAsst.modelLabel)) || '',
+            modeKey: conv.modeKey || '',
+            notebookNodes: pathNodes,
+            callIdx,
+            format,
+            sectionId,
+          };
+          if (sub === 'trace/wire') {
+            const wire = await hands.call('inspectConversationTraceWire', [spec], 25000);
+            return sendJson(res, 200, { wire }, cookieHeaders);
+          }
+          const trace = await hands.call('inspectConversationTrace', [spec], 20000);
+          return sendJson(res, 200, { trace }, cookieHeaders);
         }
         if (sub === 'mode' && method === 'POST') {
           const body = await readJsonBody(req);
@@ -417,8 +678,10 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
   return {
     server,
     eventBus,
+    delegations,
     token,
     close() {
+      delegations.close();
       eventBus.close();
       return new Promise(resolve => {
         server.close(() => resolve());

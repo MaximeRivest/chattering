@@ -548,6 +548,17 @@
       <div class="art-body" role="tabpanel" aria-label="What is beside"></div>`;
     document.body.appendChild(pane);
     pane.addEventListener('click', e => {
+      const newtabLink = e.target.closest('a.art-newtab');
+      if (newtabLink) {
+        const bridgeApp = window.ChatteringApp;
+        const hasExt = !!(bridgeApp && typeof bridgeApp.openExternal === 'function');
+        if (carried() || hasExt) {
+          e.preventDefault();
+          e.stopPropagation();
+          openInBrowser(newtabLink.getAttribute('href') || '', hasExt ? bridgeApp : null);
+        }
+        return;
+      }
       const act = e.target.closest('[data-art-act]')?.dataset.artAct;
       if (act === 'close') closePanel();
       else if (act === 'back') { if (window.Beside) Beside.back(); }
@@ -608,6 +619,68 @@
     });
     document.addEventListener('keydown', e => { if (e.key === 'Escape' && pane.classList.contains('art-max')) pane.classList.remove('art-max'); });
     return pane;
+  }
+  // Open the shown artifact/file in the device's external browser (phone Chrome
+  // or a standalone tab when connected through Anywhere, where previews.<relay>
+  // cannot be loaded outside Chattering's shell). Mints a short-lived signed
+  // /b/<cap>/... link on siteHome (or the preview listener).
+  async function openInBrowser(fallbackHref, bridgeApp) {
+    if (!state) return;
+    const openUrl = (url, popup) => {
+      if (bridgeApp) {
+        try { bridgeApp.openExternal(url); return; } catch {}
+      }
+      if (popup && !popup.closed) { popup.location.replace(url); return; }
+      window.open(url, '_blank', 'noopener,noreferrer');
+    };
+    // External media URL (not a server-local /api/file/media path): open directly.
+    if (state.kind === 'media') {
+      const src = String(state.src || '');
+      if (/^https?:\/\//i.test(src) && !src.startsWith(location.origin + '/')) {
+        openUrl(src, null);
+        return;
+      }
+      try {
+        const u = new URL(src, location.href);
+        const mediaPath = u.pathname === '/api/file/media' ? u.searchParams.get('path') : '';
+        if (!mediaPath) { if (fallbackHref) openUrl(new URL(fallbackHref, location.href).href, null); return; }
+        const popup = bridgeApp ? null : window.open('about:blank', '_blank');
+        const res = await fetch('/api/artifacts/browser-link', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'file', path: mediaPath }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok || !d.url) { if (popup && !popup.closed) popup.close(); throw new Error(d.error || 'Could not create browser link.'); }
+        openUrl(d.url, popup);
+      } catch (err) {
+        if (typeof toast === 'function') toast(err.message || 'Could not open in browser.');
+      }
+      return;
+    }
+    const body = state.kind === 'file'
+      ? { kind: 'file', path: state.path }
+      : {
+          id: state.key,
+          path: state.path,
+          version: state.version || (state.resolved && state.resolved.show) || 'live',
+          head: currentHead() || '',
+          type: state.type || 'auto',
+          title: state.title || '',
+        };
+    const popup = bridgeApp ? null : window.open('about:blank', '_blank');
+    try {
+      const res = await fetch('/api/artifacts/browser-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.url) throw new Error(d.error || 'Could not create browser link.');
+      openUrl(d.url, popup);
+    } catch (err) {
+      if (popup && !popup.closed) popup.close();
+      if (typeof toast === 'function') toast(err.message || 'Could not open in browser.');
+    }
   }
   // ✕ (and Artifacts.closePanel()): the tab shown closes (design/104).
   function closePanel() {

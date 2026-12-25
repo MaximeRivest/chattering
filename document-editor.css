@@ -8,6 +8,14 @@
 .doc-editor-host:not(.code-host) { --editor-text-font: var(--doc-font, var(--font-mono)); }
 .doc-editor-host .cm-editor { height: auto; }
 .doc-editor-host .cm-scroller { overflow: visible; }
+/* Wide tables stay inside the reading column: let wrapped .cm-content shrink
+   in flex .cm-scroller, wrap cell text on word boundaries instead of
+   .cm-lineWrapping's overflow-wrap: anywhere, and scroll any remaining table
+   overflow inside .cm-table-widget. (Also fixed upstream in mrmd-document 0.26.1.) */
+.doc-editor-host .cm-content.cm-lineWrapping { min-width: 0; }
+.doc-editor-host .cm-table-widget { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.doc-editor-host .cm-table th,
+.doc-editor-host .cm-table td { white-space: normal; word-break: normal; overflow-wrap: break-word; }
 /* One voice for markdown: the editor mirrors the conversation .md look.
 
    CodeMirror geometry rules (learned from mrmd-editor's own code-block

@@ -88,6 +88,7 @@ const agentReader = harness => {
 const claudeAccounts = () => require('./claude-accounts.js').createClaudeAccounts();
 const guestHost = () => require('./harness/guest-host.js');
 const agyHost = () => require('./harness/agy-host.js');
+const singleTurn = () => require('./harness/single-turn.js');
 const googleCloud = () => require('./google-cloud-host.js');
 const OPS = {
   // ---- agents' own conversation files (design/108) ----
@@ -139,6 +140,11 @@ const OPS = {
   'agy.run.start': spec => agyHost().start(spec || {}),
   'agy.run.read': (id, from) => agyHost().read(id, from),
   'agy.run.stop': id => agyHost().stop(id),
+  // Single-turn, tool-less, ephemeral model calls through native agent
+  // harnesses (agy, claude, codex), run as this account (harness/single-turn.js).
+  'model.turn.start': spec => singleTurn().start(spec || {}),
+  'model.turn.read': (id, from) => singleTurn().read(id, from),
+  'model.turn.stop': id => singleTurn().stop(id),
   // What Chattering keeps in this account's Antigravity settings (design/87,
   // harness/agy-instructions.js): named hook groups in hooks.json, named MCP
   // servers in mcp_config.json; everything else there stays as it is. A
@@ -440,6 +446,29 @@ OPS['snippets.create'] = async ({ scope, cwd, ...fields }) => {
 // A new note, or an empty note changing kind (ink-notes.js), made as them.
 OPS['notes.create'] = async opts => require('./ink-notes.js').create({ ...opts, folder: abs(opts.folder) });
 OPS['notes.convert'] = async opts => require('./ink-notes.js').convert({ ...opts, path: abs(opts.path) });
+// Check and replace on the writer's account. Check the file again *after*
+// writing the temporary copy: no resurrecting a note that moved or changed.
+OPS['notes.save'] = async (file, text, baseSha) => {
+  file = abs(file);
+  const crypto = require('crypto');
+  const changed = () => new Error('the note changed on disk');
+  const before = await fsp.lstat(file);
+  if (!before.isFile() || await fsp.realpath(file) !== file || before.size > require('./ink-notes.js').INK_EDIT_MAX) throw changed();
+  await fsp.access(file, fs.constants.W_OK);
+  const oldText = await fsp.readFile(file, 'utf8');
+  if (crypto.createHash('sha256').update(oldText).digest('hex') !== baseSha) throw changed();
+  if (oldText === text) return oldText;
+  const tmp = path.join(path.dirname(file), '.ink-' + crypto.randomUUID() + '.tmp');
+  const handle = await fsp.open(tmp, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(text); await handle.chmod(before.mode & 0o777); await handle.sync(); }
+    finally { await handle.close(); }
+    const now = await fsp.lstat(file);
+    if (now.ino !== before.ino || now.ctimeMs !== before.ctimeMs || now.size !== before.size || await fsp.realpath(file) !== file) throw changed();
+    await require('./platform.js').renameRetry(tmp, file);
+  } finally { await fsp.unlink(tmp).catch(() => {}); }
+  return oldText;
+};
 // Their reading list (reading.js, design/111): the library is in their home,
 // kept as them. method: one of the store's (list, get, create, put, update,
 // mark, remove, restore, notesFolder); root: their library's folder.

@@ -92,12 +92,54 @@ agent in the project find without being told. Without a project:
 the person's clock: `2026-10-10-1405.ink.svg`, created exclusively, so two
 pens in the same minute make `-2`, never one note over the other.
 
-**Two devices, one note.** Strokes are only added or erased, never moved,
-so a note is a set and two versions merge exactly: keep what this side has,
-add what the other side added since the common version, drop what the other
-side erased. A stroke is known by its page, start time and end points, which
-survive the file's rounding. Nothing doubles (the MRMD duplication of
-design/collab taught that integrity is the first requirement).
+**Two devices, one note (live since 2026-12-25).** Open the same `.ink.svg`
+on two screens of one Chattering server. A finished line goes to the other
+screen on pen-up, before autosave. Both the native overlay and a browser
+pen keep a 40 ms window to join a broken contact. A temporary line can
+travel even sooner, during contact. On receipt only the new line is painted,
+without replacing the canvas or moving the reader. Erasing, undo, redo,
+lasso moves, typed blocks, title and paper follow the same path. Undo is
+local to the pen that made the edit; it is not pushed onto another screen's
+undo stack.
+
+- Moving pen: opt in with `preview=1`. `screens` tells the page how many
+  screens are on this file, including this person's own, and whether any
+  other screen speaks previews. When someone can see them, send `wet` on
+  contact, up to every 8 ms as samples arrive, and on lift. Each segment
+  overlaps the last one by one point, bounded to 128 points. The server
+  validates each batch, supplies its own socket id and relays to the other
+  viewers only, skipping congested recipients. Each moving pen has its own
+  temporary canvas on the receiving page. Its final edit replaces it; `dry`
+  (cancel), disconnect, leaving the page or two seconds of silence clear it.
+  Motion never enters the note, undo, drafts or history. The Android bridge
+  (`setInkPreview`, `fileInkPreview`) only sends for this note's session,
+  after drawing on the fast layer. Old apps keep the local fast layer by
+  default; the in-visit option for the browser pen is slower on e-ink.
+- `ink-changes.js`: diff only the affected page. Sets of immutable lines and
+  typed blocks, keyed as in `ink-format.js` (a move removes and adds). Never
+  merge arbitrary text ranges inside SVG, or send the entire file per line.
+- `ink-live.js`: one ordered stream per file at `/api/ink/live` (WebSocket).
+  Joining checks file access as the reader. Only writers can post edits.
+  A join gets the disk checkpoint if the hash changed, then every pending
+  edit in order. A save is queued with the edits, not raced against them:
+  after 1.4 s quiet, at most 5 s of continuous writing, or on a flush. The
+  last writer's actor compares and atomically replaces the SVG; a changed
+  disk base is read again and pending edits applied over it. History and
+  file activity follow as for other editor saves. No second durable note.
+- `ink-live-client.js`: show local edits immediately. A receipt orders an
+  edit; only a saved acknowledgement releases it. On reconnect replay
+  unconfirmed edits by screen id and number. Retry over HTTP on the same
+  route if the socket is unavailable, starting 100 ms after the first lift,
+  not after a pause. A `legacy-pen` update tells a viewer that the other
+  screen still posts entire files, not live strokes. The Live button reports
+  the number of connections and last edit round trip (not display latency).
+  Local recovery stores only that
+  screen's changes, including erasures. The server keeps the last 4096
+  screen receipts in memory, not in the SVG. A file-activity event, waking
+  the tab and the socket heartbeat also check for outside writes.
+- Tests: `test/ink-live{,-browser}.test.js`, `test/anywhere-browser.test.js`
+  (the shell and actual encrypted tunnel), `test/accounts-e2e.test.js`
+  (the writer's own computer account).
 
 **How the pen is made fast** (second version, same day; the first felt
 slow and lost lines). It follows the work already done for pens on this
@@ -206,9 +248,13 @@ Each of these is a layer on the same file; none needs a format change.
   points of the raw input, invisible at any zoom. A note stays small (a dense
   page is ~100 KB); the editor's size limit is raised for notes (24 MB) so a
   long notebook can never become unopenable.
-- **No live co-writing.** Two devices writing at once merge at each save
-  (seconds), not stroke by stroke. Enough for one person across devices; a
-  shared live canvas would ride on the collaboration server later.
+- **Motion is a preview.** While the pen moves the fast layer stays local;
+  remote ink can briefly differ in shape or pressure until the pen lifts.
+  The extra traffic and rendering are only needed with another viewer.
+  Live viewing requires a working socket to the same server;
+  two separate installs do not replicate working files. Updating a typed
+  block replaces the block, not individual characters: concurrent rewrites
+  of one block can keep both versions.
 - **Not validated on the e-ink tablet yet.** It was off both times. The C
   nib is the keyboard's, already proven there, with one change (a radius per
   point); the app around it is tested on the emulator, which has no e-ink

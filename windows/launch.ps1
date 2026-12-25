@@ -31,7 +31,9 @@ try {
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($command))
     $arguments = @('-d', $config.Distro, '-u', $config.User, '--exec', 'bash', '-c', ('"echo ' + $encoded + ' | base64 -d | bash"'))
     $worker = Start-Process -FilePath "$env:SystemRoot\System32\wsl.exe" -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $PSScriptRoot 'startup-error.log')
-    $url = "http://localhost:$($config.Port)/"
+    # Use 127.0.0.1 (matching launcher.js) so the Windows app, WSL install, and
+    # encrypted links share one browser cookie jar without localhost/IPv6 drift.
+    $url = "http://127.0.0.1:$($config.Port)/"
     $ready = $false
     $deadline = (Get-Date).AddSeconds(90)
     while ((Get-Date) -lt $deadline) {

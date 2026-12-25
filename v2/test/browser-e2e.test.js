@@ -330,5 +330,31 @@ test('Chattering v2 Real Chromium E2E: single timeline, project memory, queue-be
   await page.evalJs(`document.querySelector('#themeToggle').click()`);
   assert.equal(await page.evalJs(`document.documentElement.dataset.theme`), 'eink');
 
+  // 9. On-demand vendored KaTeX rendering in Chromium (inline $...$ + display $$...$$)
+  await page.evalJs(`(() => {
+    const s = window.__chatteringV2.store;
+    const headId = s.conversation.headNodeId;
+    const head = s.nodes.get(headId);
+    const md = 'Depth on Eval ($K = 50$), weights ($\\\\pi_{u,s}$), and $25 AOV:\\n\\n$$\\\\sum_{i=1}^n x_i$$';
+    s.nodes.set(headId, { ...head, text: md, blocks: [{ kind: 'text', text: md }], updatedAt: new Date().toISOString() });
+    s.emit('timeline');
+  })()`);
+  await page.waitFor(
+    `window.__katexReady === true && document.querySelectorAll('.md-math[data-math-done="1"] .katex').length >= 3`,
+    'KaTeX lazy-loaded and hydrated all 3 equations'
+  );
+  const mathCheck = await page.evalJs(`(() => {
+    const ml = document.querySelector('.md-math .katex-mathml');
+    const r = ml ? ml.getBoundingClientRect() : null;
+    return {
+      mathmlClipped: Boolean(r && r.width <= 2 && r.height <= 2),
+      hasDisplay: Boolean(document.querySelector('.md-math-block .katex-display')),
+      currencyIntact: document.body.textContent.includes('$25 AOV'),
+    };
+  })()`);
+  assert.equal(mathCheck.mathmlClipped, true, '.katex-mathml is clipped to 1px (no doubled text FOUC)');
+  assert.equal(mathCheck.hasDisplay, true, 'display math rendered with .katex-display');
+  assert.equal(mathCheck.currencyIntact, true, '$25 AOV currency left intact');
+
   assert.deepEqual(page.pageErrors, [], 'zero uncaught browser console exceptions');
 });

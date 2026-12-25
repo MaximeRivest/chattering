@@ -18,7 +18,9 @@ const { spawn, execFile } = require('node:child_process');
 const {
   makeAdapterDescriptor,
   capabilitySupported,
+  capabilityUnsupported,
   mapEffortToNative,
+  normalizeUsage,
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
@@ -26,8 +28,14 @@ const {
   summarizeArgs,
   resolveRealAndAlt,
   chatteringMcpScript,
+  chatteringMcpEnv,
+  chatteringMcpAllowedTools,
   chatteringToolNote,
   listNamedAccountDirs,
+  USE_PROCESS_GROUP,
+  isProcessGroupAlive,
+  terminateProcessTree,
+  createAbortEscalator,
 } = require('./base.js');
 
 function claudeSessionFileFor(cwd, sessionId, account, env) {
@@ -82,9 +90,9 @@ function forkClaudeSessionFile(forkFrom, targetPath, newSessionId) {
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const DEFAULT_CLAUDE_MODELS = [
-  { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', group: 'Claude Code', efforts: EFFORTS, supportsImages: true },
-  { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', group: 'Claude Code', efforts: EFFORTS, supportsImages: true },
-  { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', group: 'Claude Code', efforts: ['low', 'medium', 'high'], supportsImages: true },
+  { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', group: 'Claude Code', contextWindow: 1_000_000, efforts: EFFORTS, supportsImages: true },
+  { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', group: 'Claude Code', contextWindow: 1_000_000, efforts: EFFORTS, supportsImages: true },
+  { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', group: 'Claude Code', contextWindow: 200_000, efforts: ['low', 'medium', 'high'], supportsImages: true },
 ];
 
 let cachedVersion = null;
@@ -146,6 +154,7 @@ async function discover({ env = process.env, refresh = false } = {}) {
       full: capabilitySupported('claude-bypass-permissions'),
       nativeContinue: capabilitySupported('claude-resume'),
       nativeFork: capabilitySupported('claude-fork-session'),
+      steer: capabilityUnsupported('Claude Code finishes its current turn before taking your next message.'),
     },
   }));
 }
@@ -231,12 +240,7 @@ function runTurn(req, emit) {
     ? chatteringMcpScript()
     : null;
   if (mcpScript) {
-    const mcpEnv = {
-      CHATTERING_SESSION: req.chatteringKey || initResolved.sessionPath || '',
-      ...(env.CHATTERING_PORT ? { CHATTERING_PORT: String(env.CHATTERING_PORT) } : {}),
-      ...(env.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(env.CHATTERING_TOKEN) } : {}),
-      ...(env.CHATTERING_TOKEN_FILE ? { CHATTERING_TOKEN_FILE: String(env.CHATTERING_TOKEN_FILE) } : {}),
-    };
+    const mcpEnv = chatteringMcpEnv(req, env, initResolved.sessionPath);
     const mcpConfig = {
       mcpServers: {
         chattering: {
@@ -249,7 +253,7 @@ function runTurn(req, emit) {
     };
     args.push(
       '--mcp-config=' + JSON.stringify(mcpConfig),
-      '--allowedTools=mcp__chattering__artifact,mcp__chattering__show,mcp__chattering__records_search,mcp__chattering__records_show',
+      '--allowedTools=' + chatteringMcpAllowedTools('mcp__chattering__'),
       '--append-system-prompt=' + chatteringToolNote('mcp__chattering__')
     );
   }
@@ -262,8 +266,31 @@ function runTurn(req, emit) {
 
   let child = null;
   let aborted = false;
+  let settled = false;
+  let forceCancel = null;
   const pendingPermissions = new Map(); // nativeRequestId -> { ctrlRec, kind }
   const sessionAllowedTools = new Set();
+  const aborter = createAbortEscalator({
+    getChild: () => child,
+    isSettled: () => settled,
+    onGraceful: () => {
+      if (child && child.stdin && child.stdin.writable) {
+        try {
+          child.stdin.write(JSON.stringify({
+            type: 'control_request',
+            request_id: 'int-' + crypto.randomBytes(4).toString('hex'),
+            request: { subtype: 'interrupt' },
+          }) + '\n');
+        } catch {}
+      }
+    },
+    signals: [
+      { signal: 'SIGTERM', delayMs: 800 },
+      { signal: 'SIGKILL', delayMs: 2800 },
+    ],
+    forceSettleDelayMs: 3800,
+    onForceSettle: () => { if (forceCancel) forceCancel(); },
+  });
 
   const done = new Promise((resolve, reject) => {
     try {
@@ -271,6 +298,7 @@ function runTurn(req, emit) {
         cwd,
         env: cleanChildEnv(env, extraEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
+        detached: USE_PROCESS_GROUP,
       });
     } catch (e) {
       return reject(e);
@@ -279,9 +307,14 @@ function runTurn(req, emit) {
     let sessionId = initialSessionId;
     let buf = '';
     let stderr = '';
-    let settled = false;
     let finalText = '';
     let usage = null;
+    let currentCallRawUsage = null;
+    let lastCallNorm = null;
+    let totalTurnOut = 0;
+    let prevCallCtx = 0;
+    let sawCompaction = false;
+    const callTrail = [];
     const blocks = new Map();
     const childBlocks = new Map(); // `${parentId}:${index}` -> block
     const openTools = new Map();   // callId -> { name, args }
@@ -322,14 +355,30 @@ function runTurn(req, emit) {
     const finish = (outcome, err) => {
       if (settled) return;
       settled = true;
-      try { if (child && !child.killed) child.kill('SIGTERM'); } catch {}
+      aborter.cancel();
+      if (child && isProcessGroupAlive(child)) {
+        terminateProcessTree(child, {
+          isSettled: () => !isProcessGroupAlive(child),
+          signals: [
+            { signal: 'SIGTERM', delayMs: 0 },
+            { signal: 'SIGKILL', delayMs: 2000 },
+          ],
+          forceSettleDelayMs: 0,
+        });
+      }
       if (err) reject(err);
       else resolve(outcome);
     };
 
+    forceCancel = () => finish(buildOutcome('cancelled'));
+
     child.stderr.on('data', d => { stderr = (stderr + d.toString('utf8')).slice(-4000); });
-    child.on('error', err => finish(null, err));
-    child.on('exit', code => {
+    child.on('error', err => { if (aborted) forceCancel(); else finish(null, err); });
+    child.on('close', code => {
+      if (buf.trim()) {
+        try { handleRecord(JSON.parse(buf)); } catch {}
+        buf = '';
+      }
       if (!settled) {
         if (aborted) finish(buildOutcome('cancelled'));
         else if (code === 0) finish(buildOutcome('completed'));
@@ -345,6 +394,17 @@ function runTurn(req, emit) {
           const resPath = resolveRealAndAlt(claudeSessionFileFor(cwd, sessionId, account, env));
           emit({ kind: 'native_session', sessionId, sessionPath: resPath.sessionPath, altPaths: resPath.altPaths });
         }
+        return;
+      }
+      if (rec.type === 'system' && rec.subtype === 'compact_boundary') {
+        sawCompaction = true;
+        const preTok = Number((rec.compactMetadata && rec.compactMetadata.preTokens) || prevCallCtx || 0);
+        emit({
+          kind: 'compaction',
+          summary: String(rec.summary || 'Claude Code compacted earlier conversation history.'),
+          beforeTokens: preTok,
+          source: 'claude-compact',
+        });
         return;
       }
 
@@ -505,9 +565,66 @@ function runTurn(req, emit) {
               });
             }
           }
+        } else if (e.type === 'message_start' && e.message && e.message.usage) {
+          currentCallRawUsage = { ...e.message.usage };
+          const norm = normalizeUsage(currentCallRawUsage, {
+            agentId: 'claude',
+            modelId: e.message.model || req.modelId,
+            prevContextTokens: prevCallCtx > 0 ? prevCallCtx : null,
+            source: 'claude-stream',
+          });
+          if (norm) {
+            lastCallNorm = norm;
+            usage = {
+              ...norm,
+              output: totalTurnOut + norm.output,
+              ...(sawCompaction ? { compacted: true } : {}),
+              ...(callTrail.length ? { calls: callTrail.slice(-40) } : {}),
+            };
+            emit({ kind: 'usage', usage });
+          }
         } else if (e.type === 'message_delta' && e.usage) {
-          usage = { ...(usage || {}), ...e.usage };
-          emit({ kind: 'usage', usage });
+          currentCallRawUsage = { ...(currentCallRawUsage || {}), ...e.usage };
+          const norm = normalizeUsage(currentCallRawUsage, {
+            agentId: 'claude',
+            modelId: req.modelId,
+            prevContextTokens: prevCallCtx > 0 ? prevCallCtx : null,
+            source: 'claude-stream',
+          });
+          if (norm) {
+            lastCallNorm = norm;
+            usage = {
+              ...norm,
+              output: totalTurnOut + norm.output,
+              ...(sawCompaction ? { compacted: true } : {}),
+              ...(callTrail.length ? { calls: callTrail.slice(-40) } : {}),
+            };
+            emit({ kind: 'usage', usage });
+          }
+        } else if (e.type === 'message_stop') {
+          if (lastCallNorm) {
+            totalTurnOut += Number(lastCallNorm.output || 0);
+            if (lastCallNorm.contextTokens > 0) {
+              callTrail.push({
+                idx: callTrail.length,
+                contextTokens: lastCallNorm.contextTokens,
+                inputNew: lastCallNorm.inputNew,
+                cacheRead: lastCallNorm.cacheRead,
+                cacheWrite: lastCallNorm.cacheWrite,
+                output: lastCallNorm.output,
+                ...(lastCallNorm.thinking ? { thinking: lastCallNorm.thinking } : {}),
+                ...(lastCallNorm.contextDelta != null ? { delta: lastCallNorm.contextDelta } : {}),
+              });
+              prevCallCtx = lastCallNorm.contextTokens;
+            }
+            usage = {
+              ...lastCallNorm,
+              output: totalTurnOut || lastCallNorm.output,
+              ...(sawCompaction ? { compacted: true } : {}),
+              ...(callTrail.length ? { calls: callTrail.slice(-40) } : {}),
+            };
+          }
+          currentCallRawUsage = null;
         }
         return;
       }
@@ -538,11 +655,34 @@ function runTurn(req, emit) {
       if (rec.type === 'result') {
         if (rec.session_id) sessionId = rec.session_id;
         const failed = rec.is_error || (rec.subtype && rec.subtype !== 'success');
+        let finalUsage = usage;
+        let resultWin = 0;
+        if (rec.modelUsage && typeof rec.modelUsage === 'object') {
+          for (const mv of Object.values(rec.modelUsage)) {
+            if (mv && Number(mv.contextWindow) > 0) { resultWin = Number(mv.contextWindow); break; }
+          }
+        }
+        const resultCost = Number(rec.total_cost_usd || 0);
+        if (finalUsage && finalUsage.contextTokens > 0) {
+          finalUsage = {
+            ...finalUsage,
+            ...(resultWin > 0 ? { contextWindow: resultWin } : {}),
+            ...(resultCost > 0 ? { cost: Math.round(resultCost * 1e6) / 1e6 } : {}),
+          };
+        } else if (rec.usage) {
+          finalUsage = normalizeUsage({
+            ...rec.usage,
+            ...(resultWin > 0 ? { contextWindow: resultWin } : {}),
+            ...(resultCost > 0 ? { total_cost_usd: resultCost } : {}),
+            ...(rec.modelUsage ? { modelUsage: rec.modelUsage } : {}),
+          }, { agentId: 'claude', modelId: req.modelId, source: 'claude-result' });
+        }
+        if (finalUsage) emit({ kind: 'usage', usage: finalUsage });
         if (failed && !aborted) {
           const msg = String(rec.result || (Array.isArray(rec.errors) && rec.errors.join('; ')) || rec.subtype || 'Claude Code stopped with an error');
           finish(null, new Error(msg));
         } else {
-          finish(buildOutcome(aborted ? 'cancelled' : 'completed', finalText || String(rec.result || ''), rec.usage || usage));
+          finish(buildOutcome(aborted ? 'cancelled' : 'completed', finalText || String(rec.result || ''), finalUsage));
         }
       }
     };
@@ -572,22 +712,13 @@ function runTurn(req, emit) {
   });
 
   return {
-    abort() {
+    abort(opts = {}) {
       aborted = true;
-      if (child && !child.killed) {
-        try {
-          child.stdin.write(JSON.stringify({
-            type: 'control_request',
-            request_id: 'int-' + crypto.randomBytes(4).toString('hex'),
-            request: { subtype: 'interrupt' },
-          }) + '\n');
-        } catch {}
-        setTimeout(() => { try { if (child && !child.killed) child.kill('SIGTERM'); } catch {} }, 800).unref();
-      }
+      aborter.trigger(opts);
     },
     respondApproval(nativeRequestId, choiceId, extra = {}) {
       const entry = pendingPermissions.get(String(nativeRequestId));
-      if (!entry || !child || child.killed) return false;
+      if (!entry || aborted || settled || !child || child.killed) return false;
       pendingPermissions.delete(String(nativeRequestId));
       const { ctrlRec, kind, qs } = entry;
       const reqBody = ctrlRec.request || {};

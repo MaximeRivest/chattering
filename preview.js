@@ -273,14 +273,17 @@ function createPreviewHandler(deps) {
         }
         return send(res, 200, req.method === 'HEAD' ? '' : proxyPage(hostOrigin), { ...common(), 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
       }
-      const m = /^\/a\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\/(live|[a-f0-9]{64})\/(.*)$/.exec(u.pathname);
+      const m = /^\/(a|b)\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\/(live|[a-f0-9]{64})\/(.*)$/.exec(u.pathname);
       if (!m) return send(res, 404, 'Not found');
-      const claims = deps.caps.verify(m[1]);
-      const version = m[2];
-      let rel = decodeURIComponent(m[3] || '');
+      const browserLink = m[1] === 'b';
+      const claims = deps.caps.verify(m[2]);
+      if (browserLink && !claims.b) throw httpError(403, 'Invalid browser link');
+      const version = m[3];
+      let rel = decodeURIComponent(m[4] || '');
       if (rel.includes('\0') || rel.includes('\\') || path.isAbsolute(rel) || rel.split('/').includes('..')) throw httpError(400, 'Invalid path');
       const root = claims.r;
       if (!rel || rel.endsWith('/')) rel += claims.e && !rel ? claims.e : 'index.html';
+      if (claims.f && rel !== claims.e) throw httpError(403, 'Outside the shared file');
       const abs = path.resolve(root, rel);
       if (!inside(root, abs)) throw httpError(400, 'Outside the artifact');
       await deps.authorize(claims, abs);
@@ -295,12 +298,20 @@ function createPreviewHandler(deps) {
       }
       if (!found) return send(res, 404, 'This file is not in this version of the artifact.', common());
       const headers = { ...common(), 'X-Chattering-Source': found.source,
-        'Cache-Control': found.immutable ? 'private, max-age=31536000, immutable' : 'no-cache' };
+        'Cache-Control': browserLink ? 'private, no-store' : (found.immutable ? 'private, max-age=31536000, immutable' : 'no-cache') };
+      if (browserLink) {
+        headers['X-Robots-Tag'] = 'noindex';
+        headers['Access-Control-Allow-Origin'] = '*';
+        if (found.mime.startsWith('text/html')) {
+          headers['Content-Security-Policy'] = headers['Content-Security-Policy']
+            + '; sandbox allow-scripts allow-forms allow-popups allow-downloads allow-modals allow-pointer-lock';
+        }
+      }
       if (found.stream) {
         return io.serveFile(req, res, found.stream, found.mime, { maxBytes: FILE_MAX, headers });
       }
       let body = found.bytes;
-      if (found.mime.startsWith('text/html')) body = Buffer.from(withKit(body.toString('utf8')));
+      if (!browserLink && found.mime.startsWith('text/html')) body = Buffer.from(withKit(body.toString('utf8')));
       res.writeHead(200, { ...headers, 'Content-Type': found.mime, 'Content-Length': body.length,
         ETag: '"' + crypto.createHash('sha1').update(body).digest('hex') + '"' });
       res.end(req.method === 'HEAD' ? undefined : body);

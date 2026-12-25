@@ -17,6 +17,8 @@
 /* The app's floating ▤ button sits over the top-right corner: the tools keep clear of it. */
 .ink-head.ink-clear-corner { padding-right: 60px; }
 .ink-head .ink-title { cursor: text; }
+.ink-head #inkConnection { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text); }
+.ink-head #inkConnection:hover { text-decoration: underline; }
 .ink-tools { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; flex-wrap: wrap; }
 .ink-tools button { display: inline-flex; align-items: center; gap: 5px; min-height: 38px; min-width: 40px; padding: 0 9px; border: 1px solid var(--border); background: transparent; color: var(--text); justify-content: center; }
 .ink-tools button[aria-pressed="true"], .ink-tools button[aria-expanded="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--accent-ink); }
@@ -75,7 +77,9 @@
 :root[data-theme-mode="binary"] .ink-page { box-shadow: 0 0 0 1px #000; }
 .ink-sheet { display: block; width: 100%; height: 100%; overflow: hidden; }
 /* The ink: a canvas over the paper, the size of the page. */
-.ink-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ink-layer, .ink-remote { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ink-remote { z-index: 1; }
+.ink-page:has(.ink-remote:not([hidden])) .ink-empty { visibility: hidden; }
 .ink-paper-bg { fill: var(--ink-paper); }
 .ink-rule { stroke: var(--ink-rule); stroke-width: 1.2; fill: none; vector-effect: non-scaling-stroke; }
 .ink-dotgrid { fill: var(--ink-rule); }

@@ -111,7 +111,8 @@ function securityHeaders(req) {
   if (isHttps(req)) h['Strict-Transport-Security'] = 'max-age=31536000';
   return h;
 }
-function cookieHeader(name, value, req, { maxAge = 2592000 } = {}) {
+const COOKIE_MAX_AGE = 2592000; // 30 days
+function cookieHeader(name, value, req, { maxAge = COOKIE_MAX_AGE } = {}) {
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isHttps(req) ? '; Secure' : ''}`;
 }
 
@@ -142,4 +143,4 @@ function hostAllowed(hostHeader, { hostnames = [], extra = [] } = {}) {
   return own.has(host);
 }
 
-module.exports = { hostAllowed, DEFAULTS, createLimiter, clientAddress, doorOf, isHttps, createAuthLog, securityHeaders, cookieHeader };
+module.exports = { hostAllowed, DEFAULTS, COOKIE_MAX_AGE, createLimiter, clientAddress, doorOf, isHttps, createAuthLog, securityHeaders, cookieHeader };

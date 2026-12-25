@@ -1,6 +1,6 @@
 {
  "about": "design/106: places in the hub that touch files or start programs directly. May only go down. Update: node scripts/disk-ratchet.js --update",
- "total": 1183,
+ "total": 1180,
  "places": {
   "access.js › loadRules": 1,
   "access.js › saveRules": 2,
@@ -262,7 +262,6 @@
   "server.js › artifactTypeViewer": 2,
   "server.js › backfillFileLedger": 1,
   "server.js › branchSession": 1,
-  "server.js › broadcastFileActivity": 1,
   "server.js › browsableRoot": 1,
   "server.js › buildEpic": 3,
   "server.js › buildProjectBriefing": 3,
@@ -363,7 +362,6 @@
   "server.js › inferredConversationModels": 1,
   "server.js › isDir": 1,
   "server.js › keepClaudeArtifacts": 8,
-  "server.js › keepLinuxUp": 1,
   "server.js › killCgroup": 1,
   "server.js › killPersonSlice": 1,
   "server.js › lastEntryIdOf": 1,
@@ -399,7 +397,7 @@
   "server.js › pathInside": 1,
   "server.js › persistModelHealth": 1,
   "server.js › piArgs": 1,
-  "server.js › piExec": 4,
+  "server.js › piExec": 3,
   "server.js › piProviderExtraArgs": 1,
   "server.js › plainStepsIndex": 2,
   "server.js › playWav": 1,

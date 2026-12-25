@@ -39,7 +39,12 @@ const DEFAULT_RELAY = 'https://encrypted-link-to-your-devices.rockfrog.ai';
 const ANDROID_APK_URL = 'https://github.com/MaximeRivest/chattering/releases/download/android/Chattering-android.apk';
 const PAIRING_MS = 10 * 60 * 1000;
 const MAX_PEERS = 32;
-const AUTH_MS = 20000;
+// Connecting over mobile/TURN can take longer than the post-open handshake,
+// and must outlast the phone's own 30 s connection timeout. Once the data
+// channel opens, AUTH_MS gives the handshake a tighter budget.
+const CONNECT_MS = 35000;
+const AUTH_MS = 15000;
+const EARLY_CANDIDATE_MS = 15000;
 
 // node-datachannel is a native module: the downloads carry it in runtime/,
 // a checkout gets it from `npm ci --prefix runtime`. Missing, the feature
@@ -107,10 +112,19 @@ function createAnywhereHome(opts) {
   const state = load();
   const pairings = new Map();              // id → { id, secret, userId, expiresAt, pairedDevice }
   const peers = new Map();                 // relay session id → Peer
-  let key = null;                          // { privateKey, spki, homeId }
+  const earlyCandidates = new Map();       // relay session id → { list, timer }
+  let key = null, keyPromise = null;       // { privateKey, spki, homeId }
   let ws = null, relayState = 'off', relayError = '', retry = 0, retryTimer = null, stopped = false, iceServers = [];
   let beat = null, lastHeard = 0;
   function stopBeat() { clearInterval(beat); beat = null; }
+  function clearEarly(sid) {
+    const e = earlyCandidates.get(sid);
+    if (e) { clearTimeout(e.timer); earlyCandidates.delete(sid); }
+  }
+  function clearAllEarly() {
+    for (const e of earlyCandidates.values()) clearTimeout(e.timer);
+    earlyCandidates.clear();
+  }
 
   function load() {
     try {
@@ -124,18 +138,22 @@ function createAnywhereHome(opts) {
     fs.writeFileSync(tmp, JSON.stringify(state, null, 1) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, file);
   }
-  async function ensureKey() {
-    if (key) return key;
-    const subtle = P.subtle();
-    if (!state.key) {
-      const pair = await subtle.generateKey(P.ECDSA, true, ['sign', 'verify']);
-      state.key = { jwk: await subtle.exportKey('jwk', pair.privateKey), spki: P.b64u(new Uint8Array(await subtle.exportKey('spki', pair.publicKey))) };
-      save();
-    }
-    const privateKey = await subtle.importKey('jwk', state.key.jwk, P.ECDSA, false, ['sign']);
-    const spki = P.unb64u(state.key.spki);
-    key = { privateKey, spki, homeId: await P.homeIdOf(spki) };
-    return key;
+  function ensureKey() {
+    if (key) return Promise.resolve(key);
+    if (keyPromise) return keyPromise;
+    keyPromise = (async () => {
+      const subtle = P.subtle();
+      if (!state.key) {
+        const pair = await subtle.generateKey(P.ECDSA, true, ['sign', 'verify']);
+        state.key = { jwk: await subtle.exportKey('jwk', pair.privateKey), spki: P.b64u(new Uint8Array(await subtle.exportKey('spki', pair.publicKey))) };
+        save();
+      }
+      const privateKey = await subtle.importKey('jwk', state.key.jwk, P.ECDSA, false, ['sign']);
+      const spki = P.unb64u(state.key.spki);
+      key = { privateKey, spki, homeId: await P.homeIdOf(spki) };
+      return key;
+    })().catch(e => { keyPromise = null; throw e; });
+    return keyPromise;
   }
   const rtc = () => loadRtc(appDir || __dirname);
   const wanted = () => !stopped && enabled() && !rtc().error && (state.devices.length > 0 || [...pairings.values()].some(p => !p.pairedDevice && p.expiresAt > Date.now()));
@@ -149,6 +167,7 @@ function createAnywhereHome(opts) {
   function closeRelay(to) {
     clearTimeout(retryTimer); retryTimer = null;
     stopBeat();
+    clearAllEarly();
     if (ws) { const w = ws; ws = null; try { w.close(); } catch {} }
     if (relayState !== to) { relayState = to; changed(); }
   }
@@ -193,7 +212,7 @@ function createAnywhereHome(opts) {
       if (m.t === 'welcome') { iceServers = Array.isArray(m.servers) ? m.servers : []; retry = 0; relayError = ''; relayState = 'ready'; changed(); return; }
       if (m.t === 'error') { relayError = String(m.why || 'the relay refused this computer'); return; }
       if (m.t === 'signal' && m.from) { if (Array.isArray(m.servers)) iceServers = m.servers; return onSignal(String(m.from), m.data || {}, send); }
-      if (m.t === 'gone' && m.from) { const p = peers.get(String(m.from)); if (p && !p.authed) p.close('the phone left'); }
+      if (m.t === 'gone' && m.from) { clearEarly(String(m.from)); const p = peers.get(String(m.from)); if (p && !p.authed) p.close('the phone left'); }
     };
   }
   function relayFailed(why) {
@@ -209,10 +228,25 @@ function createAnywhereHome(opts) {
     if (retryTimer.unref) retryTimer.unref();
   }
 
-  async function onSignal(from, data, send) {
+  function onSignal(from, data, send) {
     let peer = peers.get(from);
     if (!peer) {
-      if (!data.sdp || data.sdp.type !== 'offer') return;
+      if (!data.sdp || data.sdp.type !== 'offer') {
+        // Older clients (or reordered signaling) can send ICE candidates
+        // before the SDP offer arrives; hold them briefly for the offer.
+        if (data.candidate && data.candidate.candidate) {
+          let entry = earlyCandidates.get(from);
+          if (!entry) {
+            if (earlyCandidates.size >= MAX_PEERS * 4) return;
+            const timer = setTimeout(() => earlyCandidates.delete(from), EARLY_CANDIDATE_MS);
+            if (timer.unref) timer.unref();
+            entry = { list: [], timer };
+            earlyCandidates.set(from, entry);
+          }
+          if (entry.list.length < 64) entry.list.push(data.candidate);
+        }
+        return;
+      }
       // Full: make room by dropping the oldest connection that has not
       // proven itself yet. A proven phone is never pushed out by strangers
       // who know this computer's id; if all are proven, the newcomer waits.
@@ -222,25 +256,36 @@ function createAnywhereHome(opts) {
         oldest.close();
       }
       peer = createPeer(from, send);
+      const early = earlyCandidates.get(from);
+      if (early) { peer.pending.push(...early.list); clearEarly(from); }
     }
-    try {
+    peer.signalChain = peer.signalChain.then(async () => {
+      if (peer.closed) return;
       if (data.sdp) {
         await peer.pc.setRemoteDescription(data.sdp);
+        if (peer.closed) return;
         for (const c of peer.pending.splice(0)) await peer.pc.addIceCandidate(c).catch(() => {});
+        if (peer.closed) return;
         await peer.pc.setLocalDescription(await peer.pc.createAnswer());
+        if (peer.closed) return;
         send({ t: 'signal', to: from, data: { sdp: { type: peer.pc.localDescription.type, sdp: peer.pc.localDescription.sdp } } });
-      } else if (data.candidate) {
+        peer.answerSent = true;
+        for (const c of peer.earlyOut.splice(0)) send({ t: 'signal', to: from, data: { candidate: c } });
+      } else if (data.candidate && data.candidate.candidate) {
         if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(data.candidate).catch(() => {});
         else peer.pending.push(data.candidate);
       }
-    } catch (e) { log('anywhere: signalling failed: ' + e.message); peer.close('signalling failed'); }
+    }).catch(e => { if (!peer.closed) { log('anywhere: signalling failed: ' + e.message); peer.close('signalling failed'); } });
   }
 
   /* ---- one phone's connection ---- */
   function createPeer(sid, send) {
     const { RTCPeerConnection } = rtc();
     const pc = new RTCPeerConnection({ iceServers: iceForNode(iceServers), ...(relayOnly ? { iceTransportPolicy: 'relay' } : {}) });
-    const peer = { sid, pc, pending: [], at: Date.now(), authed: false, device: null, mux: null, streams: new Map(), closed: false, path: null };
+    const peer = {
+      sid, pc, pending: [], earlyOut: [], answerSent: false, signalChain: Promise.resolve(),
+      nonce: P.b64u(P.random(16)), at: Date.now(), authed: false, device: null, mux: null, streams: new Map(), closed: false, path: null,
+    };
     peers.set(sid, peer);
     peer.close = why => {
       if (peer.closed) return;
@@ -254,17 +299,28 @@ function createAnywhereHome(opts) {
       setTimeout(() => { try { pc.close(); } catch {} }, 50);
       if (peer.device) changed();
     };
-    peer.authTimer = setTimeout(() => { if (!peer.authed) peer.close(); }, AUTH_MS);
+    peer.authTimer = setTimeout(() => { if (!peer.authed) peer.close(); }, CONNECT_MS);
+    if (peer.authTimer.unref) peer.authTimer.unref();
     // node-datachannel writes candidates as SDP lines (a=candidate:…); a
-    // browser's addIceCandidate wants them without the a=.
-    pc.onicecandidate = e => { if (e.candidate) send({ t: 'signal', to: sid, data: { candidate: { candidate: String(e.candidate.candidate).replace(/^a=/, ''), sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex } } }); };
+    // browser's addIceCandidate wants them without the a=. Buffer any that
+    // gather during setLocalDescription so the SDP answer always goes first.
+    pc.onicecandidate = e => {
+      if (!e.candidate || !e.candidate.candidate || peer.closed) return;
+      const cand = { candidate: String(e.candidate.candidate).replace(/^a=/, ''), sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex };
+      if (peer.answerSent) send({ t: 'signal', to: sid, data: { candidate: cand } });
+      else peer.earlyOut.push(cand);
+    };
+    pc.oniceconnectionstatechange = () => { if (pc.iceConnectionState === 'failed' && !peer.mux) peer.close(); };
     pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) peer.close(); };
     pc.ondatachannel = e => {
       const dc = e.channel;
       if (dc.label !== 'tunnel' || peer.mux) return;
       dc.binaryType = 'arraybuffer';
       const start = () => {
-        if (peer.mux) return;
+        if (peer.mux || peer.closed) return;
+        clearTimeout(peer.authTimer);
+        peer.authTimer = setTimeout(() => { if (!peer.authed) peer.close(); }, AUTH_MS);
+        if (peer.authTimer.unref) peer.authTimer.unref();
         peer.mux = new P.Mux(dc, (t, s, b) => onFrame(peer, t, s, b));
         dc.onmessage = ev => peer.mux.receive(ev.data);
         peer.mux.onDrain(() => { for (const s of peer.streams.values()) if (s.resume) s.resume(); });
@@ -278,23 +334,27 @@ function createAnywhereHome(opts) {
 
   async function hello(peer) {
     const k = await ensureKey();
-    peer.nonce = P.b64u(P.random(16));
+    if (peer.closed || !peer.mux) return;
     peer.mux.send(T.CTRL, 0, { t: 'hello', v: P.VERSION, key: P.b64u(k.spki), nonce: peer.nonce, name: homeName() });
   }
   function transcriptOf(peer, phoneNonce) {
     return P.transcript({ homeId: key.homeId, homeFp: P.fingerprint(peer.pc.localDescription && peer.pc.localDescription.sdp), phoneFp: P.fingerprint(peer.pc.remoteDescription && peer.pc.remoteDescription.sdp), homeNonce: peer.nonce, phoneNonce });
   }
-  const refuse = (peer, why, message) => { peer.mux.send(T.CTRL, 0, { t: 'refused', why, message }); setTimeout(() => peer.close(), 200); };
+  const refuse = (peer, why, message) => { if (peer.closed || !peer.mux) return; peer.mux.send(T.CTRL, 0, { t: 'refused', why, message }); setTimeout(() => peer.close(), 200); };
 
   async function control(peer, m) {
+    if (peer.closed || !peer.mux) return;
     if (m.t === 'ping') return peer.mux.send(T.CTRL, 0, { t: 'pong', n: m.n });
     if (m.t === 'pong') return;
     if (m.t === 'path') { if (peer.authed && ['direct', 'relay'].includes(m.path) && peer.path !== m.path) { peer.path = m.path; changed(); } return; }
     if (m.t === 'hello' && !peer.phoneNonce) {
       peer.phoneNonce = String(m.nonce || '');
       await ensureKey();
+      if (peer.closed || !peer.mux) return;
       peer.transcript = transcriptOf(peer, peer.phoneNonce);
-      return peer.mux.send(T.CTRL, 0, { t: 'proof', sig: P.b64u(await P.sign(key.privateKey, peer.transcript)) });
+      const sig = P.b64u(await P.sign(key.privateKey, peer.transcript));
+      if (peer.closed || !peer.mux) return;
+      return peer.mux.send(T.CTRL, 0, { t: 'proof', sig });
     }
     if (m.t !== 'auth' || peer.authed || !peer.transcript) return;
     const sig = P.unb64u(m.sig || '');
@@ -327,6 +387,7 @@ function createAnywhereHome(opts) {
     return welcome(peer, device, pub);
   }
   async function welcome(peer, device) {
+    if (peer.closed || !peer.mux) return;
     peer.authed = true;
     peer.device = device;
     clearTimeout(peer.authTimer);

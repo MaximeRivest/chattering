@@ -325,3 +325,104 @@ test('Multi-user OS account Antigravity hook enrichment populates per-step model
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('syncParsedConversationDelta does not duplicate multi-step Pi turns or carried-over handoff entries, and appends genuine external turns cleanly', async () => {
+  const nb = new MasterNotebook(':memory:');
+  try {
+    const conv = nb.createConversation({ title: 'Fanout test', cwd: '/tmp/proj', ownerId: 'u1', ownerAccount: '' });
+    // Turn 1 on Agy
+    const u1 = nb.createNode({ conversationId: conv.id, parentId: null, kind: 'user', text: 'First question', setHead: true });
+    const a1 = nb.createNode({ conversationId: conv.id, parentId: u1.id, kind: 'assistant', agentId: 'agy', modelId: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', effort: 'deep', text: 'Agy answer 1', setHead: true });
+    // Turn 2 fanned out to Agy (head) + Pi (sibling with handoff + 3 tool-call steps + final reply)
+    const u2 = nb.createNode({ conversationId: conv.id, parentId: a1.id, kind: 'user', text: 'Give me options', setHead: true });
+    const a2Agy = nb.createNode({ conversationId: conv.id, parentId: u2.id, kind: 'assistant', agentId: 'agy', modelId: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', effort: 'deep', text: 'Agy options', setHead: true });
+    const piPath = '/tmp/pi-sess-1.jsonl';
+    const a2Pi = nb.createNode({
+      conversationId: conv.id,
+      parentId: u2.id,
+      kind: 'assistant',
+      agentId: 'pi',
+      modelId: 'claude-code-bigspin/claude-fable-5-2',
+      modelLabel: 'claude-fable-5-2',
+      effort: 'deep',
+      text: 'Pi options',
+      nativeBookmark: { sessionId: 'pi-sess-1', sessionPath: piPath, lineCount: 10, entryId: 'e_final' },
+      setHead: false,
+    });
+    nb.setNativeBinding({
+      conversationId: conv.id,
+      agentId: 'pi',
+      accountId: 'default',
+      syncedNodeId: a2Pi.id,
+      nativeSessionId: 'pi-sess-1',
+      nativeSessionPath: piPath,
+      meta: { nativeEntryId: 'e_final', nativeLineCount: 10 },
+    });
+
+    // Exact Pi JSONL shape written by v2: wrapped memory prompt + carried-over + Turn 2 user + 2 empty tool steps + final entry
+    const parsedFromV2 = {
+      meta: { cwd: '/tmp/proj', sessionId: 'pi-sess-1', headEntryId: 'e_final', effort: 'deep' },
+      isTree: true,
+      nodes: [
+        { entryId: 'e_u1', parentEntryId: null, role: 'user', text: '[Attached Project Memory]\nFirst question' },
+        { entryId: 'e_a1', parentEntryId: 'e_u1', role: 'assistant', modelId: 'chattering/carried-over', text: '[Answer by Gemini 4 Neon via agy]\nAgy answer 1' },
+        { entryId: 'e_u2', parentEntryId: 'e_a1', role: 'user', text: 'Give me options' },
+        { entryId: 'e_step1', parentEntryId: 'e_u2', role: 'assistant', modelId: 'claude-code-bigspin/claude-fable-5-2', text: '', blocks: [{ kind: 'tool', name: 'bash', done: true }] },
+        { entryId: 'e_step2', parentEntryId: 'e_step1', role: 'assistant', modelId: 'claude-code-bigspin/claude-fable-5-2', text: '', blocks: [{ kind: 'tool', name: 'read', done: true }] },
+        { entryId: 'e_final', parentEntryId: 'e_step2', role: 'assistant', modelId: 'claude-code-bigspin/claude-fable-5-2', text: 'Pi options', blocks: [{ kind: 'text', text: 'Pi options' }] },
+      ],
+    };
+
+    const delta1 = nb.syncParsedConversationDelta(conv.id, { harness: 'pi', sourcePath: piPath, accountId: 'default', mtimeMs: 1000 }, parsedFromV2);
+    assert.equal(delta1.added, 0, 'Must add 0 nodes when Pi JSONL only contains already-synced v2 turns and tool steps');
+    assert.equal(nb.getConversationNodes(conv.id).length, 5);
+    assert.equal(nb.getConversation(conv.id).headNodeId, a2Agy.id, 'Must NOT hijack headNodeId');
+    assert.equal(nb.getConversationNodes(conv.id).filter(n => n.parentId === u2.id).length, 2, 'Must keep exactly 2 sibling panels');
+
+    // Now simulate a genuine external Turn 3 appended in Pi CLI after e_final
+    const parsedWithExtTurn = {
+      meta: { cwd: '/tmp/proj', sessionId: 'pi-sess-1', headEntryId: 'e_a3', effort: 'deep' },
+      isTree: true,
+      nodes: [
+        ...parsedFromV2.nodes,
+        { entryId: 'e_u3', parentEntryId: 'e_final', role: 'user', text: 'Follow-up in terminal' },
+        { entryId: 'e_a3', parentEntryId: 'e_u3', role: 'assistant', modelId: 'claude-code-bigspin/claude-fable-5-2', effort: 'deep', text: 'External reply' },
+      ],
+    };
+    const delta2 = nb.syncParsedConversationDelta(conv.id, { harness: 'pi', sourcePath: piPath, accountId: 'default', mtimeMs: 2000 }, parsedWithExtTurn);
+    assert.equal(delta2.added, 2, 'Should add only the 2 genuinely new external nodes');
+    const allNodes = nb.getConversationNodes(conv.id);
+    assert.equal(allNodes.length, 7);
+    const u3 = allNodes.find(n => n.text === 'Follow-up in terminal');
+    const a3 = allNodes.find(n => n.text === 'External reply');
+    assert.ok(u3 && a3);
+    assert.equal(u3.parentId, a2Pi.id, 'External turn must attach under the Pi sibling node, not Agy');
+    assert.equal(a3.parentId, u3.id);
+    assert.equal(a3.modelLabel, 'claude-fable-5-2', 'Delta-synced node must use short modelLabel');
+    assert.equal(a3.effort, 'deep', 'Delta-synced node must preserve effort');
+  } finally {
+    nb.close();
+  }
+});
+
+test('parseExternalSessionFile collapses consecutive Claude Code multi-step assistant entries into one turn', async () => {
+  const ext = require('../hands/external-sessions.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-claude-collapse-'));
+  try {
+    const file = path.join(tmp, 'sess.jsonl');
+    const lines = [
+      JSON.stringify({ type: 'user', sessionId: 'c1', cwd: tmp, message: { content: 'Inspect files' } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'c1', message: { model: 'claude-opus-5-5', content: [{ type: 'thinking', thinking: 'hmm' }, { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.js' } }] } }),
+      JSON.stringify({ type: 'user', sessionId: 'c1', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } }),
+      JSON.stringify({ type: 'assistant', sessionId: 'c1', message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Done reading.' }] } }),
+    ];
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    const parsed = await ext.parseExternalSessionFile('claude', file);
+    assert.equal(parsed.messages.length, 2, 'Multi-step Claude tool turn must collapse into 1 user + 1 assistant message');
+    assert.equal(parsed.messages[1].text, 'Done reading.');
+    assert.equal(parsed.messages[1].blocks.length, 3);
+    assert.equal(parsed.messages[1].blocks[1].output, 'ok');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
