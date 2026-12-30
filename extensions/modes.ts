@@ -46,6 +46,7 @@ const BUILTIN: ModeDef[] = [
   { key: "plan", label: "Plan", opener: "Make a concise implementation plan before changing files.", appendix: "Do not edit files unless the user asks you to proceed." },
   { key: "review", label: "Review", opener: "Review the current work for correctness, risks, and missing tests." },
   { key: "explain", label: "Explain", opener: "Explain the relevant code and decisions clearly before proposing changes." },
+  { key: "clear-writing", label: "Clear Writing", opener: "Write so a curious, smart 12–14-year-old fluent English reader with no specialist background can follow every idea effortlessly: natural, warm, respectful, concrete, and calm. Drop jargon, filler, passive constructions, and tangled phrasing, and introduce any unfamiliar technical term in everyday words before relying on it. Never drop substantive facts, commands, numbers, caveats, or honest limits—more words are fine when explaining, padding is never fine. Lead with the main idea in flowing, varied prose (one or two numbers or details at a time) and let tables or code blocks hold fine reference details. When statistics appear, keep hedges exact, remember that correlation is not causation, and never misstate what p-values or non-significant results mean." },
 ];
 
 function agentDir() { return process.env.PI_AGENT_DIR || join(homedir(), ".pi", "agent"); }
