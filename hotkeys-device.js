@@ -681,6 +681,17 @@ async function runHelper() {
         c.end('ok\n');
         return;
       }
+      if (msg.startsWith('remote-hands:')) {
+        const action = msg.slice('remote-hands:'.length);
+        if (!remoteHandsBridge) {
+          c.end(JSON.stringify({ ok: false, configured: false }) + '\n');
+          return;
+        }
+        if (action === 'pause') remoteHandsBridge.setLocalPaused(true, 'Paused via laptop companion');
+        else if (action === 'resume') remoteHandsBridge.setLocalPaused(false, 'Resumed via laptop companion');
+        c.end(JSON.stringify({ ok: true, ...remoteHandsBridge.getStatus() }) + '\n');
+        return;
+      }
       c.end();
       if (msg === 'frog' || /^[a-z0-9]{6,32}$/.test(msg)) helper.press(msg);
     });
@@ -741,6 +752,19 @@ async function runHelper() {
       if (desktopFilterTimer.unref) desktopFilterTimer.unref();
     } catch (e) { log('desktop notif watcher unavailable: ' + e.message); }
   }
+  // Optional laptop Remote Hands Bridge companion hook (design/122):
+  // when this laptop is paired via `chattering node pair --mode laptop` and
+  // opts into companion unification (CHATTERING_LAPTOP_BRIDGE=1 or --with-remote-hands),
+  // run the outbound Remote Hands bridge cleanly alongside hotkeys & meeting capture.
+  let remoteHandsBridge = null;
+  if (process.env.CHATTERING_LAPTOP_BRIDGE === '1' || process.argv.includes('--with-remote-hands')) {
+    try {
+      const { startCompanionBridgeIfConfigured } = require('./v2/hands/remote-agent.js');
+      remoteHandsBridge = startCompanionBridgeIfConfigured({
+        log: (...a) => console.error('[remote-hands]', ...a),
+      });
+    } catch (e) { log('remote hands bridge unavailable: ' + e.message); }
+  }
   // The frog leaves when the person moves to another window or workspace.
   const onEvent = (name, data) => { if (frog) frog.onDesktop(name, data).catch(() => {}); };
   const stopWatch = desk.supported ? desk.watch(() => { log('the desktop reloaded its configuration: binding again'); setTimeout(() => helper.applyAll(), 300); }, onEvent) : () => {};
@@ -748,6 +772,7 @@ async function runHelper() {
     stop.stopped = true;
     stopWatch();
     stopSelection();
+    if (remoteHandsBridge) await remoteHandsBridge.stop().catch(() => {});
     if (meetingCapture) meetingCapture.stop();
     if (desktopFilterTimer) clearInterval(desktopFilterTimer);
     if (desktopNotifWatch) desktopNotifWatch.stop();

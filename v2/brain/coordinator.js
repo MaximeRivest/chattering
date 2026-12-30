@@ -11,7 +11,7 @@
 //   - Smooth delta coalescing (~35ms) into Master Notebook SQLite + WebSocket EventBus
 
 const crypto = require('node:crypto');
-const { ACCESS_IDS, normalizeTextForDisplay, normalizeUsage, inferModelContextWindow, providerErrorText, normalizeExecutionTarget } = require('../protocol/schema.js');
+const { ACCESS_IDS, normalizeTextForDisplay, normalizeUsage, inferModelContextWindow, providerErrorText } = require('../protocol/schema.js');
 const {
   buildHandoffContext,
   handoffBudgetForContextWindow,
@@ -26,6 +26,11 @@ const {
   utf8ByteLength,
   fitProjectMemoryPart,
 } = require('../protocol/project-memory.js');
+const {
+  normalizeExecutionTarget,
+  isRemoteExecutionTarget,
+  executionTargetKey,
+} = require('../protocol/hands-transport.js');
 const { makeId } = require('./notebook.js');
 const { mirrorLive, diffLive } = require('./live-patch.js');
 
@@ -126,6 +131,7 @@ class AgentCoordinator {
   constructor({
     notebook,
     hands,
+    resolveHands = null,
     osAccount = '',
     resolveMode = null,
     resolvePiSessionDir = null,
@@ -142,6 +148,7 @@ class AgentCoordinator {
   }) {
     this.notebook = notebook;
     this.hands = hands;
+    this.resolveHands = typeof resolveHands === 'function' ? resolveHands : null;
     this.osAccount = String(osAccount || '');
     this.resolveMode = resolveMode;
     this.resolvePiSessionDir = resolvePiSessionDir;
@@ -158,6 +165,7 @@ class AgentCoordinator {
     this.activeRuns = new Map();       // runId -> runState
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
+    this.catalogCacheByTarget = new Map(); // executionTargetKey -> connections[]
   }
 
   setServerEndpoint({ port = null, token = null } = {}) {
@@ -188,19 +196,56 @@ class AgentCoordinator {
     }
   }
 
-  async discover({ cwd = null, refresh = false } = {}) {
-    const connections = await this.hands.call('discover', [{ cwd, refresh }], 30000);
-    this.catalogCache = connections;
+  _resolveExecutionTarget(conv, explicit = null) {
+    if (explicit !== undefined && explicit !== null) {
+      return normalizeExecutionTarget(explicit, { strict: true });
+    }
+    if (conv && conv.meta && conv.meta.executionTarget) {
+      return normalizeExecutionTarget(conv.meta.executionTarget, { strict: false });
+    }
+    return { kind: 'local' };
+  }
+
+  _handsFor(executionTarget, { conv = null, identity = null } = {}) {
+    const norm = normalizeExecutionTarget(executionTarget, { strict: false });
+    if (norm.kind !== 'local' && this.resolveHands) {
+      const resolved = this.resolveHands(norm, { conv, identity });
+      if (resolved) return resolved;
+    }
+    return this.hands;
+  }
+
+  _bindingScopeFor(executionTarget, activeHands = null) {
+    if (isRemoteExecutionTarget(executionTarget)) return `remote:${executionTarget.nodeId}`;
+    if (activeHands && activeHands.isRemote && activeHands.nodeId) return `remote:${activeHands.nodeId}`;
+    return this.osAccount;
+  }
+
+  _catalogFor(executionTarget = null) {
+    const key = executionTargetKey(executionTarget);
+    if (key === 'local') return this.catalogCache || this.catalogCacheByTarget.get('local') || null;
+    return this.catalogCacheByTarget.get(key) || null;
+  }
+
+  async discover({ cwd = null, refresh = false, executionTarget = null, identity = null } = {}) {
+    const norm = normalizeExecutionTarget(executionTarget, { strict: false });
+    const key = executionTargetKey(norm);
+    const activeHands = this._handsFor(norm, { identity });
+    const effectiveCwd = (norm.kind === 'remote-node' && norm.cwd) ? norm.cwd : cwd;
+    const connections = await activeHands.call('discover', [{ cwd: effectiveCwd, refresh }], 30000);
+    this.catalogCacheByTarget.set(key, connections);
+    if (key === 'local') this.catalogCache = connections;
     return connections;
   }
 
-  _connectionFor(agentId, accountId = 'default') {
-    if (!Array.isArray(this.catalogCache)) return null;
-    return this.catalogCache.find(c => c.agentId === agentId && (c.account || 'default') === (accountId || 'default')) || null;
+  _connectionFor(agentId, accountId = 'default', executionTarget = null) {
+    const cat = this._catalogFor(executionTarget);
+    if (!Array.isArray(cat)) return null;
+    return cat.find(c => c.agentId === agentId && (c.account || 'default') === (accountId || 'default')) || null;
   }
 
-  _modelDescriptorFor(agentId, accountId = 'default', modelId = null) {
-    const conn = this._connectionFor(agentId, accountId);
+  _modelDescriptorFor(agentId, accountId = 'default', modelId = null, executionTarget = null) {
+    const conn = this._connectionFor(agentId, accountId, executionTarget);
     if (!conn || !Array.isArray(conn.models)) return null;
     const want = modelId || conn.defaultModelId || null;
     if (!want) return null;
@@ -316,10 +361,15 @@ class AgentCoordinator {
           effort: rawEnvelope.effort || 'normal',
         }];
 
+    const executionTarget = this._resolveExecutionTarget(conv, rawEnvelope.executionTarget !== undefined ? rawEnvelope.executionTarget : null);
+    const activeHands = this._handsFor(executionTarget, { conv, identity: rawEnvelope.identity || null });
+
     // Validate capabilities honestly BEFORE creating nodes!
-    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
+    if (!this._catalogFor(executionTarget)) {
+      await this.discover({ cwd: executionTarget.cwd || conv.cwd, executionTarget, identity: rawEnvelope.identity || null }).catch(() => {});
+    }
     for (const t of targets) {
-      const conn = this._connectionFor(t.agentId, t.accountId);
+      const conn = this._connectionFor(t.agentId, t.accountId, executionTarget);
       if (conn && !conn.available) {
         throw Object.assign(new Error(`${conn.accountLabel}: ${conn.unavailableReason || 'not available'}`), { status: 409, code: 'AGENT_UNAVAILABLE' });
       }
@@ -339,11 +389,14 @@ class AgentCoordinator {
       modeKey,
       explicitParentId: rawEnvelope.parentId !== undefined ? rawEnvelope.parentId : null,
       intent: rawEnvelope.intent || 'send',
+      ...(executionTarget.kind !== 'local' ? { executionTarget } : {}),
     };
     const envelope = {
       ...callerEnvelope,
+      executionTarget,
       parentId,
       authorUser: rawEnvelope.authorUser || null,
+      ...(rawEnvelope.identity ? { identity: rawEnvelope.identity } : {}),
       ...(rawEnvelope.flushIntervalMs !== undefined ? { flushIntervalMs: rawEnvelope.flushIntervalMs } : {}),
       ...(rawEnvelope.stallTimeoutMs !== undefined ? { stallTimeoutMs: rawEnvelope.stallTimeoutMs } : {}),
       ...(rawEnvelope.autoApproveReadTools ? { autoApproveReadTools: true } : {}),
@@ -367,17 +420,18 @@ class AgentCoordinator {
     // If this conversation already has an active run and the user isn't explicitly branching:
     // either steer the active run natively (when requested & supported) or queue cleanly below it!
     if (this.isConversationBusy(conversationId) && envelope.intent !== 'branch') {
-      if (envelope.intent === 'steer' && this.hands && typeof this.hands.steerRun === 'function') {
+      if (envelope.intent === 'steer' && activeHands && typeof activeHands.steerRun === 'function') {
         const activeIds = [...(this.activeByConv.get(conversationId) || [])];
         if (activeIds.length === 1) {
           const runState = this.activeRuns.get(activeIds[0]);
+          const steerHands = (runState && runState.hands) || activeHands;
           const activeNode = runState ? this.notebook.getNode(runState.nodeId) : null;
-          const runConn = runState ? this._connectionFor(runState.agentId, runState.accountId) : null;
+          const runConn = runState ? this._connectionFor(runState.agentId, runState.accountId, runState.executionTarget || executionTarget) : null;
           const steerAllowed = !runConn
             || !runConn.capabilities
             || !runConn.capabilities.steer
             || runConn.capabilities.steer.state === 'supported';
-          if (runState && !runState.aborted && activeNode && activeNode.status === 'running' && steerAllowed) {
+          if (runState && !runState.aborted && activeNode && activeNode.status === 'running' && steerAllowed && typeof steerHands.steerRun === 'function') {
             const steerParts = this._fitPartsForTarget(
               envelope.parts,
               { agentId: runState.agentId, modelId: activeNode.modelId },
@@ -385,7 +439,7 @@ class AgentCoordinator {
               { promptText: envelope.text },
             );
             const steerPrompt = renderUserPartsIntoPrompt(envelope.text, steerParts);
-            const steerRes = await this.hands.steerRun(runState.runId, steerPrompt, envelope.images || []);
+            const steerRes = await steerHands.steerRun(runState.runId, steerPrompt, envelope.images || []);
             if (steerRes && steerRes.ok) {
               if (typeof runState.appendSteerBlock === 'function') {
                 runState.appendSteerBlock({
@@ -477,6 +531,9 @@ class AgentCoordinator {
     this._notifySynced(conv.id);
 
     const assistantNodes = [];
+    const executionTarget = this._resolveExecutionTarget(conv, envelope.executionTarget);
+    const activeHands = this._handsFor(executionTarget, { conv, identity: envelope.identity || null });
+    const bindingScope = this._bindingScopeFor(executionTarget, activeHands);
 
     // Snapshot which (agentId, accountId) had `parentId` as tip BEFORE any sibling in a
     // parallel fan-out claims the tip session, so 2nd+ siblings on the same harness know
@@ -488,7 +545,7 @@ class AgentCoordinator {
         const key = `${t.agentId}:${acct}`;
         if (wasTipAtDispatch.has(key)) continue;
         const tipCheck = this.notebook.getNativeBinding(conv.id, t.agentId, acct, parentId, {
-          osAccount: this.osAccount,
+          osAccount: bindingScope,
           onlyIfTip: true,
         });
         if (tipCheck) wasTipAtDispatch.add(key);
@@ -498,7 +555,7 @@ class AgentCoordinator {
     for (let i = 0; i < envelope.targets.length; i++) {
       const target = envelope.targets[i];
       const accountId = target.accountId || 'default';
-      const conn = this._connectionFor(target.agentId, accountId);
+      const conn = this._connectionFor(target.agentId, accountId, executionTarget);
       const agentLabel = (conn && conn.accountLabel) || target.agentId;
       const targetParts = this._fitPartsForTarget(envelope.parts, target, conn, {
         promptText: envelope.text,
@@ -519,6 +576,7 @@ class AgentCoordinator {
         accountId,
         conn,
         agentLabel,
+        bindingScope,
         wasTip: wasTipAtDispatch.has(`${target.agentId}:${accountId}`),
         currentPromptBytes: utf8ByteLength(basePromptText),
       });
@@ -578,6 +636,8 @@ class AgentCoordinator {
         autoApproveReadTools: Boolean(envelope.autoApproveReadTools),
         cgRunId: envelope.cgRunId || null,
         cgNodeId: envelope.cgNodeId || null,
+        executionTarget,
+        runHands: activeHands,
       });
     }
 
@@ -588,7 +648,7 @@ class AgentCoordinator {
     };
   }
 
-  _resolveTurnContinuity({ conv, parentId, pathBeforeUser, target, accountId, conn, agentLabel, wasTip = false, currentPromptBytes = 0 }) {
+  _resolveTurnContinuity({ conv, parentId, pathBeforeUser, target, accountId, conn, agentLabel, bindingScope = this.osAccount, wasTip = false, currentPromptBytes = 0 }) {
     const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
       ? true
       : conn.capabilities.nativeContinue.state === 'supported';
@@ -596,7 +656,7 @@ class AgentCoordinator {
 
     const binding = (parentId && canNativeContinue)
       ? this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId, {
-          osAccount: this.osAccount,
+          osAccount: bindingScope,
           onlyIfTip: true,
         })
       : null;
@@ -604,7 +664,7 @@ class AgentCoordinator {
     let forkFrom = null;
     if (!binding && parentId && canNativeFork) {
       const sourceBind = this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId, {
-        osAccount: this.osAccount,
+        osAccount: bindingScope,
         onlyIfTip: false,
         excludeFailed: true,
       });
@@ -729,7 +789,11 @@ class AgentCoordinator {
     return { effectiveParts, effectivePromptText, effectiveReceipt };
   }
 
-  async _launchRun({ conv, node, target, accountId, promptText, rawUserText = null, userParts = null, images, accessMode, binding, forkFrom = null, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null, flushIntervalMs = undefined, stallTimeoutMs: overrideStallMs = undefined, autoApproveReadTools = false, cgRunId = null, cgNodeId = null }) {
+  async _launchRun({ conv, node, target, accountId, promptText, rawUserText = null, userParts = null, images, accessMode, binding, forkFrom = null, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null, flushIntervalMs = undefined, stallTimeoutMs: overrideStallMs = undefined, autoApproveReadTools = false, cgRunId = null, cgNodeId = null, executionTarget = null, runHands = null }) {
+    const activeHands = runHands || this._handsFor(executionTarget || this._resolveExecutionTarget(conv));
+    const effectiveTarget = normalizeExecutionTarget(executionTarget || this._resolveExecutionTarget(conv), { strict: false });
+    const isRemoteRun = isRemoteExecutionTarget(effectiveTarget) || Boolean(activeHands && activeHands.isRemote);
+    const bindingScope = this._bindingScopeFor(effectiveTarget, activeHands);
     const runId = makeId('run');
     const blocks = [];
     const toolIndexById = new Map();
@@ -785,7 +849,7 @@ class AgentCoordinator {
         conversationId: conv.id,
         agentId: target.agentId,
         accountId,
-        osAccount: this.osAccount,
+        osAccount: bindingScope,
         syncedNodeId: node.id,
         nativeSessionId,
         nativeSessionPath,
@@ -971,6 +1035,8 @@ class AgentCoordinator {
       nodeId: node.id,
       agentId: target.agentId,
       accountId,
+      hands: activeHands,
+      executionTarget: effectiveTarget,
       aborted: false,
       appendSteerBlock: ({ text = '', parts = [] } = {}) => {
         blocks.push({
@@ -1540,9 +1606,9 @@ class AgentCoordinator {
 
       if ((finalStatus === 'completed' || finalStatus === 'cancelled' || finalStatus === 'incomplete') && nativeSessionId) {
         persistBindingNow();
-        if (nativeSessionPath && this.hands && typeof this.hands.call === 'function') {
+        if (nativeSessionPath && activeHands && typeof activeHands.call === 'function') {
           const syncPath = nativeSessionPath;
-          this.hands.call('statExternalSession', [syncPath], 3000)
+          activeHands.call('statExternalSession', [syncPath], 3000)
             .then(st => {
               if (st && st.exists && st.mtimeMs) {
                 this.notebook.markNativePathSynced(conv.id, syncPath, st.mtimeMs);
@@ -1678,31 +1744,33 @@ class AgentCoordinator {
     };
 
     try {
-      let executionTarget = normalizeExecutionTarget(conv.meta && conv.meta.executionTarget);
+      let resolvedTarget = effectiveTarget;
       let extraEnv = null;
-      let effectiveCwd = conv.cwd
-        || (typeof this.resolveDefaultCwd === 'function' ? this.resolveDefaultCwd(conv) : '')
-        || '';
-      if (typeof this.prepareExecutionTarget === 'function' && executionTarget.kind !== 'local') {
-        const prepared = await this.prepareExecutionTarget({ conv, runId, executionTarget });
+      let effectiveCwd = isRemoteRun
+        ? ((resolvedTarget.cwd || conv.cwd || '').trim())
+        : (conv.cwd
+          || (typeof this.resolveDefaultCwd === 'function' ? this.resolveDefaultCwd(conv) : '')
+          || '');
+      if (!isRemoteRun && typeof this.prepareExecutionTarget === 'function' && resolvedTarget.kind === 'project-env') {
+        const prepared = await this.prepareExecutionTarget({ conv, runId, executionTarget: resolvedTarget });
         if (prepared) {
           if (prepared.cwd) effectiveCwd = prepared.cwd;
-          if (prepared.executionTarget) executionTarget = normalizeExecutionTarget(prepared.executionTarget);
+          if (prepared.executionTarget) resolvedTarget = normalizeExecutionTarget(prepared.executionTarget, { strict: false });
           if (prepared.extraEnv && typeof prepared.extraEnv === 'object') extraEnv = prepared.extraEnv;
           if (prepared.lease) executionLease = prepared.lease;
         }
       }
-      const piSessionDir = target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
+      const piSessionDir = !isRemoteRun && target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
         ? this.resolvePiSessionDir(effectiveCwd)
         : null;
-      const modelDescriptor = this._modelDescriptorFor(target.agentId, accountId, node.modelId);
-      await this.hands.startRun({
+      const modelDescriptor = this._modelDescriptorFor(target.agentId, accountId, node.modelId, resolvedTarget);
+      await activeHands.startRun({
         runId,
         chatteringKey: 'v2:' + conv.id,
         conversationId: conv.id,
         nodeId: node.id,
-        ...(this.chatteringPort ? { chatteringPort: this.chatteringPort } : {}),
-        ...(this.chatteringToken ? { chatteringToken: this.chatteringToken } : {}),
+        ...(!isRemoteRun && this.chatteringPort ? { chatteringPort: this.chatteringPort } : {}),
+        ...(!isRemoteRun && this.chatteringToken ? { chatteringToken: this.chatteringToken } : {}),
         agentId: target.agentId,
         accountId,
         modelId: node.modelId,
@@ -1713,7 +1781,7 @@ class AgentCoordinator {
         ...(cgRunId ? { cgRunId } : {}),
         ...(cgNodeId ? { cgNodeId } : {}),
         cwd: effectiveCwd,
-        executionTarget,
+        executionTarget: resolvedTarget,
         ...(extraEnv ? { extraEnv } : {}),
         promptText,
         ...(rawUserText != null ? { rawUserText } : {}),
@@ -1777,7 +1845,9 @@ class AgentCoordinator {
       statusText: 'working',
     });
 
-    const res = await this.hands.respondApproval(approval.runId, approval.nativeRequestId, choiceId, extra);
+    const activeRun = this.activeRuns.get(approval.runId);
+    const targetHands = (activeRun && activeRun.hands) || this.hands;
+    const res = await targetHands.respondApproval(approval.runId, approval.nativeRequestId, choiceId, extra);
     if (!res || !res.ok) {
       throw Object.assign(new Error('The agent run is no longer waiting for this approval.'), { status: 409 });
     }
@@ -1788,7 +1858,7 @@ class AgentCoordinator {
     const r = this.activeRuns.get(runId);
     if (!r) return false;
     r.aborted = true;
-    await this.hands.abortRun(runId);
+    await (r.hands || this.hands).abortRun(runId);
     this.notebook.holdQueue(r.conversationId);
     return true;
   }
@@ -1804,7 +1874,7 @@ class AgentCoordinator {
       r.aborted = true;
       r.abortReason = reason || 'user';
       stopped++;
-      await this.hands.abortRun(runId);
+      await (r.hands || this.hands).abortRun(runId);
     }
     if (stopped > 0) this.notebook.holdQueue(conversationId);
     return { stopped };
@@ -1821,9 +1891,11 @@ class AgentCoordinator {
   }
 
   // Synthesize a single merged answer from sibling multi-model replies to `userNodeId`.
-  async mergeAnswers(conversationId, userNodeId, { target, accessMode = 'look' } = {}) {
+  async mergeAnswers(conversationId, userNodeId, { target, accessMode = 'look', executionTarget = undefined, identity = null } = {}) {
     const conv = this.notebook.getConversation(conversationId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const execTarget = this._resolveExecutionTarget(conv, executionTarget);
+    const activeHands = this._handsFor(execTarget, { conv, identity });
     const all = this.notebook.getConversationNodes(conversationId);
     const userNode = all.find(n => n.id === userNodeId && n.kind === 'user');
     if (!userNode) throw Object.assign(new Error('User turn not found.'), { status: 404 });
@@ -1847,8 +1919,8 @@ class AgentCoordinator {
       effort: 'deep',
     };
     const accountId = chosen.accountId || 'default';
-    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
-    const conn = this._connectionFor(chosen.agentId, accountId);
+    if (!this._catalogFor(execTarget)) await this.discover({ cwd: execTarget.cwd || conv.cwd, executionTarget: execTarget, identity }).catch(() => {});
+    const conn = this._connectionFor(chosen.agentId, accountId, execTarget);
     const agentLabel = (conn && conn.accountLabel) || chosen.agentId;
     const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
       ? true
@@ -1923,6 +1995,8 @@ class AgentCoordinator {
       binding: null,
       canNativeContinue,
       handoffTurns,
+      executionTarget: execTarget,
+      runHands: activeHands,
     });
 
     return { mergeNode };
@@ -1935,9 +2009,12 @@ class AgentCoordinator {
   }
 
   // Regenerate a sibling answer for an existing user node (creates a side-by-side sibling).
-  async regenerateAnswer(conversationId, userNodeId, { target = null, accessMode = null } = {}) {
+  async regenerateAnswer(conversationId, userNodeId, { target = null, accessMode = null, executionTarget = undefined, identity = null } = {}) {
     const conv = this.notebook.getConversation(conversationId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const execTarget = this._resolveExecutionTarget(conv, executionTarget);
+    const activeHands = this._handsFor(execTarget, { conv, identity });
+    const bindingScope = this._bindingScopeFor(execTarget, activeHands);
     const userNode = this.notebook.getNode(userNodeId);
     if (!userNode || userNode.conversationId !== conversationId || userNode.kind !== 'user') {
       throw Object.assign(new Error('User turn not found.'), { status: 404 });
@@ -1957,16 +2034,16 @@ class AgentCoordinator {
       ? accessMode
       : (prev && ACCESS_IDS.has(prev.accessMode) ? prev.accessMode : (userNode.accessMode || 'full'));
 
-    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
+    if (!this._catalogFor(execTarget)) await this.discover({ cwd: execTarget.cwd || conv.cwd, executionTarget: execTarget, identity }).catch(() => {});
     const accountId = chosen.accountId || 'default';
-    const conn = this._connectionFor(chosen.agentId, accountId);
+    const conn = this._connectionFor(chosen.agentId, accountId, execTarget);
     const agentLabel = (conn && conn.accountLabel) || chosen.agentId;
 
     const pathBeforeUser = userNode.parentId ? this.notebook.getPathToNode(conv.id, userNode.parentId) : [];
     const wasTip = Boolean(
       userNode.parentId &&
       this.notebook.getNativeBinding(conv.id, chosen.agentId, accountId, userNode.parentId, {
-        osAccount: this.osAccount,
+        osAccount: bindingScope,
         onlyIfTip: true,
       })
     );
@@ -2006,6 +2083,7 @@ class AgentCoordinator {
       accountId,
       conn,
       agentLabel,
+      bindingScope,
       wasTip,
       currentPromptBytes: utf8ByteLength(basePromptText),
     });
@@ -2058,13 +2136,15 @@ class AgentCoordinator {
       canNativeContinue,
       handoffTurns,
       modeStep,
+      executionTarget: execTarget,
+      runHands: activeHands,
     });
 
     return { assistantNode };
   }
 
   // "Ask again": aborts a stuck run (0 output) or retries a failed reply on the same user turn.
-  async askAgain(conversationId, nodeId) {
+  async askAgain(conversationId, nodeId, { identity = null } = {}) {
     const conv = this.notebook.getConversation(conversationId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
     const stuck = this.notebook.getNode(nodeId);
@@ -2087,13 +2167,16 @@ class AgentCoordinator {
         effort: stuck.effort || 'normal',
       },
       accessMode: stuck.accessMode || 'full',
+      identity,
     });
   }
 
   // Compact the active branch into a single crisp summary checkpoint node.
-  async compactConversation(conversationId, { target = null, instructions = '' } = {}) {
+  async compactConversation(conversationId, { target = null, instructions = '', executionTarget = undefined, identity = null } = {}) {
     const conv = this.notebook.getConversation(conversationId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
+    const execTarget = this._resolveExecutionTarget(conv, executionTarget);
+    const activeHands = this._handsFor(execTarget, { conv, identity });
     if (!conv.headNodeId) throw Object.assign(new Error('Nothing to compact yet.'), { status: 400 });
     const pathNodes = this.notebook.getPathToNode(conversationId, conv.headNodeId);
     if (pathNodes.length < 2) throw Object.assign(new Error('Conversation is already short.'), { status: 400 });
@@ -2107,7 +2190,7 @@ class AgentCoordinator {
       effort: 'normal',
     } : { agentId: 'agy', accountId: 'default', modelId: null, modelLabel: 'AI', effort: 'normal' });
 
-    const chosenConn = this._connectionFor(chosen.agentId, chosen.accountId || 'default');
+    const chosenConn = this._connectionFor(chosen.agentId, chosen.accountId || 'default', execTarget);
     const chosenWin = this._resolveTargetContextWindow(chosen, chosenConn);
     const chosenMaxBytes = this._maxPromptBytesForTarget(chosen, chosenConn);
     const compactBudget = chosenMaxBytes != null
@@ -2149,6 +2232,8 @@ class AgentCoordinator {
       accessMode: 'look',
       binding: null,
       handoffTurns: null,
+      executionTarget: execTarget,
+      runHands: activeHands,
     });
 
     return { compactNode };

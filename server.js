@@ -11224,6 +11224,9 @@ function stopGuestProcesses(userId) {
   if (v2BridgeInstance && typeof v2BridgeInstance.stopUser === 'function') {
     v2BridgeInstance.stopUser(userId, own || null).catch(() => {});
   }
+  if (remoteHandsRegistryInstance) {
+    try { stopped += remoteHandsRegistryInstance.revokeAllForUser(userId, 'User access removed'); } catch {}
+  }
   return stopped;
 }
 // Attribution for sends that cannot write into the session file (the
@@ -29314,6 +29317,8 @@ const APP_FILES = {
     '/v2/ui/goal-panel.js': { file: 'v2/ui/goal-panel.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/compute-graph-studio.js': { file: 'v2/ui/compute-graph-studio.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/workspace-panel.js': { file: 'v2/ui/workspace-panel.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/remote-nodes-ui.js': { file: 'v2/ui/remote-nodes-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/remote-nodes-ui.css': { file: 'v2/ui/remote-nodes-ui.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/styles.css': { file: 'v2/ui/styles.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/icon-192.png': { file: 'icons/icon-192.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
     '/icon-512.png': { file: 'icons/icon-512.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
@@ -29545,6 +29550,10 @@ async function handleRequest(req, res) {
     if (u.pathname === '/api/hotkeys/pair/poll' && req.method === 'POST') {
       try { return json(res, 200, hotkeyStore.poll((await programBody(req, 4096)).pairing)); }
       catch (e) { return json(res, e.status || 400, { error: e.message }); }
+    }
+    // Networked Remote Hands Bridge (design/122): unauthenticated pairing start/poll.
+    if ((u.pathname === '/api/v2/remote-hands/pair' || u.pathname === '/api/v2/remote-hands/pair/poll') && req.method === 'POST') {
+      return getRemoteHandsRoutes().handleBeforeSignIn(req, res, u);
     }
     // The browser extension (design/111): linked like a hotkey helper (its
     // code approved on the Reading page), its credential opens these routes
@@ -34597,6 +34606,8 @@ async function handleRequest(req, res) {
       syncSearchIndex();
       try { getV2Bridge().notifyExternalChange(identity); } catch {}
       json(res, 200, { ok: true, count: Object.keys(index).length });
+    } else if (u.pathname === '/api/v2/remote-nodes' || u.pathname.startsWith('/api/v2/remote-nodes/')) {
+      return getRemoteHandsRoutes().handleRequest(req, res, u, identity);
     } else if (u.pathname.startsWith('/api/v2/')) {
       return getV2Bridge().handleRequest(req, res, u, identity);
     } else {
@@ -35305,6 +35316,45 @@ function removeV2ConversationFromIndex(convId) {
   broadcast({ type: 'index' });
 }
 
+let remoteHandsRegistryInstance = null;
+let remoteHandsRoutesInstance = null;
+function getRemoteHandsRegistry() {
+  if (remoteHandsRegistryInstance) return remoteHandsRegistryInstance;
+  const { createRemoteHandsRegistry } = require('./v2/brain/remote-hands-registry.js');
+  const regFile = process.env.CHATTERING_REMOTE_HANDS_FILE || path.join(DIRS.data, 'remote-hands-nodes.json');
+  const hbInt = Number(process.env.CHATTERING_REMOTE_HANDS_HEARTBEAT_MS || 0);
+  const hbOut = Number(process.env.CHATTERING_REMOTE_HANDS_TIMEOUT_MS || 0);
+  remoteHandsRegistryInstance = createRemoteHandsRegistry({
+    file: regFile,
+    isOwnerTier: policy.isOwnerTier,
+    isGuestUser: identity => !!(identity && identity.user && usersLib.isWalled(identity.user)),
+    resolveUser: uid => usersLib.findUser(roster, usersLib.resolveId(roster, uid)),
+    ...(hbInt > 0 ? { heartbeatIntervalMs: hbInt } : {}),
+    ...(hbOut > 0 ? { heartbeatTimeoutMs: hbOut } : {}),
+    onNodeChange: ev => {
+      if (!ev) return;
+      if (ev.scope === 'personal') {
+        if (ev.ownerUserId) broadcastToPerson(ev.ownerUserId, { type: 'remote-nodes', nodeId: ev.nodeId, kind: ev.kind });
+      } else {
+        broadcast({ type: 'remote-nodes', nodeId: ev.nodeId, kind: ev.kind });
+      }
+    },
+    log: msg => console.error(msg),
+  });
+  return remoteHandsRegistryInstance;
+}
+function getRemoteHandsRoutes() {
+  if (remoteHandsRoutesInstance) return remoteHandsRoutesInstance;
+  const { createRemoteHandsRoutes } = require('./remote-hands-routes.js');
+  remoteHandsRoutesInstance = createRemoteHandsRoutes({
+    registry: getRemoteHandsRegistry(),
+    isOwnerTier: policy.isOwnerTier,
+    isGuestUser: identity => !!(identity && identity.user && usersLib.isWalled(identity.user)),
+    listRosterGroups: () => (roster && Array.isArray(roster.groups) ? roster.groups : []),
+  });
+  return remoteHandsRoutesInstance;
+}
+
 let v2BridgeInstance = null;
 let projectEnvSystemInstance = null;
 function getProjectEnvSystem() {
@@ -35397,6 +35447,7 @@ function getV2Bridge() {
     appDir: __dirname,
     nodePath: () => process.env.CHATTERING_NODE || process.execPath,
     createHost,
+    remoteHandsRegistry: getRemoteHandsRegistry(),
     principalFor,
     localAgentEnv: agentEnv,
     isOwnerTier: policy.isOwnerTier,
@@ -35896,6 +35947,7 @@ async function shutdownGracefully() {
   try { if (artifactGalleryInst) { await artifactGalleryInst.thumbs.close(); artifactGalleryInst.idx.close(); } } catch {}
   try { if (v2BridgeInstance) await v2BridgeInstance.shutdown(); } catch {}
   try { if (projectEnvSystemInstance) projectEnvSystemInstance.manager.close(); } catch {}
+  try { if (remoteHandsRegistryInstance) remoteHandsRegistryInstance.close(); } catch {}
   try { stopAllEngineSessions(); } catch {}
   saveAgentRunsNow();
   // Flush debounced sidebar marks, project assignments, and index cache so
@@ -37322,6 +37374,8 @@ function upgradeRequest(req, socket, head) {
 function upgradeRequestInner(req, socket, head) {
   const u = requestUrl(req);
   if (!authGuard.hostAllowed(req.headers.host, allowedHostOptions())) return refuseUpgrade(socket, 421, 'Misdirected Request');
+  // Networked Remote Hands Bridge (design/122): outbound node daemon authenticates via chn_... bearer token.
+  if (u.pathname === '/api/v2/remote-hands/ws') return getRemoteHandsRoutes().handleWsUpgrade(req, socket, head);
   const identity = identifyRequest(req);
   if (!identity) return refuseUpgrade(socket, 401, 'Unauthorized');
   const gate = policy.checkRoute(identity, 'GET', u.pathname, u.searchParams, (key, right) => !index[key] || canDo(identity, right, targetOf(key)), { unprivilegedHub: isUnprivilegedHub() });
