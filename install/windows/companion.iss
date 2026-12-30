@@ -91,7 +91,7 @@ var Old: AnsiString;
 begin
   if CurStep = ssPostInstall then begin
     if LoadStringFromFile(ExpandConstant('{app}\current.txt'), Old) and (Trim(Old) <> '{#Version}') then
-      SaveStringFromFile(ExpandConstant('{app}\previous.txt'), Trim(Old) + #13#10, False);
-    SaveStringFromFile(ExpandConstant('{app}\current.txt'), '{#Version}', False);
+      SaveStringToFile(ExpandConstant('{app}\previous.txt'), Trim(Old) + #13#10, False);
+    SaveStringToFile(ExpandConstant('{app}\current.txt'), '{#Version}', False);
   end;
 end;
