@@ -1,8 +1,8 @@
 # 127 · Startup Chattering Adversarial Security Audit & Hardening Report
 
-**Audit Date:** 2026-12-30  
-**Scope:** All 7 Startup Chattering subsystems (`design/120`–`design/126`) integrated on `master` (`6d8bd93`)  
-**Role:** Independent Offensive Security & Privilege-Separation Audit (Wave 3 · Mission 8A)  
+**Audit Date:** 2026-12-30
+**Scope:** All 7 Startup Chattering subsystems (`design/120`–`design/126`) integrated on `master` (`6d8bd93`)
+**Role:** Independent Offensive Security & Privilege-Separation Audit (Wave 3 · Mission 8A)
 **Regression Suite:** [`test/startup-security-audit.test.js`](../test/startup-security-audit.test.js)
 
 ---
@@ -84,29 +84,29 @@ During the audit, the following critical design invariants were explicitly verif
 
 The following architectural trade-offs and operational prerequisites remain explicit and MUST be understood before piloting with a startup team:
 
-1. **Private-Network (RFC 1918 / Tailscale) Outbound URLs & DNS Rebinding:**  
-   Outbound HTTP clients (`ai-service-providers.js`, `ai-gateway.js`, `oidc.js`, `company-connectors.js`) strictly block non-HTTP(S) schemes, embedded credentials, `3xx` redirects, and cloud metadata / link-local ranges (`169.254.0.0/16`, `fd00:ec2::254`, `fe80::/10`, `100.100.100.200`, `metadata.google.internal`). Private RFC 1918 / Tailnet / loopback addresses remain intentionally permitted for admin-only configuration so teams can self-host GPU services, vLLM/Ollama, internal IdPs, and GitHub Enterprise.  
+1. **Private-Network (RFC 1918 / Tailscale) Outbound URLs & DNS Rebinding:**
+   Outbound HTTP clients (`ai-service-providers.js`, `ai-gateway.js`, `oidc.js`, `company-connectors.js`) strictly block non-HTTP(S) schemes, embedded credentials, `3xx` redirects, and cloud metadata / link-local ranges (`169.254.0.0/16`, `fd00:ec2::254`, `fe80::/10`, `100.100.100.200`, `metadata.google.internal`). Private RFC 1918 / Tailnet / loopback addresses remain intentionally permitted for admin-only configuration so teams can self-host GPU services, vLLM/Ollama, internal IdPs, and GitHub Enterprise.
    **Prerequisite:** Restrict `admin`/`owner` roles to trusted infrastructure operators; on cloud VMs (AWS/GCP/Azure), enforce IMDSv2 (hop limit = 1) or host firewall egress blocking `169.254.169.254` for the `chattering` service user.
 
-2. **AI Gateway Single-Request Overshoot Bound:**  
-   Synchronous in-flight reservations and near-limit serialization eliminate multi-request parallel burst overspend. However, because LLM token consumption is only known once the upstream finishes streaming, a *single* accepted request started under the cap can still overshoot the budget by up to one single-turn completion cost.  
+2. **AI Gateway Single-Request Overshoot Bound:**
+   Synchronous in-flight reservations and near-limit serialization eliminate multi-request parallel burst overspend. However, because LLM token consumption is only known once the upstream finishes streaming, a *single* accepted request started under the cap can still overshoot the budget by up to one single-turn completion cost.
    **Prerequisite:** Configure hard provider-side monthly spend caps at Anthropic/OpenAI/Google as a secondary billing backstop alongside Chattering's gateway limits.
 
-3. **In-Memory Rate Limiters & Replay Cache Persistence:**  
-   Sliding-window rate limiters (`/api/v2/remote-hands/pair*`, `/api/webhooks/*`, `/auth/sso/backchannel-logout`) and the OIDC logout `jti` replay cache reside in Hub memory (bounded to prevent memory exhaustion) and reset on process restart.  
+3. **In-Memory Rate Limiters & Replay Cache Persistence:**
+   Sliding-window rate limiters (`/api/v2/remote-hands/pair*`, `/api/webhooks/*`, `/auth/sso/backchannel-logout`) and the OIDC logout `jti` replay cache reside in Hub memory (bounded to prevent memory exhaustion) and reset on process restart.
    **Prerequisite:** On internet-exposed hubs, enable reverse-proxy / edge rate limiting in Caddy or Cloudflare in front of unauthenticated `BEFORE_SIGN_IN` endpoints.
 
-4. **Container & Sandbox Kernel Trust Boundary:**  
-   Cloud Project Environments (`design/121`) harden containers (`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, non-root UID mapping, CPU/RAM/PID caps, loopback-only port forwarding), but containers share the host kernel and `Dockerfile` `RUN` / `postCreateCommand` run repository-defined commands.  
+4. **Container & Sandbox Kernel Trust Boundary:**
+   Cloud Project Environments (`design/121`) harden containers (`--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, non-root UID mapping, CPU/RAM/PID caps, loopback-only port forwarding), but containers share the host kernel and `Dockerfile` `RUN` / `postCreateCommand` run repository-defined commands.
    **Prerequisite:** Prefer rootless Podman or dedicated builder/compute VMs over rootful Docker on shared hubs, and treat untrusted third-party git repositories with care before provisioning.
 
-5. **Unprivileged Hub Mode Required for Multi-Tenant Production:**  
-   Team Automations execute scheduled/signal-triggered turns under `defaultRunIdentity()` inside `project-env` workspaces. While non-admin host `cwd`/`remote-node` escalation is blocked, running the Hub under a dedicated unprivileged `chattering` OS user with `CHATTERING_UNPRIVILEGED_HUB=1` ensures the Hub process cannot read any employee's home directory even under a future hub-side bug.  
+5. **Unprivileged Hub Mode Required for Multi-Tenant Production:**
+   Team Automations execute scheduled/signal-triggered turns under `defaultRunIdentity()` inside `project-env` workspaces. While non-admin host `cwd`/`remote-node` escalation is blocked, running the Hub under a dedicated unprivileged `chattering` OS user with `CHATTERING_UNPRIVILEGED_HUB=1` ensures the Hub process cannot read any employee's home directory even under a future hub-side bug.
    **Prerequisite:** Deploy via `deploy/server/install-server.sh` (which enables `CHATTERING_UNPRIVILEGED_HUB=1`) and validate real OS account isolation with `node --test test/accounts-e2e.test.js` on the target Linux server.
 
-6. **Backup Archive Confidentiality & External Vault Keys:**  
-   `backup-restore.sh` protects against Tar-Slip, symlink restoration, and world-readable files (`0600`), but if vault master keys are file-backed inside `HUB_DIR/data/`, the backup archive contains both ciphertext and keys.  
+6. **Backup Archive Confidentiality & External Vault Keys:**
+   `backup-restore.sh` protects against Tar-Slip, symlink restoration, and world-readable files (`0600`), but if vault master keys are file-backed inside `HUB_DIR/data/`, the backup archive contains both ciphertext and keys.
    **Prerequisite:** Supply `CHATTERING_ENV_VAULT_KEY` and `CHATTERING_SECRETS_KEY` via `/etc/chattering/env` (kept separate from `HUB_DIR` backups) and encrypt backup archives off-host (age/GPG/KMS-encrypted object storage).
 
-7. **TLS & Host Allowlisting Mandatory Outside Loopback:**  
+7. **TLS & Host Allowlisting Mandatory Outside Loopback:**
    Never deploy with `--insecure-ws` over untrusted networks. Set `CHATTERING_PUBLIC_URL=https://<fqdn>`, `CHATTERING_ALLOWED_HOSTS=<fqdn>`, terminate TLS at Caddy/reverse proxy, and configure OIDC `allowedDomains` + `backchannelLogout: true`.

@@ -1,6 +1,6 @@
 # Design 128 — Startup Chattering Hardening, Concurrency Profile & Pilot Readiness
 
-**Status:** Verified on branch `startup/m8b-concurrency-and-pilot-e2e` (base `master` `6d8bd93`)  
+**Status:** Verified on branch `startup/m8b-concurrency-and-pilot-e2e` (base `master` `6d8bd93`)
 **Scope:** Wave 3 · Mission 8B — 25-user concurrency profiling, SQLite WAL & hot-path hardening, `/ready` graceful drain & zero-drop upgrades (`deploy/server/upgrade.sh`), real Chromium UI verification across all startup surfaces, and full-stack 7-mission Startup Pilot E2E.
 
 ---
