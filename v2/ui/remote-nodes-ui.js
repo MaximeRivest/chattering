@@ -179,28 +179,72 @@
   }
 
   function settingsHtml() {
-    const hubOrigin = typeof location !== 'undefined' ? location.origin : 'https://hub.example.com';
+    const hubOrigin = typeof location !== 'undefined' ? location.origin : 'https://chattering.rockfrog.ai';
     const personal = (state.nodes || []).filter(n => n.scope === 'personal');
     const team = (state.nodes || []).filter(n => n.scope === 'team');
+    const downloadBase = (typeof settingsState !== 'undefined' && settingsState && settingsState.companionDownloadBase)
+      || 'https://github.com/MaximeRivest/chattering/releases/download/companion-latest';
+    const serverCliHtml = `<div class="rn-cli-grid">
+      <div class="rn-cli-card">
+        <div class="rn-cli-title">Shared GPU / build server (CLI)</div>
+        <code>chattering node pair ${esc(hubOrigin)} --mode server</code>
+      </div>
+      <div class="rn-cli-card">
+        <div class="rn-cli-title">Personal laptop bridge (CLI)</div>
+        <code>chattering node pair ${esc(hubOrigin)} --mode laptop --allow-dir ~/Projects --max-access ask</code>
+      </div>
+    </div>`;
+
+    const companionDownloadHtml = (typeof window !== 'undefined' && window.CompanionDownloadUI && typeof window.CompanionDownloadUI.renderDownloadHtml === 'function')
+      ? window.CompanionDownloadUI.renderDownloadHtml({
+          hubUrl: hubOrigin,
+          downloadBase,
+          btnClass: 'rn-dl-btn',
+          primaryBtnClass: 'rn-dl-btn primary',
+          secondaryBtnClass: 'rn-dl-btn',
+          smBtnClass: 'rn-dl-btn sm',
+          detailsClass: 'rn-cli-details',
+          codeBoxClass: 'rn-code-copy-box',
+          summaryLabel: 'For developers: run via CLI & GPU servers',
+          extraCliHtml: serverCliHtml,
+        })
+      : `<div class="cdl-wrap" data-companion-download-ui="1">
+          <div class="cdl-actions">
+            <a class="rn-dl-btn primary" data-companion-download="primary" href="${esc(downloadBase)}/Chattering-Companion-mac-arm64.dmg" target="_blank" rel="noopener noreferrer">Download Chattering Companion for Mac</a>
+            <a class="rn-dl-btn" data-companion-open-link="1" href="${esc('chattering-companion://connect?hub=' + encodeURIComponent(hubOrigin))}">Already installed? Open Companion</a>
+          </div>
+          <div class="cdl-others">
+            <span class="cdl-others-label">Other platforms:</span>
+            <a class="cdl-os-link" data-companion-download="macX64" href="${esc(downloadBase)}/Chattering-Companion-mac-x64.dmg" target="_blank" rel="noopener noreferrer">Mac (Intel)</a>
+            <span class="cdl-sep" aria-hidden="true">·</span>
+            <a class="cdl-os-link" data-companion-download="winX64" href="${esc(downloadBase)}/Chattering-Companion-win-x64.exe" target="_blank" rel="noopener noreferrer">Windows</a>
+            <span class="cdl-sep" aria-hidden="true">·</span>
+            <a class="cdl-os-link" data-companion-download="linuxX64" href="${esc(downloadBase)}/Chattering-Companion-linux-x64.tar.gz" target="_blank" rel="noopener noreferrer">Linux</a>
+            <span class="cdl-sep" aria-hidden="true">·</span>
+            <a class="cdl-os-link" data-companion-download="linuxArm64" href="${esc(downloadBase)}/Chattering-Companion-linux-arm64.tar.gz" target="_blank" rel="noopener noreferrer">Linux (ARM64)</a>
+          </div>
+          <details class="rn-cli-details" data-companion-cli-details="1">
+            <summary>For developers: run via CLI &amp; GPU servers</summary>
+            <div class="cdl-cli-body">
+              <div class="rn-code-copy-box">
+                <code>chattering companion --hub ${esc(hubOrigin)}</code>
+                <button type="button" class="rn-dl-btn sm" data-companion-copy="${esc('chattering companion --hub ' + hubOrigin)}">Copy</button>
+              </div>
+              ${serverCliHtml}
+            </div>
+          </details>
+        </div>`;
 
     return `<div class="rn-pane">
       <h2>compute nodes</h2>
-      <p class="lead">Connect remote GPU servers or your own laptop to Chattering over an authenticated outbound WebSocket — <b>zero SSH, zero open inbound ports</b>. Personal laptop bridges are strictly private to you; not even Hub admins can inspect or run on them.</p>
+      <p class="lead">Connect your own laptop or remote GPU servers to Chattering over an authenticated outbound WebSocket — <b>zero SSH, zero open inbound ports</b>. Personal laptop bridges are strictly private to you; not even Hub admins can inspect or run on them.</p>
 
       ${message ? `<div class="rn-notice">${esc(message)}</div>` : ''}
 
       <div class="set-group rn-pair-section">
-        <h3>pair a compute server or laptop</h3>
-        <div class="rn-cli-grid">
-          <div class="rn-cli-card">
-            <div class="rn-cli-title">Shared GPU / build server</div>
-            <code>chattering node pair ${esc(hubOrigin)} --mode server</code>
-          </div>
-          <div class="rn-cli-card">
-            <div class="rn-cli-title">Personal laptop bridge (opt-in, allowlisted folders)</div>
-            <code>chattering node pair ${esc(hubOrigin)} --mode laptop --allow-dir ~/Projects --max-access ask</code>
-          </div>
-        </div>
+        <h3>connect your laptop with Chattering Companion</h3>
+        <p class="hint">Download and double-click the Chattering Companion app — it opens a calm local setup screen pre-filled with this Hub and gives you an 8-character pairing code to approve below.</p>
+        ${companionDownloadHtml}
         <div class="rn-code-row">
           <input type="text" id="rnCodeInput" value="${esc(pairCode)}" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false" />
           <button type="button" class="primary" id="rnCodeLookup">Inspect code</button>
@@ -274,6 +318,19 @@
       lookupBtn.onclick = () => lookupCode(codeInput.value);
       codeInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); lookupCode(codeInput.value); } };
     }
+
+    pane.querySelectorAll('[data-companion-copy]').forEach(btn => {
+      btn.onclick = () => {
+        const val = btn.dataset.companionCopy || '';
+        if (navigator.clipboard && navigator.clipboard.writeText && val) {
+          navigator.clipboard.writeText(val).then(() => {
+            const orig = btn.textContent;
+            btn.textContent = 'Copied';
+            setTimeout(() => { btn.textContent = orig; }, 1400);
+          }).catch(() => {});
+        }
+      };
+    });
 
     const scopeSel = pane.querySelector('#rnApproveScope');
     const teamOpts = pane.querySelector('#rnTeamOptions');

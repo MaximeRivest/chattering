@@ -404,7 +404,37 @@
     const activeQrSvg = qr
       ? (state.showApkQr && qr.android && qr.android.apkQrSvg ? qr.android.apkQrSvg : qr.qrSvg)
       : '';
-    const companionCmd = (qr && qr.companion && qr.companion.command) || `chattering companion --hub ${location.origin}`;
+    const comp = (qr && qr.companion) || {};
+    const hubOrigin = (qr && qr.hubUrl) || (typeof location !== 'undefined' ? location.origin : '');
+    const settingsDownloadBase = (getSettingsState() && getSettingsState().companionDownloadBase) || '';
+    const companionDownloadHtml = (window.CompanionDownloadUI && typeof window.CompanionDownloadUI.renderDownloadHtml === 'function')
+      ? window.CompanionDownloadUI.renderDownloadHtml({
+          hubUrl: hubOrigin,
+          downloadBase: comp.downloadBase || settingsDownloadBase,
+          downloads: comp.downloads,
+          deepLink: comp.deepLink,
+          command: comp.command,
+          npxCommand: comp.npxCommand,
+          btnClass: 'hh-btn sm',
+          primaryBtnClass: 'hh-btn primary sm',
+          secondaryBtnClass: 'hh-btn sm',
+          smBtnClass: 'hh-btn sm',
+          detailsClass: 'hh-cli-details',
+          codeBoxClass: 'hh-code-row',
+          copyAttr: 'data-hh-copy',
+          summaryLabel: 'For developers: run via CLI',
+        })
+      : `<div class="hh-actions">
+          <a class="hh-btn primary sm" data-companion-download="primary" href="${esc((comp.downloads && comp.downloads.macArm64) || 'https://github.com/MaximeRivest/chattering/releases/download/companion-latest/Chattering-Companion-mac-arm64.dmg')}" target="_blank" rel="noopener noreferrer">Download Chattering Companion</a>
+          <a class="hh-btn sm" data-companion-open-link="1" href="${esc(comp.deepLink || ('chattering-companion://connect?hub=' + encodeURIComponent(hubOrigin)))}">Already installed? Open Companion</a>
+        </div>
+        <details class="hh-cli-details" data-companion-cli-details="1">
+          <summary>For developers: run via CLI</summary>
+          <div class="hh-code-row">
+            <code title="${esc(comp.command || `chattering companion --hub ${hubOrigin}`)}">${esc(comp.command || `chattering companion --hub ${hubOrigin}`)}</code>
+            <button type="button" class="hh-btn sm" data-hh-copy="${esc(comp.command || `chattering companion --hub ${hubOrigin}`)}">Copy</button>
+          </div>
+        </details>`;
     const savedHubs = loadSavedHubs();
 
     return `
@@ -432,13 +462,10 @@
 
           <div class="hh-bridge-card" data-hosted-bridge="laptop">
             <h4>On your laptop (local files)</h4>
-            <p class="hh-desc">Run agents in the cloud here, or pair your Mac, Linux, or Windows laptop via the <b>Remote Hands Desktop Companion</b> to edit local folders with zero SSH.</p>
-            <div class="hh-code-row">
-              <code title="${esc(companionCmd)}">${esc(companionCmd)}</code>
-              <button type="button" class="hh-btn sm" data-hh-copy="${esc(companionCmd)}">Copy</button>
-            </div>
+            <p class="hh-desc">Connect your Mac, Windows, or Linux computer with one click so agents can work inside folders you choose — zero terminal, zero SSH.</p>
+            ${companionDownloadHtml}
             <div class="hh-bridge-foot">
-              <button type="button" class="hh-btn primary sm" data-hh-connect-laptop>Connect my laptop</button>
+              <button type="button" class="hh-btn ghost sm" data-hh-connect-laptop>Manage paired laptops &amp; codes</button>
             </div>
           </div>
 

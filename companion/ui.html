@@ -687,6 +687,7 @@
     autostartBusy: false,
     autostartNotice: null,
     lastViewKey: '',
+    lastFocusSeq: 0,
   };
 
   function badgeMeta(badge) {
@@ -836,9 +837,9 @@
     // 3. Initial zero-CLI setup form
     return noticeHtml
       + '<div class="field">'
-      + '<label for="hubUrlInput">Company or personal Hub URL</label>'
-      + '<input id="hubUrlInput" class="mono" type="url" placeholder="https://acme.rockfrog.team or https://chattering.yourcompany.com" autocomplete="off" spellcheck="false" value="' + esc(ui.hubUrl) + '">'
-      + '<small>Paste your Hub address or a Team Invite link — only the Hub origin is kept.</small>'
+      + '<label for="hubUrlInput">Chattering Hub URL</label>'
+      + '<input id="hubUrlInput" class="mono" type="url" placeholder="https://chattering.rockfrog.ai or https://acme.rockfrog.team" autocomplete="off" spellcheck="false" value="' + esc(ui.hubUrl) + '">'
+      + '<small>Pre-filled for chattering.rockfrog.ai, or paste your company Hub address / Team Invite link (only the Hub origin is kept).</small>'
       + '</div>'
       + '<div class="field">'
       + '<label for="deviceNameInput">Laptop name</label>'
@@ -1262,12 +1263,29 @@
       ui.status = st;
       if (!ui.draftInitialized) {
         ui.draftInitialized = true;
-        ui.hubUrl = st.initialHubUrl || (st.config && st.config.hubUrl) || '';
+        ui.lastFocusSeq = Number(st.focusSeq || 0);
+        ui.hubUrl = st.initialHubUrl || (st.config && st.config.hubUrl) || st.defaultHubUrl || '';
         ui.deviceName = (st.config && st.config.name) || st.hostname || '';
         ui.folders = (st.config && st.config.allowedDirs && st.config.allowedDirs.length)
           ? st.config.allowedDirs.slice()
           : (st.defaultProjectsDir ? [st.defaultProjectsDir] : []);
         ui.maxAccess = (st.config && st.config.maxAccess) || 'ask';
+      } else if (Number(st.focusSeq || 0) > ui.lastFocusSeq) {
+        ui.lastFocusSeq = Number(st.focusSeq || 0);
+        if (!st.paired && st.initialHubUrl) {
+          ui.hubUrl = st.initialHubUrl;
+          ui.notice = {
+            cls: 'ok',
+            text: 'Pre-filled Hub URL ' + st.initialHubUrl + ' — review your folders and click Connect Laptop when ready.',
+          };
+          forcePaint = true;
+        } else if (st.paired && st.config && st.initialHubUrl && st.initialHubUrl !== st.config.hubUrl) {
+          ui.notice = {
+            cls: 'warn',
+            text: 'Opened link for ' + st.initialHubUrl + ', while this laptop is currently paired with ' + st.config.hubUrl + '. Click Forget Laptop if you want to switch Hubs.',
+          };
+          forcePaint = true;
+        }
       }
       if (prevPairState === 'waiting' && st.pairing && st.pairing.state === 'enrolled') {
         ui.notice = { cls: 'ok', text: 'Approved! Connecting your laptop to ' + (st.config ? st.config.hubUrl : st.pairing.hubUrl) + '…' };

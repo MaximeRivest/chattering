@@ -12856,6 +12856,7 @@ function settingsResponse(identity = ownerIdentity()) {
     unprivilegedHubLocked: UNPRIVILEGED_HUB_ENV,
     hostedApp: isHostedApp(),
     hostedAppLocked: HOSTED_APP_ENV,
+    companionDownloadBase: require('./team-admin-routes.js').resolveCompanionDownloadBase('', process.env),
     ...(isHostedApp() && identity && identity.user
       ? { hostedWorkspace: hostedUserEnvLib.hostedUserPaths(DATA_DIR, usersLib.resolveId(roster, identity.user.id)).workspace }
       : {}),
@@ -30375,6 +30376,7 @@ const APP_FILES = {
     '/ai-connect.css': { file: 'ai-connect.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/ai-services-ui.js': { file: 'ai-services-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ai-services.css': { file: 'ai-services.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/companion-download-ui.js': { file: 'companion-download-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/team-setup-ui.js': { file: 'team-setup-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/team-setup.css': { file: 'team-setup.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/ai-gateway-ui.js': { file: 'ai-gateway-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },

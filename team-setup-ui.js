@@ -69,7 +69,7 @@
     if (!force && loadInflight) return loadInflight;
     const isWarm = !force && !refresh && lastLoadedAt > 0 && (Date.now() - lastLoadedAt) < WARM_TTL_MS && (canAdmin() ? Boolean(setupData) : Boolean(mobileQrData));
     if (isWarm) {
-      if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+      if (activeRoot && activeRoot.isConnected !== false) paintInto(activeRoot);
       return;
     }
     const run = (async () => {
@@ -77,7 +77,7 @@
       if (!canAdmin()) {
         mobileQrData = await qrPromise;
         lastLoadedAt = Date.now();
-        if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+        if (activeRoot && activeRoot.isConnected !== false) paintInto(activeRoot);
         return;
       }
       // Run setup-status (which already includes relay status), mobile-qr, and
@@ -90,10 +90,10 @@
       setupData = setupRes;
       relayData = (setupRes && !setupRes._error && setupRes.relay) ? setupRes.relay : relayData;
       mobileQrData = qrRes;
-      if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+      if (activeRoot && activeRoot.isConnected !== false) paintInto(activeRoot);
       await auditPromise;
       lastLoadedAt = Date.now();
-      if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+      if (activeRoot && activeRoot.isConnected !== false) paintInto(activeRoot);
     })().finally(() => {
       if (loadInflight === run) loadInflight = null;
     });
@@ -310,6 +310,63 @@
     const cliCmd = comp.command || `chattering companion --hub ${hubUrl}`;
     const npxCmd = comp.npxCommand || `npx --yes github:MaximeRivest/chattering companion --hub ${hubUrl}`;
     const shownCmd = mobileQrUseNpx ? npxCmd : cliCmd;
+    const settingsBase = (typeof settingsState !== 'undefined' && settingsState && settingsState.companionDownloadBase) || '';
+    const dlBase = comp.downloadBase || settingsBase || 'https://github.com/MaximeRivest/chattering/releases/download/companion-latest';
+    const dlMap = comp.downloads || {
+      macArm64: `${dlBase}/Chattering-Companion-mac-arm64.dmg`,
+      macX64: `${dlBase}/Chattering-Companion-mac-x64.dmg`,
+      winX64: `${dlBase}/Chattering-Companion-win-x64.exe`,
+      linuxX64: `${dlBase}/Chattering-Companion-linux-x64.tar.gz`,
+      linuxArm64: `${dlBase}/Chattering-Companion-linux-arm64.tar.gz`,
+    };
+    const deepLink = comp.deepLink || `chattering-companion://connect?hub=${encodeURIComponent(hubUrl)}`;
+    const companionBlockHtml = (typeof window !== 'undefined' && window.CompanionDownloadUI && typeof window.CompanionDownloadUI.renderDownloadHtml === 'function')
+      ? window.CompanionDownloadUI.renderDownloadHtml({
+          hubUrl,
+          downloadBase: dlBase,
+          downloads: dlMap,
+          deepLink,
+          command: cliCmd,
+          npxCommand: npxCmd,
+          useNpx: mobileQrUseNpx,
+          showNpxToggle: true,
+          btnClass: 'tsw-btn',
+          primaryBtnClass: 'tsw-btn primary',
+          secondaryBtnClass: 'tsw-btn',
+          smBtnClass: 'tsw-btn sm',
+          detailsClass: 'tsw-cli-details',
+          codeBoxClass: 'tsw-code-box',
+          cliCodeId: 'tswCompanionCmd',
+          copyBtnId: 'tswCopyCompanion',
+          toggleNpxBtnId: 'tswToggleNpx',
+          summaryLabel: 'For developers: run via CLI',
+        })
+      : `<div class="cdl-wrap" data-companion-download-ui="1">
+          <div class="cdl-actions">
+            <a class="tsw-btn primary" data-companion-download="primary" href="${esc(dlMap.macArm64)}" target="_blank" rel="noopener noreferrer">Download Chattering Companion for Mac</a>
+            <a class="tsw-btn" data-companion-open-link="1" href="${esc(deepLink)}">Already installed? Open Companion</a>
+          </div>
+          <div class="cdl-others">
+            <span class="cdl-others-label">Other platforms:</span>
+            <a class="cdl-os-link" data-companion-download="macX64" href="${esc(dlMap.macX64)}" target="_blank" rel="noopener noreferrer">Mac (Intel)</a>
+            <span class="cdl-sep" aria-hidden="true">·</span>
+            <a class="cdl-os-link" data-companion-download="winX64" href="${esc(dlMap.winX64)}" target="_blank" rel="noopener noreferrer">Windows</a>
+            <span class="cdl-sep" aria-hidden="true">·</span>
+            <a class="cdl-os-link" data-companion-download="linuxX64" href="${esc(dlMap.linuxX64)}" target="_blank" rel="noopener noreferrer">Linux</a>
+            <span class="cdl-sep" aria-hidden="true">·</span>
+            <a class="cdl-os-link" data-companion-download="linuxArm64" href="${esc(dlMap.linuxArm64)}" target="_blank" rel="noopener noreferrer">Linux (ARM64)</a>
+          </div>
+          <details class="tsw-cli-details" data-companion-cli-details="1">
+            <summary>For developers: run via CLI</summary>
+            <div class="cdl-cli-body">
+              <div class="tsw-code-box">
+                <code id="tswCompanionCmd">${esc(shownCmd)}</code>
+                <button type="button" class="tsw-btn sm" id="tswCopyCompanion">Copy</button>
+                <button type="button" class="tsw-btn sm" id="tswToggleNpx">${mobileQrUseNpx ? 'Use chattering CLI' : 'Use npx'}</button>
+              </div>
+            </div>
+          </details>
+        </div>`;
 
     return `<section class="tsw-card" id="tswMobileQrCard">
       <div class="tsw-card-head">
@@ -351,13 +408,9 @@
           </div>
 
           <div class="tsw-qr-block">
-            <h4>Laptop (Desktop Companion)</h4>
-            <p class="tsw-qr-hint">Connect local laptop folders (ask / read-only / full) or run bot-free meeting capture via a local setup UI — zero CLI flags to memorize:</p>
-            <div class="tsw-code-box">
-              <code id="tswCompanionCmd">${esc(shownCmd)}</code>
-              <button type="button" class="tsw-btn sm" id="tswCopyCompanion">Copy</button>
-              <button type="button" class="tsw-btn sm" id="tswToggleNpx">${mobileQrUseNpx ? 'Use chattering CLI' : 'Use npx'}</button>
-            </div>
+            <h4>Laptop (Chattering Companion)</h4>
+            <p class="tsw-qr-hint">Download and double-click to connect local folders (ask / read-only / full) or run bot-free meeting capture — no terminal required:</p>
+            ${companionBlockHtml}
           </div>
         </div>
       </div>

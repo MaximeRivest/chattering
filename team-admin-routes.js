@@ -312,6 +312,38 @@ function maskSsoForWizard(sso = {}, env = process.env) {
 }
 
 const DEFAULT_ANDROID_APK_URL = 'https://github.com/MaximeRivest/chattering/releases/download/android/Chattering-android.apk';
+const DEFAULT_COMPANION_DOWNLOAD_BASE = 'https://github.com/MaximeRivest/chattering/releases/download/companion-latest';
+
+function resolveCompanionDownloadBase(rawBase = '', env = process.env) {
+  const candidate = String(rawBase || (env && env.CHATTERING_COMPANION_DOWNLOAD_BASE) || '').trim();
+  if (!candidate) return DEFAULT_COMPANION_DOWNLOAD_BASE;
+  try {
+    const parsed = new URL(candidate);
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password) {
+      return candidate.replace(/\/+$/, '');
+    }
+  } catch {}
+  return DEFAULT_COMPANION_DOWNLOAD_BASE;
+}
+
+function buildCompanionDownloadMeta({ hubUrl, downloadBase = '', env = process.env } = {}) {
+  const base = resolveCompanionDownloadBase(downloadBase, env);
+  const cleanHub = String(hubUrl || '').trim().replace(/\/+$/, '');
+  return {
+    downloadBase: base,
+    deepLink: cleanHub ? `chattering-companion://connect?hub=${encodeURIComponent(cleanHub)}` : 'chattering-companion://connect',
+    downloads: {
+      macArm64: `${base}/Chattering-Companion-mac-arm64.dmg`,
+      macX64: `${base}/Chattering-Companion-mac-x64.dmg`,
+      winX64: `${base}/Chattering-Companion-win-x64.exe`,
+      linuxX64: `${base}/Chattering-Companion-linux-x64.tar.gz`,
+      linuxArm64: `${base}/Chattering-Companion-linux-arm64.tar.gz`,
+    },
+    command: cleanHub ? `chattering companion --hub ${cleanHub}` : 'chattering companion',
+    npxCommand: cleanHub ? `npx --yes github:MaximeRivest/chattering companion --hub ${cleanHub}` : 'npx --yes github:MaximeRivest/chattering companion',
+    nodeCommand: cleanHub ? `node companion/desktop-companion.js --hub ${cleanHub}` : 'node companion/desktop-companion.js',
+  };
+}
 
 // hub-own: checks whether this hub installation bundles a static chattering.apk file beside server.js
 function hasBundledApk() {
@@ -344,6 +376,7 @@ function createTeamAdminRoutes({
   qrSvgFn = null,
   androidApkUrl = '',
   androidVersion = '',
+  companionDownloadBase = '',
   hasLocalApk = hasBundledApk,
   env = process.env,
   onSettingsChanged = () => {},
@@ -740,11 +773,7 @@ function createTeamAdminRoutes({
       },
       oidcEnabled,
       oidcName,
-      companion: {
-        command: `chattering companion --hub ${hubUrl}`,
-        npxCommand: `npx --yes github:MaximeRivest/chattering companion --hub ${hubUrl}`,
-        nodeCommand: `node companion/desktop-companion.js --hub ${hubUrl}`,
-      },
+      companion: buildCompanionDownloadMeta({ hubUrl, downloadBase: companionDownloadBase, env }),
     };
   }
 
@@ -1176,6 +1205,9 @@ function createTeamAdminRoutes({
 }
 
 module.exports = {
+  DEFAULT_COMPANION_DOWNLOAD_BASE,
+  resolveCompanionDownloadBase,
+  buildCompanionDownloadMeta,
   createTeamAdminRoutes,
   inspectHubBackupInfo,
   inspectHubBackupInfoAsync,
