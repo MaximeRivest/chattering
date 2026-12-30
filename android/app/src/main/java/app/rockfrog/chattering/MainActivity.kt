@@ -266,6 +266,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onRemoteStop(localId: String, remoteId: String) {
+            MeetingRecorderService.handleRemoteStop(this@MainActivity, localId, remoteId)
+            tellPageMeetingStatus()
+        }
+
+        @JavascriptInterface
         fun kickUpload() {
             MeetingRecorderService.instance?.kickUploadQueue(force = true)
         }

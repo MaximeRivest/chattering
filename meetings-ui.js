@@ -159,10 +159,11 @@
             if (!remoteId) continue;
             b.setSpoolRemoteId(s.localId, remoteId);
           }
+          let remoteStopped = false;
           for (const c of (s.chunks || [])) {
             const pcmBase64 = b.readSpoolPcm(s.localId, c.pcmName);
             if (pcmBase64) {
-              await post('/api/meetings/chunk', {
+              const chunkResp = await post('/api/meetings/chunk', {
                 id: remoteId,
                 track: c.track || 'mic',
                 startSec: Number(c.startSec) || 0,
@@ -170,9 +171,17 @@
                 isSpeech: c.isSpeech !== false,
                 pcmBase64,
               });
+              if (chunkResp && chunkResp.remoteStopped) {
+                if (typeof b.onRemoteStop === 'function') b.onRemoteStop(s.localId, remoteId);
+                else b.ackSpoolDone(s.localId);
+                remoteStopped = true;
+                finishedAny = true;
+                break;
+              }
             }
             b.ackSpoolChunk(s.localId, c.metaName, c.pcmName);
           }
+          if (remoteStopped) continue;
           // Re-read phone status fresh AFTER chunk uploads (call may have ended mid-upload!)
           const liveSt = readPhoneStatus() || st;
           const stillRec = liveSt.mode === 'recording' && liveSt.localId === s.localId;

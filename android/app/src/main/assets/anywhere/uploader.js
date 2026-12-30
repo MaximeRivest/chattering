@@ -339,6 +339,7 @@
             didAny = true;
           }
 
+          let remoteStopped = false;
           for (const c of chunks) {
             if (stopped) break;
             const b64 = bg.readSpoolPcm(s.localId, c.pcmName);
@@ -346,7 +347,7 @@
               bg.ackSpoolChunk(s.localId, c.metaName, c.pcmName);
               continue;
             }
-            await tunnelPostJson(t, '/api/meetings/chunk', {
+            const chunkResp = await tunnelPostJson(t, '/api/meetings/chunk', {
               id: remoteId,
               track: c.track || 'mic',
               startSec: Number(c.startSec) || 0,
@@ -354,10 +355,19 @@
               isSpeech: c.isSpeech !== false,
               pcmBase64: b64,
             });
+            if (chunkResp && chunkResp.remoteStopped) {
+              if (typeof bg.onRemoteStop === 'function') bg.onRemoteStop(s.localId, remoteId);
+              else bg.ackSpoolDone(s.localId);
+              remoteStopped = true;
+              noteProgress();
+              didAny = true;
+              break;
+            }
             bg.ackSpoolChunk(s.localId, c.metaName, c.pcmName);
             noteProgress();
             didAny = true;
           }
+          if (remoteStopped) continue;
 
           if (s.finished && !s.active) {
             // Confirm no newly written chunk landed while we were uploading.

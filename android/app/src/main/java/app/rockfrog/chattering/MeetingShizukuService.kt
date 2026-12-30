@@ -48,7 +48,7 @@ class MeetingShizukuService @Keep constructor(private val injectedCtx: Context?)
         // active mic speech with zero downlink samples (never while ringing/waiting!).
         private const val DOWNLINK_FALLBACK_AFTER_MIC_MS = 15_000L
 
-        private val KNOWN_CALL_APPS = mapOf(
+        private val DEDICATED_CALL_APPS = mapOf(
             "com.facebook.orca" to "Messenger",
             "com.facebook.mlite" to "Messenger",
             "com.facebook.katana" to "Messenger",
@@ -65,11 +65,16 @@ class MeetingShizukuService @Keep constructor(private val injectedCtx: Context?)
             "org.telegram.messenger.web" to "Telegram",
             "com.viber.voip" to "Viber",
             "com.skype.raider" to "Skype",
+        )
+
+        private val BROWSER_CALL_APPS = mapOf(
             "com.android.chrome" to "Browser call",
             "com.sec.android.app.sbrowser" to "Browser call",
             "org.mozilla.firefox" to "Browser call",
             "com.brave.browser" to "Browser call",
         )
+
+        private val KNOWN_CALL_APPS = DEDICATED_CALL_APPS + BROWSER_CALL_APPS
     }
 
     private val lock = Any()
@@ -227,18 +232,66 @@ class MeetingShizukuService @Keep constructor(private val injectedCtx: Context?)
         } catch (_: Throwable) {}
     }
 
-    private fun detectActiveCall(ctx: Context): Triple<String, String?, Int> {
+    private fun isPlaybackActive(
+        p: Any,
+        isActiveMethod: java.lang.reflect.Method?,
+        getStateMethod: java.lang.reflect.Method?,
+    ): Boolean {
+        if (isActiveMethod != null) {
+            try {
+                (isActiveMethod.invoke(p) as? Boolean)?.let { return it }
+            } catch (_: Throwable) {}
+        }
+        if (getStateMethod != null) {
+            try {
+                // AudioPlaybackConfiguration.PLAYER_STATE_STARTED == 2
+                (getStateMethod.invoke(p) as? Int)?.let { return it == 2 }
+            } catch (_: Throwable) {}
+        }
+        return p.toString().contains("state:started")
+    }
+
+    private fun isSoundPoolPlayer(
+        p: Any,
+        getTypeMethod: java.lang.reflect.Method?,
+    ): Boolean {
+        if (getTypeMethod != null) {
+            try {
+                // AudioPlaybackConfiguration.PLAYER_TYPE_JAM_SOUNDPOOL == 3
+                (getTypeMethod.invoke(p) as? Int)?.let { return it == 3 }
+            } catch (_: Throwable) {}
+        }
+        return p.toString().contains("SoundPool")
+    }
+
+    private data class CallDetection(
+        val kind: String,
+        val appName: String?,
+        val audioMode: Int,
+        val voipPkg: String? = null,
+        val activeRecCount: Int = 0,
+        val activeVoipPlayCount: Int = 0,
+    )
+
+    private fun detectActiveCall(ctx: Context): CallDetection {
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val mode = try { am.mode } catch (_: Throwable) { AudioManager.MODE_NORMAL }
         if (mode == AudioManager.MODE_IN_CALL) {
-            return Triple("cellular", "Phone call", mode)
+            return CallDetection("cellular", "Phone call", mode)
         }
 
-        // Inspect active VoIP playback & recording streams (Messenger, WhatsApp, Zoom, Meet, Slack, Discord)
+        // Inspect active VoIP playback & recording streams (Messenger, WhatsApp, Zoom, Meet, Slack, Discord).
+        // As uid 2000 (MODIFY_AUDIO_ROUTING), getActivePlaybackConfigurations() includes idle/paused
+        // SoundPools and MediaPlayers; we must require an actually started, non-SoundPool
+        // USAGE_VOICE_COMMUNICATION stream (never USAGE_VOICE_COMMUNICATION_SIGNALLING tones).
         val pm = ctx.packageManager
         val myPkg = "app.rockfrog.chattering"
-        var voipPkg: String? = null
         var chatteringActive = false
+
+        val recordingPkgs = LinkedHashSet<String>()
+        var recDedicatedPkg: String? = null
+        var recBrowserPkg: String? = null
+        var recAnyPkg: String? = null
 
         try {
             val recs = am.activeRecordingConfigurations
@@ -250,39 +303,64 @@ class MeetingShizukuService @Keep constructor(private val injectedCtx: Context?)
                 if (uid == Process.myUid() || uid < 10000) continue
                 val pkgs = try { pm.getPackagesForUid(uid) } catch (_: Throwable) { null } ?: continue
                 if (pkgs.any { it == myPkg }) { chatteringActive = true; continue }
-                val known = pkgs.firstOrNull { KNOWN_CALL_APPS.containsKey(it) }
-                if (known != null) { voipPkg = known; break }
-                if (voipPkg == null && mode == AudioManager.MODE_IN_COMMUNICATION) voipPkg = pkgs.firstOrNull()
+                recordingPkgs.addAll(pkgs)
+                if (recDedicatedPkg == null) recDedicatedPkg = pkgs.firstOrNull { DEDICATED_CALL_APPS.containsKey(it) }
+                if (recBrowserPkg == null) recBrowserPkg = pkgs.firstOrNull { BROWSER_CALL_APPS.containsKey(it) }
+                if (recAnyPkg == null) recAnyPkg = pkgs.firstOrNull()
             }
         } catch (_: Throwable) {}
 
-        var hasVoipPlayback = false
+        var activeVoipPlayCount = 0
+        var playDedicatedPkg: String? = null
+        var playBrowserPkg: String? = null
+        var playAnyPkg: String? = null
+
         try {
             val plays = am.activePlaybackConfigurations
-            val getUid = plays.firstOrNull()?.javaClass?.let { cls ->
-                try { cls.getMethod("getClientUid") } catch (_: Throwable) { null }
-            }
+            val sampleCls = plays.firstOrNull()?.javaClass
+            val getUid = sampleCls?.let { cls -> try { cls.getMethod("getClientUid") } catch (_: Throwable) { null } }
+            val isActiveM = sampleCls?.let { cls -> try { cls.getMethod("isActive") } catch (_: Throwable) { null } }
+            val getStateM = sampleCls?.let { cls -> try { cls.getMethod("getPlayerState") } catch (_: Throwable) { null } }
+            val getTypeM = sampleCls?.let { cls -> try { cls.getMethod("getPlayerType") } catch (_: Throwable) { null } }
             for (p in plays) {
-                val usage = p.audioAttributes.usage
-                if (usage != AudioAttributes.USAGE_VOICE_COMMUNICATION &&
-                    usage != AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING) continue
+                if (p.audioAttributes.usage != AudioAttributes.USAGE_VOICE_COMMUNICATION) continue
+                if (!isPlaybackActive(p, isActiveM, getStateM)) continue
+                if (isSoundPoolPlayer(p, getTypeM)) continue
                 val uid = try { getUid?.invoke(p) as? Int ?: -1 } catch (_: Throwable) { -1 }
                 if (uid == Process.myUid()) continue
                 val pkgs = if (uid >= 10000) try { pm.getPackagesForUid(uid) } catch (_: Throwable) { null } else null
                 if (pkgs != null && pkgs.any { it == myPkg }) { chatteringActive = true; continue }
-                hasVoipPlayback = true
-                if (voipPkg == null && pkgs != null) {
-                    voipPkg = pkgs.firstOrNull { KNOWN_CALL_APPS.containsKey(it) } ?: pkgs.firstOrNull()
+                activeVoipPlayCount++
+                if (pkgs != null) {
+                    if (playDedicatedPkg == null) playDedicatedPkg = pkgs.firstOrNull { DEDICATED_CALL_APPS.containsKey(it) }
+                    if (playBrowserPkg == null) playBrowserPkg = pkgs.firstOrNull { BROWSER_CALL_APPS.containsKey(it) }
+                    if (playAnyPkg == null) playAnyPkg = pkgs.firstOrNull()
                 }
             }
         } catch (_: Throwable) {}
 
-        if (mode == AudioManager.MODE_IN_COMMUNICATION || (hasVoipPlayback && voipPkg != null)) {
-            if (voipPkg == null && chatteringActive) return Triple("idle", null, mode)
+        if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+            val voipPkg = recDedicatedPkg ?: playDedicatedPkg ?: recBrowserPkg ?: playBrowserPkg ?: recAnyPkg ?: playAnyPkg
+            if (voipPkg == null && chatteringActive) {
+                return CallDetection("idle", null, mode, null, recordingPkgs.size, activeVoipPlayCount)
+            }
             val appName = voipPkg?.let { KNOWN_CALL_APPS[it] ?: friendlyLabel(ctx, it) } ?: "Voice call"
-            return Triple("voip", appName, mode)
+            return CallDetection("voip", appName, mode, voipPkg, recordingPkgs.size, activeVoipPlayCount)
         }
-        return Triple("idle", null, mode)
+
+        // Outside MODE_IN_COMMUNICATION (e.g. speakerphone VoIP on OEMs that stay in MODE_NORMAL),
+        // only trust an actively started, non-SoundPool USAGE_VOICE_COMMUNICATION stream belonging
+        // to a known call app (and for browsers, also require active mic capture from that browser).
+        if (activeVoipPlayCount > 0) {
+            val knownPkg = playDedicatedPkg
+                ?: recDedicatedPkg
+                ?: playBrowserPkg?.takeIf { recordingPkgs.contains(it) }
+            if (knownPkg != null) {
+                val appName = KNOWN_CALL_APPS[knownPkg] ?: friendlyLabel(ctx, knownPkg)
+                return CallDetection("voip", appName, mode, knownPkg, recordingPkgs.size, activeVoipPlayCount)
+            }
+        }
+        return CallDetection("idle", null, mode, null, recordingPkgs.size, activeVoipPlayCount)
     }
 
     private fun friendlyLabel(ctx: Context, pkg: String): String = try {
@@ -302,10 +380,13 @@ class MeetingShizukuService @Keep constructor(private val injectedCtx: Context?)
         out.put("lastError", lastError)
         try {
             val ctx = shellContext()
-            val (kind, app, audioMode) = detectActiveCall(ctx)
-            out.put("audioMode", audioMode)
-            out.put("callKind", kind)
-            if (app != null) out.put("sourceApp", app)
+            val det = detectActiveCall(ctx)
+            out.put("audioMode", det.audioMode)
+            out.put("callKind", det.kind)
+            if (det.appName != null) out.put("sourceApp", det.appName)
+            if (det.voipPkg != null) out.put("voipPkg", det.voipPkg)
+            out.put("activeRecCount", det.activeRecCount)
+            out.put("activeVoipPlayCount", det.activeVoipPlayCount)
         } catch (t: Throwable) {
             out.put("callKind", "idle")
             out.put("statusError", t.message ?: t.javaClass.simpleName)

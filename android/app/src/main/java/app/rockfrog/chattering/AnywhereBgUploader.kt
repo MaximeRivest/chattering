@@ -280,6 +280,11 @@ class AnywhereBgUploader(
         }
 
         @JavascriptInterface
+        fun onRemoteStop(localId: String, remoteId: String) {
+            MeetingRecorderService.handleRemoteStop(appContext, localId, remoteId)
+        }
+
+        @JavascriptInterface
         fun isRecording(): Boolean = isRecordingNow()
 
         @JavascriptInterface

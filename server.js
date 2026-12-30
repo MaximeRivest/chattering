@@ -14221,6 +14221,14 @@ async function meetingsRoute(u, req, res, identity) {
     return json(res, 200, { ok: true, meeting });
   }
   if (at === '/api/meetings/chunk') {
+    const cur = await meetingsOp(lib, 'get', bid, { transcript: false }).catch(e => (e && e.status === 404 ? { missing: true } : null));
+    if (cur && cur.missing) {
+      return json(res, 200, { ok: true, turn: null, remoteStopped: true, remoteStatus: 'deleted' });
+    }
+    const st = cur && cur.meeting && cur.meeting.status;
+    if (st && st !== 'recording') {
+      return json(res, 200, { ok: true, turn: null, remoteStopped: true, remoteStatus: st });
+    }
     const track = body.track === 'mic' ? 'mic' : 'system';
     const pcm = Buffer.from(String(body.pcmBase64 || ''), 'base64');
     const out = await meetingPipeline.ingestChunk(lib, bid, {

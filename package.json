@@ -1,7 +1,7 @@
 {
   "name": "chattering",
   "version": "0.1.7",
-  "androidApp": "0.3.29",
+  "androidApp": "0.3.30",
   "private": true,
   "bin": {
     "chattering": "./chattering",

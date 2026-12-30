@@ -198,6 +198,7 @@ class MeetingRecorderService : Service() {
                 .put("canUploadDirect", svc?.canUploadDirectNow() ?: false)
                 .put("bgUploader", true)
                 .put("bgUploadState", svc?.anywhereUploader?.state ?: "idle")
+                .put("suppressedCallKind", svc?.suppressedCallKind ?: JSONObject.NULL)
                 .put("lastError", svc?.lastError ?: "")
             return j.toString()
         }
@@ -285,6 +286,21 @@ class MeetingRecorderService : Service() {
             if (!localId.matches(Regex("[a-zA-Z0-9_-]{3,64}"))) return
             File(spoolRoot(ctx), localId).deleteRecursively()
         }
+
+        fun handleRemoteStop(ctx: Context, localId: String, remoteId: String?) {
+            val svc = instance
+            val cur = svc?.activeSession
+            if (svc != null && cur != null &&
+                (cur.localId == localId || (!remoteId.isNullOrEmpty() && cur.remoteId == remoteId))
+            ) {
+                android.util.Log.i("MeetingRecorder", "remote stop acknowledged for ${cur.localId} (${cur.remoteId})")
+                svc.finishActiveSession(discard = true, manual = true, remoteAlreadyStopped = true)
+            }
+            if (localId.matches(Regex("[a-zA-Z0-9_-]{3,64}"))) {
+                File(spoolRoot(ctx), localId).deleteRecursively()
+            }
+            svc?.notifyPageStatus()
+        }
     }
 
     private data class RecordingSession(
@@ -316,6 +332,8 @@ class MeetingRecorderService : Service() {
     @Volatile private var shizukuBindAttemptAt: Long = 0L
     @Volatile private var lastError: String = ""
     @Volatile private var callQuietSince: Long = 0L
+    @Volatile private var suppressedCallKind: String? = null
+    @Volatile private var suppressedIdleSince: Long = 0L
     @Volatile private var directFailing: Boolean = false
 
     private val uploaderWake = LinkedBlockingQueue<Boolean>()
@@ -402,8 +420,8 @@ class MeetingRecorderService : Service() {
                 val title = intent?.getStringExtra(EXTRA_TITLE)?.trim().orEmpty().ifEmpty { "In-person meeting" }
                 startManualSession(title)
             }
-            ACTION_STOP -> finishActiveSession(discard = false)
-            ACTION_DISCARD -> finishActiveSession(discard = true)
+            ACTION_STOP -> finishActiveSession(discard = false, manual = true)
+            ACTION_DISCARD -> finishActiveSession(discard = true, manual = true)
             else -> refreshStandbyState()
         }
         kickUploadQueue()
@@ -483,18 +501,32 @@ class MeetingRecorderService : Service() {
                     val sourceApp = st.optString("sourceApp", if (callKind == "cellular") "Phone call" else "Voice call")
                     val frogOn = FrogCallService.onCall
 
+                    val sup = suppressedCallKind
+                    if (sup != null) {
+                        if (callKind != sup) {
+                            if (suppressedIdleSince == 0L) suppressedIdleSince = System.currentTimeMillis()
+                            else if (System.currentTimeMillis() - suppressedIdleSince >= CALL_END_GRACE_MS) {
+                                android.util.Log.i("MeetingRecorder", "clearing manual-stop suppression for $sup (now $callKind)")
+                                suppressedCallKind = null
+                                suppressedIdleSince = 0L
+                            }
+                        } else {
+                            suppressedIdleSince = 0L
+                        }
+                    }
+
                     val cur = activeSession
                     if (cur != null && cur.captureMode == "auto") {
-                        if (callKind == "idle" || frogOn) {
+                        if (callKind == "idle" || callKind != cur.captureKind || frogOn) {
                             if (callQuietSince == 0L) callQuietSince = System.currentTimeMillis()
                             else if (System.currentTimeMillis() - callQuietSince >= CALL_END_GRACE_MS) {
-                                android.util.Log.i("MeetingRecorder", "call ended (${cur.sourceApp}); finalizing session ${cur.localId}")
+                                android.util.Log.i("MeetingRecorder", "call ended (${cur.sourceApp}, now $callKind); finalizing session ${cur.localId}")
                                 finishActiveSession(discard = false)
                             }
                         } else {
                             callQuietSince = 0L
                         }
-                    } else if (cur == null && isAutoRecordEnabled(this) && !frogOn && (callKind == "cellular" || callKind == "voip")) {
+                    } else if (cur == null && isAutoRecordEnabled(this) && !frogOn && (callKind == "cellular" || callKind == "voip") && callKind != suppressedCallKind) {
                         android.util.Log.i("MeetingRecorder", "call detected: kind=$callKind app=$sourceApp")
                         startShizukuSession(callKind, sourceApp, captureMode = "auto")
                     }
@@ -648,23 +680,32 @@ class MeetingRecorderService : Service() {
     }
 
     @Synchronized
-    private fun finishActiveSession(discard: Boolean) {
+    private fun finishActiveSession(discard: Boolean, manual: Boolean = false, remoteAlreadyStopped: Boolean = false) {
         val s = activeSession ?: return
         activeSession = null
         mode = "idle"
-        s.discarded = discard
+        s.discarded = discard || remoteAlreadyStopped
+        if (manual && s.captureMode == "auto") {
+            suppressedCallKind = s.captureKind
+            suppressedIdleSince = 0L
+            android.util.Log.i("MeetingRecorder", "manually stopped auto session (${s.captureKind}/${s.sourceApp}); suppressing restart until call ends")
+        }
         // Stop capture first so the Shizuku writers close their pipe write ends and
         // pumpPipe can drain any remaining buffered frames cleanly to EOF before flush.
         try { shizukuCapture?.stopCapture() } catch (_: Throwable) {}
         try { s.localMicRecord?.stop() } catch (_: Throwable) {}
-        if (!discard) {
+        if (!discard && !remoteAlreadyStopped) {
             try { s.micPipeThread?.join(600) } catch (_: InterruptedException) {}
             try { s.sysPipeThread?.join(600) } catch (_: InterruptedException) {}
         }
         s.stopped = true
         try { s.micPipeRead?.close() } catch (_: Throwable) {}
         try { s.sysPipeRead?.close() } catch (_: Throwable) {}
-        if (!discard) {
+        if (remoteAlreadyStopped) {
+            // The server already finalized or discarded this meeting; drop local spool without
+            // sending a duplicate /finish or /discard request.
+            s.spoolDir.deleteRecursively()
+        } else if (!discard) {
             s.micSegmenter?.flush()
             s.sysSegmenter?.flush()
             writeSessionMeta(s, finished = true, discarded = false)
@@ -684,7 +725,7 @@ class MeetingRecorderService : Service() {
         releaseWakeLock()
         enterForeground(recording = false, includeMicType = false)
         notifyPageStatus()
-        kickUploadQueue(force = true)
+        if (!remoteAlreadyStopped) kickUploadQueue(force = true)
     }
 
     private fun readExistingRemoteId(dir: File): String? {
@@ -873,22 +914,30 @@ class MeetingRecorderService : Service() {
                 didAny = true
             }
 
+            var remoteStopped = false
             for (cf in chunkFiles) {
                 val cj = try { JSONObject(cf.readText()) } catch (_: Throwable) { cf.delete(); continue }
                 val pcmFile = File(dir, cj.optString("pcmName", ""))
                 if (!pcmFile.exists()) { cf.delete(); continue }
                 val b64 = Base64.encodeToString(pcmFile.readBytes(), Base64.NO_WRAP)
-                postJson(base, headers, "/api/meetings/chunk", JSONObject()
+                val resp = postJson(base, headers, "/api/meetings/chunk", JSONObject()
                     .put("id", remoteId)
                     .put("track", cj.optString("track", "mic"))
                     .put("startSec", cj.optDouble("startSec", 0.0))
                     .put("endSec", cj.optDouble("endSec", 0.0))
                     .put("isSpeech", cj.optBoolean("isSpeech", true))
                     .put("pcmBase64", b64))
+                if (resp.optBoolean("remoteStopped", false)) {
+                    handleRemoteStop(this, localId, remoteId)
+                    remoteStopped = true
+                    didAny = true
+                    break
+                }
                 pcmFile.delete()
                 cf.delete()
                 didAny = true
             }
+            if (remoteStopped) continue
 
             if (finished && (activeSession == null || activeSession?.localId != localId)) {
                 postJson(base, headers, "/api/meetings/finish", JSONObject()

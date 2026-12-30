@@ -361,6 +361,37 @@ test('meetings E2E: Spark device auto-record -> Parakeet + Sortformer + cross-me
     assert.equal(imp.status, 200, imp.text);
     assert.equal(imp.data.meeting.status, 'ready');
     assert.equal(imp.data.meeting.speakers['system:speaker_0'].name, 'Sarah');
+
+    // 8. Remote stop feedback: /api/meetings/chunk returns remoteStopped=true once a meeting is
+    // finalized, discarded, or missing so a phone recorder halts on the next chunk.
+    const lateReady = await apiJson('/api/meetings/chunk', {
+      method: 'POST',
+      body: { id: imp.data.meeting.id, track: 'mic', startSec: 5, endSec: 7, isSpeech: true, pcmBase64: makeTone(1, 300).toString('base64') },
+    });
+    assert.equal(lateReady.status, 200, lateReady.text);
+    assert.equal(lateReady.data.remoteStopped, true);
+    assert.equal(lateReady.data.remoteStatus, 'ready');
+
+    const startedDisc = await apiJson('/api/meetings/start', { method: 'POST', body: { title: 'Bogus auto', sourceApp: 'Epic Games' } });
+    assert.equal(startedDisc.status, 200, startedDisc.text);
+    const discId = startedDisc.data.meeting.id;
+    const discRes = await apiJson('/api/meetings/discard', { method: 'POST', body: { id: discId } });
+    assert.equal(discRes.status, 200, discRes.text);
+    const lateDisc = await apiJson('/api/meetings/chunk', {
+      method: 'POST',
+      body: { id: discId, track: 'mic', startSec: 0, endSec: 2, isSpeech: true, pcmBase64: makeTone(1, 300).toString('base64') },
+    });
+    assert.equal(lateDisc.status, 200, lateDisc.text);
+    assert.equal(lateDisc.data.remoteStopped, true);
+    assert.equal(lateDisc.data.remoteStatus, 'discarded');
+
+    const lateMissing = await apiJson('/api/meetings/chunk', {
+      method: 'POST',
+      body: { id: '2026-12-30-0000-does-not-exist', track: 'mic', startSec: 0, endSec: 2, isSpeech: true, pcmBase64: makeTone(1, 300).toString('base64') },
+    });
+    assert.equal(lateMissing.status, 200, lateMissing.text);
+    assert.equal(lateMissing.data.remoteStopped, true);
+    assert.equal(lateMissing.data.remoteStatus, 'deleted');
   } finally {
     srvProc.kill('SIGTERM');
     await new Promise(r => srvProc.once('exit', r));
