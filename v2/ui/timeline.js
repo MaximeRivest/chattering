@@ -1972,6 +1972,63 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet, liveReadSet
     return delegsByNode.get(ans.id) || [];
   };
 
+  const canonicalPersonId = id => {
+    if (!id) return '';
+    try {
+      if (typeof window !== 'undefined' && typeof window.chatteringPersonId === 'function') {
+        return String(window.chatteringPersonId(id) || id);
+      }
+    } catch {}
+    return String(id);
+  };
+  const resolveAuthorProfile = (node) => {
+    if (!node || typeof node.author !== 'string' || !node.author.startsWith('user:')) return null;
+    const rawId = node.author.slice(5);
+    const cid = canonicalPersonId(rawId);
+    const fromNode = node.authorUser && typeof node.authorUser === 'object' ? node.authorUser : null;
+    const participants = (store.conversation && store.conversation.meta && Array.isArray(store.conversation.meta.participants))
+      ? store.conversation.meta.participants
+      : [];
+    const fromPart = participants.find(p => p && canonicalPersonId(p.id) === cid) || null;
+    const rosterUsers = (typeof window !== 'undefined' && window.peopleState && Array.isArray(window.peopleState.users))
+      ? window.peopleState.users
+      : [];
+    const fromRoster = rosterUsers.find(u => u && canonicalPersonId(u.id) === cid) || null;
+    const name = (fromRoster && fromRoster.name) || (fromNode && fromNode.name) || (fromPart && fromPart.name) || (node.meta && node.meta.authorName) || rawId;
+    const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    const fallbackGlyph = parts.length >= 2 ? (parts[0][0] + parts[parts.length - 1][0]).toUpperCase() : String(name || '?').slice(0, 1).toUpperCase();
+    const glyph = (fromRoster && fromRoster.glyph) || (fromNode && fromNode.glyph) || (fromPart && fromPart.glyph) || fallbackGlyph || '?';
+    const color = (fromRoster && fromRoster.color) || (fromNode && fromNode.color) || (fromPart && fromPart.color) || '#5d6d7e';
+    const scope = (fromRoster && fromRoster.scope) || (fromNode && fromNode.scope) || (fromPart && fromPart.scope) || 'household';
+    const avatarHash = (fromRoster && fromRoster.avatar) || (fromNode && fromNode.avatar) || (fromPart && fromPart.avatar) || '';
+    const avatarUrl = /^[a-f0-9]{64}$/.test(String(avatarHash || ''))
+      ? `/api/users/avatar?id=${encodeURIComponent((fromRoster && fromRoster.id) || (fromNode && fromNode.id) || rawId)}&v=${avatarHash}`
+      : '';
+    const isSelf = typeof window !== 'undefined' && typeof window.chatteringIsSelf === 'function'
+      ? Boolean(window.chatteringIsSelf(cid))
+      : false;
+    return { id: cid, rawId, name, glyph, color, scope, avatarUrl, isSelf };
+  };
+  const distinctHumanIds = new Set();
+  for (const n of store.nodes.values()) {
+    if (n && n.kind === 'user' && typeof n.author === 'string' && n.author.startsWith('user:')) {
+      const cid = canonicalPersonId(n.author.slice(5));
+      if (cid) distinctHumanIds.add(cid);
+    }
+  }
+  const convParticipants = (store.conversation && store.conversation.meta && Array.isArray(store.conversation.meta.participants))
+    ? store.conversation.meta.participants
+    : [];
+  for (const p of convParticipants) {
+    if (p && p.id) {
+      const cid = canonicalPersonId(p.id);
+      if (cid) distinctHumanIds.add(cid);
+    }
+  }
+  const isMultiHuman = distinctHumanIds.size > 1;
+  const viewerMe = typeof window !== 'undefined' ? (window.chatteringMe || (window.peopleState && window.peopleState.me) || null) : null;
+  const isReadOnlyGuest = Boolean(!canAct && viewerMe && (viewerMe.scope === 'guest' || viewerMe.role === 'guest'));
+
   for (let i = 0; i < path.length; i++) {
     const node = path[i];
 
@@ -2012,7 +2069,9 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet, liveReadSet
       const isLong = shouldFoldUserText(node.text);
       const isExpanded = isLong && Boolean(openDetailsSet.get('user-expand:' + node.id));
       const hasNextReply = Boolean(path[i + 1] && (path[i + 1].kind === 'assistant' || path[i + 1].kind === 'merge'));
-      const sig = nodeSignature(node, null, `sib:${sibIdx}/${siblings.length}|fold:${isLong ? (isExpanded ? 'open' : 'shut') : 'none'}|nr:${hasNextReply ? 1 : 0}`);
+      const authorProfile = isMultiHuman ? resolveAuthorProfile(node) : null;
+      const authorSig = authorProfile ? `${authorProfile.id}:${authorProfile.name}:${authorProfile.isSelf ? 1 : 0}` : '';
+      const sig = nodeSignature(node, null, `sib:${sibIdx}/${siblings.length}|fold:${isLong ? (isExpanded ? 'open' : 'shut') : 'none'}|nr:${hasNextReply ? 1 : 0}|mp:${isMultiHuman ? 1 : 0}|au:${authorSig}|rg:${isReadOnlyGuest ? 1 : 0}`);
       rows.push({
         key: `user:${node.id}`,
         sig,
@@ -2084,20 +2143,16 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet, liveReadSet
 
           const foldCls = isLong ? (isExpanded ? ' is-expanded' : ' is-folded') : '';
           const hasCopy = Boolean(rawText || (node.parts || []).some(p => p && p.kind === 'pasted' && p.text));
-          const authorLabel = (() => {
-            if (!node.author || typeof node.author !== 'string' || !node.author.startsWith('user:')) return '';
-            const aid = node.author.slice(5);
-            const participants = (store.conversation && store.conversation.meta && Array.isArray(store.conversation.meta.participants))
-              ? store.conversation.meta.participants
-              : [];
-            const hit = participants.find(p => p && String(p.id) === aid);
-            const name = (hit && hit.name) || (node.meta && node.meta.authorName) || '';
-            return name || (participants.length > 1 ? aid : '');
-          })();
-          const authorHtml = authorLabel ? `<div class="turn-user-author" title="Sent by ${esc(authorLabel)}">${esc(authorLabel)}</div>` : '';
+          const authorHtml = authorProfile ? `
+            <div class="turn-user-author${authorProfile.isSelf ? ' is-self' : ''}" data-author-id="${esc(authorProfile.id)}" title="Sent by ${esc(authorProfile.name)}">
+              <span class="turn-author-avatar" style="--who:${esc(authorProfile.color)}" aria-hidden="true">${esc(authorProfile.glyph)}${authorProfile.avatarUrl ? `<img class="user-avatar" src="${esc(authorProfile.avatarUrl)}" alt="" loading="lazy">` : ''}</span>
+              <span class="turn-author-name">${esc(authorProfile.name)}</span>
+              ${authorProfile.scope === 'guest' ? '<span class="turn-author-role">guest</span>' : ''}
+            </div>
+          ` : '';
 
           return `
-            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}${foldCls}" data-node-id="${esc(node.id)}" data-node-kind="user">
+            <article class="turn-user${siblings.length > 1 ? ' has-siblings' : ''}${foldCls}${authorProfile ? ' has-author' : ''}" data-node-id="${esc(node.id)}" data-node-kind="user">
               ${stickyBarHtml}
               ${authorHtml}
               ${partsHtml ? `<div class="turn-user-parts">${partsHtml}</div>` : ''}
@@ -2109,7 +2164,7 @@ function buildRowDescriptors(store, approvalsByNode, openDetailsSet, liveReadSet
                 ${hasCopy ? `<button type="button" class="turn-action-btn" data-snippet-node="${esc(node.id)}" title="Save as reusable prompt snippet">snippet</button>` : ''}
                 ${canAct ? `<button type="button" class="turn-action-btn" data-edit-node="${esc(node.id)}" title="Edit and create a sibling branch">edit</button>` : ''}
                 ${canAct ? `<button type="button" class="turn-action-btn" data-branch-node="${esc(node.id)}" title="Continue a new branch from here inside this conversation">branch</button>` : ''}
-                <button type="button" class="turn-action-btn" data-fork-node="${esc(node.id)}" title="Duplicate conversation through this message into a separate conversation">fork</button>
+                ${isReadOnlyGuest ? '' : `<button type="button" class="turn-action-btn" data-fork-node="${esc(node.id)}" title="Fork into your own separate branch from this message">fork</button>`}
               </div>
             </article>
           `;

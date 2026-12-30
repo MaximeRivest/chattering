@@ -212,6 +212,8 @@ function createV2Bridge({
   remoteHandsRegistry = null,
   prepareRunEnv = null,
   releaseRunEnv = null,
+  resolveUser = null,
+  watchHooks = null,
   log = () => {},
 }) {
   const notebook = new MasterNotebook(dbPath);
@@ -258,9 +260,88 @@ function createV2Bridge({
 
   function notifyDeleted(convId) {
     invalidateOwnedNativeCache();
+    if (watchHooks && typeof watchHooks.onDeleted === 'function' && convId) {
+      try { watchHooks.onDeleted('v2:' + convId); } catch {}
+    }
     if (typeof onConversationDeleted === 'function' && convId) {
       try { onConversationDeleted(convId); } catch {}
     }
+  }
+
+  function safeResolvedUser(userId, fallback = null) {
+    const id = String(userId || '').trim();
+    if (!id) return null;
+    let rec = null;
+    if (typeof resolveUser === 'function') {
+      try { rec = resolveUser(id); } catch {}
+    }
+    if (rec && rec.id) {
+      return {
+        id: String(rec.id),
+        name: String(rec.name || ''),
+        ...(rec.glyph ? { glyph: String(rec.glyph) } : {}),
+        ...(rec.color ? { color: String(rec.color) } : {}),
+        ...(rec.scope ? { scope: String(rec.scope) } : {}),
+        ...(rec.avatar && /^[a-f0-9]{64}$/.test(String(rec.avatar)) ? { avatar: String(rec.avatar) } : {}),
+      };
+    }
+    if (fallback && typeof fallback === 'object') {
+      return {
+        id,
+        name: String(fallback.name || ''),
+        ...(fallback.glyph ? { glyph: String(fallback.glyph) } : {}),
+        ...(fallback.color ? { color: String(fallback.color) } : {}),
+        ...(fallback.scope ? { scope: String(fallback.scope) } : {}),
+        ...(fallback.avatar && /^[a-f0-9]{64}$/.test(String(fallback.avatar)) ? { avatar: String(fallback.avatar) } : {}),
+      };
+    }
+    return { id, name: '' };
+  }
+
+  function publicAuthorOf(identity) {
+    if (!identity || !identity.user || !identity.user.id) return null;
+    return safeResolvedUser(identity.user.id, {
+      name: identity.user.name || '',
+      glyph: identity.user.glyph || '',
+      color: identity.user.color || '',
+      scope: identity.user.scope || 'household',
+    });
+  }
+
+  function enrichSnapshotAuthors(snap) {
+    if (!snap || typeof snap !== 'object') return snap;
+    const conv = snap.conversation || null;
+    const nodes = Array.isArray(snap.nodes) ? snap.nodes : [];
+    const byId = new Map();
+    const existing = (conv && conv.meta && Array.isArray(conv.meta.participants))
+      ? conv.meta.participants
+      : [];
+    for (const p of existing) {
+      if (!p || !p.id) continue;
+      const resolved = safeResolvedUser(p.id, p);
+      if (resolved && !byId.has(resolved.id)) byId.set(resolved.id, resolved);
+    }
+    const enrichedNodes = nodes.map(n => {
+      if (!n || n.kind !== 'user' || typeof n.author !== 'string' || !n.author.startsWith('user:')) return n;
+      const rawId = n.author.slice(5);
+      const existingHit = existing.find(p => p && String(p.id) === rawId) || null;
+      const resolved = safeResolvedUser(rawId, existingHit);
+      if (resolved) {
+        if (!byId.has(resolved.id)) byId.set(resolved.id, resolved);
+        return { ...n, authorUser: resolved };
+      }
+      return n;
+    });
+    const participants = [...byId.values()];
+    const nextConv = conv
+      ? { ...conv, meta: { ...(conv.meta && typeof conv.meta === 'object' ? conv.meta : {}), participants } }
+      : conv;
+    return {
+      ...snap,
+      conversation: nextConv,
+      nodes: enrichedNodes,
+      participants,
+    };
   }
 
   function ownerIdOf(identity) {
@@ -1570,8 +1651,22 @@ function createV2Bridge({
         let cwd = String((isRemoteTarget && execTarget.cwd) || body.cwd || '');
         let projectId = isRemoteTarget ? String(body.projectId || '') : syncProjectName(cwd, body.projectId || '');
         if (!isRemoteTarget && cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
-        if (isGuest(identity) && !cwd && !projectId) {
-          return sendJson(res, 403, { error: 'Guests can only start conversations inside their shared project.' });
+        if (isGuest(identity)) {
+          if (!cwd && !projectId) {
+            return sendJson(res, 403, { error: 'Guests can only start conversations inside their shared project.' });
+          }
+          if (!cwd && projectId && typeof listSharedProjects === 'function') {
+            try {
+              const shared = await Promise.resolve(listSharedProjects(identity));
+              const match = Array.isArray(shared) ? shared.find(p => p && (p.name === projectId || p.id === projectId)) : null;
+              if (match && match.path) cwd = String(match.path);
+            } catch {}
+          }
+          if (cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
+          const probeConv = { id: '_new', projectId, cwd, ownerId: '', ownerAccount: '' };
+          if (!canActOnConversation(identity, probeConv)) {
+            return sendJson(res, 403, { error: 'You do not have permission to start new conversations in this project.' });
+          }
         }
         const pool = await getPool(identity, { project: projectId || null });
         let initMeta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : {};
@@ -2253,7 +2348,7 @@ function createV2Bridge({
           } else if (syncParam !== '0') {
             triggerBackgroundNativeSync(identity, conv);
           }
-          const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
+          const snap = enrichSnapshotAuthors(notebook.getConversationSnapshot(convId, { externalizeImages: true }));
           const srCfg = (typeof getStepRibbonConfig === 'function' ? getStepRibbonConfig() : null) || {};
           return sendJson(res, 200, {
             ...snap,
@@ -2402,6 +2497,25 @@ function createV2Bridge({
           });
         }
 
+        if (sub === 'watch' && method === 'GET') {
+          const convKey = 'v2:' + convId;
+          if (!watchHooks || typeof watchHooks.getWatch !== 'function') {
+            return sendJson(res, 200, { convId, key: convKey, watching: false, notifyOnReply: true, notifyOnArtifact: true, watcherCount: 0 });
+          }
+          const state = watchHooks.getWatch(identity, convKey, convId);
+          return sendJson(res, 200, state);
+        }
+
+        if (sub === 'watch' && method === 'PUT') {
+          const convKey = 'v2:' + convId;
+          if (!watchHooks || typeof watchHooks.setWatch !== 'function') {
+            return sendJson(res, 501, { error: 'Conversation watch is not available on this server.' });
+          }
+          const body = await readJsonBody(req);
+          const state = watchHooks.setWatch(identity, convKey, convId, body || {});
+          return sendJson(res, 200, { ok: true, ...state });
+        }
+
         if (sub === 'fork' && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await forkConversationForUser(identity, convId, {
@@ -2416,7 +2530,7 @@ function createV2Bridge({
 
         if (sub === 'sync-native' && method === 'POST') {
           const delta = await syncNativeForConversation(identity, conv, { force: true });
-          const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
+          const snap = enrichSnapshotAuthors(notebook.getConversationSnapshot(convId, { externalizeImages: true }));
           return sendJson(res, 200, { ...snap, syncedAdded: delta.added || 0, canAct: true });
         }
         if (!sub && method === 'PATCH') {
@@ -2550,9 +2664,7 @@ function createV2Bridge({
               }
             } catch {}
           }
-          const authorUser = identity && identity.user
-            ? { id: String(identity.user.id), name: String(identity.user.name || '') }
-            : null;
+          const authorUser = publicAuthorOf(identity);
           const result = await pool.coordinator.sendMessage(convId, {
             ...body,
             executionTarget: execTarget,
@@ -2977,9 +3089,7 @@ function createV2Bridge({
         if (memPart && memPart.text) effectiveParts.unshift(memPart);
       } catch {}
     }
-    const authorUser = identity && identity.user
-      ? { id: String(identity.user.id), name: String(identity.user.name || '') }
-      : null;
+    const authorUser = publicAuthorOf(identity);
     const res = await pool.coordinator.sendMessage(conv.id, {
       text,
       parts: effectiveParts,

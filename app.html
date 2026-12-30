@@ -3024,6 +3024,8 @@ if (!window.ListGroups) window.ListGroups = (() => {
 <script src="/collab-client.js"></script>
 <script src="/people.js"></script>
 <link rel="stylesheet" href="/people.css">
+<script src="/guest-portal-ui.js"></script>
+<link rel="stylesheet" href="/guest-portal.css">
 <script src="/push-ui.js"></script>
 <link rel="stylesheet" href="/push-ui.css">
 <script src="/anywhere-ui.js"></script>
@@ -3158,6 +3160,7 @@ function setRouteKind(kind) {
   // the draft and destroys the editor. Re-entering rebuilds from scratch.
   if (kind !== 'file' && kind !== 'files-project' && !besideFile && typeof fileWs !== 'undefined' && fileWs) closeFileWorkspace();
   if (kind !== 'v2' && typeof unmountV2Chat === 'function') unmountV2Chat();
+  if (kind !== 'portal' && window.GuestPortal) GuestPortal.unmount();
   if (kind !== 'artifacts' && window.ArtifactGallery) ArtifactGallery.unmountPage();
   const fromConversation = viewKind === 'conversation';
   const fromV2 = viewKind === 'v2';
@@ -3290,6 +3293,10 @@ function describeRoute(h) {
   const base = p => String(p || '').split('/').filter(Boolean).pop() || p;
   const json = s => { try { return JSON.parse(s.startsWith('{') ? s : dec(s)); } catch { return null; } };
   if (!h) return { kind: 'home', title: 'Gantt' };
+  if (h === 'portal' || h.startsWith('portal=')) {
+    const parsed = window.GuestPortal ? GuestPortal.parseHash(h) : null;
+    return { kind: 'portal', title: (parsed && parsed.project) ? `${parsed.project} · portal` : 'Project Portal' };
+  }
   if (h === 'v2') return { kind: 'v2', title: 'new conversation' };
   if (h.startsWith('v2=')) {
     const arg = dec(h.slice(3));
@@ -3334,6 +3341,10 @@ function describeRoute(h) {
 function goHome() {
   markSettingsClosed();
   if (progressStream) { progressStream.close(); progressStream = null; }
+  if (window.GuestPortal && GuestPortal.isGuest()) {
+    GuestPortal.applyChromeMode();
+    return GuestPortal.open();
+  }
   setRoute('home', '');
   renderTabList();
 }
@@ -3355,6 +3366,23 @@ function projectNameForRoot(root) {
 // The route dispatcher: one hash grammar for every view.
 function dispatchHash(h, { restore = false } = {}) {
   if (!h) return goHome();
+  if ((h === 'portal' || h.startsWith('portal=')) && window.GuestPortal) {
+    GuestPortal.applyChromeMode();
+    const parsed = GuestPortal.parseHash(h) || { project: '', tab: 'conversations' };
+    return GuestPortal.open(parsed);
+  }
+  if (window.GuestPortal && GuestPortal.isGuest()) {
+    GuestPortal.applyChromeMode();
+    if (h === 'settings' || h.startsWith('settings=')) return GuestPortal.open();
+    if (h.startsWith('project=')) {
+      const rawProj = h.slice(8);
+      const isArts = rawProj.endsWith('&artifacts');
+      const pname = isArts ? rawProj.slice(0, -10) : rawProj.split('&')[0];
+      let decProj = pname;
+      try { decProj = decodeURIComponent(pname); } catch {}
+      return GuestPortal.open({ project: decProj, tab: isArts ? 'artifacts' : 'conversations' });
+    }
+  }
   if (h === 'v2' || h.startsWith('v2=')) {
     const raw = h.startsWith('v2=') ? h.slice(3) : '';
     const [head, ...rest] = raw.split('&');
@@ -24463,6 +24491,18 @@ live.onmessage = ev => {
   if (d.type === 'artifact-thumb') { if (window.ArtifactGallery) ArtifactGallery.onThumbEvent(d); return; }
   if (d.type === 'artifact-enriched') { if (window.ArtifactGallery) ArtifactGallery.onEnrichedEvent(d); return; }
   if (d.type === 'artifacts-changed') { if (window.ArtifactGallery) ArtifactGallery.onChangedEvent(d); return; }
+  if (d.type === 'watch-activity') {
+    window.dispatchEvent(new CustomEvent('chattering:watch-activity', { detail: d }));
+    const viewingThis = Boolean(d.key && activeRel === d.key && (viewKind === 'v2' || viewKind === 'conversation') && !document.hidden);
+    if (!viewingThis && typeof toast === 'function') {
+      const title = d.title || 'Watched conversation';
+      const msg = d.kind === 'artifact'
+        ? `★ New artifact in “${title}”: ${(d.artifact && d.artifact.title) || d.summary || 'updated'}`
+        : `★ New reply in “${title}”${d.author && d.author.name ? ' (' + d.author.name + ')' : ''}`;
+      toast(msg, () => { if (d.key) open(d.key, 'reply'); }, 'ok');
+    }
+    return;
+  }
   if (d.type === 'delegation-update') { delegationUI.invalidate(); return; }
   if (d.type === 'timeline-titles') {
     for (const update of d.titles || []) {

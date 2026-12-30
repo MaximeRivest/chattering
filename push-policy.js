@@ -25,7 +25,7 @@ const FRESH_MS = 150 * 1000;        // a visible screen reports at least once a 
 // call: the frog calls the person (design/102, part 4): the Android app
 // rings as for a call; a browser shows it as an urgent notification.
 // plan: a plan's usage limit reached, or over (design/109): off unless the device turns it on.
-const KIND_PREF = { reply: 'replies', failed: 'problems', quiet: 'problems', question: 'questions', test: null, ask: null, call: null, plan: 'plans' };
+const KIND_PREF = { reply: 'replies', watch: 'replies', failed: 'problems', quiet: 'problems', question: 'questions', test: null, ask: null, call: null, plan: 'plans' };
 
 // ---- where each screen is ---------------------------------------------------
 // One row per live connection of the app (its event stream): whether the
@@ -119,6 +119,9 @@ function messageFor({ kind, key, title, excerpt, detail, count = 1, prefs = {}, 
     const lead = count > 1 ? `${count} answers ready` : '';
     const words = preview ? clip(excerpt, 180) : '';
     body = lead && words ? lead + ' · ' + words : lead || words || 'Reply ready';
+  } else if (kind === 'watch') {
+    const words = preview ? clip(excerpt || detail, 180) : '';
+    body = words || 'New activity in a watched conversation';
   } else if (kind === 'failed') body = preview && detail ? 'Stopped with an error: ' + clip(detail, 160) : 'Stopped with an error';
   else if (kind === 'question') body = preview && detail ? 'Waiting for you: ' + clip(detail, 160) : 'Waiting for your answer';
   else if (kind === 'quiet') body = preview && detail ? clip(detail, 180) : 'No news for a while';
