@@ -88,6 +88,11 @@ const ROUTES = {
   // Guests are restricted inside the handler to their shared project and paths (assertPathAccess).
   '/api/v2/*': 'guest',
   '/api/v2/ws': 'guest',
+  // Networked Remote Hands Bridge (design/122): personal laptop nodes & shared team GPU nodes.
+  // Never guests/walled; personal nodes strictly bound to ownerUserId (not even admins);
+  // team nodes require admin to enroll/manage and group membership to execute.
+  '/api/v2/remote-nodes': 'member',
+  '/api/v2/remote-nodes/*': 'member',
 
   // ---- conversations: object checked in the handler or declared here ----
   '/api/sessions': 'guest',
@@ -500,7 +505,9 @@ const BEFORE_SIGN_IN = ['/api/sync/join', '/api/file/preview-assets/*',
   '/api/browser/device/save', '/api/browser/device/upload', '/api/browser/device/update',
   '/api/browser/device/signals/*',
   // Authenticated per-system incoming webhooks (design/118): each carries its own chwh_… bearer/path token.
-  '/api/webhooks/system/*'];
+  '/api/webhooks/system/*',
+  // Networked Remote Hands Bridge (design/122): node pairing & outbound WS authenticated by chn_… bearer token.
+  '/api/v2/remote-hands/pair', '/api/v2/remote-hands/pair/poll', '/api/v2/remote-hands/ws'];
 
 function normalizeEntry(raw) {
   const e = typeof raw === 'string' ? { level: raw } : { ...raw };
@@ -693,6 +700,8 @@ const ACCOUNT_ROUTES = {
   '/api/voice/state': 'index', '/api/voice/pause': 'index', '/api/voice/preview': 'index', '/api/voice/mute': 'index', '/api/voice/status': 'index',
   // Chattering v2 unified chat engine: per-account Hands worker runs as them.
   '/api/v2/*': 'theirs', '/api/v2/ws': 'theirs',
+  // Networked Remote Hands Bridge (design/122): Hub registry + outbound WS relay (never touches Hub paths).
+  '/api/v2/remote-nodes': 'index', '/api/v2/remote-nodes/*': 'index',
   '/api/voice/decide': 'index', '/api/voice/delegate': 'index', '/api/voice/history': 'index', '/api/voice/note': 'index', '/api/voice/history/clear': 'index', '/api/voice/outcome': 'index', '/api/voice/engine': 'index', '/api/voice/print': 'index', '/api/voice/print/claim': 'index', '/api/voice/listen': 'index',
 };
 // Refused to people on their own account for good, with why: they act on
@@ -827,6 +836,9 @@ const EVENTS = {
   users: () => () => true,
   // A phone paired, connected or removed: the settings page asks again.
   anywhere: () => () => true,
+  // Remote Hands Bridge node status changed (design/122): ping only; /api/v2/remote-nodes filters per viewer.
+  // Personal laptop events are delivered via broadcastToPerson to ownerUserId exclusively.
+  'remote-nodes': () => can => can.member,
   // The public address changed state (design/92): a ping, the dialog refetches.
   'public-links': () => () => true,
   // The AI accounts changed (design/73): a ping, the browser refetches.

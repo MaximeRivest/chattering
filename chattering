@@ -439,6 +439,16 @@ async function systemsCommand(cmd, rest, opts) {
 }
 
 async function main() {
+  if (process.argv[2] === 'node') {
+    const { runCli } = require('./chattering-node.js');
+    try {
+      const code = await runCli(process.argv.slice(3));
+      if (typeof code === 'number' && code !== 0) process.exit(code);
+    } catch (e) {
+      fail(e && e.message ? e.message : String(e), 1);
+    }
+    return;
+  }
   const { positional, opts } = parse(process.argv.slice(2));
   if (positional[0] === 'signals' || positional[0] === 'signal') {
     try { await signalsCommand(positional[0], positional.slice(1), opts); }

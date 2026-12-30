@@ -174,6 +174,19 @@ const DELEGATION_TOOLS = [
       effort: { type: 'string', enum: ['quick', 'normal', 'deep', 'max'], description: 'Reasoning effort level (default "normal", or favorite\'s configured effort).' },
       access_mode: { type: 'string', enum: ['look', 'ask', 'full'], description: 'Workspace access: look (read-only sandbox), ask (clickable approvals in Chattering), full. Cannot exceed parent access_mode.' },
       cwd: { type: 'string', description: 'Optional working directory (defaults to parent conversation cwd).' },
+      execution_target: {
+        type: 'object',
+        description: 'Optional execution target: { kind: "local" } | { kind: "project-env", envId?, workspaceId?, projectPath? } | { kind: "remote-node", nodeId, cwd? } (use delegate_agents to discover enrolled remote GPU servers or your own personal laptop node).',
+        properties: {
+          kind: { type: 'string', enum: ['local', 'project-env', 'remote-node'] },
+          nodeId: { type: 'string' },
+          envId: { type: 'string' },
+          workspaceId: { type: 'string' },
+          projectPath: { type: 'string' },
+          cwd: { type: 'string' },
+        },
+      },
+      node_id: { type: 'string', description: 'Shorthand for execution_target={ kind: "remote-node", nodeId } to delegate directly to an authorized remote GPU server or your own laptop node.' },
       project_memory: { type: 'string', enum: ['core', 'full', 'none'], description: 'Project memory injected on Turn 1: "core" (default — overview, intent synthesis, environment, status, dense agent work/trials log, area docs, AGENTS.md/CLAUDE.md, no raw evidence quotes), "full" (also includes budgeted verbatim intent evidence), or "none" (omit for isolated utility tasks).' },
       notify: { type: 'string', enum: ['batch', 'each', 'none'], description: 'Automatic parent wakeup when finished: "batch" (default — wakes you once when this delegation or parallel top_n batch completes), "each" (wake on each child completion), or "none" (silent).' },
       wait: { type: 'boolean', description: 'Opt-in blocking wait (default false — prefer detached + automatic parent wakeup so the user can keep chatting).' },
@@ -418,6 +431,7 @@ async function handleDelegationTool(name, args, meta, session) {
     const data = await apiJson('GET', `/api/v2/delegations/agents?${qs}`);
     const agents = Array.isArray(data.agents) ? data.agents : [];
     const favorites = Array.isArray(data.favorites) ? data.favorites : [];
+    const remoteNodes = Array.isArray(data.remoteNodes) ? data.remoteNodes : [];
     const favBlock = favorites.length
       ? 'Favorite delegation models (use favorite=N or top_n=N in delegate):\n'
         + favorites.map(f => {
@@ -426,7 +440,17 @@ async function handleDelegationTool(name, args, meta, session) {
           return `  #${f.rank}: ${f.agent}${acct} · ${f.model} (effort: ${f.effort || 'normal'})${lbl}`;
         }).join('\n') + '\n\n'
       : 'Favorite delegation models: (none configured yet — user can set them in Settings → Delegation favorites)\n\n';
-    return favBlock + formatAgentsList(agents);
+    const remoteBlock = remoteNodes.length
+      ? '\n\nAuthorized remote compute nodes (pass execution_target={ kind: "remote-node", nodeId, cwd? } or node_id in delegate):\n'
+        + remoteNodes.map(n => {
+          const gpus = n.hardware && Array.isArray(n.hardware.gpus) && n.hardware.gpus.length
+            ? ` · GPUs: ${n.hardware.gpus.map(g => g.name + (g.vramMB ? ` (${Math.round(g.vramMB / 1024)}GB)` : '')).join(', ')}`
+            : '';
+          const tags = Array.isArray(n.tags) && n.tags.length ? ` · tags: ${n.tags.join(',')}` : '';
+          return `  - ${n.id} (${n.name}) [${n.status} · ${n.scope}/${n.mode}]${gpus}${tags}`;
+        }).join('\n')
+      : '';
+    return favBlock + formatAgentsList(agents) + remoteBlock;
   }
   if (name === 'delegate') {
     const wait = Boolean(args.wait);
@@ -444,6 +468,8 @@ async function handleDelegationTool(name, args, meta, session) {
       effort: args.effort || 'normal',
       access_mode: args.access_mode || '',
       cwd: args.cwd || undefined,
+      ...(args.execution_target ? { executionTarget: args.execution_target } : {}),
+      ...(args.node_id ? { nodeId: String(args.node_id) } : {}),
       ...(args.project_memory !== undefined ? { project_memory: args.project_memory } : {}),
       wait,
       timeoutSec: wait ? clampMcpWaitSec(args.timeout_sec) : undefined,

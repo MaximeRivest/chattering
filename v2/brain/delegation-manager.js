@@ -9,6 +9,7 @@
 
 const { ACCESS_IDS, EFFORT_IDS, mapNativeToUnifiedEffort, providerErrorText } = require('../protocol/schema.js');
 const { normalizeProjectMemoryMode } = require('../protocol/project-memory.js');
+const { normalizeExecutionTarget, isRemoteExecutionTarget } = require('../protocol/hands-transport.js');
 
 const MAX_DELEGATION_DEPTH = 16;
 const MAX_TREE_DELEGATIONS = 64;
@@ -426,8 +427,8 @@ class DelegationManager {
     return null;
   }
 
-  async listAvailableAgents(coordinator, { cwd = null, refresh = false, provider = '', filter = '' } = {}) {
-    const connections = await coordinator.discover({ cwd, refresh });
+  async listAvailableAgents(coordinator, { cwd = null, refresh = false, provider = '', filter = '', executionTarget = null, identity = null } = {}) {
+    const connections = await coordinator.discover({ cwd, refresh, executionTarget, identity });
     const provQ = String(provider || '').trim().toLowerCase();
     const filtQ = String(filter || '').trim().toLowerCase();
     return (Array.isArray(connections) ? connections : []).map(c => {
@@ -535,11 +536,16 @@ class DelegationManager {
     effort = 'normal',
     accessMode = 'full',
     parentNode = null,
+    executionTarget = null,
+    identity = null,
   } = {}) {
-    const usedCache = Array.isArray(coordinator.catalogCache) && coordinator.catalogCache.length > 0;
+    const cached = typeof coordinator._catalogFor === 'function'
+      ? coordinator._catalogFor(executionTarget)
+      : coordinator.catalogCache;
+    const usedCache = Array.isArray(cached) && cached.length > 0;
     let connections = usedCache
-      ? coordinator.catalogCache
-      : await coordinator.discover({ cwd }).catch(() => []);
+      ? cached
+      : await coordinator.discover({ cwd, executionTarget, identity }).catch(() => []);
     if (!Array.isArray(connections)) connections = [];
 
     let wantedAgent = normalizeAgentId(agentId);
@@ -577,7 +583,7 @@ class DelegationManager {
 
     // If not found in a stale cache, refresh discovery once before failing.
     if (!conn && usedCache) {
-      const refreshed = await coordinator.discover({ cwd, refresh: true }).catch(() => null);
+      const refreshed = await coordinator.discover({ cwd, refresh: true, executionTarget, identity }).catch(() => null);
       if (Array.isArray(refreshed) && refreshed.length) {
         connections = refreshed;
         conn = findExactConn(connections);
@@ -688,6 +694,8 @@ class DelegationManager {
     ownerId = '',
     ownerAccount = '',
     authorUser = null,
+    identity = null,
+    executionTarget = undefined,
     onBeforeLaunch = null,
     loadProjectMemory = null,
     preloadedMemoryPart = undefined,
@@ -778,6 +786,8 @@ class DelegationManager {
           ownerId,
           ownerAccount,
           authorUser,
+          identity,
+          executionTarget,
           onBeforeLaunch,
           loadProjectMemory,
           preloadedMemoryPart: sharedMemory,
@@ -880,7 +890,18 @@ class DelegationManager {
       );
     }
 
-    const effectiveCwd = String(cwd || parentConv.cwd || '').trim();
+    const parentExecTarget = normalizeExecutionTarget(parentConv.meta && parentConv.meta.executionTarget, { strict: false });
+    let effectiveTarget = executionTarget !== undefined && executionTarget !== null
+      ? normalizeExecutionTarget(executionTarget, { strict: true })
+      : parentExecTarget;
+    const isRemoteTarget = isRemoteExecutionTarget(effectiveTarget);
+    const sameRemoteNode = isRemoteTarget && isRemoteExecutionTarget(parentExecTarget) && parentExecTarget.nodeId === effectiveTarget.nodeId;
+    const effectiveCwd = isRemoteTarget
+      ? String(effectiveTarget.cwd || cwd || (sameRemoteNode ? parentConv.cwd : '') || '').trim()
+      : String(cwd || parentConv.cwd || '').trim();
+    if (isRemoteTarget && effectiveCwd && effectiveTarget.cwd !== effectiveCwd) {
+      effectiveTarget = { ...effectiveTarget, cwd: effectiveCwd };
+    }
     const effectiveProject = String(projectId || parentConv.projectId || '').trim();
     const sameProject = !effectiveProject || !parentConv.projectId || effectiveProject === parentConv.projectId;
     const effectiveArea = String(
@@ -899,10 +920,12 @@ class DelegationManager {
       effort,
       accessMode: effectiveAccess,
       parentNode: anchorNode,
+      executionTarget: effectiveTarget,
+      identity,
     });
 
     if (typeof onBeforeLaunch === 'function') {
-      await onBeforeLaunch({ target, cwd: effectiveCwd, accessMode: effectiveAccess, parentConv });
+      await onBeforeLaunch({ target, cwd: effectiveCwd, accessMode: effectiveAccess, parentConv, executionTarget: effectiveTarget });
     }
 
     // Load project memory (core synthesis by default, full if requested, none to opt out)
@@ -923,6 +946,7 @@ class DelegationManager {
               projectId: effectiveProject,
               area: effectiveArea,
               includeEvidence: memMode === 'full',
+              executionTarget: effectiveTarget,
             });
           } catch {
             memoryPart = null;
@@ -934,6 +958,7 @@ class DelegationManager {
     // Create first-class child conversation in MasterNotebook
     const childMeta = {
       ...(effectiveArea ? { focusArea: effectiveArea } : {}),
+      ...(effectiveTarget.kind !== 'local' ? { executionTarget: effectiveTarget } : {}),
       delegation: {
         rootConversationId,
         parentConversationId: parentConv.id,
@@ -981,6 +1006,7 @@ class DelegationManager {
         notifyParent: effectiveNotify,
         ...(batchId ? { batchId: String(batchId) } : {}),
         ...(favoriteRank ? { favoriteRank } : {}),
+        ...(effectiveTarget.kind !== 'local' ? { executionTarget: effectiveTarget } : {}),
       },
     });
 
@@ -1019,6 +1045,8 @@ class DelegationManager {
         targets: [target],
         modeKey: String(modeKey || ''),
         authorUser,
+        identity,
+        executionTarget: effectiveTarget,
       });
     } catch (err) {
       this.notebook.updateDelegation(delegation.id, {
@@ -1073,6 +1101,8 @@ class DelegationManager {
     signal = null,
     coordinator,
     authorUser = null,
+    identity = null,
+    executionTarget = undefined,
     onBeforeLaunch = null,
   }) {
     const del = this.notebook.getDelegation(delegationId);
@@ -1095,18 +1125,23 @@ class DelegationManager {
 
     const childConv = this.notebook.getConversation(del.childConversationId);
     if (!childConv) throw Object.assign(new Error('Child conversation not found.'), { status: 404 });
+    const effectiveTarget = executionTarget !== undefined && executionTarget !== null
+      ? normalizeExecutionTarget(executionTarget, { strict: true })
+      : normalizeExecutionTarget((childConv.meta && childConv.meta.executionTarget) || (del.meta && del.meta.executionTarget), { strict: false });
 
     const target = await this.resolveTarget(coordinator, {
-      cwd: childConv.cwd || del.cwd,
+      cwd: (effectiveTarget && effectiveTarget.cwd) || childConv.cwd || del.cwd,
       agentId: agentId || del.agentId,
       accountId: accountId || del.accountId,
       modelId: modelId || del.modelId,
       effort: effort || del.effort,
       accessMode: effectiveAccess,
+      executionTarget: effectiveTarget,
+      identity,
     });
 
     if (typeof onBeforeLaunch === 'function') {
-      await onBeforeLaunch({ target, cwd: childConv.cwd || del.cwd, accessMode: effectiveAccess, childConv });
+      await onBeforeLaunch({ target, cwd: childConv.cwd || del.cwd, accessMode: effectiveAccess, childConv, executionTarget: effectiveTarget });
     }
 
     this.notebook.updateDelegation(del.id, {
@@ -1121,6 +1156,8 @@ class DelegationManager {
       accessMode: effectiveAccess,
       targets: [target],
       authorUser,
+      identity,
+      executionTarget: effectiveTarget,
     });
     const firstAsst = sendRes && Array.isArray(sendRes.assistantNodes) ? sendRes.assistantNodes[0] : null;
     if (firstAsst) {

@@ -19,6 +19,7 @@ const { GoalManager } = require('./goal-manager.js');
 const { ComputeGraphManager } = require('../../compute-graph/manager.js');
 const { createStepRibbonManager } = require('./step-ribbon.js');
 const { ACCESS_MODES, EFFORT_LEVELS } = require('../protocol/schema.js');
+const { normalizeExecutionTarget, isRemoteExecutionTarget } = require('../protocol/hands-transport.js');
 const {
   DEFAULT_MEMORY_BUDGET_CHARS,
   clampBudget,
@@ -207,6 +208,7 @@ function createV2Bridge({
   onConversationSynced = null,
   onConversationDeleted = null,
   onRunStateChange = null,
+  remoteHandsRegistry = null,
   log = () => {},
 }) {
   const notebook = new MasterNotebook(dbPath);
@@ -413,6 +415,16 @@ function createV2Bridge({
     const coordinator = new AgentCoordinator({
       notebook,
       hands,
+      resolveHands: (execTarget, ctx = {}) => {
+        if (isRemoteExecutionTarget(execTarget)) {
+          if (!remoteHandsRegistry) {
+            throw Object.assign(new Error('Remote Hands bridge is not configured on this server.'), { status: 501, code: 'REMOTE_HANDS_UNAVAILABLE' });
+          }
+          const callerIdentity = (ctx && ctx.identity) || entry.latestIdentity || identity;
+          return remoteHandsRegistry.getAuthorizedClient(callerIdentity, execTarget.nodeId).client;
+        }
+        return hands;
+      },
       osAccount: acctName,
       resolveMode,
       resolveDefaultCwd: conv => (conv && looseDirs.get(conv.id)) || '',
@@ -441,9 +453,45 @@ function createV2Bridge({
     return entry;
   }
 
-  async function ensureRunPrereqs(identity, pool, conv, targets = [], { accessMode = 'full' } = {}) {
+  function parseRequestedExecutionTarget(body, fallbackConv = null) {
+    if (body && body.executionTarget !== undefined && body.executionTarget !== null) {
+      return normalizeExecutionTarget(body.executionTarget, { strict: true });
+    }
+    const rawNodeId = body && (body.remoteNodeId || body.remote_node || body.remoteNode || body.nodeId);
+    if (rawNodeId && String(rawNodeId).trim()) {
+      return normalizeExecutionTarget({
+        kind: 'remote-node',
+        nodeId: String(rawNodeId).trim(),
+        ...(body.cwd ? { cwd: String(body.cwd).trim() } : {}),
+      }, { strict: true });
+    }
+    if (fallbackConv && fallbackConv.meta && fallbackConv.meta.executionTarget) {
+      return normalizeExecutionTarget(fallbackConv.meta.executionTarget, { strict: false });
+    }
+    return { kind: 'local' };
+  }
+
+  function authorizeRemoteTarget(identity, execTarget) {
+    if (!isRemoteExecutionTarget(execTarget)) return null;
+    if (!remoteHandsRegistry) {
+      throw Object.assign(new Error('Remote Hands bridge is not configured on this server.'), { status: 501, code: 'REMOTE_HANDS_UNAVAILABLE' });
+    }
+    return remoteHandsRegistry.getAuthorizedClient(identity, execTarget.nodeId);
+  }
+
+  async function ensureRunPrereqs(identity, pool, conv, targets = [], { accessMode = 'full', executionTarget = null } = {}) {
     if (typeof assertWithinBudget === 'function') {
       assertWithinBudget(identity);
+    }
+    const effectiveTarget = executionTarget !== null && executionTarget !== undefined
+      ? normalizeExecutionTarget(executionTarget, { strict: true })
+      : normalizeExecutionTarget(conv && conv.meta && conv.meta.executionTarget, { strict: false });
+    if (isRemoteExecutionTarget(effectiveTarget)) {
+      authorizeRemoteTarget(identity, effectiveTarget);
+      if (pool.isGuest) {
+        throw Object.assign(new Error('Guests cannot execute on remote compute nodes.'), { status: 403 });
+      }
+      return;
     }
     if (conv && conv.cwd && path.isAbsolute(conv.cwd)) {
       const right = String(accessMode || '').toLowerCase() === 'look' ? 'see' : 'act';
@@ -1039,6 +1087,20 @@ function createV2Bridge({
 
       if (method === 'GET' && pathname === '/api/v2/agents') {
         const cwd = u.searchParams.get('cwd') || null;
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        const refresh = u.searchParams.get('refresh') === '1';
+        if (remoteNodeId) {
+          const remoteTarget = normalizeExecutionTarget({ kind: 'remote-node', nodeId: remoteNodeId, ...(cwd ? { cwd } : {}) }, { strict: true });
+          authorizeRemoteTarget(identity, remoteTarget);
+          const pool = await getPool(identity);
+          const connections = await pool.coordinator.discover({ cwd, refresh, executionTarget: remoteTarget, identity });
+          return sendJson(res, 200, {
+            connections,
+            executionTarget: remoteTarget,
+            accessModes: ACCESS_MODES,
+            effortLevels: EFFORT_LEVELS,
+          });
+        }
         const project = await resolveProjectFor(identity, { cwd: cwd || '', projectId: u.searchParams.get('projectId') || '' });
         if (isGuest(identity) && !project) {
           return sendJson(res, 200, {
@@ -1048,7 +1110,6 @@ function createV2Bridge({
           });
         }
         const pool = await getPool(identity, { project: project || null });
-        const refresh = u.searchParams.get('refresh') === '1';
         let connections = await pool.coordinator.discover({ cwd, refresh });
         if (pool.isGuest) {
           connections = connections.filter(c => c.agentId === 'pi');
@@ -1069,8 +1130,14 @@ function createV2Bridge({
 
       if (method === 'GET' && pathname === '/api/v2/folders') {
         if (isGuest(identity)) return sendJson(res, 403, { error: 'Guests cannot browse folders outside their shared project.' });
-        const pool = await getPool(identity);
         const dir = u.searchParams.get('dir') || '';
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        if (remoteNodeId) {
+          const { client } = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId });
+          const browsed = await client.call('foldersBrowse', [dir]);
+          return sendJson(res, 200, browsed);
+        }
+        const pool = await getPool(identity);
         if (dir && path.isAbsolute(dir) && typeof assertPathAccess === 'function') {
           assertPathAccess(identity, dir, 'see');
         }
@@ -1181,14 +1248,21 @@ function createV2Bridge({
         const relPath = u.searchParams.get('path') || '';
         const scope = u.searchParams.get('scope') === 'repo' ? 'repo' : 'cwd';
         const rich = u.searchParams.get('rich') === '1';
-        let accessBase = cwd;
-        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
-          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
-          if (info && info.repoRoot) accessBase = info.repoRoot;
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        let hands;
+        if (remoteNodeId) {
+          hands = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId }).client;
+        } else {
+          let accessBase = cwd;
+          if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+            const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+            if (info && info.repoRoot) accessBase = info.repoRoot;
+          }
+          checkWorkspaceAccess(identity, accessBase, relPath, 'see');
+          const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
+          hands = pool.hands;
         }
-        checkWorkspaceAccess(identity, accessBase, relPath, 'see');
-        const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const result = await pool.hands.call('filesList', [cwd, relPath, { scope, rich }]);
+        const result = await hands.call('filesList', [cwd, relPath, { scope, rich }]);
         if (rich && result && !Array.isArray(result)) return sendJson(res, 200, result);
         const entries = Array.isArray(result) ? result : (result && result.entries) || [];
         return sendJson(res, 200, { entries });
@@ -1204,14 +1278,21 @@ function createV2Bridge({
         const filter = u.searchParams.get('filter') || '';
         const rawLimit = Number(u.searchParams.get('limit') || 0);
         const limit = rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : (rich ? 60 : 40);
-        let accessBase = cwd;
-        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
-          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
-          if (info && info.repoRoot) accessBase = info.repoRoot;
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        let hands;
+        if (remoteNodeId) {
+          hands = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId }).client;
+        } else {
+          let accessBase = cwd;
+          if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+            const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+            if (info && info.repoRoot) accessBase = info.repoRoot;
+          }
+          checkWorkspaceAccess(identity, accessBase, dir || '', 'see');
+          const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
+          hands = pool.hands;
         }
-        checkWorkspaceAccess(identity, accessBase, dir || '', 'see');
-        const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const result = await pool.hands.call('filesSearch', [cwd, q, { limit, scope, area, rich, dir, filter }]);
+        const result = await hands.call('filesSearch', [cwd, q, { limit, scope, area, rich, dir, filter }]);
         if (rich && result && !Array.isArray(result)) return sendJson(res, 200, result);
         const files = Array.isArray(result) ? result : (result && result.files) || [];
         return sendJson(res, 200, { files });
@@ -1221,16 +1302,23 @@ function createV2Bridge({
         const cwd = u.searchParams.get('cwd') || '';
         const relPath = u.searchParams.get('path') || '';
         const scope = u.searchParams.get('scope') === 'repo' ? 'repo' : 'cwd';
-        let accessBase = cwd;
-        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
-          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
-          if (info && info.repoRoot) accessBase = info.repoRoot;
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        let hands;
+        if (remoteNodeId) {
+          hands = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId }).client;
+        } else {
+          let accessBase = cwd;
+          if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+            const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+            if (info && info.repoRoot) accessBase = info.repoRoot;
+          }
+          checkWorkspaceAccess(identity, accessBase, relPath, 'see');
+          const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
+          hands = pool.hands;
         }
-        checkWorkspaceAccess(identity, accessBase, relPath, 'see');
-        const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
         const startLine = u.searchParams.get('startLine');
         const endLine = u.searchParams.get('endLine');
-        const file = await pool.hands.call('filesRead', [cwd, relPath, {
+        const file = await hands.call('filesRead', [cwd, relPath, {
           scope,
           startLine: startLine ? Number(startLine) : null,
           endLine: endLine ? Number(endLine) : null,
@@ -1242,22 +1330,29 @@ function createV2Bridge({
         const body = await readJsonBody(req);
         const cwd = String((body && body.cwd) || '');
         const scope = body && body.scope === 'cwd' ? 'cwd' : 'repo';
-        let accessBase = cwd;
-        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
-          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
-          if (info && info.repoRoot) accessBase = info.repoRoot;
-        }
-        checkWorkspaceAccess(identity, accessBase, '', 'see');
-        if (body && typeof body.dir === 'string' && body.dir) {
-          checkWorkspaceAccess(identity, accessBase, body.dir, 'see');
-        }
-        if (body && Array.isArray(body.paths)) {
-          for (const p of body.paths.slice(0, 60)) {
-            if (typeof p === 'string' && p.trim()) checkWorkspaceAccess(identity, accessBase, p.trim(), 'see');
+        const remoteNodeId = String((body && body.nodeId) || '');
+        let hands;
+        if (remoteNodeId) {
+          hands = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId }).client;
+        } else {
+          let accessBase = cwd;
+          if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+            const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+            if (info && info.repoRoot) accessBase = info.repoRoot;
           }
+          checkWorkspaceAccess(identity, accessBase, '', 'see');
+          if (body && typeof body.dir === 'string' && body.dir) {
+            checkWorkspaceAccess(identity, accessBase, body.dir, 'see');
+          }
+          if (body && Array.isArray(body.paths)) {
+            for (const p of body.paths.slice(0, 60)) {
+              if (typeof p === 'string' && p.trim()) checkWorkspaceAccess(identity, accessBase, p.trim(), 'see');
+            }
+          }
+          const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
+          hands = pool.hands;
         }
-        const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const result = await pool.hands.call('filesReadBatch', [cwd, {
+        const result = await hands.call('filesReadBatch', [cwd, {
           paths: Array.isArray(body && body.paths) ? body.paths : undefined,
           dir: body && typeof body.dir === 'string' ? body.dir : undefined,
           recursive: Boolean(body && body.recursive),
@@ -1270,14 +1365,21 @@ function createV2Bridge({
       if (method === 'PUT' && pathname === '/api/v2/files/write') {
         const body = await readJsonBody(req);
         const scope = body.scope === 'repo' ? 'repo' : 'cwd';
-        let accessBase = body.cwd || '';
-        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
-          const info = await resolveWorkspaceContext(identity, body.cwd || '').catch(() => null);
-          if (info && info.repoRoot) accessBase = info.repoRoot;
+        const remoteNodeId = String((body && body.nodeId) || '');
+        let hands;
+        if (remoteNodeId) {
+          hands = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId }).client;
+        } else {
+          let accessBase = body.cwd || '';
+          if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+            const info = await resolveWorkspaceContext(identity, body.cwd || '').catch(() => null);
+            if (info && info.repoRoot) accessBase = info.repoRoot;
+          }
+          checkWorkspaceAccess(identity, accessBase, body.path || '', 'act', { requireEditable: true });
+          const pool = await getPool(identity, { project: syncProjectName(body.cwd || '') || null });
+          hands = pool.hands;
         }
-        checkWorkspaceAccess(identity, accessBase, body.path || '', 'act', { requireEditable: true });
-        const pool = await getPool(identity, { project: syncProjectName(body.cwd || '') || null });
-        const result = await pool.hands.call('filesWrite', [body.cwd, body.path, body.content, { scope }]);
+        const result = await hands.call('filesWrite', [body.cwd, body.path, body.content, { scope }]);
         return sendJson(res, 200, result);
       }
 
@@ -1286,9 +1388,16 @@ function createV2Bridge({
         const mode = u.searchParams.get('mode') === 'branch' ? 'branch' : 'working';
         const area = u.searchParams.get('area') || '';
         const file = u.searchParams.get('file') || '';
-        checkWorkspaceAccess(identity, cwd, '', 'see');
-        const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const diff = await pool.hands.call('gitDiff', [cwd, { mode, area, file }]);
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        let hands;
+        if (remoteNodeId) {
+          hands = authorizeRemoteTarget(identity, { kind: 'remote-node', nodeId: remoteNodeId }).client;
+        } else {
+          checkWorkspaceAccess(identity, cwd, '', 'see');
+          const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
+          hands = pool.hands;
+        }
+        const diff = await hands.call('gitDiff', [cwd, { mode, area, file }]);
         return sendJson(res, 200, diff);
       }
 
@@ -1301,9 +1410,14 @@ function createV2Bridge({
 
       if (method === 'POST' && pathname === '/api/v2/conversations') {
         const body = await readJsonBody(req);
-        const cwd = String(body.cwd || '');
-        const projectId = syncProjectName(cwd, body.projectId || '');
-        if (cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
+        const execTarget = parseRequestedExecutionTarget(body);
+        const isRemoteTarget = isRemoteExecutionTarget(execTarget);
+        if (isRemoteTarget) {
+          authorizeRemoteTarget(identity, execTarget);
+        }
+        const cwd = String((isRemoteTarget && execTarget.cwd) || body.cwd || '');
+        const projectId = isRemoteTarget ? String(body.projectId || '') : syncProjectName(cwd, body.projectId || '');
+        if (!isRemoteTarget && cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
         if (isGuest(identity) && !cwd && !projectId) {
           return sendJson(res, 403, { error: 'Guests can only start conversations inside their shared project.' });
         }
@@ -1311,6 +1425,9 @@ function createV2Bridge({
         const initMeta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : {};
         const focusArea = String(body.focusArea || body.area || initMeta.focusArea || '').trim();
         if (focusArea) initMeta.focusArea = focusArea;
+        if (execTarget.kind !== 'local') {
+          initMeta.executionTarget = isRemoteTarget && cwd ? { ...execTarget, cwd } : execTarget;
+        }
         const conv = notebook.createConversation({
           title: body.title || 'New conversation',
           cwd,
@@ -1457,14 +1574,25 @@ function createV2Bridge({
         const refresh = u.searchParams.get('refresh') === '1';
         const provider = u.searchParams.get('provider') || '';
         const filter = u.searchParams.get('filter') || '';
-        const proj = cwd ? syncProjectName(cwd, '') : null;
+        const remoteNodeId = u.searchParams.get('nodeId') || '';
+        const remoteTarget = remoteNodeId
+          ? normalizeExecutionTarget({ kind: 'remote-node', nodeId: remoteNodeId, ...(cwd ? { cwd } : {}) }, { strict: true })
+          : null;
+        if (remoteTarget) authorizeRemoteTarget(identity, remoteTarget);
+        const proj = (!remoteTarget && cwd) ? syncProjectName(cwd, '') : null;
         const pool = await getPool(identity, { project: proj || null });
-        let agents = await delegations.listAvailableAgents(pool.coordinator, { cwd, refresh, provider, filter });
+        let agents = await delegations.listAvailableAgents(pool.coordinator, {
+          cwd, refresh, provider, filter,
+          ...(remoteTarget ? { executionTarget: remoteTarget, identity } : {}),
+        });
         if (pool.isGuest) agents = agents.filter(a => a.agentId === 'pi');
         const favorites = pool.isGuest
           ? delegations.getFavorites().filter(f => f.agent === 'pi')
           : delegations.getFavorites();
-        return sendJson(res, 200, { agents, favorites });
+        const remoteNodes = (!pool.isGuest && remoteHandsRegistry)
+          ? remoteHandsRegistry.listNodesFor(identity).filter(n => n.canUse)
+          : [];
+        return sendJson(res, 200, { agents, favorites, remoteNodes });
       }
 
       if (method === 'POST' && pathname === '/api/v2/delegations') {
@@ -1478,10 +1606,15 @@ function createV2Bridge({
           return sendJson(res, 404, { error: 'Parent conversation not found. Pass parentConversationId or run inside a Chattering v2 conversation.' });
         }
         assertCanAct(identity, parentConv.id);
-        const explicitCwd = body.cwd ? String(body.cwd).trim() : '';
-        const childCwd = explicitCwd || (parentConv.cwd || '');
+        const requestedExecTarget = parseRequestedExecutionTarget(body, parentConv);
+        const isRemoteTarget = isRemoteExecutionTarget(requestedExecTarget);
+        if (isRemoteTarget) {
+          authorizeRemoteTarget(identity, requestedExecTarget);
+        }
+        const explicitCwd = body.cwd ? String(body.cwd).trim() : (isRemoteTarget && requestedExecTarget.cwd ? String(requestedExecTarget.cwd).trim() : '');
+        const childCwd = explicitCwd || (isRemoteTarget ? '' : (parentConv.cwd || ''));
         const cwdChanged = Boolean(explicitCwd && explicitCwd !== String(parentConv.cwd || '').trim());
-        if (cwdChanged) {
+        if (!isRemoteTarget && cwdChanged) {
           const right = String(body.accessMode || body.access_mode || '').toLowerCase() === 'look' ? 'see' : 'act';
           checkWorkspaceAccess(identity, explicitCwd, '', right);
         }
@@ -1541,10 +1674,12 @@ function createV2Bridge({
           ownerId: uid,
           ownerAccount: pool.accountName,
           authorUser,
-          onBeforeLaunch: async ({ target }) => {
-            await ensureRunPrereqs(identity, pool, parentConv, [target]);
+          identity,
+          executionTarget: requestedExecTarget,
+          onBeforeLaunch: async ({ target, executionTarget: effTarget }) => {
+            await ensureRunPrereqs(identity, pool, parentConv, [target], { executionTarget: effTarget });
           },
-          loadProjectMemory: opts => loadProjectMemoryPart(identity, { ...opts, pool }),
+          loadProjectMemory: opts => (isRemoteTarget ? Promise.resolve(null) : loadProjectMemoryPart(identity, { ...opts, pool })),
         });
         return sendJson(res, 201, resDel);
       }
@@ -1625,6 +1760,8 @@ function createV2Bridge({
         if (dsub === 'send' && method === 'POST') {
           const body = await readJsonBody(req);
           const childConv = notebook.getConversation(del.childConversationId);
+          const execTarget = parseRequestedExecutionTarget(body, childConv);
+          if (isRemoteExecutionTarget(execTarget)) authorizeRemoteTarget(identity, execTarget);
           const convProj = await resolveProjectFor(identity, { cwd: childConv && childConv.cwd, projectId: childConv && childConv.projectId, conv: childConv });
           const pool = await getPool(identity, { project: convProj || null });
           const authorUser = identity && identity.user
@@ -1642,8 +1779,10 @@ function createV2Bridge({
             signal: requestAbortSignal(req, res),
             coordinator: pool.coordinator,
             authorUser,
-            onBeforeLaunch: async ({ target }) => {
-              await ensureRunPrereqs(identity, pool, childConv, [target]);
+            identity,
+            executionTarget: execTarget,
+            onBeforeLaunch: async ({ target, executionTarget: effTarget }) => {
+              await ensureRunPrereqs(identity, pool, childConv, [target], { executionTarget: effTarget });
             },
           });
           return sendJson(res, 200, out);
@@ -2120,17 +2259,32 @@ function createV2Bridge({
         }
         if (!sub && method === 'PATCH') {
           const body = await readJsonBody(req);
-          if (body.cwd !== undefined && body.cwd) {
+          const nextExecTarget = body.executionTarget !== undefined
+            ? normalizeExecutionTarget(body.executionTarget, { strict: true })
+            : normalizeExecutionTarget(conv.meta && conv.meta.executionTarget, { strict: false });
+          const nextIsRemote = isRemoteExecutionTarget(nextExecTarget);
+          if (nextIsRemote) authorizeRemoteTarget(identity, nextExecTarget);
+          if (!nextIsRemote && body.cwd !== undefined && body.cwd) {
             checkWorkspaceAccess(identity, String(body.cwd), '', 'act');
           }
           const patch = { ...body };
-          if ('focusArea' in body || 'area' in body) {
-            const nextArea = String(body.focusArea !== undefined ? body.focusArea : body.area || '').trim();
+          if ('focusArea' in body || 'area' in body || 'executionTarget' in body) {
             patch.meta = { ...(conv.meta || {}), ...(body.meta && typeof body.meta === 'object' ? body.meta : {}) };
-            if (nextArea) patch.meta.focusArea = nextArea;
-            else delete patch.meta.focusArea;
-            delete patch.focusArea;
-            delete patch.area;
+            if ('focusArea' in body || 'area' in body) {
+              const nextArea = String(body.focusArea !== undefined ? body.focusArea : body.area || '').trim();
+              if (nextArea) patch.meta.focusArea = nextArea;
+              else delete patch.meta.focusArea;
+              delete patch.focusArea;
+              delete patch.area;
+            }
+            if ('executionTarget' in body) {
+              if (nextExecTarget.kind === 'local') delete patch.meta.executionTarget;
+              else patch.meta.executionTarget = nextExecTarget;
+              if (nextIsRemote && nextExecTarget.cwd && body.cwd === undefined) {
+                patch.cwd = nextExecTarget.cwd;
+              }
+              delete patch.executionTarget;
+            }
           }
           const updated = notebook.updateConversation(convId, patch);
           if (body.title !== undefined && typeof onConversationRenamed === 'function') {
@@ -2192,7 +2346,11 @@ function createV2Bridge({
         if (sub === 'send' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
-          await ensureRunPrereqs(identity, pool, conv, body.targets || [{ agentId: body.agentId || 'agy' }], { accessMode: body.accessMode || 'full' });
+          const execTarget = parseRequestedExecutionTarget(body, conv);
+          await ensureRunPrereqs(identity, pool, conv, body.targets || [{ agentId: body.agentId || 'agy' }], {
+            accessMode: body.accessMode || 'full',
+            executionTarget: execTarget,
+          });
           const explicitContextItems = Array.isArray(body.contextItems) ? body.contextItems : null;
           let mergedParts = Array.isArray(body.parts) ? [...body.parts] : [];
           if (typeof getAttachedContextParts === 'function') {
@@ -2230,6 +2388,8 @@ function createV2Bridge({
             : null;
           const result = await pool.coordinator.sendMessage(convId, {
             ...body,
+            executionTarget: execTarget,
+            identity,
             parts: mergedParts,
             authorUser,
           });
@@ -2277,22 +2437,25 @@ function createV2Bridge({
         if (sub === 'merge' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
-          await ensureRunPrereqs(identity, pool, conv, body.target ? [body.target] : []);
-          const result = await pool.coordinator.mergeAnswers(convId, body.userNodeId, body);
+          const execTarget = parseRequestedExecutionTarget(body, conv);
+          await ensureRunPrereqs(identity, pool, conv, body.target ? [body.target] : [], { executionTarget: execTarget });
+          const result = await pool.coordinator.mergeAnswers(convId, body.userNodeId, { ...body, executionTarget: execTarget, identity });
           return sendJson(res, 200, result);
         }
         if (sub === 'regenerate' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
-          await ensureRunPrereqs(identity, pool, conv, body.target ? [body.target] : []);
-          const result = await pool.coordinator.regenerateAnswer(convId, body.userNodeId, body);
+          const execTarget = parseRequestedExecutionTarget(body, conv);
+          await ensureRunPrereqs(identity, pool, conv, body.target ? [body.target] : [], { executionTarget: execTarget });
+          const result = await pool.coordinator.regenerateAnswer(convId, body.userNodeId, { ...body, executionTarget: execTarget, identity });
           return sendJson(res, 200, result);
         }
         if (sub === 'ask-again' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
-          await ensureRunPrereqs(identity, pool, conv, []);
-          const result = await pool.coordinator.askAgain(convId, body.nodeId);
+          const execTarget = parseRequestedExecutionTarget(body, conv);
+          await ensureRunPrereqs(identity, pool, conv, [], { executionTarget: execTarget });
+          const result = await pool.coordinator.askAgain(convId, body.nodeId, { identity });
           return sendJson(res, 200, result);
         }
         if (sub === 'explain-tool' && method === 'POST') {
@@ -2396,8 +2559,9 @@ function createV2Bridge({
         if (sub === 'compact' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
-          await ensureRunPrereqs(identity, pool, conv, body.target ? [body.target] : []);
-          const result = await pool.coordinator.compactConversation(convId, body);
+          const execTarget = parseRequestedExecutionTarget(body, conv);
+          await ensureRunPrereqs(identity, pool, conv, body.target ? [body.target] : [], { executionTarget: execTarget });
+          const result = await pool.coordinator.compactConversation(convId, { ...body, executionTarget: execTarget, identity });
           return sendJson(res, 200, result);
         }
         if (sub === 'mode' && method === 'POST') {

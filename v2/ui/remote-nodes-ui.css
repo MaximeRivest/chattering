@@ -1,0 +1,177 @@
+/* Settings → Compute Nodes (v2/ui/remote-nodes-ui.js, design/122)
+   Follows Chattering design tokens cleanly across Light, Dark, and Binary E-Ink. */
+
+.rn-pane { display: flex; flex-direction: column; gap: var(--sp-4, 16px); }
+.rn-notice {
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--r, 6px);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-meta, 12px);
+}
+.rn-error {
+  margin-top: var(--sp-2, 8px);
+  color: var(--danger);
+  font-size: var(--fs-meta, 12px);
+}
+.rn-cli-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--sp-2, 8px);
+  margin-bottom: var(--sp-3, 12px);
+}
+.rn-cli-card {
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  border: 1px solid var(--border);
+  border-radius: var(--r, 6px);
+  background: var(--surface-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rn-cli-title { font-size: var(--fs-micro, 11px); color: var(--text-dim); font-weight: 600; }
+.rn-cli-card code {
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro, 11px);
+  color: var(--text);
+  word-break: break-all;
+}
+.rn-code-row { display: flex; gap: var(--sp-2, 8px); align-items: center; }
+.rn-code-row input {
+  width: 170px;
+  font-family: var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--r, 6px);
+  background: var(--bg);
+  color: var(--text);
+}
+.rn-approve-box {
+  margin-top: var(--sp-3, 12px);
+  padding: var(--sp-3, 12px);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--r, 6px);
+  background: var(--surface-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2, 8px);
+}
+.rn-approve-head { display: flex; align-items: center; gap: var(--sp-2, 8px); flex-wrap: wrap; }
+.rn-approve-fields { display: flex; flex-direction: column; gap: var(--sp-2, 8px); }
+.rn-approve-fields label, .rn-edit-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-meta, 12px);
+  color: var(--text-dim);
+}
+.rn-approve-fields input[type="text"],
+.rn-approve-fields select,
+.rn-edit-form input[type="text"] {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm, 4px);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--fs-body, 13px);
+}
+.rn-check-row {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  color: var(--text) !important;
+}
+.rn-list { display: flex; flex-direction: column; gap: var(--sp-2, 8px); }
+.rn-card {
+  padding: var(--sp-3, 12px);
+  border: 1px solid var(--border);
+  border-radius: var(--r, 6px);
+  background: var(--surface-1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rn-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--sp-2, 8px);
+  flex-wrap: wrap;
+}
+.rn-card-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rn-mode {
+  font-size: var(--fs-micro, 11px);
+  color: var(--text-dim);
+  padding: 1px 6px;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid var(--border);
+}
+.rn-badge, .rn-pill {
+  font-size: var(--fs-micro, 11px);
+  padding: 1px 7px;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.rn-online { color: var(--live); border-color: var(--live); }
+.rn-paused { color: var(--warn); border-color: var(--warn); }
+.rn-offline { color: var(--text-dim); border-color: var(--border); }
+.rn-scope-personal { color: var(--text); background: var(--surface-2); }
+.rn-scope-team { color: var(--text-dim); background: var(--surface-2); }
+.rn-meta { font-size: var(--fs-meta, 12px); color: var(--text); }
+.rn-submeta {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: var(--fs-micro, 11px);
+  color: var(--text-dim);
+}
+.rn-submeta code { font-family: var(--font-mono); }
+.rn-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+.rn-tag {
+  font-size: var(--fs-micro, 11px);
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: var(--r-sm, 4px);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+}
+.rn-guard {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm, 4px);
+  background: var(--surface-2);
+  font-size: var(--fs-micro, 11px);
+  color: var(--text-dim);
+}
+.rn-guard code { font-family: var(--font-mono); color: var(--text); }
+.rn-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.rn-danger { color: var(--danger) !important; }
+.rn-edit-form {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Binary E-Ink high-contrast adjustments: never rely on hue alone. */
+[data-theme-mode="binary"] .rn-badge,
+[data-theme-mode="binary"] .rn-pill,
+[data-theme-mode="binary"] .rn-card,
+[data-theme-mode="binary"] .rn-approve-box,
+[data-theme-mode="binary"] .rn-notice {
+  border-color: var(--text);
+  color: var(--text);
+  background: var(--bg);
+}
+[data-theme-mode="binary"] .rn-online { font-weight: 700; }
+[data-theme-mode="binary"] .rn-paused { border-style: dashed; }
+[data-theme-mode="binary"] .rn-offline { border-style: dotted; }

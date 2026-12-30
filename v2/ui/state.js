@@ -287,6 +287,26 @@ export function applyLivePatch(node, patch) {
   return { ...node, text: root.text, blocks: root.blocks, usage: root.usage, liveSeq: patch.liveSeq };
 }
 
+function normalizeExecutionTarget(raw) {
+  if (!raw || typeof raw !== 'object') return { kind: 'local' };
+  const kind = String(raw.kind || 'local').trim();
+  if (kind === 'remote-node') {
+    const nodeId = String(raw.nodeId || '').trim();
+    if (!nodeId) return { kind: 'local' };
+    const out = { kind: 'remote-node', nodeId };
+    if (typeof raw.cwd === 'string' && raw.cwd.trim()) out.cwd = raw.cwd.trim();
+    return out;
+  }
+  if (kind === 'project-env') {
+    const out = { kind: 'project-env' };
+    if (typeof raw.envId === 'string' && raw.envId.trim()) out.envId = raw.envId.trim();
+    if (typeof raw.workspaceId === 'string' && raw.workspaceId.trim()) out.workspaceId = raw.workspaceId.trim();
+    if (typeof raw.projectPath === 'string' && raw.projectPath.trim()) out.projectPath = raw.projectPath.trim();
+    return out;
+  }
+  return { kind: 'local' };
+}
+
 export class Store {
   constructor({ wsPath = '/ws', embedded = false } = {}) {
     this.wsPath = wsPath;
@@ -315,15 +335,21 @@ export class Store {
     this._onPageShow = ev => {
       if (!this.disposed && ev && ev.persisted) this.wakeReconnect('pageshow');
     };
+    this._onRemoteNodesChanged = () => {
+      if (!this.disposed) this.refreshRemoteNodes().catch(() => {});
+    };
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', this._onVisibilityChange);
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', this._onOnline);
       window.addEventListener('pageshow', this._onPageShow);
+      window.addEventListener('chattering:remote-nodes-changed', this._onRemoteNodesChanged);
     }
 
     this.agents = [];
+    this.remoteNodes = [];
+    this.selectedExecutionTarget = { kind: 'local' };
     this.accessModes = [];
     this.effortLevels = [];
     this.modes = [];
@@ -387,6 +413,7 @@ export class Store {
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('online', this._onOnline);
       window.removeEventListener('pageshow', this._onPageShow);
+      window.removeEventListener('chattering:remote-nodes-changed', this._onRemoteNodesChanged);
     }
     if (this.ws) {
       try { this.ws.close(); } catch {}
@@ -520,17 +547,21 @@ export class Store {
     if (cwd) agentQs.set('cwd', cwd);
     if (projectId) agentQs.set('projectId', projectId);
     const agentUrl = agentQs.toString() ? `/api/v2/agents?${agentQs.toString()}` : '/api/v2/agents';
-    const [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes] = await Promise.all([
+    const [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes, nodesRes] = await Promise.all([
       api(agentUrl).catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
       api('/api/v2/projects').catch(() => ({ projects: [] })),
       this.embedded ? Promise.resolve({ conversations: [] }) : api('/api/v2/conversations').catch(() => ({ conversations: [] })),
       this.embedded ? Promise.resolve({ items: [] }) : api('/api/v2/imported').catch(() => ({ items: [] })),
       api('/api/v2/modes').catch(() => ({ modes: [] })),
       api('/api/v2/plan-limits').catch(() => ({ planLimits: null })),
+      api('/api/v2/remote-nodes').catch(() => ({ nodes: [] })),
     ]);
     if (this.disposed) return;
 
     this.agents = agentsRes.connections || [];
+    this.remoteNodes = Array.isArray(nodesRes && nodesRes.nodes)
+      ? nodesRes.nodes.filter(n => n && n.canUse !== false)
+      : [];
     this.accessModes = agentsRes.accessModes || [];
     this.effortLevels = agentsRes.effortLevels || [];
     this.projects = projectsRes.projects || [];
@@ -574,15 +605,54 @@ export class Store {
   }
 
   async refreshAgents(refresh = true) {
-    const cwd = (this.conversation && this.conversation.cwd) || this.draftCwd || '';
-    const projectId = (this.conversation && this.conversation.projectId) || this.selectedProjectId || '';
+    const execTarget = normalizeExecutionTarget(this.selectedExecutionTarget);
+    const cwd = execTarget.kind === 'remote-node'
+      ? (execTarget.cwd || '')
+      : ((this.conversation && this.conversation.cwd) || this.draftCwd || '');
+    const projectId = execTarget.kind === 'remote-node'
+      ? ''
+      : ((this.conversation && this.conversation.projectId) || this.selectedProjectId || '');
     const qs = new URLSearchParams({ refresh: refresh ? '1' : '0' });
     if (cwd) qs.set('cwd', cwd);
     if (projectId) qs.set('projectId', projectId);
+    if (execTarget.kind === 'remote-node' && execTarget.nodeId) qs.set('nodeId', execTarget.nodeId);
     const res = await api(`/api/v2/agents?${qs.toString()}`);
+    if (this.disposed) return;
     this.agents = res.connections || [];
     this._ensureValidTargets();
     this.emit('agents');
+  }
+
+  async refreshRemoteNodes() {
+    const res = await api('/api/v2/remote-nodes').catch(() => null);
+    if (this.disposed || !res) return;
+    this.remoteNodes = Array.isArray(res.nodes)
+      ? res.nodes.filter(n => n && n.canUse !== false)
+      : [];
+    this.emit('remote_nodes');
+  }
+
+  getSelectedRemoteNode() {
+    const t = this.selectedExecutionTarget;
+    if (!t || t.kind !== 'remote-node' || !t.nodeId) return null;
+    return (this.remoteNodes || []).find(n => n && n.id === t.nodeId) || null;
+  }
+
+  async setExecutionTarget(nextTarget) {
+    const normalized = normalizeExecutionTarget(nextTarget);
+    this.selectedExecutionTarget = normalized;
+    this.emit('remote_nodes');
+    if (this.activeConvId && this.conversation) {
+      const updated = await api(`/api/v2/conversations/${encodeURIComponent(this.activeConvId)}`, {
+        method: 'PATCH',
+        body: { executionTarget: normalized },
+      }).catch(() => null);
+      if (this.disposed) return;
+      if (updated && updated.conversation) {
+        this.conversation = updated.conversation;
+      }
+    }
+    await this.refreshAgents(false).catch(() => {});
   }
 
   async refreshPlanLimits() {
@@ -755,6 +825,15 @@ export class Store {
   }
 
   _syncSelectionFromConversation() {
+    const convTarget = normalizeExecutionTarget(
+      this.conversation && this.conversation.meta && this.conversation.meta.executionTarget
+    );
+    const prevKey = JSON.stringify(this.selectedExecutionTarget || { kind: 'local' });
+    const nextKey = JSON.stringify(convTarget);
+    this.selectedExecutionTarget = convTarget;
+    if (prevKey !== nextKey && this.canAct) {
+      this.refreshAgents(false).catch(() => {});
+    }
     const path = this.getActivePath();
     let lastAsst = null;
     for (let i = path.length - 1; i >= 0; i--) {
@@ -863,6 +942,12 @@ export class Store {
     this.draftCwd = cwd || (projectId && (this.projects.find(p => p.id === projectId) || {}).path) || '';
     this.draftProjectId = projectId || '';
     this.draftArea = area || '';
+    if (this.selectedExecutionTarget && this.selectedExecutionTarget.kind !== 'local') {
+      this.selectedExecutionTarget = { kind: 'local' };
+      this.refreshAgents(false).catch(() => {});
+    } else {
+      this.selectedExecutionTarget = { kind: 'local' };
+    }
     // Restore the user's saved default preferences so opening an older conversation
     // never leaks its model/effort/mode into a brand-new conversation.
     const savedTargets = this._loadJson('ch2_targets', null);
@@ -1334,6 +1419,9 @@ export class Store {
           projectChanged = String(this.conversation.projectId || '') !== String(p.conversation.projectId || '')
             || String(this.conversation.cwd || '') !== String(p.conversation.cwd || '');
           this.conversation = p.conversation;
+          this.selectedExecutionTarget = normalizeExecutionTarget(
+            p.conversation && p.conversation.meta && p.conversation.meta.executionTarget
+          );
         }
         this.loadConversations().catch(() => {});
       }

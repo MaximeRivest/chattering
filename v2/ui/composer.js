@@ -483,6 +483,7 @@ export class ComposerController {
           <button type="button" class="v2-ctxmeter" data-usage-meter hidden title="Click to open Trace Studio (sections, context growth, and exact provider wire payload)"></button>
 
           <div class="compose-right">
+            <button type="button" class="v2-dial-chip v2-target-chip" data-target-btn hidden title="Execution target"></button>
             <button type="button" class="v2-dial-chip" data-access-btn title="Permission level"></button>
             <button type="button" class="v2-dial-chip" data-effort-btn title="Thinking depth (Shift+Tab)"></button>
             <button type="button" class="v2-dial-chip v2-model-chip" data-model-btn title="Choose who answers (check 2+ to compare side by side)"></button>
@@ -519,6 +520,16 @@ export class ComposerController {
             `).join('')}
           </div>
           <div class="v2-mini-pop-foot capability-note" data-cap-note hidden></div>
+        </div>
+
+        <div class="v2-mini-pop v2-target-pop" data-target-pop hidden role="menu" aria-label="Execution target">
+          <div class="v2-mini-pop-hdr">Run on</div>
+          <div class="v2-mini-pop-list" data-target-seg></div>
+          <div class="v2-target-cwd" data-target-cwd-wrap hidden>
+            <label class="v2-target-cwd-lbl">Remote folder</label>
+            <input type="text" class="v2-target-cwd-in" data-target-cwd placeholder="/path/on/node" spellcheck="false" />
+          </div>
+          <div class="v2-mini-pop-foot" data-target-foot></div>
         </div>
 
         <div class="picker-popover" data-picker hidden>
@@ -562,6 +573,12 @@ export class ComposerController {
       fileInput: this.hostEl.querySelector('[data-file-input]'),
       micBtn: this.hostEl.querySelector('[data-mic-btn]'),
       usageMeter: this.hostEl.querySelector('[data-usage-meter]'),
+      targetBtn: this.hostEl.querySelector('[data-target-btn]'),
+      targetPop: this.hostEl.querySelector('[data-target-pop]'),
+      targetSeg: this.hostEl.querySelector('[data-target-seg]'),
+      targetCwdWrap: this.hostEl.querySelector('[data-target-cwd-wrap]'),
+      targetCwd: this.hostEl.querySelector('[data-target-cwd]'),
+      targetFoot: this.hostEl.querySelector('[data-target-foot]'),
       accessBtn: this.hostEl.querySelector('[data-access-btn]'),
       effortBtn: this.hostEl.querySelector('[data-effort-btn]'),
       modelBtn: this.hostEl.querySelector('[data-model-btn]'),
@@ -587,6 +604,7 @@ export class ComposerController {
     this.el.picker.hidden = which !== 'picker';
     this.el.effortPop.hidden = which !== 'effort';
     this.el.accessPop.hidden = which !== 'access';
+    if (this.el.targetPop) this.el.targetPop.hidden = which !== 'target';
     if (which) {
       if (this.el.toolsDetails) this.el.toolsDetails.open = false;
       this._closeMention();
@@ -595,6 +613,11 @@ export class ComposerController {
     if (which === 'picker') {
       this._renderPicker();
       if (!isTouchKeyboardDevice()) this.el.pickerSearch.focus();
+    } else if (which === 'target') {
+      this._renderTargetPop();
+      if (typeof this.store.refreshRemoteNodes === 'function') {
+        this.store.refreshRemoteNodes().catch(() => {});
+      }
     }
   }
 
@@ -650,6 +673,70 @@ export class ComposerController {
       e.stopPropagation();
       this._setOpenPop(this.openPop === 'access' ? null : 'access');
     });
+
+    if (this.el.targetBtn) {
+      this.el.targetBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        this._setOpenPop(this.openPop === 'target' ? null : 'target');
+      });
+    }
+
+    if (this.el.targetSeg) {
+      this.el.targetSeg.addEventListener('click', async e => {
+        const btn = e.target.closest('[data-exec-kind]');
+        if (!btn || btn.disabled) return;
+        const kind = btn.dataset.execKind;
+        if (kind === 'local') {
+          await this.store.setExecutionTarget({ kind: 'local' });
+          this._reconcileAccessForTargets();
+          this._setOpenPop(null);
+          this.sync();
+          return;
+        }
+        if (kind === 'remote-node') {
+          const nodeId = btn.dataset.execNode || '';
+          const node = (this.store.remoteNodes || []).find(n => n && n.id === nodeId);
+          const cur = this.store.selectedExecutionTarget || { kind: 'local' };
+          let cwd = cur.kind === 'remote-node' && cur.nodeId === nodeId ? (cur.cwd || '') : '';
+          const dirs = node && (Array.isArray(node.allowedDirsMeta) ? node.allowedDirsMeta : node.allowedDirs);
+          if (!cwd && Array.isArray(dirs) && dirs.length) {
+            cwd = dirs[0];
+          }
+          await this.store.setExecutionTarget({ kind: 'remote-node', nodeId, ...(cwd ? { cwd } : {}) });
+          this._reconcileAccessForTargets();
+          this._renderTargetPop();
+          this.sync();
+        }
+      });
+    }
+
+    if (this.el.targetCwd) {
+      const commitCwd = async () => {
+        const cur = this.store.selectedExecutionTarget || { kind: 'local' };
+        if (cur.kind !== 'remote-node' || !cur.nodeId) return;
+        const nextCwd = this.el.targetCwd.value.trim();
+        if ((cur.cwd || '') === nextCwd) return;
+        await this.store.setExecutionTarget({
+          kind: 'remote-node',
+          nodeId: cur.nodeId,
+          ...(nextCwd ? { cwd: nextCwd } : {}),
+        });
+        this.sync();
+      };
+      this.el.targetCwd.addEventListener('change', commitCwd);
+      this.el.targetCwd.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          commitCwd();
+          this._setOpenPop(null);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._setOpenPop(null);
+        }
+      });
+    }
 
     this.el.modeBadge.addEventListener('click', e => {
       e.stopPropagation();
@@ -2603,7 +2690,88 @@ export class ComposerController {
         }
       }
     }
+    const remoteNode = typeof this.store.getSelectedRemoteNode === 'function'
+      ? this.store.getSelectedRemoteNode()
+      : null;
+    const nodeMaxAccess = remoteNode && (remoteNode.maxAccessMeta || remoteNode.maxAccess);
+    if (remoteNode && nodeMaxAccess && nodeMaxAccess !== 'full') {
+      const capRank = nodeMaxAccess === 'look' ? 0 : nodeMaxAccess === 'ask' ? 1 : 2;
+      const ranks = { look: 0, ask: 1, full: 2 };
+      const label = remoteNode.name || remoteNode.id;
+      for (const mode of ['look', 'ask', 'full']) {
+        if (ranks[mode] > capRank) {
+          result[mode].ok = false;
+          result[mode].reason = `${label} caps remote access to ${nodeMaxAccess}`;
+        }
+      }
+    }
     return result;
+  }
+
+  _renderTargetPop() {
+    if (!this.el.targetSeg) return;
+    const cur = this.store.selectedExecutionTarget || { kind: 'local' };
+    const nodes = Array.isArray(this.store.remoteNodes) ? this.store.remoteNodes : [];
+    const rows = [];
+    const localActive = cur.kind === 'local';
+    rows.push(`
+      <button type="button" class="v2-mini-row${localActive ? ' active' : ''}" data-exec-kind="local">
+        <span class="v2-mini-check" aria-hidden="true">${localActive ? '✓' : ''}</span>
+        <span class="v2-mini-col">
+          <span class="v2-mini-lbl">Hub (local)</span>
+          <span class="v2-mini-desc">Default local Hands on this server</span>
+        </span>
+      </button>
+    `);
+    for (const n of nodes) {
+      const active = cur.kind === 'remote-node' && cur.nodeId === n.id;
+      const dot = n.status === 'online' ? '●' : n.status === 'paused' ? '❚❚' : '○';
+      const scope = n.scope === 'personal' ? 'My laptop' : 'Team';
+      const hw = n.hardware && Array.isArray(n.hardware.gpus) && n.hardware.gpus.length
+        ? `${n.hardware.gpus[0].name}${n.hardware.gpus.length > 1 ? ` ×${n.hardware.gpus.length}` : ''}`
+        : (n.hardware && n.hardware.platform ? `${n.hardware.platform}/${n.hardware.arch || ''}` : (n.mode || 'node'));
+      const descBits = [scope, n.status || 'offline', hw];
+      const nMax = n.maxAccessMeta || n.maxAccess;
+      if (nMax && nMax !== 'full') descBits.push(`max ${nMax}`);
+      rows.push(`
+        <button type="button" class="v2-mini-row${active ? ' active' : ''}" data-exec-kind="remote-node" data-exec-node="${esc(n.id)}">
+          <span class="v2-mini-check" aria-hidden="true">${active ? '✓' : ''}</span>
+          <span class="v2-mini-col">
+            <span class="v2-mini-lbl"><span class="v2-target-dot is-${esc(n.status || 'offline')}">${dot}</span> ${esc(n.name || n.id)}</span>
+            <span class="v2-mini-desc">${esc(descBits.join(' · '))}</span>
+          </span>
+        </button>
+      `);
+    }
+    this.el.targetSeg.innerHTML = rows.join('');
+
+    const selNode = cur.kind === 'remote-node'
+      ? nodes.find(n => n && n.id === cur.nodeId) || null
+      : null;
+    const selDirs = selNode && (Array.isArray(selNode.allowedDirsMeta) ? selNode.allowedDirsMeta : selNode.allowedDirs);
+    if (this.el.targetCwdWrap && this.el.targetCwd) {
+      this.el.targetCwdWrap.hidden = cur.kind !== 'remote-node';
+      if (cur.kind === 'remote-node') {
+        if (document.activeElement !== this.el.targetCwd) {
+          this.el.targetCwd.value = cur.cwd || '';
+        }
+        const firstDir = Array.isArray(selDirs) && selDirs.length
+          ? selDirs[0]
+          : '/path/on/node';
+        this.el.targetCwd.placeholder = firstDir;
+      }
+    }
+    if (this.el.targetFoot) {
+      if (Array.isArray(selDirs) && selDirs.length) {
+        this.el.targetFoot.textContent = `Allowed folders: ${selDirs.join(', ')}`;
+      } else if (selNode && selNode.status !== 'online') {
+        this.el.targetFoot.textContent = selNode.status === 'paused'
+          ? 'Node is paused — resume it in Settings or on the laptop before sending.'
+          : 'Node is offline — turns will fail until it reconnects.';
+      } else {
+        this.el.targetFoot.textContent = 'Manage paired servers & laptops in Settings → Compute Nodes.';
+      }
+    }
   }
 
   _reconcileAccessForTargets() {
@@ -3049,6 +3217,43 @@ export class ComposerController {
       if (chk) chk.textContent = on ? '✓' : '';
     }
 
+    // Subtle execution target chip (only shown when remote compute nodes exist or a non-local target is active)
+    if (this.el.targetBtn) {
+      const execTarget = this.store.selectedExecutionTarget || { kind: 'local' };
+      const remoteNodes = Array.isArray(this.store.remoteNodes) ? this.store.remoteNodes : [];
+      const showTarget = !this.compact && (remoteNodes.length > 0 || execTarget.kind !== 'local');
+      this.el.targetBtn.hidden = !showTarget;
+      if (showTarget) {
+        this.el.targetBtn.classList.toggle('is-remote', execTarget.kind === 'remote-node');
+        if (execTarget.kind === 'remote-node') {
+          const node = remoteNodes.find(n => n && n.id === execTarget.nodeId) || null;
+          const st = (node && node.status) || 'offline';
+          const dot = st === 'online' ? '●' : st === 'paused' ? '❚❚' : '○';
+          const label = (node && node.name) || execTarget.nodeId;
+          this.el.targetBtn.classList.toggle('is-paused', st === 'paused');
+          this.el.targetBtn.classList.toggle('is-offline', st !== 'online' && st !== 'paused');
+          this.el.targetBtn.innerHTML = `<span class="v2-target-dot is-${esc(st)}">${dot}</span> <span class="v2-target-name">${esc(label)}</span> ▾`;
+          const nodeMax = node && (node.maxAccessMeta || node.maxAccess);
+          const tip = [
+            `Remote node: ${label} (${st})`,
+            node && node.scope === 'personal' ? 'Personal laptop (only you)' : 'Shared team compute node',
+            execTarget.cwd ? `Folder: ${execTarget.cwd}` : '',
+            nodeMax && nodeMax !== 'full' ? `Max access: ${nodeMax}` : '',
+          ].filter(Boolean).join('\n');
+          this.el.targetBtn.title = tip;
+        } else if (execTarget.kind === 'project-env') {
+          this.el.targetBtn.classList.remove('is-paused', 'is-offline');
+          this.el.targetBtn.textContent = '⬡ Env ▾';
+          this.el.targetBtn.title = 'Cloud project environment';
+        } else {
+          this.el.targetBtn.classList.remove('is-paused', 'is-offline');
+          this.el.targetBtn.textContent = '◎ Hub ▾';
+          this.el.targetBtn.title = 'Running locally on Team Hub — click to route to a GPU server or your laptop';
+        }
+        if (this.openPop === 'target') this._renderTargetPop();
+      }
+    }
+
     // Access / Freedom chip + popover items (honest capability note tucked inside popover!)
     const sup = this._accessSupportForTargets();
     const acc = ACCESS_META[this.store.selectedAccess] ? this.store.selectedAccess : 'full';
@@ -3357,6 +3562,7 @@ export class ComposerController {
       this.submitting = true; this.sync();
       try {
         let convId = this.store.activeConvId;
+        const execTarget = this.store.selectedExecutionTarget || { kind: 'local' };
         if (!convId) {
           const cwd = this._currentCwd();
           const proj = this.store.projects.find(p => p.path === cwd);
@@ -3368,6 +3574,7 @@ export class ComposerController {
               projectId: this.store.draftProjectId || (proj ? proj.id : (this.store.selectedProjectId || '')),
               focusArea: this._currentArea() || '',
               modeKey: this.store.selectedModeKey || '',
+              ...(execTarget.kind !== 'local' ? { executionTarget: execTarget } : {}),
             },
           });
           convId = created.conversation.id;
@@ -3440,6 +3647,7 @@ export class ComposerController {
 
     try {
       let convId = this.store.activeConvId;
+      const execTarget = this.store.selectedExecutionTarget || { kind: 'local' };
       const forceNew = this.allowDestinationToggle && this.askDestMode === 'new';
       if (!convId || forceNew) {
         const cwd = this._currentCwd();
@@ -3452,6 +3660,7 @@ export class ComposerController {
             projectId: this.store.draftProjectId || (proj ? proj.id : (this.store.selectedProjectId || '')),
             focusArea: this._currentArea() || '',
             modeKey: this.store.selectedModeKey || '',
+            ...(execTarget.kind !== 'local' ? { executionTarget: execTarget } : {}),
           },
         });
         convId = created.conversation.id;
@@ -3478,6 +3687,7 @@ export class ComposerController {
         accessMode: this.store.selectedAccess,
         modeKey: this.store.selectedModeKey || '',
         targets,
+        ...(execTarget.kind !== 'local' ? { executionTarget: execTarget } : {}),
         ...(this.branchParentId !== null
           ? { parentId: this.branchParentId, intent: 'branch' }
           : wantSteer

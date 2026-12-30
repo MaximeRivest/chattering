@@ -3018,6 +3018,8 @@ if (!window.ListGroups) window.ListGroups = (() => {
 <link rel="stylesheet" href="/push-ui.css">
 <script src="/anywhere-ui.js"></script>
 <link rel="stylesheet" href="/anywhere-ui.css">
+<script src="/v2/ui/remote-nodes-ui.js"></script>
+<link rel="stylesheet" href="/v2/ui/remote-nodes-ui.css">
 <script src="/file-viewers.js"></script>
 <link rel="stylesheet" href="/file-viewers.css">
 <script src="/table-view.js"></script>
@@ -3284,7 +3286,7 @@ function describeRoute(h) {
     const lookupKey = arg.startsWith('v1:') ? arg.slice(3) : ('v2:' + arg);
     return { kind: 'v2', title: convTitle(lookupKey) || 'conversation' };
   }
-  if (h === 'settings' || h.startsWith('settings=') || h.startsWith('hotkeys-connect=')) return { kind: 'settings', title: 'settings' };
+  if (h === 'settings' || h.startsWith('settings=') || h.startsWith('hotkeys-connect=') || h.startsWith('remote-node-pair=')) return { kind: 'settings', title: 'settings' };
   if (h === 'usage') return { kind: 'usage', title: 'usage' };
   if (h === 'programs' || h === 'program-new' || h.startsWith('program=')) return window.Programs ? Programs.describe(h) : { kind: 'programs', title: 'AI programs' };
   if (h === 'reading' || h.startsWith('reading=') || h.startsWith('reading&') || h.startsWith('browser-connect=')) return window.ReadingUI ? ReadingUI.describe(h) : { kind: 'reading', title: 'reading list' };
@@ -3363,6 +3365,8 @@ function dispatchHash(h, { restore = false } = {}) {
   if (h === 'settings' || h.startsWith('settings=')) return showSettings(settingsPaneOf(h));
   // A computer asks to run this person's hotkeys (design/93): its code, to approve.
   if (h.startsWith('hotkeys-connect=') && window.Hotkeys) { Hotkeys.pendingCode(decodeURIComponent(h.slice('hotkeys-connect='.length))); return showSettings('hotkeys'); }
+  // A remote compute node or laptop bridge asks to pair (design/122): its code, to approve.
+  if (h.startsWith('remote-node-pair=') && window.RemoteNodesUI) { RemoteNodesUI.pendingCode(decodeURIComponent(h.slice('remote-node-pair='.length))); return showSettings('compute'); }
   if (h === 'usage') return showUsageDashboard();
   // AI programs (design/74): the list, one program's page, making one (design/75).
   if ((h === 'programs' || h === 'program-new' || h.startsWith('program=')) && window.Programs) return Programs.dispatch(h);
@@ -20614,6 +20618,7 @@ const SETTINGS_PANES = [
   ['search', 'search', 'Meaning-based search on the GPU server.'],
   ['snippets', 'snippets', 'Sentences you type often.'],
   ['hotkeys', 'hotkeys', 'Run your AI programs from anywhere on your computer: select text, press keys.'],
+  ['compute', 'compute nodes', 'Remote GPU servers and your opt-in laptop bridge (zero SSH).'],
   ['machines', 'machines', 'Other Chattering installs to switch to.'],
   ['people', 'people', 'Who is admitted on this machine, and their links.'],
   ['team', 'team', 'Company sign-in, walls per person, spending limits.'],
@@ -21657,6 +21662,7 @@ const SETTINGS_PANE_RENDER = {
   search: [paneSearch, bindPaneSearch],
   snippets: [paneSnippets, bindPaneSnippets],
   hotkeys: [() => window.Hotkeys ? Hotkeys.settingsHtml() : '', root => window.Hotkeys && Hotkeys.bindSettings(root)],
+  compute: [() => window.RemoteNodesUI ? RemoteNodesUI.settingsHtml() : '', root => window.RemoteNodesUI && RemoteNodesUI.bindSettings(root)],
   ai: [paneAi, bindPaneAi],
   plans: [() => window.PlanLimits ? PlanLimits.paneHtml() : '', root => window.PlanLimits && PlanLimits.bindPane(root)],
   agents: [() => window.LiveTerminal ? LiveTerminal.settingsHtml(settingsState && settingsState.canEditSettings !== false) : '', root => window.LiveTerminal && LiveTerminal.bindSettings(root)],
@@ -21680,7 +21686,7 @@ function renderSettings() {
       <button type="button" data-go="usage" title="Tokens, cost estimates, and subscription value">usage and cost →</button>
       <div class="brand">Chattering, by <a href="https://rockfrog.ai" target="_blank" rel="noopener">Rockfrog</a></div>
     </nav>
-    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
+    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
   </div>`;
   const root = $('settingsRoot');
   root.querySelectorAll('.settings-nav [data-pane]').forEach(b => b.onclick = () => showSettingsPane(b.dataset.pane));
@@ -24363,6 +24369,7 @@ live.onmessage = ev => {
   }
   if (d.type === 'program-live') { if (window.Programs) Programs.live(d); return; }
   if (d.type === 'anywhere') { if (window.AnywhereUI) AnywhereUI.changed(); return; }
+  if (d.type === 'remote-nodes') { if (window.RemoteNodesUI) RemoteNodesUI.onServerEvent(d); return; }
   if (d.type === 'app-update') { if (window.AppUpdateUI) AppUpdateUI.changed(d.update); return; }
   if (d.type === 'chattering-open') {
     if (typeof d.url === 'string' && d.url.startsWith('/') && !d.url.startsWith('//')) {
