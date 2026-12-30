@@ -79,6 +79,97 @@ Before you launch, decide how strongly you want the Hub server itself to separat
 - **A domain name:** Point your chosen domain (using a DNS `A` or `AAAA` record for an address like `chattering.yourcompany.com`) to the server's public IP address.
 - **Firewall rules:** Open ports `80/tcp` (so Caddy can verify your domain and redirect plain HTTP to HTTPS), `443/tcp` (HTTPS and live WebSockets), `443/udp` (HTTP/3), and `22/tcp` (SSH for server administration, or restrict SSH to your private VPN). **Never open port `7433` or `7435` to the public internet.** Both installation paths bind Chattering's internal ports privately behind Caddy.
 
+### Hosting Provider Quick-Starts
+
+Expand your hosting provider below for the exact starter machine size, console menu names, firewall rules, and DNS setup before choosing Path A, Path B, or Path C. *(Want interactive selectors and live command personalization? Open [`docs/self-hosting-for-teams.html`](./self-hosting-for-teams.html) in any browser.)*
+
+<details>
+<summary><strong>Hetzner Cloud</strong> — Best value for startups (<code>CX32</code> or <code>CPX31</code>, Ubuntu 24.04)</summary>
+
+1. In **Hetzner Cloud Console**, click **Add Server**, pick a location near your team, choose **Ubuntu 24.04**, and select `CX32` (4 vCPU, 8 GB RAM) or `CPX31` (4 AMD vCPU, 8 GB RAM).
+2. Attach your SSH key. If you use **Path C (One-Paste Cloud-Init)** below, scroll to **Cloud config** and paste your updated `cloud-init.yaml` right into the box.
+3. Open **Firewalls → Create Firewall**, attach it to the server, and allow inbound `80/tcp`, `443/tcp`, `443/udp`, and `22/tcp` (or restrict `22/tcp` to your office/VPN IP). Leave `7433` and `7435` closed.
+4. Copy the server's public IPv4 address and create a DNS `A` record pointing `chattering.yourcompany.com` to that IP (plus an `AAAA` record if you use IPv6).
+
+> **Security note:** Hetzner exposes an internal metadata endpoint at `169.254.169.254`. Chattering blocks it automatically in its outbound web clients, and on Linux Systemd / Cloud-Init servers you can also block `169.254.169.254` for the `chattering` system user at the host firewall.
+
+</details>
+
+<details>
+<summary><strong>DigitalOcean</strong> — Droplet <code>2 vCPU / 4 GB</code> (Ubuntu 24.04)</summary>
+
+1. In the **DigitalOcean Control Panel**, click **Create → Droplets**, pick a region near your team, choose **Ubuntu 24.04 (LTS) x64**, and pick the `2 vCPU / 4 GB` plan (step up to `4 vCPU / 8 GB` if running local Docker project workspaces on the Hub).
+2. Choose **SSH Key** authentication. If you use **Path C (One-Paste Cloud-Init)** below, expand **Advanced Options**, check **Add Initialization scripts (User Data)**, and paste your updated `cloud-init.yaml`.
+3. Open **Networking → Firewalls**, create a **DigitalOcean Cloud Firewall**, attach your Droplet, and allow inbound `80/tcp`, `443/tcp`, `443/udp`, and `22/tcp` (ideally limited to your office/VPN IP). Keep `7433` and `7435` closed.
+4. Create a DNS `A` record pointing `chattering.yourcompany.com` to the Droplet's public IPv4 address (under **Networking → Domains** or at your DNS provider).
+
+> **Security note:** Droplets expose internal metadata at `169.254.169.254`. Chattering blocks metadata addresses on outbound requests, and adding an outbound host firewall rule blocking `169.254.169.254` for the `chattering` user adds defense in depth.
+
+</details>
+
+<details>
+<summary><strong>OVHcloud</strong> — Public Cloud instance (<code>b3-8</code> / <code>d2-4</code>) or VPS (Ubuntu 24.04)</summary>
+
+1. In the **OVHcloud Control Panel**, open **Public Cloud → Instances → Create an instance** (or **Bare Metal Cloud → VPS**), choose **Ubuntu 24.04**, pick at least `2–4 vCPU / 4–8 GB RAM`, and attach your SSH key.
+2. On Public Cloud instances, expand **Configure your instance → Post-installation script** (User Data) to paste `cloud-init.yaml` for hands-off installation. *(Classic OVH VPS plans skip cloud-init User Data—boot Ubuntu first, then run Path A Docker Compose or Path B Linux Systemd below.)*
+3. Allow inbound `80/tcp`, `443/tcp`, `443/udp`, and `22/tcp` in your **OpenStack Security Group** (Public Cloud) or **IP → Network Firewall** (VPS), keeping `7433` and `7435` closed.
+4. Create a DNS `A` record pointing `chattering.yourcompany.com` to the server's public IPv4 address.
+
+> **Security note:** OVH Public Cloud runs OpenStack metadata on `169.254.169.254`, which Chattering blocks in its outbound web clients. On Systemd installs, you can also block that address for the `chattering` user at the host firewall.
+
+</details>
+
+<details>
+<summary><strong>AWS (EC2)</strong> — <code>t3.medium</code> or <code>t4g.medium</code> (Ubuntu 24.04 + IMDSv2 hardening)</summary>
+
+1. In the **AWS EC2 Console**, click **Launch instance**, choose **Ubuntu Server 24.04 LTS**, pick `t3.medium` (x86_64) or `t4g.medium` (ARM64 Graviton, lower cost)—or `t3.large`/`t4g.large` if running local Docker workspaces—with a 30+ GB `gp3` disk.
+2. Under **Network settings → Firewall (security groups)**, allow inbound `80/tcp`, `443/tcp`, `443/udp`, and `22/tcp` (restrict `22/tcp` to your office/VPN IP, or skip port `22` if you connect via AWS Systems Manager). Never open `7433` or `7435`.
+3. Expand **Advanced details** and lock down AWS metadata right before launch: set **Metadata version** to `V2 only (token required)` and set **Metadata response hop limit** to `1`.
+4. Still under **Advanced details**, scroll to **User data** to paste your updated `cloud-init.yaml` (or leave it empty if you prefer Path A Docker Compose or Path B `install-server.sh`).
+5. Attach an **Elastic IP** (a fixed public address so reboots never change your IP) and create an `A` record in **Route 53** (or your DNS host) pointing `chattering.yourcompany.com` to it.
+
+> **Why that IMDSv2 click matters:** AWS virtual machines hand out temporary IAM credentials at `169.254.169.254`. Setting **V2 only (token required)** with **hop limit: 1** stops Docker containers and sandboxes from reaching those credentials, backing up Chattering's built-in metadata block at the cloud layer too.
+
+</details>
+
+<details>
+<summary><strong>Google Cloud (GCP)</strong> — <code>e2-standard-2</code> (Ubuntu 24.04)</summary>
+
+1. In **Google Cloud Console → Compute Engine → VM instances → Create instance**, pick `e2-standard-2` (2 vCPU, 8 GB RAM) and set the boot disk to **Ubuntu 24.04 LTS** (30+ GB).
+2. Under **Networking → Network interfaces → External IPv4 address**, reserve a static IP so restarts never change your address.
+3. Under **Firewall**, check **Allow HTTP traffic** (`80/tcp`) and **Allow HTTPS traffic** (`443/tcp`), then add a **VPC Firewall rule** allowing `udp:443` (HTTP/3) on the `https-server` tag. Keep `7433` and `7435` closed.
+4. For **Path C (One-Paste Cloud-Init)**, open **Advanced options → Management → Metadata**, click **Add item** with key `user-data`, and paste your updated `cloud-init.yaml`. *(Note: **Management → Automation → Startup script** runs plain shell scripts on every boot, whereas metadata key `user-data` runs `#cloud-config` cleanly once on first boot.)*
+5. Create a DNS `A` record in **Cloud DNS** (or your DNS host) pointing `chattering.yourcompany.com` to the static external IP.
+
+> **Security note:** Avoid attaching a broad default Compute Engine service account to the Hub VM. Chattering blocks `metadata.google.internal` and `169.254.169.254` in outbound clients, and keeping IAM permissions minimal ensures the VM holds no unnecessary cloud keys.
+
+</details>
+
+<details>
+<summary><strong>Microsoft Azure</strong> — <code>Standard_B2ms</code> (Ubuntu 24.04)</summary>
+
+1. In the **Azure Portal**, open **Virtual machines → Create → Azure virtual machine**, choose **Ubuntu Server 24.04 LTS**, pick size `Standard_B2ms` (2 vCPU, 8 GB RAM), and add your SSH public key.
+2. On the **Networking** tab, assign a **Static** public IP and add inbound rules in your **Network Security Group (NSG)** for `80/tcp`, `443/tcp`, `443/udp`, and `22/tcp` (restrict `22/tcp` to your office/VPN IP or Azure Bastion). Keep `7433` and `7435` closed.
+3. On the **Advanced** tab, paste your updated `cloud-init.yaml` into **Custom data** if you choose **Path C (One-Paste Cloud-Init)** below (or leave it empty for Docker Compose / `install-server.sh`).
+4. Create a DNS `A` record in **Azure DNS** (or your DNS host) pointing `chattering.yourcompany.com` to the VM's static public IP.
+
+> **Security note:** Azure exposes instance metadata at `169.254.169.254` (`metadata.azure.internal`). Chattering blocks both automatically in outbound clients; also avoid assigning broad Managed Identity roles to the Hub VM.
+
+</details>
+
+<details>
+<summary><strong>Bare Metal / Office Server</strong> — Linux box, NUC, or rack server (Ubuntu 24.04 / Debian 12+)</summary>
+
+1. Install **Ubuntu 24.04 LTS** or **Debian 12+** (x86_64 or arm64) and assign a **static LAN IP** (via a DHCP reservation on your router or `/etc/netplan/`).
+2. Choose how your team reaches the Hub:
+   - **Public HTTPS (reachable from anywhere):** Point a DNS `A` record for `chattering.yourcompany.com` to your office's static public IP and port-forward `80/tcp`, `443/tcp`, and `443/udp` on your router to the server's LAN IP. Caddy fetches real Let's Encrypt certificates automatically. Never port-forward `7433` or `7435`.
+   - **Private network only (zero public ports):** Leave your router closed and connect teammates over **Tailscale** or your office **WireGuard/VPN**—use Tailscale HTTPS (`tailscale cert` / `tailscale serve`) or Caddy with DNS-01 / internal TLS so browsers still get real HTTPS and WebSockets.
+3. Use **Path B (Linux Systemd / Unprivileged Hub)**—recommended on bare metal for strict per-person Linux accounts—or **Path A (Docker Compose + Caddy)** below. *(Path C Cloud-Init is for brand-new cloud VMs rather than existing office machines.)*
+
+> **Bonus on office hardware:** If this server already has an 8–12 GB NVIDIA GPU, you can run Step 7's local speech and semantic search stack right beside the Hub—just bind those helper services to your private loopback or VPN address, never to the public internet.
+
+</details>
+
 ---
 
 ### Path A — Docker Compose + Caddy Automatic HTTPS (Fastest)
@@ -209,12 +300,12 @@ Next, link `alice` inside **Settings → people** in the browser—or let Chatte
 
 ---
 
-### Path C — One-Paste Cloud-Init (AWS EC2 / GCP / Hetzner)
+### Path C — One-Paste Cloud-Init (Hetzner / DigitalOcean / OVH / AWS / GCP / Azure)
 
-Cloud-Init is a startup script that cloud providers run automatically the first time a new virtual machine boots.
+Cloud-Init is a startup script that cloud providers run automatically the first time a new virtual machine boots. *(If you are installing on a bare-metal or office server rather than a fresh cloud VM, use **Path A** or **Path B** above instead.)*
 
 1. Open [`deploy/server/cloud-init.yaml`](../deploy/server/cloud-init.yaml) and replace `chattering.example.com` and `ops@example.com` under `/etc/chattering/bootstrap.conf`.
-2. Paste that file into AWS EC2 User Data, GCP `user-data` metadata, or Hetzner Cloud-Init when creating a fresh Ubuntu 24.04 LTS server.
+2. Paste that file into Hetzner Cloud config, DigitalOcean User Data, OVHcloud Public Cloud Post-installation script, AWS EC2 User Data, GCP `user-data` metadata, or Azure Custom data when creating a fresh Ubuntu 24.04 LTS server.
 3. Give the machine 3 to 5 minutes to finish installing, then SSH in and confirm everything is up:
 
 ```bash
@@ -245,16 +336,94 @@ At the top of **Settings → team**, the **Deployment & readiness checklist** ch
 
 ### Connect Your Company Sign-In (OIDC SSO)
 
-Single Sign-On (**SSO**) lets teammates log in with their existing company email instead of juggling another password. The service that checks their identity—Google Workspace, Okta, Microsoft Entra ID, Keycloak, or Authentik—is called your **Identity Provider** (IdP), and **OpenID Connect (OIDC)** is the standard way web apps talk to it.
+Single Sign-On (**SSO**) lets teammates log in with their existing company email instead of juggling another password. The service that checks their identity—Google Workspace, Microsoft Entra ID, Okta, Authentik, or Keycloak—is called your **Identity Provider** (IdP), and **OpenID Connect (OIDC)** is the standard way web apps talk to it.
 
-Inside the **Team setup wizard** card:
+Expand your login provider below for exact console steps and copy-ready URLs—or expand **No SSO yet (Invite links)** to get your first teammates in within two minutes and add SSO later:
+
+<details>
+<summary><strong>Google Workspace</strong> — OAuth 2.0 Web Client (Issuer <code>https://accounts.google.com</code>)</summary>
+
+- **OIDC issuer URL:** `https://accounts.google.com`
+- **Authorized redirect URI (OIDC Redirect URI):** `https://chattering.yourcompany.com/auth/sso/callback`
+- **Scopes requested by Chattering:** `openid email profile`
+
+1. Open **Google Cloud Console** (signed in to your Workspace organization) → **APIs & Services → OAuth consent screen** (or **Google Auth Platform → Audience**) and set the user type to **Internal** so only people in your company directory can sign in.
+2. Go to **APIs & Services → Credentials → + Create Credentials → OAuth client ID** and choose **Web application**.
+3. Under **Authorized redirect URIs**, paste `https://chattering.yourcompany.com/auth/sso/callback` and click **Create**.
+4. Copy the generated **Client ID** and **Client secret** into Chattering's **Team setup wizard** below, set **OIDC issuer URL** to `https://accounts.google.com`, and set **Allowed email domains** to your company domain.
+
+> **Good to know for Google Workspace:** Standard Google OIDC ID tokens do not carry Workspace group memberships, and Google does not support RFC 8936 Back-Channel Logout. Leave **Enable OIDC Back-Channel Logout endpoint** unchecked, manage team groups and admin roles inside **Settings → people**, and use **Offboard…** in **Settings → team** when someone leaves.
+
+</details>
+
+<details>
+<summary><strong>Microsoft Entra ID (Azure AD)</strong> — App Registrations (Single Tenant)</summary>
+
+- **OIDC issuer URL:** `https://login.microsoftonline.com/<tenant-id>/v2.0`
+- **Web Redirect URI (OIDC Redirect URI):** `https://chattering.yourcompany.com/auth/sso/callback`
+- **OIDC Back-Channel Logout URL (RFC 8936):** `https://chattering.yourcompany.com/auth/sso/backchannel-logout`
+- **Scopes requested by Chattering:** `openid email profile`
+
+1. Open **Microsoft Entra admin center** (or Azure Portal → **Microsoft Entra ID**) → **App registrations → New registration**.
+2. Choose **Accounts in this organizational directory only (Single tenant)**. Under **Redirect URI**, select **Web** and paste `https://chattering.yourcompany.com/auth/sso/callback`.
+3. From **Overview**, copy **Application (client) ID** and **Directory (tenant) ID** to form your issuer URL (`https://login.microsoftonline.com/<tenant-id>/v2.0`).
+4. Open **Certificates & secrets → Client secrets → New client secret** and copy the secret **Value** (not the Secret ID) into Chattering.
+5. *(Optional group sync)* Open **Token configuration → Add groups claim**, select **Security groups**, and include them in the **ID** token so Chattering's `groups` claim and **Admin groups** map automatically.
+
+> **Logout URL note:** Entra's **Authentication** pane displays a **Front-channel logout URL** box, whereas Chattering implements server-to-server RFC 8936 **Back-Channel Logout** at `https://chattering.yourcompany.com/auth/sso/backchannel-logout` (leave front-channel logout blank unless an intermediate proxy handles it, check **Enable OIDC Back-Channel Logout endpoint** if you configure back-channel logout, and always use **Offboard…** in **Settings → team** for immediate revocation).
+
+</details>
+
+<details>
+<summary><strong>Okta</strong> — OIDC Web Application + Groups Claim + Back-Channel Logout</summary>
+
+- **OIDC issuer URL:** `https://<your-org>.okta.com/oauth2/default` *(or your custom auth server)*
+- **Sign-in redirect URI (OIDC Redirect URI):** `https://chattering.yourcompany.com/auth/sso/callback`
+- **Backchannel logout URI:** `https://chattering.yourcompany.com/auth/sso/backchannel-logout`
+- **Scopes requested by Chattering:** `openid email profile`
+
+1. In the **Okta Admin Console**, go to **Applications → Applications → Create App Integration**, pick **OIDC - OpenID Connect**, and choose **Web Application**.
+2. Paste `https://chattering.yourcompany.com/auth/sso/callback` into **Sign-in redirect URIs** and assign the groups or people who should have access.
+3. Copy **Client ID** and **Client secret** into the wizard below, and set **OIDC issuer URL** to `https://<your-org>.okta.com/oauth2/default` (or your custom authorization server).
+4. To sync teams automatically, open **Sign On → OpenID Connect ID Token → Edit** (or your authorization server's **Claims** tab) and emit a **Groups claim** named `groups` inside the **ID token**.
+5. Under **General → Logout**, enable **Backchannel logout** with URI `https://chattering.yourcompany.com/auth/sso/backchannel-logout`, then check **Enable OIDC Back-Channel Logout endpoint** in Chattering.
+
+</details>
+
+<details>
+<summary><strong>Authentik / Keycloak</strong> — Self-Hosted OIDC Provider + Groups Claim</summary>
+
+- **Authentik issuer URL:** `https://<authentik-host>/application/o/<app-slug>`
+- **Keycloak issuer URL:** `https://<keycloak-host>/realms/<realm>`
+- **Redirect URI (OIDC Redirect URI):** `https://chattering.yourcompany.com/auth/sso/callback`
+- **Back-Channel Logout URI:** `https://chattering.yourcompany.com/auth/sso/backchannel-logout`
+- **Scopes requested by Chattering:** `openid email profile`
+
+1. **Authentik:** Create an **OAuth2/OpenID Provider** paired with an **Application** (**Confidential** client, Redirect URI `https://chattering.yourcompany.com/auth/sso/callback`, scopes `openid`, `email`, `profile`). Authentik emits a `groups` claim automatically via its default profile mapping and supports RFC 8936 Back-Channel Logout.
+2. **Keycloak:** Create an **OpenID Connect** client with **Client authentication** enabled and **Valid redirect URIs** set to `https://chattering.yourcompany.com/auth/sso/callback`.
+3. In Keycloak, open **Client scopes → `<client>`-dedicated → Add mapper → By configuration → Group Membership**: set **Token Claim Name** to `groups`, turn **Full group path** off, and enable **Add to ID token**. Under **Settings → Logout settings**, set **Backchannel logout URL** to `https://chattering.yourcompany.com/auth/sso/backchannel-logout`.
+4. Copy your **Client ID**, **Client secret**, and **OIDC issuer URL** into the Chattering wizard below.
+
+> **Private-network friendly:** Chattering's OIDC client intentionally allows private office or Tailscale addresses (as long as the issuer uses `https://`), so an internal Authentik or Keycloak server works without exposing it to the public internet.
+
+</details>
+
+<details>
+<summary><strong>No SSO yet (Invite links)</strong> — Start in 2 minutes, turn on SSO later with zero data loss</summary>
+
+Do not wait on IT tickets to get your first teammates working. You can onboard everyone right now with one-time invite links and switch on SSO later:
+
+1. In **Settings → team**, confirm **Public HTTPS URL** (`https://chattering.yourcompany.com`), set **Tenant isolation** to **Per-person walls (sandboxed non-admins)**, optionally enter a starting **Default monthly limit ($ est.)**, leave the OIDC fields blank, and click **Save Team Configuration**.
+2. Open **Settings → people** in the left sidebar and click **add a person** for each teammate. Chattering creates their account and displays a one-time link (shown only once) with a **copy** button.
+3. Send each teammate their private link. Opening it keeps that browser signed in as them automatically. To sign them in on a phone or second laptop later, click **new device link** beside their name. You can also assign team groups (**groups**) or promote another admin (**make admin**) right here.
+4. **Turning on SSO later without losing anyone's data:** Return to **Settings → team** and connect Google Workspace, Microsoft Entra ID, Okta, or Authentik/Keycloak whenever you are ready. Every conversation, note, and workspace stays untouched. After an existing teammate signs in once through SSO, open **Settings → people**, click **merge into…** on their earlier invite entry, and merge it into their new SSO-linked entry—preserving their SSO login, groups, sessions, project permissions, and authorship history in one step.
+
+</details>
+
+Inside the **Team setup wizard** card (when configuring OIDC SSO):
 
 1. **Public HTTPS URL:** Confirm `https://chattering.yourcompany.com` (this locks automatically when `CHATTERING_PUBLIC_URL` is set in your server environment).
-2. Click **Copy** beside **OIDC Redirect URI** (`https://chattering.yourcompany.com/auth/sso/callback`). That is the exact return address your Identity Provider sends people back to once they sign in. Register it in your provider:
-   - **Google Workspace:** Google Cloud Console → APIs & Services → Credentials → OAuth 2.0 Client ID (Web application). Issuer URL: `https://accounts.google.com`.
-   - **Okta:** Admin Console → Applications → OIDC Web Application. Issuer URL: `https://<your-org>.okta.com/oauth2/default` (or your custom auth server).
-   - **Microsoft Entra ID:** App registrations → Web redirect URI. Issuer URL: `https://login.microsoftonline.com/<tenant-id>/v2.0`.
-   - **Keycloak / Authentik:** Standard OIDC client with `openid email profile` scopes and a groups claim mapping.
+2. Click **Copy** beside **OIDC Redirect URI** (`https://chattering.yourcompany.com/auth/sso/callback`) and make sure it matches the redirect URI you registered in your Identity Provider above.
 3. Fill in the wizard fields:
    - **Tenant isolation:** Pick **Per-person walls (sandboxed non-admins)**.
    - **Default monthly limit ($ est.):** Optional starting monthly spend cap per person (you can add detailed daily, monthly, project, and group limits in Step 3).

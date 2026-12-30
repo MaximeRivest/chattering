@@ -743,6 +743,438 @@
       background: var(--surface-2);
     }
 
+    /* Personalize your commands bar */
+    .personalize-bar {
+      margin: 16px 0 24px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      background: var(--surface-1);
+      box-shadow: var(--shadow);
+    }
+    .personalize-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .personalize-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .personalize-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+      margin: 0;
+    }
+    .personalize-badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1.5px 8px;
+      border-radius: var(--r-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent);
+    }
+    .personalize-badge[hidden] { display: none; }
+    .personalize-reset {
+      border: 0;
+      background: transparent;
+      color: var(--accent);
+      font-family: var(--font);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 2px 4px;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .personalize-reset:hover { color: var(--text); }
+    .personalize-reset[hidden] { display: none; }
+    .personalize-sub {
+      font-size: 13px;
+      color: var(--text-dim);
+      margin: 0 0 12px;
+      line-height: 1.5;
+    }
+    .personalize-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .personalize-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .personalize-field label {
+      font-size: 11.5px;
+      font-weight: 650;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--text-dim);
+    }
+    .personalize-input {
+      width: 100%;
+      min-width: 0;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.4;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-sm);
+      padding: 8px 10px;
+      transition: border-color var(--t), box-shadow var(--t);
+    }
+    .personalize-input::placeholder { color: var(--text-faint); }
+    .personalize-input:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+      border-color: var(--accent);
+    }
+
+    /* Interactive menu selectors (Hosting, Install Style, SSO) */
+    .selector-block {
+      margin: 22px 0 26px;
+    }
+    .selector-label {
+      font-size: 15.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      margin: 0 0 4px;
+    }
+    .selector-hint {
+      font-size: 13.5px;
+      color: var(--text-dim);
+      margin: 0 0 12px;
+      line-height: 1.5;
+    }
+    .pill-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin: 0 0 12px;
+    }
+    .pill-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 36px;
+      padding: 6px 13px;
+      font-family: var(--font);
+      font-size: 13.2px;
+      font-weight: 550;
+      line-height: 1.25;
+      color: var(--text-dim);
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: var(--r-pill);
+      cursor: pointer;
+      transition: background var(--t), border-color var(--t), color var(--t);
+    }
+    .pill-tab:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
+      background: var(--surface-2);
+    }
+    .pill-tab:focus-visible,
+    .seg-tab:focus-visible,
+    .inline-switch-btn:focus-visible,
+    .personalize-reset:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .pill-tab[aria-selected="true"] {
+      background: var(--accent-strong);
+      border-color: var(--accent-strong);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+    .tab-tag {
+      font-size: 10.5px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+      padding: 1.5px 6px;
+      border-radius: var(--r-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--border);
+    }
+    .pill-tab[aria-selected="true"] .tab-tag {
+      background: rgba(255, 255, 255, 0.2);
+      color: var(--accent-ink);
+      border-color: rgba(255, 255, 255, 0.35);
+    }
+
+    /* Segmented 3-option Install Style toggle */
+    .seg-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin: 0 0 18px;
+    }
+    .seg-tab {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      text-align: left;
+      gap: 2px;
+      padding: 11px 13px;
+      font-family: var(--font);
+      color: var(--text-dim);
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      cursor: pointer;
+      transition: background var(--t), border-color var(--t), color var(--t);
+    }
+    .seg-tab:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
+      background: var(--surface-2);
+    }
+    .seg-tab[aria-selected="true"] {
+      background: var(--accent-soft);
+      border: 2px solid var(--accent);
+      padding: 10px 12px;
+      color: var(--text);
+    }
+    .seg-title {
+      font-size: 13.8px;
+      font-weight: 700;
+      line-height: 1.3;
+      color: inherit;
+    }
+    .seg-sub {
+      font-size: 12px;
+      line-height: 1.35;
+      color: var(--text-faint);
+    }
+    .seg-tab[aria-selected="true"] .seg-sub {
+      color: var(--text-dim);
+    }
+
+    /* Selector panel card (Hosting & SSO) */
+    .selector-panel {
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      background: var(--surface-1);
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+    .selector-panel[hidden],
+    .install-panel[hidden],
+    .sso-shared-wizard[hidden] {
+      display: none;
+    }
+    .panel-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin: 0;
+      color: var(--text);
+    }
+    .panel-spec {
+      font-family: var(--mono);
+      font-size: 11.8px;
+      color: var(--text-dim);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--r-pill);
+      padding: 2px 9px;
+    }
+    .selector-panel ol {
+      margin: 0 0 12px;
+    }
+    .selector-panel p:last-child,
+    .selector-panel ol:last-child,
+    .selector-panel ul:last-child {
+      margin-bottom: 0;
+    }
+    .panel-note {
+      margin-top: 12px;
+      padding: 10px 13px;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      background: var(--bg);
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--text-dim);
+    }
+    .panel-note.warn {
+      border-left-color: var(--warn);
+      background: var(--warn-soft);
+      color: var(--text);
+    }
+    .panel-note strong { color: var(--text); }
+
+    /* Key/value copyable reference strip inside SSO panels */
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 7px;
+      margin: 0 0 14px;
+    }
+    .kv-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      background: var(--bg);
+      min-width: 0;
+    }
+    .kv-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .kv-key {
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-faint);
+    }
+    .kv-row code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-size: 12.6px;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+    .kv-row .copy-btn {
+      flex-shrink: 0;
+      color: var(--text-dim);
+      border-color: var(--border-strong);
+      background: var(--surface-1);
+    }
+    .kv-row .copy-btn:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .kv-row .copy-btn.copied {
+      background: var(--accent-strong);
+      border-color: var(--accent-strong);
+      color: var(--accent-ink);
+    }
+
+    /* Install panel flush prose layout */
+    .install-panel > h3:first-child {
+      margin-top: 6px;
+    }
+    pre.code-tall {
+      max-height: 360px;
+      overflow: auto;
+    }
+    .inline-switch-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .inline-switch-btn {
+      font-family: var(--font);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface-1);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-sm);
+      padding: 5px 11px;
+      cursor: pointer;
+      transition: background var(--t), border-color var(--t);
+    }
+    .inline-switch-btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    /* Strict binary E-Ink & high-contrast overrides for selectors */
+    :root[data-theme="eink"] .personalize-bar,
+    :root[data-theme="eink"] .selector-panel,
+    :root[data-theme="eink"] .personalize-input,
+    :root[data-theme="eink"] .kv-row {
+      border: 1.5px solid #000000;
+      background: #ffffff;
+    }
+    :root[data-theme="eink"] .kv-row code {
+      border: none;
+      padding: 0;
+    }
+    :root[data-theme="eink"] .personalize-badge,
+    :root[data-theme="eink"] .pill-tab[aria-selected="true"],
+    :root[data-theme="eink"] .seg-tab[aria-selected="true"],
+    :root[data-theme="eink"] .kv-row .copy-btn.copied {
+      background: #000000;
+      color: #ffffff;
+      border-color: #000000;
+    }
+    :root[data-theme="eink"] .seg-tab[aria-selected="true"] .seg-sub {
+      color: #ffffff;
+    }
+    :root[data-theme="eink"] .pill-tab[aria-selected="true"] .tab-tag {
+      background: #000000;
+      color: #ffffff;
+      border: 1px solid #ffffff;
+    }
+    :root[data-theme="eink"] .kv-row .copy-btn,
+    :root[data-theme="eink"] .inline-switch-btn {
+      background: #ffffff;
+      color: #000000;
+      border: 1.5px solid #000000;
+    }
+    :root[data-theme="eink"] .panel-note,
+    :root[data-theme="eink"] .panel-note.warn {
+      background: #ffffff;
+      color: #000000;
+      border: 1px solid #000000;
+      border-left: 3px solid #000000;
+    }
+    @media (monochrome), (prefers-contrast: more) {
+      :root[data-theme="auto"] .pill-tab[aria-selected="true"],
+      :root[data-theme="auto"] .seg-tab[aria-selected="true"],
+      :root[data-theme="auto"] .personalize-badge,
+      :root[data-theme="auto"] .kv-row .copy-btn.copied {
+        background: #000000;
+        color: #ffffff;
+        border-color: #000000;
+      }
+      :root[data-theme="auto"] .seg-tab[aria-selected="true"] .seg-sub {
+        color: #ffffff;
+      }
+      :root[data-theme="auto"] .pill-tab[aria-selected="true"] .tab-tag {
+        background: #000000;
+        color: #ffffff;
+        border: 1px solid #ffffff;
+      }
+    }
+
     /* Footer */
     .doc-footer {
       margin-top: 56px;
@@ -771,12 +1203,30 @@
       .shell { padding: 20px 16px 72px; }
       .arch-grid, .lanes { grid-template-columns: 1fr; }
       .brand-sub { display: none; }
+      .personalize-grid, .seg-tabs { grid-template-columns: 1fr; }
+      .selector-panel { padding: 14px 14px; }
     }
 
     @media print {
-      .topbar, .toc-aside, .toc-mobile, .copy-btn { display: none !important; }
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+      .topbar, .toc-aside, .toc-mobile, .copy-btn, .personalize-reset, .inline-switch-row { display: none !important; }
       .shell { display: block; max-width: 100%; padding: 0; }
-      .code-wrap, .callout, .table-wrap, .arch-diagram { break-inside: avoid; box-shadow: none; }
+      .personalize-bar { box-shadow: none; break-inside: avoid; }
+      .pill-tab[aria-selected="false"], .seg-tab[aria-selected="false"] { display: none !important; }
+      .pill-tab[aria-selected="true"], .seg-tab[aria-selected="true"] {
+        border: 1.5px solid #000000 !important;
+        background: #ffffff !important;
+        color: #000000 !important;
+      }
+      .pill-tab[aria-selected="true"] .tab-tag,
+      .seg-tab[aria-selected="true"] .seg-sub {
+        color: #000000 !important;
+        background: #ffffff !important;
+        border-color: #000000 !important;
+      }
+      .seg-tabs { display: block; }
+      pre.code-tall { max-height: none; overflow: visible; }
+      .code-wrap, .callout, .table-wrap, .arch-diagram, .selector-panel { break-inside: avoid; box-shadow: none; }
     }
   </style>
 </head>
@@ -941,6 +1391,28 @@
       <section class="step" id="step-1">
         <h2>Step 1 — Launch Your Team Hub (15 Minutes)</h2>
 
+        <!-- Live Command Personalizer -->
+        <div class="personalize-bar" role="region" aria-label="Personalize your commands">
+          <div class="personalize-head">
+            <div class="personalize-title-wrap">
+              <p class="personalize-title">Personalize your commands</p>
+              <span class="personalize-badge" id="personalizeBadge" hidden>Live</span>
+            </div>
+            <button type="button" class="personalize-reset" id="personalizeReset" hidden>Reset defaults</button>
+          </div>
+          <p class="personalize-sub">Type your real domain and admin email once. Every command, <code>.env</code> block, <code>cloud-init.yaml</code>, DNS note, and login callback URL on this page updates live—including every <strong>Copy</strong> button.</p>
+          <div class="personalize-grid">
+            <div class="personalize-field">
+              <label for="cfgDomain">Your domain</label>
+              <input id="cfgDomain" class="personalize-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="chattering.yourcompany.com">
+            </div>
+            <div class="personalize-field">
+              <label for="cfgEmail">Admin email</label>
+              <input id="cfgEmail" class="personalize-input" type="email" autocomplete="off" spellcheck="false" placeholder="ops@yourcompany.com">
+            </div>
+          </div>
+        </div>
+
         <h3>Prerequisites (All Paths)</h3>
         <ul>
           <li><strong>A Linux server or virtual machine:</strong> Ubuntu 24.04 LTS or Debian 12+ (x86_64 or arm64). Starting with 2–4 vCPU and 4–8 GB of RAM is plenty; give it more CPU and memory if you plan to run local Docker project workspaces on the same box.</li>
@@ -948,12 +1420,170 @@
           <li><strong>Firewall rules:</strong> Open <code>80/tcp</code> (domain check and HTTPS redirect), <code>443/tcp</code> (HTTPS and WebSockets), <code>443/udp</code> (HTTP/3), and <code>22/tcp</code> (SSH for host admin, or keep SSH on a private VPN). <strong>Never expose port <code>7433</code> or <code>7435</code> to the public internet.</strong> Both paths keep internal ports private behind Caddy.</li>
         </ul>
 
-        <h3>Path A — Docker Compose + Caddy Automatic HTTPS (Fastest)</h3>
-        <p>This path only needs Docker Engine and Docker Compose v2 on the server. First, download the repository and create a private <code>.env</code> file (<code>chmod 0600</code> restricts reading to your user).</p>
-        <p>Chattering encrypts secrets in four separate vaults—project dev secrets, auxiliary AI service keys, company AI gateway keys, and company connector tokens—so generate four distinct 32-byte random master keys (64 hex characters each):</p>
-        <div class="code-wrap">
-          <div class="code-head"><span>bash — clone, initialize .env &amp; generate vault keys</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>git clone https://github.com/MaximeRivest/chattering.git
+        <!-- Interactive Hosting Provider Selector -->
+        <div class="selector-block" data-selector-group="provider">
+          <h3 class="selector-label">Where are you hosting?</h3>
+          <p class="selector-hint">Pick your cloud provider or server below to see the exact machine size, console menus, firewall rules, and DNS record to set up first.</p>
+
+          <div class="pill-tabs" role="tablist" aria-label="Hosting provider">
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-hetzner" aria-selected="true" aria-controls="panel-prov-hetzner" tabindex="0" data-select-value="hetzner">
+              <span>Hetzner</span><span class="tab-tag">Best value</span>
+            </button>
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-digitalocean" aria-selected="false" aria-controls="panel-prov-digitalocean" tabindex="-1" data-select-value="digitalocean">DigitalOcean</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-ovh" aria-selected="false" aria-controls="panel-prov-ovh" tabindex="-1" data-select-value="ovh">OVHcloud</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-aws" aria-selected="false" aria-controls="panel-prov-aws" tabindex="-1" data-select-value="aws">AWS (EC2)</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-gcp" aria-selected="false" aria-controls="panel-prov-gcp" tabindex="-1" data-select-value="gcp">Google Cloud (GCP)</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-azure" aria-selected="false" aria-controls="panel-prov-azure" tabindex="-1" data-select-value="azure">Microsoft Azure</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-prov-baremetal" aria-selected="false" aria-controls="panel-prov-baremetal" tabindex="-1" data-select-value="bare-metal">Bare Metal / Office Server</button>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-hetzner" aria-labelledby="tab-prov-hetzner">
+            <div class="panel-head">
+              <p class="panel-title">Hetzner Cloud</p>
+              <span class="panel-spec">Starter: CX32 or CPX31 · Ubuntu 24.04</span>
+            </div>
+            <ol>
+              <li>In <span class="ui">Hetzner Cloud Console</span>, click <span class="ui">Add Server</span>, choose a location near your team, pick <span class="ui">Ubuntu 24.04</span>, and select <code>CX32</code> (4 vCPU, 8 GB RAM) or <code>CPX31</code> (4 AMD vCPU, 8 GB RAM).</li>
+              <li>Attach your SSH key. If you choose <strong>One-Paste Cloud-Init</strong> below, scroll to <span class="ui">Cloud config</span> and paste your personalized <code>cloud-init.yaml</code> right into the box.</li>
+              <li>Open <span class="ui">Firewalls → Create Firewall</span>, attach it to the server, and allow inbound <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (or restrict <code>22/tcp</code> to your office/VPN IP). Keep <code>7433</code> and <code>7435</code> closed.</li>
+              <li>Copy the server's public IPv4 address and create a DNS <code>A</code> record pointing <code>chattering.yourcompany.com</code> to that IP (plus an <code>AAAA</code> record if you enable IPv6).</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Security note:</strong> Hetzner exposes an internal metadata endpoint at <code>169.254.169.254</code>. Chattering blocks it automatically in its outbound web clients, and on Linux Systemd / Cloud-Init servers you can also block <code>169.254.169.254</code> for the <code>chattering</code> system user in your host firewall.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-digitalocean" aria-labelledby="tab-prov-digitalocean" hidden>
+            <div class="panel-head">
+              <p class="panel-title">DigitalOcean</p>
+              <span class="panel-spec">Starter: Droplet 2 vCPU / 4 GB · Ubuntu 24.04</span>
+            </div>
+            <ol>
+              <li>In the <span class="ui">DigitalOcean Control Panel</span>, click <span class="ui">Create → Droplets</span>, choose a region near your team, select <span class="ui">Ubuntu 24.04 (LTS) x64</span>, and pick the <code>2 vCPU / 4 GB</code> plan (step up to <code>4 vCPU / 8 GB</code> if running local Docker project workspaces on the Hub).</li>
+              <li>Pick <span class="ui">SSH Key</span> authentication. If you choose <strong>One-Paste Cloud-Init</strong> below, expand <span class="ui">Advanced Options</span>, check <span class="ui">Add Initialization scripts (User Data)</span>, and paste your personalized <code>cloud-init.yaml</code>.</li>
+              <li>Go to <span class="ui">Networking → Firewalls</span>, create a <span class="ui">DigitalOcean Cloud Firewall</span>, attach your Droplet, and allow inbound <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (ideally restricted to your office or VPN IP). Leave <code>7433</code> and <code>7435</code> closed.</li>
+              <li>Create a DNS <code>A</code> record pointing <code>chattering.yourcompany.com</code> to the Droplet's public IPv4 address (under <span class="ui">Networking → Domains</span> or at your DNS provider).</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Security note:</strong> Droplets expose internal metadata at <code>169.254.169.254</code>. Chattering refuses metadata addresses in outbound requests, and adding an outbound firewall rule blocking <code>169.254.169.254</code> for the <code>chattering</code> user adds defense in depth.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-ovh" aria-labelledby="tab-prov-ovh" hidden>
+            <div class="panel-head">
+              <p class="panel-title">OVHcloud</p>
+              <span class="panel-spec">Starter: Public Cloud b3-8 / d2-4 or VPS · Ubuntu 24.04</span>
+            </div>
+            <ol>
+              <li>In the <span class="ui">OVHcloud Control Panel</span>, open <span class="ui">Public Cloud → Instances → Create an instance</span> (or <span class="ui">Bare Metal Cloud → VPS</span>), choose <span class="ui">Ubuntu 24.04</span>, pick at least <code>2–4 vCPU / 4–8 GB RAM</code>, and attach your SSH key.</li>
+              <li>On Public Cloud instances, expand <span class="ui">Configure your instance → Post-installation script</span> (User Data) to paste <code>cloud-init.yaml</code> if you want a hands-off boot. <em>(Classic OVH VPS plans skip cloud-init User Data—boot Ubuntu first, then run Docker Compose or Linux Systemd below.)</em></li>
+              <li>Allow inbound <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> in your <span class="ui">OpenStack Security Group</span> (Public Cloud) or <span class="ui">IP → Network Firewall</span> (VPS), keeping <code>7433</code> and <code>7435</code> closed.</li>
+              <li>Create a DNS <code>A</code> record pointing <code>chattering.yourcompany.com</code> to the server's public IPv4 address.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Security note:</strong> OVH Public Cloud runs OpenStack metadata on <code>169.254.169.254</code>, which Chattering blocks on outbound web clients. On Systemd installs, you can also block that address for the <code>chattering</code> user at the host firewall.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-aws" aria-labelledby="tab-prov-aws" hidden>
+            <div class="panel-head">
+              <p class="panel-title">AWS (EC2)</p>
+              <span class="panel-spec">Starter: t3.medium or t4g.medium · Ubuntu 24.04</span>
+            </div>
+            <ol>
+              <li>In the <span class="ui">AWS EC2 Console</span>, click <span class="ui">Launch instance</span>, choose <span class="ui">Ubuntu Server 24.04 LTS</span>, pick <code>t3.medium</code> (x86_64) or <code>t4g.medium</code> (ARM64 Graviton, lower cost)—or <code>t3.large</code>/<code>t4g.large</code> if running local Docker workspaces—and give it a 30+ GB <code>gp3</code> disk.</li>
+              <li>Under <span class="ui">Network settings → Firewall (security groups)</span>, allow inbound <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (limit <code>22/tcp</code> to your office/VPN IP, or skip port <code>22</code> if you connect through AWS Systems Manager). Never open <code>7433</code> or <code>7435</code>.</li>
+              <li>Expand <span class="ui">Advanced details</span> and lock down AWS metadata before launch: set <span class="ui">Metadata version</span> to <code>V2 only (token required)</code> and set <span class="ui">Metadata response hop limit</span> to <code>1</code>.</li>
+              <li>Still under <span class="ui">Advanced details</span>, scroll to <span class="ui">User data</span> to paste your personalized <code>cloud-init.yaml</code> (or leave it empty if you prefer Docker Compose or <code>install-server.sh</code>).</li>
+              <li>Attach an <span class="ui">Elastic IP</span> (a fixed public address so reboots never change your IP) and add an <code>A</code> record in <span class="ui">Route 53</span> (or your DNS host) pointing <code>chattering.yourcompany.com</code> to it.</li>
+            </ol>
+            <div class="panel-note warn">
+              <strong>Why that IMDSv2 click matters:</strong> AWS virtual machines hand out temporary IAM credentials at <code>169.254.169.254</code>. Setting <span class="ui">V2 only (token required)</span> with <span class="ui">hop limit: 1</span> stops Docker containers and sandboxes from reaching those credentials, backing up Chattering's built-in metadata block at the cloud layer too.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-gcp" aria-labelledby="tab-prov-gcp" hidden>
+            <div class="panel-head">
+              <p class="panel-title">Google Cloud (GCP)</p>
+              <span class="panel-spec">Starter: e2-standard-2 · Ubuntu 24.04</span>
+            </div>
+            <ol>
+              <li>In <span class="ui">Google Cloud Console → Compute Engine → VM instances → Create instance</span>, choose <code>e2-standard-2</code> (2 vCPU, 8 GB RAM) and change the boot disk to <span class="ui">Ubuntu 24.04 LTS</span> (30+ GB).</li>
+              <li>Under <span class="ui">Networking → Network interfaces → External IPv4 address</span>, reserve a static IP so restarts never change your address.</li>
+              <li>Under <span class="ui">Firewall</span>, check <span class="ui">Allow HTTP traffic</span> (<code>80/tcp</code>) and <span class="ui">Allow HTTPS traffic</span> (<code>443/tcp</code>), then add a <span class="ui">VPC Firewall rule</span> allowing <code>udp:443</code> (for HTTP/3) on the <code>https-server</code> tag. Keep <code>7433</code> and <code>7435</code> closed.</li>
+              <li>For <strong>One-Paste Cloud-Init</strong>, open <span class="ui">Advanced options → Management → Metadata</span>, click <span class="ui">Add item</span> with key <code>user-data</code>, and paste your personalized <code>cloud-init.yaml</code>. <em>(Note: <span class="ui">Management → Automation → Startup script</span> runs plain shell scripts on every boot, whereas metadata key <code>user-data</code> runs <code>#cloud-config</code> cleanly once on first boot.)</em></li>
+              <li>Point a DNS <code>A</code> record in <span class="ui">Cloud DNS</span> (or your DNS host) for <code>chattering.yourcompany.com</code> to the reserved external IP.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Security note:</strong> Avoid attaching a broad default Compute Engine service account to the Hub VM. Chattering blocks <code>metadata.google.internal</code> and <code>169.254.169.254</code> in its outbound web clients, and keeping IAM permissions minimal ensures the VM holds no unnecessary cloud keys.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-azure" aria-labelledby="tab-prov-azure" hidden>
+            <div class="panel-head">
+              <p class="panel-title">Microsoft Azure</p>
+              <span class="panel-spec">Starter: Standard_B2ms · Ubuntu 24.04</span>
+            </div>
+            <ol>
+              <li>In the <span class="ui">Azure Portal</span>, open <span class="ui">Virtual machines → Create → Azure virtual machine</span>, choose <span class="ui">Ubuntu Server 24.04 LTS</span>, select size <code>Standard_B2ms</code> (2 vCPU, 8 GB RAM), and add your SSH public key.</li>
+              <li>On the <span class="ui">Networking</span> tab, assign a <span class="ui">Static</span> public IP and add inbound rules to your <span class="ui">Network Security Group (NSG)</span> for <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (limit <code>22/tcp</code> to your office/VPN IP or Azure Bastion). Keep <code>7433</code> and <code>7435</code> closed.</li>
+              <li>On the <span class="ui">Advanced</span> tab, paste your personalized <code>cloud-init.yaml</code> into <span class="ui">Custom data</span> if you want hands-off installation on first boot (or leave it blank for Docker Compose / <code>install-server.sh</code>).</li>
+              <li>Create a DNS <code>A</code> record in <span class="ui">Azure DNS</span> (or your DNS host) pointing <code>chattering.yourcompany.com</code> to the VM's static public IP.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Security note:</strong> Azure exposes instance metadata at <code>169.254.169.254</code> (<code>metadata.azure.internal</code>). Chattering blocks both automatically in outbound clients; also skip assigning broad Managed Identity roles to the Hub VM.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-prov-baremetal" aria-labelledby="tab-prov-baremetal" hidden>
+            <div class="panel-head">
+              <p class="panel-title">Bare Metal / Office Server</p>
+              <span class="panel-spec">Any Linux box, NUC, or rack · Ubuntu 24.04 / Debian 12+</span>
+            </div>
+            <ol>
+              <li>Install <span class="ui">Ubuntu 24.04 LTS</span> or <span class="ui">Debian 12+</span> (x86_64 or arm64) and give the machine a <strong>static LAN IP</strong> (via a DHCP reservation on your router or <code>/etc/netplan/</code>).</li>
+              <li>Choose how your team reaches the Hub:
+                <ul>
+                  <li><strong>Public HTTPS (reachable from anywhere):</strong> Point a DNS <code>A</code> record for <code>chattering.yourcompany.com</code> to your office's static public IP and port-forward <code>80/tcp</code>, <code>443/tcp</code>, and <code>443/udp</code> on your router to the server's LAN IP. Caddy fetches real Let's Encrypt certificates automatically. Never port-forward <code>7433</code> or <code>7435</code>.</li>
+                  <li><strong>Private network only (zero public ports):</strong> Leave your router completely closed and connect teammates over <strong>Tailscale</strong> or your office <strong>WireGuard/VPN</strong>—use Tailscale HTTPS (<code>tailscale cert</code> / <code>tailscale serve</code>) or Caddy with DNS-01 / internal TLS so browsers still get real HTTPS and WebSockets.</li>
+                </ul>
+              </li>
+              <li>Choose <strong>Linux Systemd / Unprivileged Hub</strong> (best on bare metal for strict per-person Linux accounts) or <strong>Docker Compose + Caddy</strong> in the install selector right below.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Bonus on office hardware:</strong> If this machine already has an 8–12 GB NVIDIA GPU, you can run Step 7's local speech and semantic search stack right beside the Hub—just bind those helper services to your private loopback or VPN address, never to the public internet.
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Install Style Selector -->
+        <div class="selector-block" data-selector-group="install">
+          <h3 class="selector-label">Choose your install style</h3>
+          <p class="selector-hint">Pick one installation path below—we hide the other two so you can follow your setup cleanly from top to bottom.</p>
+
+          <div class="seg-tabs" role="tablist" aria-label="Install style">
+            <button type="button" class="seg-tab" role="tab" id="tab-install-docker" aria-selected="true" aria-controls="panel-install-docker" tabindex="0" data-select-value="docker">
+              <span class="seg-title">Docker Compose + Caddy</span>
+              <span class="seg-sub">Fastest · Path A</span>
+            </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-install-systemd" aria-selected="false" aria-controls="panel-install-systemd" tabindex="-1" data-select-value="systemd">
+              <span class="seg-title">Linux Systemd / Unprivileged Hub</span>
+              <span class="seg-sub">Strictest isolation · Path B</span>
+            </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-install-cloudinit" aria-selected="false" aria-controls="panel-install-cloudinit" tabindex="-1" data-select-value="cloudinit">
+              <span class="seg-title">One-Paste Cloud-Init</span>
+              <span class="seg-sub">Hands-off VM boot · Path C</span>
+            </button>
+          </div>
+
+          <!-- Path A -->
+          <div class="install-panel" role="tabpanel" id="panel-install-docker" aria-labelledby="tab-install-docker">
+            <h3>Path A — Docker Compose + Caddy Automatic HTTPS (Fastest)</h3>
+            <p>This path only needs Docker Engine and Docker Compose v2 on the server. First, download the repository and create a private <code>.env</code> file (<code>chmod 0600</code> restricts reading to your user).</p>
+            <p>Chattering encrypts secrets in four separate vaults—project dev secrets, auxiliary AI service keys, company AI gateway keys, and company connector tokens—so generate four distinct 32-byte random master keys (64 hex characters each):</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — clone, initialize .env &amp; generate vault keys</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>git clone https://github.com/MaximeRivest/chattering.git
 cd chattering/deploy/server
 cp .env.example .env
 chmod 0600 .env
@@ -962,12 +1592,12 @@ chmod 0600 .env
 for k in CHATTERING_ENV_VAULT_KEY CHATTERING_SECRETS_KEY CHATTERING_AI_GATEWAY_KEY CHATTERING_CONNECTORS_KEY; do
   printf '%s=%s\n' "$k" "$(openssl rand -hex 32)"
 done</code></pre>
-        </div>
+            </div>
 
-        <p>Edit <code>.env</code> with your domain, email, vault keys, and any optional Day-1 cloud AI keys. Setting <code>CHATTERING_DRAIN_GRACE_MS=3000</code> gives live requests three seconds to finish cleanly whenever Caddy or Docker restarts the server:</p>
-        <div class="code-wrap">
-          <div class="code-head"><span>deploy/server/.env</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>CHATTERING_DOMAIN=chattering.yourcompany.com
+            <p>Edit <code>.env</code> with your domain, email, vault keys, and any optional Day-1 cloud AI keys. Setting <code>CHATTERING_DRAIN_GRACE_MS=3000</code> gives live requests three seconds to finish cleanly whenever Caddy or Docker restarts the server:</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>deploy/server/.env</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>CHATTERING_DOMAIN=chattering.yourcompany.com
 CADDY_EMAIL=ops@yourcompany.com
 CHATTERING_PUBLIC_URL=https://chattering.yourcompany.com
 CHATTERING_ALLOWED_HOSTS=chattering.yourcompany.com
@@ -986,31 +1616,34 @@ OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 DEEPGRAM_API_KEY=
 ELEVENLABS_API_KEY=</code></pre>
-        </div>
+            </div>
 
-        <p>Start the stack, test Chattering on <strong>loopback</strong> (<code>127.0.0.1</code>—the server's private address for talking only to itself), and print your one-time bootstrap owner token:</p>
-        <div class="code-wrap">
-          <div class="code-head"><span>bash — start, verify &amp; print bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>docker compose up -d --build
+            <p>Start the stack, test Chattering on <strong>loopback</strong> (<code>127.0.0.1</code>—the server's private address for talking only to itself), and print your one-time bootstrap owner token:</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — start, verify &amp; print bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>docker compose up -d --build
 docker compose ps
 curl -fsS http://127.0.0.1:7433/health   # -&gt; {"ok":true}
 curl -fsS http://127.0.0.1:7433/ready    # -&gt; {"ok":true,"ready":true,"draining":false,"activeRuns":0}
 docker compose exec chattering cat /var/lib/chattering/cache/lan-token</code></pre>
-        </div>
-        <p><code>/health</code> confirms the server process is alive; <code>/ready</code> confirms it is ready to accept traffic and shows how many agent runs are active.</p>
+            </div>
+            <p><code>/health</code> confirms the server process is alive; <code>/ready</code> confirms it is ready to accept traffic and shows how many agent runs are active.</p>
+          </div>
 
-        <h3>Path B — Bare-Metal / Linux VM systemd (<code>install-server.sh</code>, Unprivileged Hub)</h3>
-        <p>On Ubuntu, Debian, or RHEL/Fedora, <code>deploy/server/install-server.sh</code> sets up a full <strong>Unprivileged Hub</strong> managed by <code>systemd</code> (Linux's built-in service manager that keeps programs running in the background and restarts them after a reboot). The script is safe to re-run (idempotent) at any time.</p>
-        <ul>
-          <li>Creates a locked-down <code>chattering</code> system user (UID &lt; 1000, login shell <code>/usr/sbin/nologin</code>, kept out of <code>chattering-people</code> and <code>sudo</code>) so the web server cannot open anyone's <code>/home</code> folder.</li>
-          <li>Installs Node.js 24 if needed and sets up <code>/var/lib/chattering/{config,data,cache,notes,people,runtime}</code> with tight <code>0700</code>/<code>0755</code> permissions and fine-grained Linux permission rules (POSIX ACLs).</li>
-          <li>Installs a small root-owned launcher at <code>/usr/local/bin/chattering-as</code> (<code>0755</code>) and a <code>visudo</code>-checked <code>/etc/sudoers.d/chattering</code> rule so each person's tools run strictly under <em>their own</em> Linux account.</li>
-          <li>Writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>), enables <code>/etc/systemd/system/chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with unbuffered live streaming (<code>flush_interval -1</code>) and WebSockets, and runs <code>scripts/hub-status.js</code>.</li>
-        </ul>
+          <!-- Path B -->
+          <div class="install-panel" role="tabpanel" id="panel-install-systemd" aria-labelledby="tab-install-systemd" hidden>
+            <h3>Path B — Bare-Metal / Linux VM systemd (<code>install-server.sh</code>, Unprivileged Hub)</h3>
+            <p>On Ubuntu, Debian, or RHEL/Fedora, <code>deploy/server/install-server.sh</code> sets up a full <strong>Unprivileged Hub</strong> managed by <code>systemd</code> (Linux's built-in service manager that keeps programs running in the background and restarts them after a reboot). The script is safe to re-run (idempotent) at any time.</p>
+            <ul>
+              <li>Creates a locked-down <code>chattering</code> system user (UID &lt; 1000, login shell <code>/usr/sbin/nologin</code>, kept out of <code>chattering-people</code> and <code>sudo</code>) so the web server cannot open anyone's <code>/home</code> folder.</li>
+              <li>Installs Node.js 24 if needed and sets up <code>/var/lib/chattering/{config,data,cache,notes,people,runtime}</code> with tight <code>0700</code>/<code>0755</code> permissions and fine-grained Linux permission rules (POSIX ACLs).</li>
+              <li>Installs a small root-owned launcher at <code>/usr/local/bin/chattering-as</code> (<code>0755</code>) and a <code>visudo</code>-checked <code>/etc/sudoers.d/chattering</code> rule so each person's tools run strictly under <em>their own</em> Linux account.</li>
+              <li>Writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>), enables <code>/etc/systemd/system/chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with unbuffered live streaming (<code>flush_interval -1</code>) and WebSockets, and runs <code>scripts/hub-status.js</code>.</li>
+            </ul>
 
-        <div class="code-wrap">
-          <div class="code-head"><span>bash — bare-metal systemd install</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>git clone https://github.com/MaximeRivest/chattering.git /opt/chattering
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — bare-metal systemd install</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>git clone https://github.com/MaximeRivest/chattering.git /opt/chattering
 cd /opt/chattering
 
 # Optional: inspect planned actions without modifying the host
@@ -1029,17 +1662,17 @@ sudo bash deploy/server/install-server.sh \
   --domain chattering.yourcompany.com \
   --email ops@yourcompany.com \
   --with-caddy</code></pre>
-        </div>
+            </div>
 
-        <div class="callout">
-          <div class="callout-title">Double-check vault keys and graceful drain</div>
-          <p>Inspect <code>/etc/chattering/env</code> after installing to verify that all four vault master keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, and <code>CHATTERING_CONNECTORS_KEY</code>) live there instead of inside <code>/var/lib/chattering</code> (generate any missing one with <code>openssl rand -hex 32</code>). Add <code>CHATTERING_DRAIN_GRACE_MS=3000</code> for zero-drop restarts behind Caddy, then run <code>sudo systemctl restart chattering</code>.</p>
-        </div>
+            <div class="callout">
+              <div class="callout-title">Double-check vault keys and graceful drain</div>
+              <p>Inspect <code>/etc/chattering/env</code> after installing to verify that all four vault master keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, and <code>CHATTERING_CONNECTORS_KEY</code>) live there instead of inside <code>/var/lib/chattering</code> (generate any missing one with <code>openssl rand -hex 32</code>). Add <code>CHATTERING_DRAIN_GRACE_MS=3000</code> for zero-drop restarts behind Caddy, then run <code>sudo systemctl restart chattering</code>.</p>
+            </div>
 
-        <p>Check health, run the unprivileged-hub self-check as the <code>chattering</code> user, and read your bootstrap owner token:</p>
-        <div class="code-wrap">
-          <div class="code-head"><span>bash — verify &amp; read bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>curl -fsS http://127.0.0.1:7433/health
+            <p>Check health, run the unprivileged-hub self-check as the <code>chattering</code> user, and read your bootstrap owner token:</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — verify &amp; read bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>curl -fsS http://127.0.0.1:7433/health
 curl -fsS http://127.0.0.1:7433/ready
 sudo -u chattering env \
   HOME=/var/lib/chattering \
@@ -1050,27 +1683,128 @@ sudo -u chattering env \
   CHATTERING_AS=/usr/local/bin/chattering-as \
   node /opt/chattering/scripts/hub-status.js
 sudo cat /var/lib/chattering/cache/lan-token</code></pre>
-        </div>
+            </div>
 
-        <p>To give a teammate their own Linux account (including yourself as owner in Unprivileged Hub mode) and grant the Hub read-only permission (<code>setfacl</code>) to their transcript folder alone:</p>
-        <div class="code-wrap">
-          <div class="code-head"><span>bash — provision Linux OS account</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>sudo useradd -m -G chattering-people alice
+            <p>To give a teammate their own Linux account (including yourself as owner in Unprivileged Hub mode) and grant the Hub read-only permission (<code>setfacl</code>) to their transcript folder alone:</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — provision Linux OS account</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>sudo useradd -m -G chattering-people alice
 sudo install -d -o alice -g alice -m 0750 /var/lib/chattering/people/alice/sessions
 sudo setfacl -m u:chattering:rX /var/lib/chattering/people/alice /var/lib/chattering/people/alice/sessions</code></pre>
-        </div>
-        <p>Then link <code>alice</code> under <span class="ui">Settings → people</span>—or automate account creation on first company sign-in using <code>provisioningMode: os-account-helper</code> in Step 2.</p>
+            </div>
+            <p>Then link <code>alice</code> under <span class="ui">Settings → people</span>—or automate account creation on first company sign-in using <code>provisioningMode: os-account-helper</code> in Step 2.</p>
+          </div>
 
-        <h3>Path C — One-Paste Cloud-Init (AWS EC2 / GCP / Hetzner)</h3>
-        <p>Cloud-Init is a startup script that cloud providers run automatically the first time a fresh virtual machine boots. Open <code>deploy/server/cloud-init.yaml</code>, replace <code>chattering.example.com</code> and <code>ops@example.com</code> under <code>/etc/chattering/bootstrap.conf</code>, and paste the file into AWS EC2 User Data, GCP <code>user-data</code> metadata, or Hetzner Cloud-Init on a new Ubuntu 24.04 LTS VM.</p>
-        <p>Wait 3 to 5 minutes for installation to finish, then SSH in and verify. Cloud-Init also enables Ubuntu's UFW firewall (allowing only <code>22/tcp</code>, <code>80/tcp</code>, <code>443/tcp</code>, and <code>443/udp</code>) and schedules daily verified online backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>:</p>
-        <div class="code-wrap">
-          <div class="code-head"><span>bash — inspect cloud-init result (~3–5 min after boot)</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>tail -n 40 /var/log/cloud-init-output.log
+          <!-- Path C -->
+          <div class="install-panel" role="tabpanel" id="panel-install-cloudinit" aria-labelledby="tab-install-cloudinit" hidden>
+            <div class="callout warn" id="bareMetalCloudInitNote" hidden>
+              <div class="callout-title">Bare Metal / Office Server selected</div>
+              <p>Cloud-Init is built for brand-new cloud virtual machines (Hetzner, DigitalOcean, OVHcloud Public Cloud, AWS EC2, GCP, or Azure). On an existing Linux box or office server, switch to <strong>Linux Systemd / Unprivileged Hub</strong> (recommended for per-person Linux accounts) or <strong>Docker Compose + Caddy</strong> instead.</p>
+              <div class="inline-switch-row">
+                <button type="button" class="inline-switch-btn" data-jump-install="systemd">Switch to Linux Systemd</button>
+                <button type="button" class="inline-switch-btn" data-jump-install="docker">Switch to Docker Compose</button>
+              </div>
+            </div>
+
+            <h3>Path C — One-Paste Cloud-Init (Hetzner / DigitalOcean / OVH / AWS / GCP / Azure)</h3>
+            <p>Cloud-Init is a startup script that cloud providers run automatically the first time a fresh virtual machine boots. Copy the ready-to-paste file below (already personalized from the bar at the top of Step 1), or open <code>deploy/server/cloud-init.yaml</code> in the repository and replace its default <code>chattering.example.com</code> and <code>ops@example.com</code> values under <code>/etc/chattering/bootstrap.conf</code>. Paste it into your cloud provider's Cloud config / User Data / Custom data box on a new Ubuntu 24.04 LTS VM.</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>cloud-init.yaml — ready to paste into your cloud provider</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre class="code-tall"><code>#cloud-config
+# Chattering Team Hub — One-Paste Cloud-Init Bootstrap
+# Tested target: Ubuntu 24.04 LTS / Debian 12+ (x86_64 or arm64)
+
+package_update: true
+package_upgrade: false
+packages:
+  - git
+  - curl
+  - ca-certificates
+  - gnupg
+  - acl
+  - sudo
+  - sqlite3
+  - bubblewrap
+  - ripgrep
+  - ufw
+  - openssl
+
+write_files:
+  - path: /etc/chattering/bootstrap.conf
+    permissions: "0600"
+    owner: root:root
+    content: |
+      CHATTERING_DOMAIN="chattering.yourcompany.com"
+      CADDY_EMAIL="ops@yourcompany.com"
+      CHATTERING_REPO="https://github.com/MaximeRivest/chattering.git"
+      CHATTERING_BRANCH="master"
+      CHATTERING_HUB_DIR="/var/lib/chattering"
+      CHATTERING_APP_DIR="/opt/chattering"
+      BACKUP_DIR="/var/backups/chattering"
+
+  - path: /etc/systemd/system/chattering-backup.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Chattering Hub Consistent Daily Backup
+      After=chattering.service
+
+      [Service]
+      Type=oneshot
+      User=root
+      ExecStart=/opt/chattering/deploy/server/backup-restore.sh backup --hub-dir /var/lib/chattering --out /var/backups/chattering --keep 14
+
+  - path: /etc/systemd/system/chattering-backup.timer
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Run Chattering Hub Daily Backup at 03:15 UTC
+
+      [Timer]
+      OnCalendar=*-*-* 03:15:00
+      RandomizedDelaySec=15m
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 443/udp
+  - ufw --force enable
+  - |
+    set -euo pipefail
+    . /etc/chattering/bootstrap.conf
+    if [ ! -d "$CHATTERING_APP_DIR/.git" ]; then
+      git clone --depth 1 --branch "$CHATTERING_BRANCH" "$CHATTERING_REPO" "$CHATTERING_APP_DIR"
+    fi
+    bash "$CHATTERING_APP_DIR/deploy/server/install-server.sh" \
+      --app-dir "$CHATTERING_APP_DIR" \
+      --hub-dir "$CHATTERING_HUB_DIR" \
+      --domain "$CHATTERING_DOMAIN" \
+      --email "$CADDY_EMAIL" \
+      --with-caddy
+  - install -d -o root -g root -m 0700 /var/backups/chattering
+  - systemctl daemon-reload
+  - systemctl enable --now chattering-backup.timer</code></pre>
+            </div>
+
+            <p>Wait 3 to 5 minutes for installation to finish, then SSH in and verify. Cloud-Init runs the full Path B Unprivileged Hub install, enables Ubuntu's UFW firewall (allowing only <code>22/tcp</code>, <code>80/tcp</code>, <code>443/tcp</code>, and <code>443/udp</code>), and schedules daily verified online backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>:</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — inspect cloud-init result (~3–5 min after boot)</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>tail -n 40 /var/log/cloud-init-output.log
 sudo systemctl status chattering caddy chattering-backup.timer --no-pager
 curl -fsS http://127.0.0.1:7433/health &amp;&amp; echo ""
 curl -fsS http://127.0.0.1:7433/ready &amp;&amp; echo ""
 sudo cat /var/lib/chattering/cache/lan-token</code></pre>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -1084,31 +1818,188 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
         </ol>
 
         <h3>Connect Your Company Sign-In (OIDC SSO)</h3>
-        <p>Single Sign-On (<strong>SSO</strong>) lets teammates log in with their existing company email rather than another password. The service that verifies who they are—Google Workspace, Okta, Microsoft Entra ID, Keycloak, or Authentik—is your <strong>Identity Provider</strong> (IdP), and <strong>OpenID Connect (OIDC)</strong> is the standard way web apps talk to it.</p>
-        <p>In the <span class="ui">Team setup wizard</span> card:</p>
-        <ol>
-          <li>Confirm <span class="ui">Public HTTPS URL</span> (locked automatically when <code>CHATTERING_PUBLIC_URL</code> is set in your server environment) and click <span class="ui">Copy</span> beside <span class="ui">OIDC Redirect URI</span> (<code>https://chattering.yourcompany.com/auth/sso/callback</code>)—the exact return address your Identity Provider sends people back to after sign-in.</li>
-          <li>Register that Redirect URI in your provider:
-            <ul>
-              <li><strong>Google Workspace:</strong> Google Cloud Console → APIs &amp; Services → Credentials → OAuth 2.0 Client ID (Web application) · Issuer <code>https://accounts.google.com</code></li>
-              <li><strong>Okta:</strong> Admin Console → Applications → OIDC Web Application · Issuer <code>https://&lt;your-org&gt;.okta.com/oauth2/default</code> (or custom auth server)</li>
-              <li><strong>Microsoft Entra ID:</strong> App registrations → Web redirect URI · Issuer <code>https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0</code></li>
-              <li><strong>Keycloak / Authentik:</strong> Standard OIDC client with <code>openid email profile</code> scopes and a groups claim mapping</li>
-            </ul>
-          </li>
-          <li>Set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span> and optionally enter a starting <span class="ui">Default monthly limit ($ est.)</span> (you can set daily, monthly, project, and group caps in Step 3).</li>
-          <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients that do not use a shared secret), <span class="ui">Allowed email domains</span> (e.g. <code>yourcompany.com</code>—strongly recommended so external accounts cannot sign in), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>, range <code>1–720</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span> (e.g. <code>chattering-admins, ops</code>).</li>
-          <li>Pick <span class="ui">SSO provisioning mode</span> for what happens on a new teammate's first sign-in:
-            <ul>
-              <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose and Cloud Project Environments; teammates start working right away with no Linux account needed on the Hub host.</li>
-              <li><code>manual-link</code> — Adds the person with an amber <code>OS account needed</code> badge until an admin links their Linux account under <span class="ui">Settings → people</span>.</li>
-              <li><code>os-account-helper</code> — Launches a root-vetted executable (<span class="ui">OS provisioning helper path</span> or <code>CHATTERING_OS_PROVISION_HELPER</code>) directly via <code>execFile</code>—never through a shell—with a 15-second timeout, piping <code>{ action: "provision", userId, name, email, groups, sub, issuer }</code> on stdin and reading <code>{ ok: true, account, models }</code> on stdout.</li>
-            </ul>
-          </li>
-          <li>Check <span class="ui">Auto-provision new teammates on first SSO sign-in</span> and keep <span class="ui">Sync OIDC groups claim into Chattering team groups on every sign-in</span> checked so GPU node policies and team signals stay synced with your company directory. If your provider supports RFC 8936 Back-Channel Logout (Okta, Keycloak, Authentik, Entra ID), check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> and register <code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code> so sign-outs and suspensions reach Chattering immediately.</li>
-          <li>Click <span class="ui">Test SSO Discovery</span>. Chattering runs a live, uncached check of <code>&lt;issuer&gt;/.well-known/openid-configuration</code> and verifies the provider's public signing keys at <code>jwks_uri</code> (<code>RS256/384/512</code>, <code>PS256/384</code>, <code>ES256/384</code>, <code>EdDSA</code>). Once it reports green (<code>✓ ... signing key(s)</code>), click <span class="ui">Save Team Configuration</span>.</li>
-        </ol>
-        <p>Open a private browser window to <code>https://chattering.yourcompany.com</code> and verify your SSO button (<code>Sign in with Acme SSO</code>) appears immediately.</p>
+        <p>Single Sign-On (<strong>SSO</strong>) lets teammates log in with their existing company email rather than another password. The service that verifies who they are—Google Workspace, Microsoft Entra ID, Okta, Authentik, or Keycloak—is your <strong>Identity Provider</strong> (IdP), and <strong>OpenID Connect (OIDC)</strong> is the standard way web apps talk to it.</p>
+
+        <!-- Interactive Company Login (SSO) Provider Selector -->
+        <div class="selector-block" data-selector-group="sso">
+          <p class="selector-label">Choose your company login provider</p>
+          <p class="selector-hint">Pick how your team signs in—your callback URLs update live from Step 1, or choose invite links to start in two minutes and add SSO later.</p>
+
+          <div class="pill-tabs" role="tablist" aria-label="Company login provider">
+            <button type="button" class="pill-tab" role="tab" id="tab-sso-google" aria-selected="true" aria-controls="panel-sso-google" tabindex="0" data-select-value="google">Google Workspace</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-sso-entra" aria-selected="false" aria-controls="panel-sso-entra" tabindex="-1" data-select-value="entra">Microsoft Entra ID</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-sso-okta" aria-selected="false" aria-controls="panel-sso-okta" tabindex="-1" data-select-value="okta">Okta</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-sso-selfhosted" aria-selected="false" aria-controls="panel-sso-selfhosted" tabindex="-1" data-select-value="selfhosted">Authentik / Keycloak</button>
+            <button type="button" class="pill-tab" role="tab" id="tab-sso-invites" aria-selected="false" aria-controls="panel-sso-invites" tabindex="-1" data-select-value="invites">No SSO yet (Invite links)</button>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-sso-google" aria-labelledby="tab-sso-google">
+            <div class="panel-head">
+              <p class="panel-title">Google Workspace</p>
+              <span class="panel-spec">OIDC · PKCE + Client Secret</span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">OIDC issuer URL</span><code>https://accounts.google.com</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Authorized redirect URI (OIDC Redirect URI)</span><code>https://chattering.yourcompany.com/auth/sso/callback</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Scopes requested by Chattering</span><code>openid email profile</code></div>
+              </div>
+            </div>
+            <ol>
+              <li>Open <span class="ui">Google Cloud Console</span> (signed in to your Workspace organization) → <span class="ui">APIs &amp; Services → OAuth consent screen</span> (or <span class="ui">Google Auth Platform → Audience</span>) and set user type to <span class="ui">Internal</span> so only people in your company directory can sign in.</li>
+              <li>Go to <span class="ui">APIs &amp; Services → Credentials → + Create Credentials → OAuth client ID</span> and pick <span class="ui">Web application</span>.</li>
+              <li>Under <span class="ui">Authorized redirect URIs</span>, paste <code>https://chattering.yourcompany.com/auth/sso/callback</code> and click <span class="ui">Create</span>.</li>
+              <li>Copy the <span class="ui">Client ID</span> and <span class="ui">Client secret</span> into Chattering's <span class="ui">Team setup wizard</span> below, set <span class="ui">OIDC issuer URL</span> to <code>https://accounts.google.com</code>, and list your domain under <span class="ui">Allowed email domains</span>.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Good to know for Google Workspace:</strong> Standard Google OIDC ID tokens do not carry Workspace group lists, and Google does not support RFC 8936 Back-Channel Logout. Leave <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> unchecked, manage team groups and admin roles inside <span class="ui">Settings → people</span>, and use <span class="ui">Offboard…</span> in <span class="ui">Settings → team</span> when someone leaves.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-sso-entra" aria-labelledby="tab-sso-entra" hidden>
+            <div class="panel-head">
+              <p class="panel-title">Microsoft Entra ID (Azure AD)</p>
+              <span class="panel-spec">OIDC · Single-Tenant App</span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">OIDC issuer URL</span><code>https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Web Redirect URI (OIDC Redirect URI)</span><code>https://chattering.yourcompany.com/auth/sso/callback</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">OIDC Back-Channel Logout URL (RFC 8936)</span><code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Scopes requested by Chattering</span><code>openid email profile</code></div>
+              </div>
+            </div>
+            <ol>
+              <li>Open <span class="ui">Microsoft Entra admin center</span> (or Azure Portal → <span class="ui">Microsoft Entra ID</span>) → <span class="ui">App registrations → New registration</span>.</li>
+              <li>Pick <span class="ui">Accounts in this organizational directory only (Single tenant)</span>. Under <span class="ui">Redirect URI</span>, select <span class="ui">Web</span> and paste <code>https://chattering.yourcompany.com/auth/sso/callback</code>.</li>
+              <li>From <span class="ui">Overview</span>, copy the <span class="ui">Application (client) ID</span> and <span class="ui">Directory (tenant) ID</span> to build your issuer URL (<code>https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0</code>).</li>
+              <li>Open <span class="ui">Certificates &amp; secrets → Client secrets → New client secret</span> and copy the secret <span class="ui">Value</span> (not the Secret ID) into Chattering.</li>
+              <li><em>Optional group sync:</em> Open <span class="ui">Token configuration → Add groups claim</span>, select <span class="ui">Security groups</span>, and include them in the <span class="ui">ID</span> token so Chattering's <code>groups</code> claim and <span class="ui">Admin groups</span> work automatically.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Logout URL note:</strong> Entra's <span class="ui">Authentication</span> pane displays a <span class="ui">Front-channel logout URL</span> box, whereas Chattering implements server-to-server RFC 8936 <strong>Back-Channel Logout</strong> at <code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code> (leave front-channel logout blank unless an intermediate proxy handles it, check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> if you configure back-channel logout, and always use <span class="ui">Offboard…</span> in <span class="ui">Settings → team</span> for immediate revocation).
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-sso-okta" aria-labelledby="tab-sso-okta" hidden>
+            <div class="panel-head">
+              <p class="panel-title">Okta</p>
+              <span class="panel-spec">OIDC · Groups Claim + Back-Channel Logout</span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">OIDC issuer URL</span><code>https://&lt;your-org&gt;.okta.com/oauth2/default</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Sign-in redirect URI (OIDC Redirect URI)</span><code>https://chattering.yourcompany.com/auth/sso/callback</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Backchannel logout URI</span><code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Scopes requested by Chattering</span><code>openid email profile</code></div>
+              </div>
+            </div>
+            <ol>
+              <li>In the <span class="ui">Okta Admin Console</span>, open <span class="ui">Applications → Applications → Create App Integration</span>, pick <span class="ui">OIDC - OpenID Connect</span>, and choose <span class="ui">Web Application</span>.</li>
+              <li>Paste <code>https://chattering.yourcompany.com/auth/sso/callback</code> into <span class="ui">Sign-in redirect URIs</span> and assign the groups or teammates who should access Chattering.</li>
+              <li>Copy <span class="ui">Client ID</span> and <span class="ui">Client secret</span> into the wizard below, and set <span class="ui">OIDC issuer URL</span> to <code>https://&lt;your-org&gt;.okta.com/oauth2/default</code> (or your custom authorization server).</li>
+              <li>To sync teams automatically, open <span class="ui">Sign On → OpenID Connect ID Token → Edit</span> (or your authorization server's <span class="ui">Claims</span> tab) and emit a <span class="ui">Groups claim</span> named <code>groups</code> inside the <strong>ID token</strong>.</li>
+              <li>Under <span class="ui">General → Logout</span>, enable <span class="ui">Backchannel logout</span> with URI <code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code>, then check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> in Chattering.</li>
+            </ol>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-sso-selfhosted" aria-labelledby="tab-sso-selfhosted" hidden>
+            <div class="panel-head">
+              <p class="panel-title">Authentik / Keycloak</p>
+              <span class="panel-spec">Self-Hosted OIDC · Groups + Back-Channel Logout</span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Authentik issuer URL</span><code>https://&lt;authentik-host&gt;/application/o/&lt;app-slug&gt;</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Keycloak issuer URL</span><code>https://&lt;keycloak-host&gt;/realms/&lt;realm&gt;</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Redirect URI (OIDC Redirect URI)</span><code>https://chattering.yourcompany.com/auth/sso/callback</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Back-Channel Logout URI</span><code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code></div>
+                <button type="button" class="copy-btn">Copy</button>
+              </div>
+              <div class="kv-row">
+                <div class="kv-main"><span class="kv-key">Scopes requested by Chattering</span><code>openid email profile</code></div>
+              </div>
+            </div>
+            <ol>
+              <li><strong>Authentik:</strong> Create an <span class="ui">OAuth2/OpenID Provider</span> paired with an <span class="ui">Application</span> (<span class="ui">Confidential</span> client, Redirect URI <code>https://chattering.yourcompany.com/auth/sso/callback</code>, scopes <code>openid</code>, <code>email</code>, <code>profile</code>). Authentik emits a <code>groups</code> claim automatically via its default profile mapping and supports RFC 8936 Back-Channel Logout.</li>
+              <li><strong>Keycloak:</strong> Create an <span class="ui">OpenID Connect</span> client with <span class="ui">Client authentication</span> enabled and <span class="ui">Valid redirect URIs</span> set to <code>https://chattering.yourcompany.com/auth/sso/callback</code>.</li>
+              <li>In Keycloak, open <span class="ui">Client scopes → &lt;client&gt;-dedicated → Add mapper → By configuration → Group Membership</span>: set <span class="ui">Token Claim Name</span> to <code>groups</code>, turn <span class="ui">Full group path</span> off, and enable <span class="ui">Add to ID token</span>. Under <span class="ui">Settings → Logout settings</span>, paste <code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code> into <span class="ui">Backchannel logout URL</span>.</li>
+              <li>Copy your <span class="ui">Client ID</span>, <span class="ui">Client secret</span>, and <span class="ui">OIDC issuer URL</span> into the Chattering wizard below.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Private-network friendly:</strong> Chattering's OIDC client intentionally allows private office or Tailscale addresses (as long as the issuer uses <code>https://</code>), so an internal Authentik or Keycloak server works without exposing it to the public internet.
+            </div>
+          </div>
+
+          <div class="selector-panel" role="tabpanel" id="panel-sso-invites" aria-labelledby="tab-sso-invites" hidden>
+            <div class="panel-head">
+              <p class="panel-title">No SSO yet — Start in 2 Minutes with Invite Links</p>
+              <span class="panel-spec">Zero IdP setup · Upgrade to SSO any time</span>
+            </div>
+            <p>Do not wait on IT tickets to get your first teammates working. You can onboard everyone right now using one-time invite links and turn on company SSO whenever you are ready:</p>
+            <ol>
+              <li>In <span class="ui">Settings → team</span>, confirm <span class="ui">Public HTTPS URL</span> (<code>https://chattering.yourcompany.com</code>), set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span>, optionally enter a starting <span class="ui">Default monthly limit ($ est.)</span>, leave the OIDC fields blank, and click <span class="ui">Save Team Configuration</span>.</li>
+              <li>Open <span class="ui">Settings → people</span> in the left sidebar and click <span class="ui">add a person</span> for each teammate. Chattering creates their account and displays a one-time link (shown only once) with a <span class="ui">copy</span> button.</li>
+              <li>Send each teammate their private link. When they open it in their browser, that device stays signed in as them automatically. To sign them in on a phone or second computer later, click <span class="ui">new device link</span> beside their name. You can also assign team groups (<span class="ui">groups</span>) or promote another admin (<span class="ui">make admin</span>) right here.</li>
+              <li><strong>Switching to SSO later without losing a single chat or file:</strong> Come back to <span class="ui">Settings → team</span> and connect Google Workspace, Microsoft Entra ID, Okta, or Authentik/Keycloak whenever you are ready. Every conversation, note, and workspace stays untouched. After an existing teammate signs in once through SSO, open <span class="ui">Settings → people</span>, click <span class="ui">merge into…</span> on their earlier invite entry, and merge it into their new SSO-linked entry—preserving their SSO login, groups, sessions, project permissions, and authorship history in one step.</li>
+            </ol>
+            <div class="panel-note">
+              <strong>Ready to connect SSO later?</strong> Select <strong>Google Workspace</strong>, <strong>Microsoft Entra ID</strong>, <strong>Okta</strong>, or <strong>Authentik / Keycloak</strong> in the menu above to see the full OIDC setup wizard checklist.
+            </div>
+          </div>
+        </div>
+
+        <div class="sso-shared-wizard" id="ssoSharedWizard">
+          <p>Now finish the remaining fields inside the <span class="ui">Team setup wizard</span> card in <span class="ui">Settings → team</span>:</p>
+          <ol>
+            <li>Confirm <span class="ui">Public HTTPS URL</span> (locked automatically when <code>CHATTERING_PUBLIC_URL</code> is set in your server environment) and verify <span class="ui">OIDC Redirect URI</span> matches <code>https://chattering.yourcompany.com/auth/sso/callback</code> (use its <span class="ui">Copy</span> button if you have not registered it yet).</li>
+            <li>Set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span> and optionally enter a starting <span class="ui">Default monthly limit ($ est.)</span> (you can set daily, monthly, project, and group caps in Step 3).</li>
+            <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients that do not use a shared secret), <span class="ui">Allowed email domains</span> (e.g. <code>yourcompany.com</code>—strongly recommended so external accounts cannot sign in), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>, range <code>1–720</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span> (e.g. <code>chattering-admins, ops</code>).</li>
+            <li>Pick <span class="ui">SSO provisioning mode</span> for what happens on a new teammate's first sign-in:
+              <ul>
+                <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose and Cloud Project Environments; teammates start working right away with no Linux account needed on the Hub host.</li>
+                <li><code>manual-link</code> — Adds the person with an amber <code>OS account needed</code> badge until an admin links their Linux account under <span class="ui">Settings → people</span>.</li>
+                <li><code>os-account-helper</code> — Launches a root-vetted executable (<span class="ui">OS provisioning helper path</span> or <code>CHATTERING_OS_PROVISION_HELPER</code>) directly via <code>execFile</code>—never through a shell—with a 15-second timeout, piping <code>{ action: "provision", userId, name, email, groups, sub, issuer }</code> on stdin and reading <code>{ ok: true, account, models }</code> on stdout.</li>
+              </ul>
+            </li>
+            <li>Check <span class="ui">Auto-provision new teammates on first SSO sign-in</span> and keep <span class="ui">Sync OIDC groups claim into Chattering team groups on every sign-in</span> checked so GPU node policies and team signals stay synced with your company directory. If your provider supports RFC 8936 Back-Channel Logout (Okta, Keycloak, Authentik, Entra ID), check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> and register <code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code> so sign-outs and suspensions reach Chattering immediately.</li>
+            <li>Click <span class="ui">Test SSO Discovery</span>. Chattering runs a live, uncached check of <code>&lt;issuer&gt;/.well-known/openid-configuration</code> and verifies the provider's public signing keys at <code>jwks_uri</code> (<code>RS256/384/512</code>, <code>PS256/384</code>, <code>ES256/384</code>, <code>EdDSA</code>). Once it reports green (<code>✓ ... signing key(s)</code>), click <span class="ui">Save Team Configuration</span>.</li>
+          </ol>
+          <p>Open a private browser window to <code>https://chattering.yourcompany.com</code> and verify your SSO button (<code>Sign in with Acme SSO</code>) appears immediately.</p>
+        </div>
       </section>
 
       <!-- ================================================================ -->
@@ -1605,7 +2496,24 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
       'use strict';
 
       var root = document.documentElement;
-      var STORAGE_KEY = 'chattering.teamsGuide.theme';
+      var THEME_KEY = 'chattering.teamsGuide.theme';
+      var DOMAIN_KEY = 'chattering.teamsGuide.domain';
+      var EMAIL_KEY = 'chattering.teamsGuide.email';
+      var PROVIDER_KEY = 'chattering.teamsGuide.provider';
+      var INSTALL_KEY = 'chattering.teamsGuide.install';
+      var SSO_KEY = 'chattering.teamsGuide.sso';
+
+      function readStore(key) {
+        try { return localStorage.getItem(key); } catch (_) { return null; }
+      }
+      function writeStore(key, val) {
+        try {
+          if (val == null || val === '') localStorage.removeItem(key);
+          else localStorage.setItem(key, val);
+        } catch (_) {}
+      }
+
+      // Theme switcher (Auto / Light / Dark / E-Ink)
       var themeBtns = Array.prototype.slice.call(document.querySelectorAll('[data-set-theme]'));
 
       function applyTheme(mode) {
@@ -1614,16 +2522,11 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
         themeBtns.forEach(function (btn) {
           btn.setAttribute('aria-pressed', btn.getAttribute('data-set-theme') === valid ? 'true' : 'false');
         });
-        try {
-          if (valid === 'auto') localStorage.removeItem(STORAGE_KEY);
-          else localStorage.setItem(STORAGE_KEY, valid);
-        } catch (_) {}
+        writeStore(THEME_KEY, valid === 'auto' ? '' : valid);
       }
 
-      try {
-        var saved = localStorage.getItem(STORAGE_KEY);
-        if (saved) applyTheme(saved);
-      } catch (_) {}
+      var savedTheme = readStore(THEME_KEY);
+      if (savedTheme) applyTheme(savedTheme);
 
       themeBtns.forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -1631,19 +2534,201 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
         });
       });
 
-      // One-click Copy buttons on code blocks
+      // Live Command Personalizer (domain & admin email across all snippets & callback URLs)
+      var DEFAULT_DOMAIN = 'chattering.yourcompany.com';
+      var DEFAULT_EMAIL = 'ops@yourcompany.com';
+      var TOKEN_RE = /chattering\.yourcompany\.com|ops@yourcompany\.com/g;
+
+      var domainInput = document.getElementById('cfgDomain');
+      var emailInput = document.getElementById('cfgEmail');
+      var resetBtn = document.getElementById('personalizeReset');
+      var badgeEl = document.getElementById('personalizeBadge');
+
+      var personalizableNodes = [];
+      Array.prototype.slice.call(document.querySelectorAll('code')).forEach(function (el) {
+        var text = el.textContent || '';
+        if (text.indexOf(DEFAULT_DOMAIN) !== -1 || text.indexOf(DEFAULT_EMAIL) !== -1) {
+          personalizableNodes.push({ el: el, template: text });
+        }
+      });
+
+      function cleanDomain(raw) {
+        var v = String(raw || '').trim()
+          .replace(/^https?:\/\//i, '')
+          .replace(/\/.*$/, '')
+          .replace(/\s+/g, '');
+        return v || DEFAULT_DOMAIN;
+      }
+
+      function cleanEmail(raw) {
+        var v = String(raw || '').trim().replace(/\s+/g, '');
+        return v || DEFAULT_EMAIL;
+      }
+
+      function applyPersonalization(persist) {
+        var rawDomain = domainInput ? domainInput.value : '';
+        var rawEmail = emailInput ? emailInput.value : '';
+        var domain = cleanDomain(rawDomain);
+        var email = cleanEmail(rawEmail);
+
+        personalizableNodes.forEach(function (item) {
+          var next = item.template.replace(TOKEN_RE, function (match) {
+            return match === DEFAULT_DOMAIN ? domain : email;
+          });
+          if (item.el.textContent !== next) {
+            item.el.textContent = next;
+          }
+        });
+
+        var hasCustomDomain = domain !== DEFAULT_DOMAIN;
+        var hasCustomEmail = email !== DEFAULT_EMAIL;
+        var isCustom = hasCustomDomain || hasCustomEmail;
+
+        if (resetBtn) resetBtn.hidden = !isCustom;
+        if (badgeEl) {
+          badgeEl.hidden = !isCustom;
+          if (hasCustomDomain) badgeEl.textContent = 'Live · ' + domain;
+          else if (hasCustomEmail) badgeEl.textContent = 'Live · ' + email;
+        }
+
+        if (persist) {
+          writeStore(DOMAIN_KEY, hasCustomDomain ? domain : '');
+          writeStore(EMAIL_KEY, hasCustomEmail ? email : '');
+        }
+      }
+
+      var savedDomain = readStore(DOMAIN_KEY);
+      var savedEmail = readStore(EMAIL_KEY);
+      if (domainInput && savedDomain) domainInput.value = savedDomain;
+      if (emailInput && savedEmail) emailInput.value = savedEmail;
+      applyPersonalization(false);
+
+      if (domainInput) {
+        domainInput.addEventListener('input', function () { applyPersonalization(true); });
+      }
+      if (emailInput) {
+        emailInput.addEventListener('input', function () { applyPersonalization(true); });
+      }
+      if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+          if (domainInput) domainInput.value = '';
+          if (emailInput) emailInput.value = '';
+          applyPersonalization(true);
+          if (domainInput) domainInput.focus();
+        });
+      }
+
+      // Accessible WAI-ARIA tablist controller (click, Arrow keys, Home/End, localStorage)
+      function initSelectorGroup(groupName, storageKey, onChange) {
+        var wrap = document.querySelector('[data-selector-group="' + groupName + '"]');
+        if (!wrap) return null;
+        var tablist = wrap.querySelector('[role="tablist"]');
+        if (!tablist) return null;
+        var tabs = Array.prototype.slice.call(tablist.querySelectorAll('[role="tab"]'));
+        if (!tabs.length) return null;
+
+        var items = tabs.map(function (tab) {
+          var panelId = tab.getAttribute('aria-controls');
+          return {
+            tab: tab,
+            value: tab.getAttribute('data-select-value') || '',
+            panel: panelId ? document.getElementById(panelId) : null
+          };
+        });
+
+        var activeValue = items[0].value;
+
+        function selectValue(value, shouldFocus, persist) {
+          var target = items[0];
+          for (var i = 0; i < items.length; i++) {
+            if (items[i].value === value) {
+              target = items[i];
+              break;
+            }
+          }
+          activeValue = target.value;
+          items.forEach(function (item) {
+            var on = (item === target);
+            item.tab.setAttribute('aria-selected', on ? 'true' : 'false');
+            item.tab.setAttribute('tabindex', on ? '0' : '-1');
+            if (item.panel) item.panel.hidden = !on;
+          });
+          if (shouldFocus) target.tab.focus();
+          if (persist) writeStore(storageKey, activeValue);
+          if (typeof onChange === 'function') onChange(activeValue);
+        }
+
+        items.forEach(function (item) {
+          item.tab.addEventListener('click', function () {
+            selectValue(item.value, false, true);
+          });
+        });
+
+        tablist.addEventListener('keydown', function (e) {
+          var key = e.key;
+          var idx = -1;
+          for (var i = 0; i < items.length; i++) {
+            if (items[i].tab === document.activeElement) {
+              idx = i;
+              break;
+            }
+          }
+          if (idx === -1) return;
+          var nextIdx = -1;
+          if (key === 'ArrowRight' || key === 'ArrowDown') nextIdx = (idx + 1) % items.length;
+          else if (key === 'ArrowLeft' || key === 'ArrowUp') nextIdx = (idx - 1 + items.length) % items.length;
+          else if (key === 'Home') nextIdx = 0;
+          else if (key === 'End') nextIdx = items.length - 1;
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            selectValue(items[nextIdx].value, true, true);
+          }
+        });
+
+        var savedVal = readStore(storageKey);
+        selectValue(savedVal || items[0].value, false, false);
+
+        return {
+          select: selectValue,
+          getValue: function () { return activeValue; }
+        };
+      }
+
+      var bareMetalNote = document.getElementById('bareMetalCloudInitNote');
+      var ssoSharedWizard = document.getElementById('ssoSharedWizard');
+
+      initSelectorGroup('provider', PROVIDER_KEY, function (provider) {
+        if (bareMetalNote) bareMetalNote.hidden = (provider !== 'bare-metal');
+      });
+
+      var installSelector = initSelectorGroup('install', INSTALL_KEY, null);
+
+      initSelectorGroup('sso', SSO_KEY, function (sso) {
+        if (ssoSharedWizard) ssoSharedWizard.hidden = (sso === 'invites');
+      });
+
+      // Contextual jump buttons inside the Bare Metal Cloud-Init note
+      Array.prototype.slice.call(document.querySelectorAll('[data-jump-install]')).forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (!installSelector) return;
+          installSelector.select(btn.getAttribute('data-jump-install'), true, true);
+        });
+      });
+
+      // One-click Copy buttons on code blocks and inline SSO value rows
       var copyBtns = Array.prototype.slice.call(document.querySelectorAll('.copy-btn'));
       copyBtns.forEach(function (btn) {
         btn.addEventListener('click', function () {
-          var wrap = btn.closest('.code-wrap');
-          var codeEl = wrap && wrap.querySelector('pre code');
+          var container = btn.closest('.code-wrap, .kv-row');
+          var codeEl = container && container.querySelector('pre code, code');
           var text = codeEl ? codeEl.textContent : '';
           if (!text) return;
 
           function markCopied() {
             btn.textContent = 'Copied';
             btn.classList.add('copied');
-            setTimeout(function () {
+            if (btn._copyTimer) clearTimeout(btn._copyTimer);
+            btn._copyTimer = setTimeout(function () {
               btn.textContent = 'Copy';
               btn.classList.remove('copied');
             }, 1500);
