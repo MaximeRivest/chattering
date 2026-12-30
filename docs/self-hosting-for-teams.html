@@ -841,6 +841,56 @@
       outline-offset: 1px;
       border-color: var(--accent);
     }
+    .agent-prompt-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .agent-prompt-meta {
+      font-size: 0.84rem;
+      color: var(--text-muted);
+      margin: 0;
+    }
+    .agent-prompt-meta strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .agent-prompt-btn {
+      font: inherit;
+      font-size: 0.86rem;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity var(--t), background var(--t), color var(--t);
+    }
+    .agent-prompt-btn:hover { opacity: 0.92; }
+    .agent-prompt-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .agent-prompt-btn.copied {
+      background: var(--surface);
+      color: var(--accent);
+    }
+    :root[data-theme="eink"] .agent-prompt-btn {
+      background: #000;
+      color: #fff;
+      border: 2px solid #000;
+    }
+    :root[data-theme="eink"] .agent-prompt-btn.copied {
+      background: #fff;
+      color: #000;
+    }
 
     /* Interactive menu selectors (Hosting, Install Style, SSO) */
     .selector-block {
@@ -1209,7 +1259,7 @@
 
     @media print {
       *, *::before, *::after { transition: none !important; animation: none !important; }
-      .topbar, .toc-aside, .toc-mobile, .copy-btn, .personalize-reset, .inline-switch-row { display: none !important; }
+      .topbar, .toc-aside, .toc-mobile, .copy-btn, .personalize-reset, .inline-switch-row, .agent-prompt-row { display: none !important; }
       .shell { display: block; max-width: 100%; padding: 0; }
       .personalize-bar { box-shadow: none; break-inside: avoid; }
       .pill-tab[aria-selected="false"], .seg-tab[aria-selected="false"] { display: none !important; }
@@ -1410,6 +1460,10 @@
               <label for="cfgEmail">Admin email</label>
               <input id="cfgEmail" class="personalize-input" type="email" autocomplete="off" spellcheck="false" placeholder="ops@yourcompany.com">
             </div>
+          </div>
+          <div class="agent-prompt-row">
+            <p class="agent-prompt-meta">Using a coding agent? Tailored for <strong id="agentPromptSummary">Hetzner · Docker Compose · Google Workspace</strong>.</p>
+            <button type="button" class="agent-prompt-btn" id="copyAgentPrompt">Copy prompt for your coding agent</button>
           </div>
         </div>
 
@@ -2696,16 +2750,111 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
 
       var bareMetalNote = document.getElementById('bareMetalCloudInitNote');
       var ssoSharedWizard = document.getElementById('ssoSharedWizard');
+      var agentPromptSummary = document.getElementById('agentPromptSummary');
+      var copyAgentPromptBtn = document.getElementById('copyAgentPrompt');
 
-      initSelectorGroup('provider', PROVIDER_KEY, function (provider) {
+      var PROVIDER_INFO = {
+        'hetzner': { label: 'Hetzner', spec: 'Hetzner Cloud (CX32 or CPX31, Ubuntu 24.04, Hetzner Cloud Firewall allowing 80/tcp, 443/tcp, 443/udp, 22/tcp)' },
+        'digitalocean': { label: 'DigitalOcean', spec: 'DigitalOcean Droplet (2 vCPU / 4 GB, Ubuntu 24.04, Cloud Firewall allowing 80/tcp, 443/tcp, 443/udp, 22/tcp)' },
+        'ovh': { label: 'OVHcloud', spec: 'OVHcloud Public Cloud or VPS (Ubuntu 24.04, Security Group / Network Firewall allowing 80/tcp, 443/tcp, 443/udp, 22/tcp)' },
+        'aws': { label: 'AWS (EC2)', spec: 'AWS EC2 (t3.medium or t4g.medium, Ubuntu 24.04, Security Group allowing 80/tcp, 443/tcp, 443/udp, 22/tcp; MUST enforce IMDSv2 token required + hop limit = 1)' },
+        'gcp': { label: 'Google Cloud (GCP)', spec: 'Google Cloud Compute Engine (e2-standard-2, Ubuntu 24.04, VPC Firewall allowing 80/tcp, 443/tcp, 443/udp, 22/tcp; for Cloud-Init use metadata key user-data rather than Startup script)' },
+        'azure': { label: 'Microsoft Azure', spec: 'Microsoft Azure VM (Standard_B2ms, Ubuntu 24.04, NSG allowing 80/tcp, 443/tcp, 443/udp, 22/tcp)' },
+        'bare-metal': { label: 'Bare Metal / Office Server', spec: 'Bare-metal Linux server (Ubuntu 24.04 or Debian 12+, static LAN IP, router port-forward 80/443 or private Tailscale/VPN with internal TLS)' }
+      };
+      var INSTALL_INFO = {
+        'docker': { label: 'Docker Compose', spec: 'Path A: Docker Compose + Caddy (deploy/server/docker-compose.yml, deploy/server/.env, docker compose up -d --build)' },
+        'systemd': { label: 'Linux Systemd', spec: 'Path B: Bare-Metal / VM systemd Unprivileged Hub (sudo bash deploy/server/install-server.sh --domain <domain> --email <email> with CHATTERING_UNPRIVILEGED_HUB=1)' },
+        'cloud-init': { label: 'Cloud-Init', spec: 'Path C: One-Paste Cloud-Init (deploy/server/cloud-init.yaml with Unprivileged Hub, UFW firewall, and daily chattering-backup.timer)' }
+      };
+      var SSO_INFO = {
+        'google': { label: 'Google Workspace', issuer: 'https://accounts.google.com' },
+        'entra': { label: 'Microsoft Entra ID', issuer: 'https://login.microsoftonline.com/<tenant-id>/v2.0' },
+        'okta': { label: 'Okta', issuer: 'https://<your-org>.okta.com/oauth2/default' },
+        'authentik': { label: 'Authentik / Keycloak', issuer: 'https://<your-idp>/application/o/chattering/' },
+        'invites': { label: 'Invite links (no SSO yet)', issuer: null }
+      };
+
+      var providerSelector = null;
+      var installSelector = null;
+      var ssoSelector = null;
+
+      function updateAgentPromptSummary() {
+        if (!agentPromptSummary) return;
+        var p = PROVIDER_INFO[providerSelector ? providerSelector.getValue() : 'hetzner'] || PROVIDER_INFO['hetzner'];
+        var ins = INSTALL_INFO[installSelector ? installSelector.getValue() : 'docker'] || INSTALL_INFO['docker'];
+        var s = SSO_INFO[ssoSelector ? ssoSelector.getValue() : 'google'] || SSO_INFO['google'];
+        agentPromptSummary.textContent = p.label + ' · ' + ins.label + ' · ' + s.label;
+      }
+
+      function buildAgentPrompt() {
+        var domain = sanitizeDomain(domainInput ? domainInput.value : '') || DEFAULT_DOMAIN;
+        var email = sanitizeEmail(emailInput ? emailInput.value : '') || DEFAULT_EMAIL;
+        var pKey = providerSelector ? providerSelector.getValue() : 'hetzner';
+        var iKey = installSelector ? installSelector.getValue() : 'docker';
+        var sKey = ssoSelector ? ssoSelector.getValue() : 'google';
+        var p = PROVIDER_INFO[pKey] || PROVIDER_INFO['hetzner'];
+        var ins = INSTALL_INFO[iKey] || INSTALL_INFO['docker'];
+        var s = SSO_INFO[sKey] || SSO_INFO['google'];
+        var lines = [
+          'Help me deploy a self-hosted Chattering Team Hub (by Rockfrog) for our startup.',
+          '',
+          'Target setup:',
+          '- Repository: https://github.com/MaximeRivest/chattering.git',
+          '- Reference guide in repo: docs/self-hosting-for-teams.md',
+          '- Domain: ' + domain,
+          '- Admin email: ' + email,
+          '- Hosting: ' + p.spec,
+          '- Install style: ' + ins.spec,
+          '- Team login: ' + s.label + (s.issuer ? ' (OIDC issuer: ' + s.issuer + ', redirect URI: https://' + domain + '/auth/sso/callback, back-channel logout: https://' + domain + '/auth/sso/backchannel-logout)' : ' (Settings -> people -> add a person for one-time invite links; we can enable OIDC SSO later)'),
+          '',
+          'Requirements:',
+          '1. Generate 4 distinct 32-byte (64-hex) vault master keys via `openssl rand -hex 32` for CHATTERING_ENV_VAULT_KEY, CHATTERING_SECRETS_KEY, CHATTERING_AI_GATEWAY_KEY, and CHATTERING_CONNECTORS_KEY. Remind me to save them in our password manager separately from backups.',
+          '2. Set CHATTERING_PUBLIC_URL=https://' + domain + ', CHATTERING_ALLOWED_HOSTS=' + domain + ', and CHATTERING_DRAIN_GRACE_MS=3000. Never expose port 7433 or 7435 publicly (keep them bound to loopback behind Caddy HTTPS).',
+          '3. After deployment, verify `curl -fsS http://127.0.0.1:7433/health`, `curl -fsS http://127.0.0.1:7433/ready`' + (iKey === 'docker' ? '' : ', and `node scripts/hub-status.js`') + ', then give me the one-time owner sign-in URL using the bootstrap lan-token.',
+          '4. Pause and ask me ONLY for steps that require browser-console clicks or secrets (e.g. pointing the DNS A record for ' + domain + ', pasting our company AI provider key, or copying the OAuth client ID/secret).',
+          '5. Once I am signed in, guide me through Settings -> team, Settings -> company AI gateway (with a monthly spending cap), and adding our first project.'
+        ];
+        return lines.join('\n');
+      }
+
+      providerSelector = initSelectorGroup('provider', PROVIDER_KEY, function (provider) {
         if (bareMetalNote) bareMetalNote.hidden = (provider !== 'bare-metal');
+        updateAgentPromptSummary();
       });
 
-      var installSelector = initSelectorGroup('install', INSTALL_KEY, null);
+      installSelector = initSelectorGroup('install', INSTALL_KEY, function () {
+        updateAgentPromptSummary();
+      });
 
-      initSelectorGroup('sso', SSO_KEY, function (sso) {
+      ssoSelector = initSelectorGroup('sso', SSO_KEY, function (sso) {
         if (ssoSharedWizard) ssoSharedWizard.hidden = (sso === 'invites');
+        updateAgentPromptSummary();
       });
+
+      updateAgentPromptSummary();
+
+      if (copyAgentPromptBtn) {
+        copyAgentPromptBtn.addEventListener('click', function () {
+          var promptText = buildAgentPrompt();
+          function markPromptCopied() {
+            copyAgentPromptBtn.textContent = 'Copied prompt!';
+            copyAgentPromptBtn.classList.add('copied');
+            if (copyAgentPromptBtn._copyTimer) clearTimeout(copyAgentPromptBtn._copyTimer);
+            copyAgentPromptBtn._copyTimer = setTimeout(function () {
+              copyAgentPromptBtn.textContent = 'Copy prompt for your coding agent';
+              copyAgentPromptBtn.classList.remove('copied');
+            }, 2000);
+          }
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(promptText).then(markPromptCopied).catch(function () {
+              fallbackCopy(promptText, markPromptCopied);
+            });
+          } else {
+            fallbackCopy(promptText, markPromptCopied);
+          }
+        });
+      }
 
       // Contextual jump buttons inside the Bare Metal Cloud-Init note
       Array.prototype.slice.call(document.querySelectorAll('[data-jump-install]')).forEach(function (btn) {
