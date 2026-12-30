@@ -3146,8 +3146,8 @@ function artifactsSig(entry) {
 }
 
 function accountOfPath(absPath) {
-  const actor = actorForPath(absPath);
-  return actor && actor.mine ? actor.mine.account : 'owner';
+  const person = accountPersonOfPath(absPath);
+  return (person && ownAccountOf(person)) || 'owner';
 }
 
 function accountOfConvKey(key, entry) {
@@ -3162,13 +3162,78 @@ function accountOfConvKey(key, entry) {
   return 'owner';
 }
 
+function accountOfUserId(uid) {
+  if (!uid) return 'owner';
+  const resolved = usersLib.resolveId(roster, uid);
+  const u = resolved ? usersLib.findUser(roster, resolved) : null;
+  return (u && ownAccountOf(u)) || 'owner';
+}
+
+function artifactOwnerFor(item) {
+  const ownerUser = usersLib.ownerOf(roster);
+  const fallback = {
+    ownerId: (ownerUser && ownerUser.id) || (roster && roster.ownerId) || 'owner',
+    ownerName: (ownerUser && ownerUser.name) || 'Owner',
+  };
+  if (!item) return fallback;
+  // 1. Linked OS account attribution (e.g. 'lilly' -> Lilly)
+  const acct = item.sourceAccount || item.source_account || '';
+  if (acct && acct !== 'owner' && acct !== SERVICE_USER) {
+    const p = personWithAccount(acct);
+    if (p) return { ownerId: p.id, ownerName: p.name || acct };
+  }
+  // 2. Explicit promoter (Pinned from Files)
+  const promotedBy = item.promotedBy || item.promoted_by || '';
+  if (promotedBy) {
+    const pid = usersLib.resolveId(roster, promotedBy);
+    const pu = pid ? usersLib.findUser(roster, pid) : null;
+    if (pu) return { ownerId: pu.id, ownerName: pu.name || fallback.ownerName };
+  }
+  // 3. Originating conversation owner / creator (handles shared-account household members too)
+  const convKey = item.key || item.conv_key || '';
+  if (convKey && convKey.startsWith('v2:')) {
+    try {
+      const conv = getV2Bridge().notebook.getConversation(convKey.slice(3));
+      if (conv && conv.ownerId && conv.ownerId !== 'owner') {
+        const cid = usersLib.resolveId(roster, conv.ownerId);
+        const cu = cid ? usersLib.findUser(roster, cid) : null;
+        if (cu) return { ownerId: cu.id, ownerName: cu.name || fallback.ownerName };
+      }
+    } catch {}
+  } else if (convKey && index[convKey] && index[convKey].createdBy) {
+    const cid = usersLib.resolveId(roster, index[convKey].createdBy);
+    const cu = cid ? usersLib.findUser(roster, cid) : null;
+    if (cu) return { ownerId: cu.id, ownerName: cu.name || fallback.ownerName };
+  }
+  return fallback;
+}
+
 function canSeeArtifactRow(identity, row) {
   if (!row) return false;
   if (identity && identity.user && policy.isOwnerTier(identity)) return true;
-  if (row.conv_key && index[row.conv_key] && !keyVisible(identity, row.conv_key)) return false;
+  const viewerAcct = ownAccountOfIdentity(identity);
+  if (row.conv_key) {
+    if (String(row.conv_key).startsWith('v2:') || index[row.conv_key]) {
+      if (!keyVisible(identity, row.conv_key)) return false;
+    } else if (viewerAcct) {
+      const rowAcct = row.source_account || 'owner';
+      if (rowAcct !== viewerAcct) {
+        if (!row.path || !homeAccountOfPath(row.path) || !ownAccountCanSeePath(identity, row.path)) return false;
+      }
+    }
+  }
   if (row.project && row.project !== LOOSE_PROJECT && !projectVisible(identity, row.project)) return false;
   if (row.path) {
     try { assertPathAccess(identity, row.path, 'see'); } catch { return false; }
+    if (!ownAccountCanSeePath(identity, row.path)) return false;
+  }
+  if (!row.conv_key && !row.path) return false;
+  // For standalone promoted files outside any user's home (e.g. /tmp), keep them
+  // scoped to the promoting account unless inside a visible shared project.
+  if (!row.conv_key && viewerAcct && row.path && !homeAccountOfPath(row.path)) {
+    const rowAcct = row.source_account || 'owner';
+    const hasSharedProj = row.project && row.project !== LOOSE_PROJECT && projectVisible(identity, row.project);
+    if (rowAcct !== viewerAcct && !hasSharedProj) return false;
   }
   return true;
 }
@@ -3259,6 +3324,8 @@ function getArtifactGallery() {
     movedFolder,
     isShadowed: (key, entry) => Boolean(v2OwnerKeyFor(key, entry) || entry.importCopyOf || entry.v2Empty),
     accountOfKey: accountOfConvKey,
+    accountOfPath,
+    accountOfUserId,
     beginSyncAreaResolver: makeAreaResolver,
     areaForPath: (project, absPath, convKey) => makeAreaResolver()(project, absPath, convKey),
     listShares: () => {
@@ -3330,8 +3397,10 @@ function getArtifactGallery() {
       // returns a new wrapper per call) so each account runs one batched IPC call (design/106).
       const byAccount = new Map();
       for (const p of paths) {
-        const actor = actorForPath(p);
-        const acctKey = (actor && actor.account) || 'local';
+        let actor;
+        try { actor = actorForPath(p); } catch { continue; }
+        if (!actor || actor.kind === 'blocked') continue;
+        const acctKey = actor.account || 'local';
         let slot = byAccount.get(acctKey);
         if (!slot) { slot = { actor, paths: [] }; byAccount.set(acctKey, slot); }
         slot.paths.push(p);
@@ -3451,6 +3520,7 @@ function scheduleArtifactGalleryRefresh(project = '', { eagerPath = '', force = 
 const UNLISTED_VISUAL_EXT = new Set(['.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.mp4', '.webm', '.mov', '.wav', '.mp3', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac', '.weba']);
 
 async function artifactGalleryApi(identity, params) {
+  await ensureProjectSharing(identity);
   const { idx, thumbs } = getArtifactGallery();
   const project = String(params.project || '').trim();
   if (project && !projectVisible(identity, project)) {
@@ -3472,6 +3542,11 @@ async function artifactGalleryApi(identity, params) {
     canSee: row => canSeeArtifactRow(identity, row),
     includeHidden,
   });
+  for (const it of data.items) {
+    const own = artifactOwnerFor(it);
+    it.ownerId = own.ownerId;
+    it.ownerName = own.ownerName;
+  }
 
   // Trigger non-blocking incremental inspection only for genuinely uninspected live
   // artifacts (checked against content_sig), and emit lightweight in-place patches
@@ -3500,10 +3575,14 @@ async function artifactGalleryApi(identity, params) {
       if (!UNLISTED_VISUAL_EXT.has(ext)) continue;
       const fp = projectNameOf(path.dirname(f.path), f.key || '');
       if (fp !== project) continue;
+      if (f.key && !keyVisible(identity, f.key)) continue;
       const np = artifactIndexLib.normPath(movedFolder(f.path));
       if (knownPaths.has(np)) continue;
       try { assertPathAccess(identity, np, 'see'); } catch { continue; }
+      if (!ownAccountCanSeePath(identity, np)) continue;
       knownPaths.add(np);
+      const srcAcct = f.key && index[f.key] ? accountOfConvKey(f.key, index[f.key]) : accountOfPath(np);
+      const own = artifactOwnerFor({ key: f.key || '', sourceAccount: srcAcct });
       unlisted.push({
         id: 'u_' + artifactIndexLib.shaId(np),
         unlisted: true,
@@ -3514,15 +3593,25 @@ async function artifactGalleryApi(identity, params) {
         key: f.key || '',
         ts: f.at ? new Date(f.at).toISOString() : '',
         liveness: 'live',
+        sourceAccount: srcAcct || 'owner',
+        ownerId: own.ownerId,
+        ownerName: own.ownerName,
       });
       if (unlisted.length >= 60) break;
     }
   }
 
+  const viewerId = identity.user ? usersLib.resolveId(roster, identity.user.id) : '';
+  const people = (roster && Array.isArray(roster.users) ? roster.users : [])
+    .filter(u => u && !u.disabled)
+    .map(u => ({ id: u.id, name: u.name || u.id, account: ownAccountOf(u) || 'owner' }));
+
   return {
     project,
     chromium: thumbs.browser.available(),
     semantic: semanticEnabled(),
+    viewer: { id: viewerId, account: ownAccountOfIdentity(identity) || 'owner' },
+    people,
     items: data.items,
     facets: data.facets,
     ...(includeUnlisted ? { unlisted } : {}),
@@ -3530,6 +3619,7 @@ async function artifactGalleryApi(identity, params) {
 }
 
 async function artifactGallerySearchApi(identity, params) {
+  await ensureProjectSharing(identity);
   const { idx } = getArtifactGallery();
   await idx.sync(artifactIndexRevision, { checkLiveness: false });
   return idx.search({
@@ -3563,6 +3653,7 @@ function buildThumbJob(identity, row) {
 }
 
 async function artifactThumbServe(identity, params, req, res) {
+  await ensureProjectSharing(identity);
   const { idx, thumbs } = getArtifactGallery();
   const id = String(params.id || '').trim();
   const wantSprite = params.sprite === '1' || params.sprite === 'true';
@@ -3612,6 +3703,7 @@ async function artifactThumbServe(identity, params, req, res) {
 }
 
 async function artifactThumbRequestApi(identity, body) {
+  await ensureProjectSharing(identity);
   const { idx, thumbs } = getArtifactGallery();
   const ids = Array.isArray(body && body.ids) ? body.ids.slice(0, 32) : [];
   const force = !!(body && body.force);
@@ -3630,6 +3722,7 @@ async function artifactThumbRequestApi(identity, body) {
 }
 
 async function artifactThumbCustomApi(identity, body) {
+  await ensureProjectSharing(identity);
   const { idx, thumbs } = getArtifactGallery();
   const id = String(body && body.id || '').trim();
   if (!id) throw Object.assign(new Error('Missing artifact id'), { status: 400 });
@@ -3660,6 +3753,7 @@ async function artifactThumbCustomApi(identity, body) {
 }
 
 async function artifactMetaApi(identity, body) {
+  await ensureProjectSharing(identity);
   const { idx } = getArtifactGallery();
   const id = String(body && body.id || '').trim();
   if (!id) throw Object.assign(new Error('Missing artifact id'), { status: 400 });
@@ -11136,18 +11230,36 @@ function forkPlacement(oldCwd, sourceKey = null) {
 // to /home/* still sees every shared folder cleanly. Kept a minute and
 // refreshed in the background so lists never wait on it.
 const folderShares = require('./folder-shares.js');
-let projectSharingCache = { at: 0, byPath: new Map(), busy: null };
+let projectSharingCache = { at: 0, stamp: '', byPath: new Map(), busy: null };
+let projectSharingVersion = 0;
 function refreshProjectSharing() {
   if (projectSharingCache.busy) return projectSharingCache.busy;
+  const stamp = projectIndexStamp();
   const names = getProjectIndexCache().allNames;
-  const folders = [...new Set(names.map(n => (projectMetaFor(n) || {}).cwd).filter(p => typeof p === 'string' && path.isAbsolute(p) && (p.startsWith('/home/') || !!accountPersonOfPath(p))))];
+  const srvHome = os.homedir();
+  const folders = [...new Set(names
+    .map(n => (projectMetaFor(n) || {}).cwd)
+    .filter(p => typeof p === 'string' && path.isAbsolute(p))
+    .map(p => path.resolve(movedFolder(p)))
+    .filter(p => p.startsWith('/home/') || (srvHome && srvHome !== '/' && platform.isInside(p, srvHome)) || !!accountPersonOfPath(p)))];
   projectSharingCache.busy = (async () => {
     const byPath = new Map();
-    for (const [owner, paths] of groupByActor(folders)) {
-      if (owner.kind === 'blocked') continue;
+    const byOwner = new Map();
+    for (const p of folders) {
+      const person = accountPersonOfPath(p);
+      const k = person ? person.id : '';
+      if (!byOwner.has(k)) {
+        let actor;
+        try { actor = actorForPath(p); } catch { actor = blockedActor('account unavailable'); }
+        byOwner.set(k, { actor, paths: [] });
+      }
+      byOwner.get(k).paths.push(p);
+    }
+    for (const { actor: owner, paths } of byOwner.values()) {
+      if (!owner || owner.kind === 'blocked') continue;
       try {
         const inspected = await owner.op('shares.inspect', paths);
-        for (const [p, sh] of Object.entries(inspected || {})) if (sh) byPath.set(p, sh);
+        for (const [p, sh] of Object.entries(inspected || {})) if (sh) byPath.set(path.resolve(p), sh);
       } catch {}
     }
     // A folder this server cannot see is someone else's, not shared with it:
@@ -11157,15 +11269,39 @@ function refreshProjectSharing() {
       const acct = person ? ownAccountOf(person) : ((/^\/home\/([^/]+)\//.exec(f) || [])[1] || null);
       if (acct && acct !== SERVICE_USER) byPath.set(f, { owner: acct, with: [], hidden: true });
     }
-    projectSharingCache = { at: Date.now(), byPath, busy: null };
+    projectSharingVersion++;
+    projectSharingCache = { at: Date.now(), stamp, byPath, busy: null };
   })().catch(e => { projectSharingCache.busy = null; console.error('[shares] ' + e.message); });
   return projectSharingCache.busy;
+}
+function lookupProjectSharing(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string' || !path.isAbsolute(rawPath)) return null;
+  const resolved = path.resolve(movedFolder(rawPath));
+  const direct = projectSharingCache.byPath.get(resolved);
+  if (direct) return direct;
+  // Subfolders or files inside a shared project inherit the project root's POSIX ACLs.
+  let cur = path.dirname(resolved);
+  while (cur && cur !== '/' && cur !== '/home' && cur !== path.dirname(cur)) {
+    const hit = projectSharingCache.byPath.get(cur);
+    if (hit) return hit;
+    cur = path.dirname(cur);
+  }
+  return null;
+}
+// Ensure POSIX ACL sharing has been inspected before an OS-account viewer asks
+// for conversations, projects, notes, or artifacts right after server boot.
+async function ensureProjectSharing(identity) {
+  if (!ownAccountOfIdentity(identity)) return;
+  const stamp = projectIndexStamp();
+  if (projectSharingCache.at === 0 || (projectSharingCache.byPath.size === 0 && projectSharingCache.stamp !== stamp)) {
+    await refreshProjectSharing();
+  }
 }
 // One project's sharing, as `identity` sees it: the owner (a person when one
 // runs as that account), who it is shared with, and whether it is theirs.
 function projectSharingFor(cwd, identity) {
   if (Date.now() - projectSharingCache.at > 60000) refreshProjectSharing();
-  const s = cwd && projectSharingCache.byPath.get(cwd);
+  const s = cwd && lookupProjectSharing(cwd);
   if (!s || !s.owner) return null;
   const nameOf = account => account === SERVICE_USER ? (usersLib.ownerOf(roster) || {}).name || account : (personWithAccount(account) || {}).name || account;
   const mine = viewerAccount(identity);
@@ -11177,6 +11313,45 @@ function projectSharingFor(cwd, identity) {
 function viewerAccount(identity) {
   const u = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
   return ownAccountOf(u) || SERVICE_USER;
+}
+// A non-owner viewer's linked OS account name, or null for owner tier / shared-account members.
+function ownAccountOfIdentity(identity) {
+  if (!identity || !identity.user || accessLib.seesAll(identity)) return null;
+  const viewerFull = usersLib.findUser(roster, identity.user.id);
+  return ownAccountOf(viewerFull);
+}
+// If `rawPath` (after folder moves) lives inside an OS account's home directory,
+// return that OS account name; returns null for paths outside user homes (e.g. /tmp, /mnt).
+function homeAccountOfPath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string' || !path.isAbsolute(rawPath)) return null;
+  const resolved = path.resolve(movedFolder(rawPath));
+  const linkedPerson = accountPersonOfPath(resolved);
+  if (linkedPerson) {
+    const acct = ownAccountOf(linkedPerson);
+    if (acct) return acct;
+  }
+  const srvHome = os.homedir();
+  if (srvHome && srvHome !== '/' && platform.isInside(resolved, srvHome)) {
+    return SERVICE_USER || 'owner';
+  }
+  const m = /^\/home\/([^/]+)(?:\/|$)/.exec(resolved);
+  if (m) return m[1];
+  return null;
+}
+// For a person with their own Linux OS account (design/105), whether a path on
+// disk belongs to them, is POSIX-ACL-shared with them, or sits outside any home.
+// Always true for owner tier and users without a separate OS account.
+function ownAccountCanSeePath(identity, rawPath) {
+  const viewerAcct = ownAccountOfIdentity(identity);
+  if (!viewerAcct) return true;
+  if (!rawPath || typeof rawPath !== 'string') return true;
+  const resolved = path.resolve(movedFolder(rawPath));
+  const pathOwner = homeAccountOfPath(resolved);
+  if (!pathOwner) return true;
+  if (pathOwner === viewerAcct) return true;
+  const sharing = projectSharingFor(resolved, identity);
+  if (sharing && (sharing.mine || (sharing.with || []).some(w => w.me))) return true;
+  return false;
 }
 // The file system work of sharing, as the right accounts (folder-shares.js).
 const runShareAs = folderShares.runnerFor({ serviceUser: SERVICE_USER });
@@ -11805,13 +11980,71 @@ function keyVisible(identity, key) {
     const rules = (accessRules && accessRules.rules) || {};
     if (!rules['conversation:' + key]) return false;
   }
-  return visibleKeysFor(identity)(targetOf(key));
+  const target = targetOf(key);
+  if (!visibleKeysFor(identity)(target)) return false;
+  const viewerAcct = ownAccountOfIdentity(identity);
+  if (!viewerAcct) return true;
+  // An explicit Chattering access rule on this conversation or its project already
+  // authorized access above (e.g. a shared project or individual conversation grant).
+  const rules = (accessRules && accessRules.rules) || {};
+  if (rules['conversation:' + key] || (target.project && rules['project:' + target.project])) return true;
+  const entry = key && index[key];
+  if (!entry) return false;
+  // Align Classic conversations with v2's OS-account + POSIX ACL boundary (design/105):
+  // - Their own agent source (pi@lilly, claude@lilly, …) is always visible.
+  // - Another non-owner account's source stays private unless its folder moved to
+  //   this viewer or is POSIX-ACL-shared with them.
+  // - Owner-source conversations in the owner's home stay private unless their
+  //   folder moved to this viewer or is POSIX-ACL-shared with them.
+  const srcAcct = entry.source ? accountOfSource(entry.source) : null;
+  if (srcAcct) {
+    if (srcAcct === viewerAcct) return true;
+    if (!entry.cwd) return false;
+    if (homeAccountOfPath(entry.cwd) === viewerAcct) return true;
+    const sharing = projectSharingFor(entry.cwd, identity);
+    return !!(sharing && (sharing.mine || (sharing.with || []).some(w => w.me)));
+  }
+  if (entry.cwd) return ownAccountCanSeePath(identity, entry.cwd);
+  const viewerId = identity.user ? usersLib.resolveId(roster, identity.user.id) : null;
+  return !!(viewerId && target.creator && viewerId === target.creator);
 }
 function projectCreatorOf(name) {
   const rec = name && typeof createdRecordFor === 'function' ? createdRecordFor(name) : null;
   return rec && rec.createdBy ? usersLib.resolveId(roster, rec.createdBy) : null;
 }
-function projectVisible(identity, name) { return canDo(identity, 'see', { project: name, creator: projectCreatorOf(name) }); }
+function projectVisible(identity, name) {
+  const target = { project: name, creator: projectCreatorOf(name) };
+  if (!canDo(identity, 'see', target)) return false;
+  const viewerAcct = ownAccountOfIdentity(identity);
+  if (!viewerAcct || !name || name === LOOSE_PROJECT || name === '?') return true;
+  const rules = (accessRules && accessRules.rules) || {};
+  if (rules['project:' + name]) return true;
+  const viewerId = identity.user ? usersLib.resolveId(roster, identity.user.id) : null;
+  if (viewerId && target.creator && viewerId === target.creator) return true;
+  const meta = projectMetaFor(name);
+  if (!meta) return false;
+  if (meta.cwd && ownAccountCanSeePath(identity, meta.cwd)) return true;
+  if (Array.isArray(meta.entries) && meta.entries.length) {
+    for (const { key, entry } of meta.entries) {
+      if (key.startsWith('v2:')) {
+        try {
+          const b = getV2Bridge();
+          const conv = b.notebook.getConversation(key.slice(3));
+          if (conv && b.canSeeConversation(identity, conv)) return true;
+        } catch {}
+      } else if (entry) {
+        const srcAcct = entry.source ? accountOfSource(entry.source) : null;
+        if (srcAcct === viewerAcct) return true;
+        if (rules['conversation:' + key] && accessLib.can(accessRules, identity, 'see', {
+          key, project: name, creator: entry.createdBy ? usersLib.resolveId(roster, entry.createdBy) : null,
+        })) return true;
+        if (entry.cwd && !srcAcct && ownAccountCanSeePath(identity, entry.cwd)) return true;
+        if (entry.cwd && srcAcct && homeAccountOfPath(entry.cwd) === viewerAcct) return true;
+      }
+    }
+  }
+  return false;
+}
 
 // ---- project invites and sync (design/52) ----
 // An invite admits one person to one or more projects: it creates a
@@ -19800,24 +20033,28 @@ function agentEnv(principal = null) {
       path.join(os.homedir(), '.Xauthority'),
       '/run/user/' + uid + '/gdm/Xauthority',
     ]);
+  const managedBin = harnessInstaller.managedBinDirIfExists();
   // X11 settings only where there is X11 (a Linux desktop); PATH under the
   // name this system uses for it (Windows: Path), never beside it.
+  // Never export CHATTERING_DATA_DIR into agent shells: tests/benchmarks spawned
+  // by coding agents inherit agentEnv and would otherwise point platform.appDirs()
+  // at the live server's DATA_DIR and run recoverInterruptedRuns() on production DBs!
   const env = {
     ...process.env,
     HOME: os.homedir(),
     ...(platform.IS_LINUX && !platform.IS_WSL ? { DISPLAY: process.env.DISPLAY || ':0', ...(xauthority ? { XAUTHORITY: xauthority } : {}) } : {}),
     PI_DELEGATION_ROOT: DELEGATION_ROOT,
-    // Where this install's managed data and harnesses live (design/131).
-    CHATTERING_DATA_DIR: DATA_DIR,
+    // Where this install's managed harnesses live (design/131), without overriding DATA_DIR.
+    ...(managedBin ? { CHATTERING_HARNESS_BIN_DIR: managedBin } : {}),
     // Where this install's token is, for the owner's own tools (records, CLI).
     CHATTERING_TOKEN_FILE: LAN_TOKEN_FILE,
     CHATTERING_PORT: String(PORT),
     ...((principal || principalFor(null)).env),
   };
+  delete env.CHATTERING_DATA_DIR;
   // Put in this process's environment for FunctAI's Jev wire only.
   if (typeof TYPESAFE_KEY_FROM_BOOT !== 'undefined' && !TYPESAFE_KEY_FROM_BOOT) delete env.TYPESAFE_API_KEY;
 
-  const managedBin = harnessInstaller.managedBinDirIfExists();
   const entries = agentPath(platform.pathEntries(process.env).join(path.delimiter)).split(path.delimiter);
   const fullEnv = platform.withPath(env, managedBin ? [managedBin, ...entries] : entries);
   // Hosted app.rockfrog.ai Mode (design/134): isolate every user's agent worker
@@ -21247,8 +21484,7 @@ async function projectPeopleActivity(identity, project, days) {
   const meta = projectMetaFor(project);
   if (!meta) throw Object.assign(new Error('no such project'), { status: 404 });
   const to = Date.now(), from = to - days * 86400e3;
-  const see = visibleKeysFor(identity);
-  const entries = meta.entries.filter(({ key }) => see(targetOf(key)));
+  const entries = meta.entries.filter(({ key }) => keyVisible(identity, key));
   const visibleKeys = new Set(entries.map(e => e.key));
   const me = identity && identity.user ? usersLib.resolveId(roster, identity.user.id) : null;
   const fileEvents = fileLedger ? fileLedger.stmts.windowProject.all(project, from, to).filter(ev => ev.actor !== 'ai' || !ev.conv_key || visibleKeys.has(ev.conv_key)) : [];
@@ -30798,7 +31034,10 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/themes.css') {
       sendValidated(req, res, 'text/css; charset=utf-8', 'no-cache', themesLib.bundleCustomThemes(THEMES_DIR));
     } else if (u.pathname === '/api/projects/memory-index' && req.method === 'GET') {
-      json(res, 200, { projects: projectMemoryIndex() });
+      await ensureProjectSharing(identity);
+      const allProjects = projectMemoryIndex();
+      const projects = accessLib.seesAll(identity) ? allProjects : allProjects.filter(p => projectVisible(identity, p.name));
+      json(res, 200, { projects });
     } else if (u.pathname === '/api/projects/stats' && req.method === 'POST') {
       // Folder birth date and disk size per project path, for home Gantt ordering.
       let body = '';
@@ -30811,10 +31050,10 @@ async function handleRequest(req, res) {
       } catch {}
       json(res, 200, { stats: await projectStatsFor(paths, wantSize) });
     } else if (u.pathname === '/api/sessions') {
+      await ensureProjectSharing(identity);
       // Temporary fan-out files do not enlarge the visible fork family.
       let n = 0, last = '', mt = 0;
       const visibleEntries = [];
-      const see = visibleKeysFor(identity);
       const all = accessLib.seesAll(identity);
       const v2b = getV2Bridge();
       const visibleV2Ids = new Set();
@@ -30846,7 +31085,7 @@ async function handleRequest(req, res) {
         if (k.startsWith('v2:')) {
           if (!visibleV2Ids.has(k.slice(3))) continue;
         } else {
-          if (!all && !see(targetOf(k))) continue;
+          if (!all && !keyVisible(identity, k)) continue;
           // Deduplicate raw native files already owned by a unified v2 conversation
           // (including archived v2 chats and chats mid-hydration on a cold cache).
           const ownedByV1 = v2b.v2IdForV1Key(k);
@@ -30865,7 +31104,7 @@ async function handleRequest(req, res) {
       }
       // The rules, project folds, v2 native-ownership, and person are part of
       // the list's identity: any change invalidates both 304 and the response cache.
-      const etag = '"' + n + '-' + last + '-' + mt + '-' + (identity.user ? identity.user.id : '') + '-' + accessRulesVersion + '-' + projectStructRevision + '-' + v2b.getOwnedNativeRevision() + '-' + BOOT_ID + '.' + indexRevision + '"';
+      const etag = '"' + n + '-' + last + '-' + mt + '-' + (identity.user ? identity.user.id : '') + '-' + accessRulesVersion + '-' + projectSharingVersion + '-' + projectStructRevision + '-' + v2b.getOwnedNativeRevision() + '-' + BOOT_ID + '.' + indexRevision + '"';
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, { ETag: etag });
         return res.end();
@@ -30899,6 +31138,7 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/session') {
       const key = u.searchParams.get('id');
       if (!key || !index[key]) return json(res, 404, { error: 'not found' });
+      await ensureProjectSharing(identity);
       if (!keyVisible(identity, key)) return json(res, 403, { error: 'This is not shared with you.' });
       const data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'));
       data.mirror = syncLib.isMirrorKey(key) ? mirrorInfoFor(key) : null;
@@ -31109,6 +31349,7 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/search') {
       const q = (u.searchParams.get('q') || '').trim();
       if (q.length < 2) return json(res, 200, { q, total: 0, groups: [] });
+      await ensureProjectSharing(identity);
       const t0 = Date.now();
       // On the search worker's thread. A request the page gave up on (it
       // asks again as the person types) is dropped if it is still waiting.
@@ -31176,6 +31417,7 @@ async function handleRequest(req, res) {
       // cosine re-ranking over FTS5 candidates (design/123). Failures are soft.
       const q = (u.searchParams.get('q') || '').trim();
       if (!semanticEnabled() || q.length < 2) return json(res, 200, { q, semantic: semanticEnabled(), groups: [] });
+      await ensureProjectSharing(identity);
       const t0 = Date.now();
       try {
         const cfg = resolveAiService('semantic');
@@ -31240,6 +31482,7 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/project') {
       const project = u.searchParams.get('name') || '';
       try {
+        await ensureProjectSharing(identity);
         if (!projectVisible(identity, project)) return json(res, 403, { error: 'This project is not shared with you.' });
         const data = await projectResponse(project);
         for (const list of ['recent', 'sessions']) if (Array.isArray(data[list])) data[list] = data[list].filter(r => !r || !r.key || keyVisible(identity, r.key));
@@ -31249,7 +31492,7 @@ async function handleRequest(req, res) {
         // runs as an account of their own, or with this server's account.
         data.sharing = data.cwd ? projectSharingFor(data.cwd, identity) : null;
         {
-          const s = data.cwd ? projectSharingCache.byPath.get(data.cwd) : null;
+          const s = data.cwd ? lookupProjectSharing(data.cwd) : null;
           const ownerAcct = s ? s.owner : null;
           const canShare = !!ownerAcct && (policy.isOwnerTier(identity) || viewerAccount(identity) === ownerAcct);
           data.shareTargets = canShare ? [SERVICE_USER, ...roster.users.map(ownAccountOf).filter(Boolean)].filter((a, i, all) => a !== ownerAcct && all.indexOf(a) === i)
@@ -32401,10 +32644,10 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/tree') {
       const key = u.searchParams.get('id');
       if (!key || !index[key]) return json(res, 404, { error: 'not found' });
+      await ensureProjectSharing(identity);
       if (!keyVisible(identity, key)) return json(res, 403, { error: 'This is not shared with you.' });
       const tree = await sessionTreeFor(key);
-      const see = visibleKeysFor(identity);
-      tree.nodes = tree.nodes.filter(n => !n.key || see(targetOf(n.key)));
+      tree.nodes = tree.nodes.filter(n => !n.key || keyVisible(identity, n.key));
       // Parallel opinions belong in the comparison stage, not as durable
       // fork branches in the navigation tree.
       tree.nodes = tree.nodes.filter(n => !(index[n.key] && index[n.key].hiddenFanout));
@@ -33224,6 +33467,7 @@ async function handleRequest(req, res) {
           }
           accountManager.forget(target.id);
           if (name) { registerAccountSource(name); await accountManager.refresh(target); }
+          projectSharingCache.at = 0; projectSharingVersion++;
           recordAuditEvent({ action: name ? 'user.account_linked' : 'user.account_unlinked', actor: identity.user, targetType: 'user', targetId: target.id, ip: clientIp, ok: true, detail: { name: target.name, prevAccount, account: name, models: target.models || null } });
           out = { user: usersLib.publicUser(target), account: accountManager.publicState(target) };
         } else if (op === 'account-check') {
@@ -33290,13 +33534,13 @@ async function handleRequest(req, res) {
         const withAccount = accountsLib.cleanAccountName(p.with);
         if (!withAccount) throw new Error('share with which account?');
         await refreshProjectSharing();
-        const s = projectSharingCache.byPath.get(meta.cwd);
+        const s = lookupProjectSharing(meta.cwd);
         const ownerAcct = s && s.owner;
         if (!ownerAcct) throw new Error('cannot tell whose folder ' + meta.cwd + ' is');
         if (!(policy.isOwnerTier(identity) || viewerAccount(identity) === ownerAcct)) throw Object.assign(new Error('Only the folder\u2019s owner shares it.'), { status: 403 });
         if (withAccount !== SERVICE_USER && !personWithAccount(withAccount)) throw new Error(withAccount + ' is not anyone\u2019s account here');
         const out = await folderShares.setShare({ folder: meta.cwd, withAccount, off: !!p.off, as: runShareAs, owner: ownerAcct });
-        projectSharingCache.at = 0; await refreshProjectSharing();
+        projectSharingCache.at = 0; projectSharingVersion++; await refreshProjectSharing();
         broadcast({ type: 'project-sharing', project: String(p.name) });
         json(res, out.problems.length ? 207 : 200, { ok: !out.problems.length, ...out, sharing: projectSharingFor(meta.cwd, identity) });
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
@@ -35555,10 +35799,18 @@ async function handleRequest(req, res) {
       try { json(res, 200, await recordsApi().run(op, params, identity)); }
       catch (e) { json(res, e.message.startsWith('unknown records op') ? 404 : 400, { error: e.message, text: 'error: ' + e.message }); }
     } else if (u.pathname === '/api/notes') {
+      await ensureProjectSharing(identity);
       let files = [];
       try { files = (await fsp.readdir(NOTES_DIR)).filter(f => f.endsWith('.md')); } catch {}
+      const all = accessLib.seesAll(identity);
       const out = [];
       for (const f of files) {
+        if (!all) {
+          if (recordProjects.of(f).sources === null) {
+            try { recordProjects.learn(f, await fsp.readFile(path.join(NOTES_DIR, f), 'utf8')); } catch {} // hub-own: read hub note header under NOTES_DIR for visibility
+          }
+          if (!recordVisibleTo(identity, f)) continue;
+        }
         try {
           const st = await fsp.stat(path.join(NOTES_DIR, f));
           out.push({ file: f, mtimeMs: st.mtimeMs });
@@ -35567,29 +35819,42 @@ async function handleRequest(req, res) {
       out.sort((a, b) => b.mtimeMs - a.mtimeMs);
       json(res, 200, out);
     } else if (u.pathname === '/api/notefile') {
+      await ensureProjectSharing(identity);
       // Accepts a path relative to the notes tree (notes, epics/…, projects/…).
       const f = u.searchParams.get('f') || '';
       const abs = path.resolve(NOTES_DIR, f);
       if (!f.endsWith('.md') || !abs.startsWith(NOTES_DIR + path.sep)) return json(res, 400, { error: 'bad name' });
-      try { json(res, 200, { file: path.relative(NOTES_DIR, abs), text: await fsp.readFile(abs, 'utf8') }); } // hub-own: hub note file verified inside NOTES_DIR
-      catch { json(res, 404, { error: 'not found' }); }
+      const rel = path.relative(NOTES_DIR, abs);
+      try {
+        const text = await fsp.readFile(abs, 'utf8'); // hub-own: hub note file verified inside NOTES_DIR
+        if (!accessLib.seesAll(identity)) {
+          if (!rel.includes(path.sep) && recordProjects.of(rel).sources === null) recordProjects.learn(rel, text);
+          if (!recordVisibleTo(identity, rel)) return json(res, 403, { error: 'This is not shared with you.' });
+        }
+        json(res, 200, { file: rel, text });
+      } catch { json(res, 404, { error: 'not found' }); }
     } else if (u.pathname === '/api/distill/save' && req.method === 'POST') {
+      await ensureProjectSharing(identity);
       let body = '';
       for await (const chunk of req) body += chunk;
       const { id, text } = JSON.parse(body);
       if (!id || !index[id]) return json(res, 404, { error: 'not found' });
+      if (!keyVisible(identity, id) || !canDo(identity, 'act', targetOf(id))) return json(res, 403, { error: 'This is not shared with you.' });
       const data = JSON.parse(await fsp.readFile(cachePathFor(id), 'utf8')); // hub-own: hub parsed session cache under SESS_DIR
       await fsp.mkdir(NOTES_DIR, { recursive: true }); // hub-own: hub notes directory
       const file = noteFileFor(data);
       await fsp.writeFile(file, text); // hub-own: hub distilled note under NOTES_DIR
+      recordProjects.learn(path.relative(NOTES_DIR, file), text);
       index[id].notePath = file;
       index[id].notedAt = new Date().toISOString();
       saveIndexSoon();
       json(res, 200, { ok: true, notePath: file });
     } else if (u.pathname === '/api/note') {
+      await ensureProjectSharing(identity);
       const key = u.searchParams.get('id');
       const e = index[key];
       if (!e || !e.notePath) return json(res, 404, { error: 'no note' });
+      if (!keyVisible(identity, key)) return json(res, 403, { error: 'This is not shared with you.' });
       try {
         json(res, 200, { notePath: e.notePath, text: await fsp.readFile(e.notePath, 'utf8') }); // hub-own: hub distilled note under NOTES_DIR
       } catch { json(res, 404, { error: 'note file missing' }); }
@@ -35650,6 +35915,7 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/v2/remote-nodes' || u.pathname.startsWith('/api/v2/remote-nodes/')) {
       return getRemoteHandsRoutes().handleRequest(req, res, u, identity);
     } else if (u.pathname.startsWith('/api/v2/')) {
+      await ensureProjectSharing(identity);
       return getV2Bridge().handleRequest(req, res, u, identity);
     } else {
       json(res, 404, { error: 'not found' });
@@ -37231,13 +37497,19 @@ function getV2Bridge() {
         return !!(viewerId && creator && viewerId === creator);
       }
 
-      // 2. Real Linux folder sharing (ACLs, design/105): shared projects between family accounts (e.g. Maxime <-> Lilly).
+      // 2. Real Linux folder sharing (ACLs, design/105): shared projects between family accounts (e.g. Maxime <-> Lilly),
+      //    plus projects whose folder was moved into the viewer's own Linux account.
+      const viewerFull = identity.user ? usersLib.findUser(roster, identity.user.id) : null;
+      const viewerAcct = ownAccountOf(viewerFull) || '';
       if (conv.cwd) {
         const sharing = projectSharingFor(conv.cwd, identity);
         if (sharing && (sharing.mine || (sharing.with || []).some(w => w.me))) {
           if (right === 'see') return accessLib.can(accessRules, identity, 'see', target);
           const hasWrite = sharing.mine || (sharing.with || []).some(w => w.me && w.write);
           return hasWrite && accessLib.can(accessRules, identity, 'act', target);
+        }
+        if (viewerAcct && homeAccountOfPath(conv.cwd) === viewerAcct) {
+          return accessLib.can(accessRules, identity, right, target);
         }
       }
 
@@ -37246,8 +37518,6 @@ function getV2Bridge() {
       //      (shared with everyone on this machine by default unless explicitly hidden).
       //    - Guests and walled users still get false from accessLib.can unless explicitly listed.
       //    - Separate Linux OS accounts (design/105) stay private unless explicitly shared above.
-      const viewerFull = identity.user ? usersLib.findUser(roster, identity.user.id) : null;
-      const viewerAcct = ownAccountOf(viewerFull) || '';
       const convAcct = conv.ownerAccount || '';
       if (viewerAcct === convAcct) {
         return accessLib.can(accessRules, identity, right, target);
@@ -39350,6 +39620,10 @@ applyLanMode(lanWanted(), () => {
       linkV2NativeKeys(b);
       reconcileV2AgentReadMarks(b);
     } catch (e) { console.error('[v2] boot link:', e.message); }
+    if (roster.users.some(u => ownAccountOf(u))) {
+      projectSharingCache.at = 0;
+      refreshProjectSharing().catch(() => {});
+    }
     restoreInterruptedRuns();
     recoverLiveTerminals();
     watch(); watchNotes();
