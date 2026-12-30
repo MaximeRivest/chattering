@@ -22,6 +22,7 @@
   // settingsState is the page's (a script-level let, not a window property).
   const settings = () => (typeof settingsState !== 'undefined' ? settingsState : null);
   const owner = () => !!(settings() && settings().canEditSettings);
+  const hosted = () => !!(settings() && settings().hostedApp === true);
   const bg = () => (settings() && settings().settings && settings().settings.backgroundAi) || {};
   const aiKnown = () => !!(window.AiConnect && AiConnect.summary);
   const aiReady = () => aiKnown() ? AiConnect.ready() : false;
@@ -31,7 +32,7 @@
   // Should home be the welcome although it has conversations? The owner's
   // first open (until done), or asked for. Unknown settings: not yet. A
   // server without the setting (older than design/75) never had it pending.
-  W.wanted = () => forced || (owner() && !!welcomeState() && !done());
+  W.wanted = () => forced || (!hosted() && owner() && !!welcomeState() && !done());
   // The welcome was done: remembered for the install, and home is home again.
   W.finish = async function finish() {
     forced = false;
@@ -60,6 +61,29 @@
   W.paint = function paint(list, opts = {}) {
     host = list;
     if (Number.isFinite(opts.found)) history = opts.found;
+    if (hosted()) {
+      const me = (settings() && settings().me) || {};
+      const next = JSON.stringify(['hosted', me.id || '', me.name || '', history]);
+      if (next === sig && list.querySelector('.hh-home-wel')) return;
+      sig = next;
+      const greet = me.name ? `Welcome, ${esc(me.name)}` : 'Welcome to Chattering';
+      list.innerHTML = `<div class="wel hh-home-wel" role="region" aria-labelledby="welTitle" data-hosted-home="1">
+        <h1 id="welTitle">${greet}</h1>
+        <p class="wel-lead">Your isolated cloud workspace is ready. Connect any of your own AI plans below, start a conversation, or take your workspace to your phone, laptop, or self-hosted Hub.</p>
+        <div class="hh-home-actions">
+          <button type="button" class="hh-btn primary" data-wel-start>New conversation</button>
+          <button type="button" class="hh-btn" data-wel-hosted-settings>Settings &rarr; AI accounts</button>
+        </div>
+        <div data-wel-hosted-hub></div>
+      </div>`;
+      const hostedEl = list.querySelector('[data-wel-hosted-hub]');
+      if (hostedEl && window.HostedHubUI) HostedHubUI.mount(hostedEl);
+      const start = list.querySelector('[data-wel-start]');
+      if (start) start.onclick = () => startWith('');
+      const hostedSet = list.querySelector('[data-wel-hosted-settings]');
+      if (hostedSet) hostedSet.onclick = () => typeof showSettingsPane === 'function' && showSettingsPane('ai');
+      return;
+    }
     if (owner() && !aiKnown() && window.AiConnect && !AiConnect.asked) AiConnect.refresh().catch(() => {});
     const d = aiKnown() ? AiConnect.summary.default || {} : {};
     const next = JSON.stringify([owner(), aiKnown(), aiReady(), d.provider, d.model, !!bg().decidedAt, changingAi, history]);
@@ -147,7 +171,8 @@
   function startWith(text) {
     W.finish();
     if (typeof chatV2Enabled === 'function' && chatV2Enabled() && typeof showV2Chat === 'function') {
-      showV2Chat({ draftText: text || '' });
+      const draftCwd = hosted() && settings() && settings().hostedWorkspace ? settings().hostedWorkspace : '';
+      showV2Chat({ draftText: text || '', ...(draftCwd ? { draftCwd } : {}) });
       return;
     }
     if (typeof startNewConversation === 'function') startNewConversation({ fresh: true });
@@ -164,6 +189,12 @@
   // Conversations are here but no AI answers yet: say so once, above them.
   W.banner = function (list) {
     if (!list || !list.parentElement) return;
+    if (hosted()) {
+      const el = list.previousElementSibling && list.previousElementSibling.classList.contains('wel-banner') ? list.previousElementSibling : null;
+      if (el) el.remove();
+      banner = null;
+      return;
+    }
     const want = owner() && aiKnown() && !aiReady() && !list.querySelector('.wel');
     let el = list.previousElementSibling && list.previousElementSibling.classList.contains('wel-banner') ? list.previousElementSibling : null;
     if (!want) { if (el) el.remove(); banner = null; if (owner() && !aiKnown() && window.AiConnect && !AiConnect.asked) AiConnect.refresh().catch(() => {}); return; }

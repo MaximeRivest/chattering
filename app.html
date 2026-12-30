@@ -2969,6 +2969,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/welcome.js"></script>
 <link rel="stylesheet" href="/solo-onboarding.css">
 <script src="/solo-onboarding-ui.js"></script>
+<link rel="stylesheet" href="/hosted-hub.css">
+<script src="/hosted-hub-ui.js"></script>
 <script src="/file-completion-ui.js"></script>
 <script src="/app-update-ui.js"></script>
 <script src="/harness/compose-commands.js"></script>
@@ -20737,6 +20739,11 @@ function modelLabelOf(provider, model) {
 
 // Connecting this machine to an AI (ai-connect.js, design/73).
 function paneAi() {
+  if (settingsState && settingsState.hostedApp === true) {
+    return `<h2>AI accounts &amp; devices</h2>
+      <p class="hint">Bring your own AI subscriptions or API keys into your isolated cloud workspace — and take your workspace to your phone, laptop, or self-hosted Hub anytime.</p>
+      <div id="hostedHubSettingsHost"></div>`;
+  }
   if (settingsState && settingsState.canEditSettings === false) {
     // Someone on their own computer account (design/105) has Claude
     // subscriptions of their own, signed in here, as them.
@@ -20753,6 +20760,8 @@ function paneAi() {
     <p class="hint">New here, or showing Chattering to someone? <button type="button" class="ghost" id="replayWelcome">Show the welcome again</button></p>`;
 }
 function bindPaneAi(root) {
+  const hostedHost = root.querySelector('#hostedHubSettingsHost');
+  if (hostedHost && window.HostedHubUI) { HostedHubUI.mount(hostedHost); return; }
   const host = root.querySelector('#aiAccountsHost');
   if (host && window.AiConnect) { AiConnect.mount(host); AiConnect.refresh().catch(() => {}); }
   const harnessHost = root.querySelector('#harnessInstallerHost');
@@ -21751,7 +21760,7 @@ function renderSettings() {
       <button type="button" data-go="usage" title="Tokens, cost estimates, and subscription value">usage and cost →</button>
       <div class="brand">Chattering, by <a href="https://rockfrog.ai" target="_blank" rel="noopener">Rockfrog</a></div>
     </nav>
-    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute', 'gateway', 'tool-creds', 'team'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
+    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute', 'gateway', 'tool-creds', 'team'].includes(settingsPane) && !(settingsState.hostedApp === true && settingsPane === 'ai') ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
   </div>`;
   const root = $('settingsRoot');
   root.querySelectorAll('.settings-nav [data-pane]').forEach(b => b.onclick = () => showSettingsPane(b.dataset.pane));
@@ -24577,6 +24586,7 @@ live.onmessage = ev => {
   if (d.type === 'ai-accounts') {
     // An AI was connected or removed here or on another device (design/73).
     if (window.AiConnect && settingsState && settingsState.canEditSettings) AiConnect.refresh().catch(() => {});
+    if (window.HostedHubUI && HostedHubUI.isHostedApp()) HostedHubUI.refresh().catch(() => {});
     // Other agents signed in or out, Google Cloud connected (design/114):
     // the model menu's list is asked again at its next opening.
     if (window.AgentAccountsUI) AgentAccountsUI.refresh().catch(() => {});

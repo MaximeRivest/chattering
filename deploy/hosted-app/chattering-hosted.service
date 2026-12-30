@@ -1,0 +1,67 @@
+# systemd unit for Hosted Chattering (https://app.rockfrog.ai, design/134)
+#
+# Install:
+#   sudo cp chattering-hosted.service /etc/systemd/system/chattering-hosted.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now chattering-hosted.service
+#
+# Secrets and OAuth credentials live exclusively in /etc/chattering/hosted-app.env
+# (owned by root:chattering, mode 0640).
+
+[Unit]
+Description=Chattering Hosted App (app.rockfrog.ai)
+Documentation=https://github.com/MaximeRivest/chattering
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chattering
+Group=chattering
+WorkingDirectory=/opt/chattering
+EnvironmentFile=/etc/chattering/hosted-app.env
+
+# Core Hosted App listener defaults (Caddy terminates TLS in front)
+Environment=NODE_ENV=production
+Environment=CHATTERING_HOSTED_APP=1
+Environment=CHATTERING_HOST=127.0.0.1
+Environment=PORT=7433
+Environment=CHATTERING_TLS_PORT=0
+Environment=CHATTERING_PREVIEW_PORT=7435
+Environment=CHATTERING_PREVIEW_TLS_PORT=0
+
+# Hub state root (isolated per-user homes live under $XDG_DATA_HOME/chattering/hosted-users/)
+Environment=HOME=/var/lib/chattering
+Environment=XDG_CONFIG_HOME=/var/lib/chattering/config
+Environment=XDG_DATA_HOME=/var/lib/chattering/data
+Environment=XDG_CACHE_HOME=/var/lib/chattering/cache
+Environment=CHATTERING_NOTES_DIR=/var/lib/chattering/notes
+
+ExecStart=/usr/bin/env node /opt/chattering/server.js
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+
+# Filesystem & privilege hardening
+UMask=0077
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=no
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/chattering
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=chattering-hosted
+
+[Install]
+WantedBy=multi-user.target

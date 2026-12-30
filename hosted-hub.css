@@ -1,0 +1,559 @@
+/* hosted-hub.css — Hosted app.rockfrog.ai Mode: "Your AI Subscriptions & Devices" (design/134).
+   Built strictly on design/tokens.css so Light, Dark, Rockfrog Light/Dark,
+   and Binary E-Ink render crisply with zero clutter. */
+
+.hh-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9210;
+  background: var(--overlay-strong, rgba(16, 20, 18, 0.45));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+
+.hh-dialog {
+  width: min(860px, 100%);
+  max-height: min(92dvh, 840px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-dialog, 14px);
+  box-shadow: var(--shadow, 0 12px 36px rgba(0, 0, 0, 0.25));
+  overflow: hidden;
+  box-sizing: border-box;
+  font-family: var(--font);
+}
+
+.hh-dialog-head {
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hh-dialog-body {
+  padding: 20px 22px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+
+.hh-dialog-foot {
+  padding: 12px 22px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hh-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hh-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: 0 0 auto;
+}
+
+.hh-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.hh-sub {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.hh-close {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: var(--r, 6px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 15px;
+  cursor: pointer;
+}
+.hh-close:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* Main container (shared between Settings pane and modal) */
+.hh-root {
+  display: grid;
+  gap: 22px;
+  color: var(--text);
+  font-family: var(--font);
+}
+
+.hh-section {
+  display: grid;
+  gap: 12px;
+}
+
+.hh-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hh-section-head h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.hh-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+
+/* Subscription cards grid */
+.hh-sub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.hh-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-menu, 10px);
+  background: var(--surface-1);
+  padding: 13px 15px;
+  display: grid;
+  gap: 9px;
+  align-content: start;
+}
+
+.hh-card.connected {
+  border-color: var(--border-strong);
+}
+
+.hh-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hh-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hh-card-title b {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.hh-maker {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.hh-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.hh-hint-line {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
+/* Pills & buttons */
+.hh-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--r-pill, 999px);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hh-pill.ok {
+  border-color: var(--success, var(--green));
+  color: var(--text);
+}
+
+.hh-pill.ok::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success, var(--green));
+}
+
+.hh-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: var(--r, 6px);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.hh-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.hh-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hh-btn.primary {
+  background: var(--accent-strong);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+
+.hh-btn.primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.hh-btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.hh-btn.ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: transparent;
+}
+
+.hh-btn.danger {
+  color: var(--danger, var(--red));
+}
+
+.hh-btn.sm {
+  min-height: 28px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+/* Inline API key form & OAuth panel */
+.hh-inline-box {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  display: grid;
+  gap: 8px;
+}
+
+.hh-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hh-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r, 6px);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.hh-oauth-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--r, 6px);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  width: fit-content;
+}
+
+.hh-oauth-link {
+  color: var(--accent);
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.hh-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger, var(--red));
+}
+
+.hh-more-keys {
+  border: 1px solid var(--border);
+  border-radius: var(--r-menu, 10px);
+  background: var(--surface-1);
+  padding: 10px 14px;
+}
+
+.hh-more-keys summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.hh-more-keys[open] .hh-inline-box {
+  margin-top: 10px;
+}
+
+/* Bridge-Out: Take It Everywhere section */
+.hh-bridge-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.hh-bridge-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-menu, 10px);
+  background: var(--surface-1);
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hh-bridge-card h4 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.hh-bridge-card .hh-bridge-foot {
+  margin-top: auto;
+  display: grid;
+  gap: 8px;
+}
+
+/* QR box MUST stay pure white quiet-zone in Light, Dark, and Binary E-Ink */
+.hh-qr-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.hh-qr-box {
+  width: 148px;
+  height: 148px;
+  padding: 6px;
+  box-sizing: border-box;
+  border-radius: var(--r, 6px);
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  display: grid;
+  place-items: center;
+}
+
+.hh-qr-box svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.hh-qr-loading {
+  font-size: 11.5px;
+  color: #101412;
+  text-align: center;
+}
+
+.hh-code-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hh-code-row code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 7px;
+  border-radius: var(--r-sm, 4px);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.hh-hub-list {
+  display: grid;
+  gap: 6px;
+}
+
+.hh-hub-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm, 4px);
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.hh-hub-item a {
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Responsive */
+@media (max-width: 780px) {
+  .hh-sub-grid,
+  .hh-bridge-grid {
+    grid-template-columns: 1fr;
+  }
+  .hh-dialog-head,
+  .hh-dialog-body,
+  .hh-dialog-foot {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}
+
+/* Home welcome container override for Hosted App mode */
+.wel.hh-home-wel {
+  max-width: 960px;
+}
+
+.hh-home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 20px;
+}
+
+/* Binary E-Ink high-contrast overrides (design/tokens.css) */
+:root[data-theme="eink"] .hh-backdrop,
+:root[data-theme-mode="binary"] .hh-backdrop {
+  background: rgba(255, 255, 255, 0.90);
+}
+
+:root[data-theme="eink"] .hh-dialog,
+:root[data-theme-mode="binary"] .hh-dialog {
+  background: var(--bg);
+  border: 2px solid var(--text);
+  box-shadow: none;
+}
+
+:root[data-theme="eink"] .hh-dialog-head,
+:root[data-theme-mode="binary"] .hh-dialog-head,
+:root[data-theme="eink"] .hh-dialog-foot,
+:root[data-theme-mode="binary"] .hh-dialog-foot,
+:root[data-theme="eink"] .hh-card,
+:root[data-theme-mode="binary"] .hh-card,
+:root[data-theme="eink"] .hh-card.connected,
+:root[data-theme-mode="binary"] .hh-card.connected,
+:root[data-theme="eink"] .hh-bridge-card,
+:root[data-theme-mode="binary"] .hh-bridge-card,
+:root[data-theme="eink"] .hh-more-keys,
+:root[data-theme-mode="binary"] .hh-more-keys {
+  background: var(--bg);
+  border: 2px solid var(--text);
+  box-shadow: none;
+}
+
+:root[data-theme="eink"] .hh-pill,
+:root[data-theme-mode="binary"] .hh-pill,
+:root[data-theme="eink"] .hh-btn,
+:root[data-theme-mode="binary"] .hh-btn {
+  background: var(--bg);
+  color: var(--text);
+  border: 2px solid var(--text);
+}
+
+:root[data-theme="eink"] .hh-btn.primary,
+:root[data-theme-mode="binary"] .hh-btn.primary {
+  background: var(--text);
+  color: var(--bg);
+  border: 2px solid var(--text);
+}
+
+:root[data-theme="eink"] .hh-btn.ghost,
+:root[data-theme-mode="binary"] .hh-btn.ghost {
+  border-color: var(--text);
+  color: var(--text);
+}
+
+:root[data-theme="eink"] .hh-qr-box,
+:root[data-theme-mode="binary"] .hh-qr-box {
+  background: #ffffff;
+  border: 2px solid #000000;
+}
