@@ -16,7 +16,8 @@ const net = require('node:net');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { spawn, execFileSync } = require('node:child_process');
+const vm = require('node:vm');
+const { spawn, execFile, execFileSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { homeEnv } = require('./helpers/home-env.js');
 const { registerConsole, consoleFetch } = require('./helpers/console-fetch.js');
@@ -500,4 +501,299 @@ test('backup-restore.sh round-trip: online WAL SQLite backup, verify, dry-run, a
   execFileSync('bash', [script, 'restore', archive, '--hub-dir', restoreDir, '--force'], { encoding: 'utf8' });
   const preSnapshots = fs.readdirSync(restoreDir).filter(n => n.startsWith('.pre-restore-'));
   assert.equal(preSnapshots.length, 1, 'pre-restore safety snapshot must be preserved');
+});
+
+test('install-server.sh & cloud-init.yaml provision rootless Podman, AppArmor bwrap, drain grace, and optional agent CLIs', { timeout: 30000 }, t => {
+  if (process.platform !== 'linux') return t.skip('install-server.sh targets Linux');
+
+  const installScript = path.join(REPO_ROOT, 'deploy', 'server', 'install-server.sh');
+  const dryDefault = execFileSync('bash', [
+    installScript,
+    '--dry-run',
+    '--domain', 'hub.startup.test',
+    '--email', 'ops@startup.test',
+    '--with-caddy',
+  ], { encoding: 'utf8' });
+
+  assert.match(dryDefault, /podman uidmap slirp4netns fuse-overlayfs/);
+  assert.match(dryDefault, /\/etc\/apparmor\.d\/bwrap/);
+  assert.match(dryDefault, /CHATTERING_DRAIN_GRACE_MS=3000/);
+  assert.match(dryDefault, /Bundled agent : pi \(ready on Day 1\)/);
+  assert.match(dryDefault, /@anthropic-ai\/claude-code @openai\/codex/);
+
+  const dryWithClis = execFileSync('bash', [
+    installScript,
+    '--dry-run',
+    '--domain', 'hub.startup.test',
+    '--email', 'ops@startup.test',
+    '--with-agent-clis',
+  ], { encoding: 'utf8' });
+  assert.match(dryWithClis, /Would install optional global agent CLIs:.*@anthropic-ai\/claude-code @openai\/codex/);
+  assert.match(dryWithClis, /installed via --with-agent-clis/);
+
+  // Verify cloud-init.yaml includes rootless Podman packages and its runcmd shell snippet is POSIX-sh clean
+  const cloudInit = fs.readFileSync(path.join(REPO_ROOT, 'deploy', 'server', 'cloud-init.yaml'), 'utf8');
+  for (const pkg of ['podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'bubblewrap']) {
+    assert.match(cloudInit, new RegExp(`^\\s*-\\s*${pkg}\\s*$`, 'm'), `cloud-init.yaml must include package ${pkg}`);
+  }
+  assert.match(cloudInit, /CHATTERING_WITH_AGENT_CLIS="0"/);
+  const runcmdMatch = cloudInit.match(/  - \|\n((?:    .*\n)+)/);
+  assert.ok(runcmdMatch, 'cloud-init.yaml runcmd shell block must exist');
+  const posixSnippet = runcmdMatch[1].replace(/^    /gm, '');
+  execFileSync('sh', ['-n'], { input: posixSnippet, encoding: 'utf8' });
+});
+
+test('upgrade.sh --mode docker handles default named volume via container exec and host bind mounts seamlessly', { timeout: 60000 }, async t => {
+  if (process.platform === 'win32') return t.skip('POSIX bash test');
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'chattering-docker-upgrade-'));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+
+  const upgradeScript = path.join(REPO_ROOT, 'deploy', 'server', 'upgrade.sh');
+  const backupScript = path.join(REPO_ROOT, 'deploy', 'server', 'backup-restore.sh');
+  const fakeHub = path.join(work, 'container-hub');
+  const backupDir = path.join(work, 'host-backups');
+  const missingHostHub = path.join(work, 'does-not-exist-on-host');
+  const binDir = path.join(work, 'bin');
+
+  fs.mkdirSync(path.join(fakeHub, 'config'), { recursive: true });
+  fs.mkdirSync(path.join(fakeHub, 'data'), { recursive: true });
+  fs.mkdirSync(path.join(fakeHub, 'notes'), { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeHub, 'config', 'settings.json'), '{"publicUrl":"https://docker.test"}\n');
+  fs.writeFileSync(path.join(fakeHub, 'notes', 'team.md'), '# Docker Hub Note\n');
+
+  const db = new DatabaseSync(path.join(fakeHub, 'data', 'v2-notebook.db'));
+  db.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES (\'from-named-volume\');');
+  db.close();
+
+  // Local mock HTTP /health and /ready server
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/health') return res.end(JSON.stringify({ ok: true }));
+    if (req.url === '/ready') return res.end(JSON.stringify({ ok: true, ready: true, draining: false, activeRuns: 0 }));
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => srv.close(resolve)));
+  const url = `http://127.0.0.1:${srv.address().port}`;
+
+  // Minimal fake `docker` binary that simulates `docker compose ps/exec/up` against fakeHub
+  const dockerCallsLog = path.join(work, 'docker-calls.log');
+  const fakeDockerPath = path.join(binDir, 'docker');
+  fs.writeFileSync(fakeDockerPath, `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${dockerCallsLog}"
+# Strip "compose -f <file>"
+shift
+if [[ "\${1:-}" == "-f" ]]; then shift 2; fi
+sub="\${1:-}"
+shift || true
+case "$sub" in
+  ps)
+    echo "chattering"
+    ;;
+  exec)
+    # Strip -T and service name
+    [[ "\${1:-}" == "-T" ]] && shift
+    shift # service name
+    if [[ "\${1:-}" == "bash" && "\${2:-}" == "-c" ]]; then
+      script="\$3"
+      shift 3
+      script="\${script//\\/opt\\/chattering\\/deploy\\/server\\/backup-restore.sh/${backupScript}}"
+      script="\${script//\\/var\\/lib\\/chattering/${fakeHub}}"
+      exec bash -c "$script" "$@"
+    elif [[ "\${1:-}" == "bash" && "\${2:-}" == "/opt/chattering/deploy/server/backup-restore.sh" ]]; then
+      shift 2
+      args=()
+      for a in "$@"; do
+        if [[ "$a" == "/var/lib/chattering" ]]; then args+=("${fakeHub}"); else args+=("$a"); fi
+      done
+      exec bash "${backupScript}" "\${args[@]}"
+    fi
+    ;;
+  up|build)
+    exit 0
+    ;;
+esac
+`, { mode: 0o755 });
+
+  const envWithFakeDocker = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` };
+  const runUpgradeAsync = args => new Promise((resolve, reject) => {
+    execFile('bash', [upgradeScript, ...args], { encoding: 'utf8', env: envWithFakeDocker }, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return reject(err);
+      }
+      resolve(stdout);
+    });
+  });
+
+  // 1. --dry-run with missing host --hub-dir detects docker-container strategy cleanly
+  const dryContainer = await runUpgradeAsync([
+    '--mode', 'docker',
+    '--compose-dir', path.join(REPO_ROOT, 'deploy', 'server'),
+    '--hub-dir', missingHostHub,
+    '--backup-dir', backupDir,
+    '--url', url,
+    '--dry-run',
+  ]);
+  assert.match(dryContainer, /Backup path : docker-container/);
+  assert.match(dryContainer, /v2-notebook\.db/);
+  assert.match(dryContainer, /Upgrade plan verified cleanly/);
+
+  // 2. --dry-run with existing host bind-mount --hub-dir detects host strategy cleanly
+  const dryHost = await runUpgradeAsync([
+    '--mode', 'docker',
+    '--compose-dir', path.join(REPO_ROOT, 'deploy', 'server'),
+    '--hub-dir', fakeHub,
+    '--backup-dir', backupDir,
+    '--url', url,
+    '--dry-run',
+  ]);
+  assert.match(dryHost, /Backup path : host/);
+
+  // 3. --docker-volume overrides host path and forces docker-container backup strategy
+  const dryForced = await runUpgradeAsync([
+    '--mode', 'docker',
+    '--compose-dir', path.join(REPO_ROOT, 'deploy', 'server'),
+    '--hub-dir', fakeHub,
+    '--docker-volume',
+    '--backup-dir', backupDir,
+    '--url', url,
+    '--dry-run',
+  ]);
+  assert.match(dryForced, /Backup path : docker-container/);
+
+  // 4. Full real --mode docker run (with --skip-pull) produces a verified host archive from the named volume
+  const liveOut = await runUpgradeAsync([
+    '--mode', 'docker',
+    '--compose-dir', path.join(REPO_ROOT, 'deploy', 'server'),
+    '--hub-dir', missingHostHub,
+    '--backup-dir', backupDir,
+    '--url', url,
+    '--skip-pull',
+  ]);
+  assert.match(liveOut, /Running online SQLite backup & verify inside running container/);
+  assert.match(liveOut, /SQLite DB integrity check\(s\) OK/);
+  assert.match(liveOut, /Upgrade completed and verified cleanly/);
+
+  const archives = fs.readdirSync(backupDir).filter(f => f.startsWith('chattering-pre-upgrade-') && f.endsWith('.tar.gz'));
+  assert.equal(archives.length, 1, 'Host backup directory must hold the pre-upgrade archive streamed from container');
+  assert.equal(fs.statSync(path.join(backupDir, archives[0])).mode & 0o777, 0o600);
+});
+
+test('docs/self-hosting-for-teams.html inline script compiles and builds tailored agent prompts cleanly', () => {
+  const html = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'self-hosting-for-teams.html'), 'utf8');
+  const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(scriptMatches.length, 1, 'Expected one inline <script> block in self-hosting-for-teams.html');
+  const scriptSrc = scriptMatches[0][1];
+
+  // 1. Validate syntax via node:vm Script
+  const compiled = new vm.Script(scriptSrc, { filename: 'docs/self-hosting-for-teams.html#inline-script' });
+
+  // 2. Verify all data-select-value tab keys have matching entries in PROVIDER_INFO / INSTALL_INFO / SSO_INFO
+  //    and buildAgentPrompt runs without ReferenceError
+  let copiedPrompt = '';
+  const listeners = new Map();
+  const makeEl = (id, attrs = {}) => {
+    const el = {
+      id,
+      value: '',
+      textContent: '',
+      hidden: false,
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      getAttribute: k => attrs[k] ?? null,
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      addEventListener: (ev, fn) => { listeners.set(`${id}:${ev}`, fn); },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      closest: () => null,
+      focus() {},
+      select() {},
+    };
+    return el;
+  };
+
+  const makeGroup = (group, values) => {
+    const tabs = values.map((val, idx) => makeEl(`tab-${group}-${val}`, {
+      'role': 'tab',
+      'data-select-value': val,
+      'aria-controls': `panel-${group}-${val}`,
+      'aria-selected': idx === 0 ? 'true' : 'false',
+    }));
+    const tablist = makeEl(`tablist-${group}`);
+    tablist.querySelectorAll = () => tabs;
+    const wrap = makeEl(`wrap-${group}`);
+    wrap.querySelector = () => tablist;
+    return { wrap, tabs };
+  };
+
+  const provGroup = makeGroup('provider', ['hetzner', 'digitalocean', 'ovh', 'aws', 'gcp', 'azure', 'bare-metal']);
+  const instGroup = makeGroup('install', ['docker', 'systemd', 'cloudinit']);
+  const ssoGroup = makeGroup('sso', ['google', 'entra', 'okta', 'selfhosted', 'invites']);
+
+  const domainEl = makeEl('cfgDomain');
+  domainEl.value = 'chat.bigspin.ai';
+  const emailEl = makeEl('cfgEmail');
+  emailEl.value = 'ops@bigspin.ai';
+  const summaryEl = makeEl('agentPromptSummary');
+  const copyPromptEl = makeEl('copyAgentPrompt');
+
+  const byId = {
+    cfgDomain: domainEl,
+    cfgEmail: emailEl,
+    agentPromptSummary: summaryEl,
+    copyAgentPrompt: copyPromptEl,
+    personalizeReset: makeEl('personalizeReset'),
+    personalizeBadge: makeEl('personalizeBadge'),
+    bareMetalCloudInitNote: makeEl('bareMetalCloudInitNote'),
+    ssoSharedWizard: makeEl('ssoSharedWizard'),
+  };
+
+  const sandbox = {
+    document: {
+      documentElement: makeEl('html'),
+      activeElement: null,
+      body: { appendChild() {}, removeChild() {} },
+      getElementById: id => byId[id] || null,
+      querySelector: sel => {
+        if (sel === '[data-selector-group="provider"]') return provGroup.wrap;
+        if (sel === '[data-selector-group="install"]') return instGroup.wrap;
+        if (sel === '[data-selector-group="sso"]') return ssoGroup.wrap;
+        return null;
+      },
+      querySelectorAll: () => [],
+      createElement: () => makeEl('tmp'),
+      execCommand: () => true,
+    },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: {
+      clipboard: {
+        writeText: txt => { copiedPrompt = txt; return Promise.resolve(); },
+      },
+    },
+    setTimeout,
+    clearTimeout,
+  };
+
+  compiled.runInNewContext(sandbox);
+
+  // Switch to Cloud-Init + Authentik/Keycloak and click Copy Prompt
+  listeners.get('tab-install-cloudinit:click')();
+  listeners.get('tab-sso-selfhosted:click')();
+  assert.equal(summaryEl.textContent, 'Hetzner · Cloud-Init · Authentik / Keycloak');
+  listeners.get('copyAgentPrompt:click')();
+  assert.match(copiedPrompt, /Domain: chat\.bigspin\.ai/);
+  assert.match(copiedPrompt, /Admin email: ops@bigspin\.ai/);
+  assert.match(copiedPrompt, /Path C: One-Paste Cloud-Init/);
+  assert.match(copiedPrompt, /Authentik \/ Keycloak/);
+
+  // Switch to Docker Compose and verify honest Path A scope is reflected in the prompt
+  listeners.get('tab-install-docker:click')();
+  listeners.get('copyAgentPrompt:click')();
+  assert.match(copiedPrompt, /does NOT run nested Podman\/Docker\/bwrap Cloud Project Envs/);
 });

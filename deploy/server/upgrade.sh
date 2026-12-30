@@ -28,6 +28,8 @@ APP_DIR="${CHATTERING_APP_DIR:-${REPO_ROOT}}"
 HUB_DIR="${CHATTERING_HUB_DIR:-/var/lib/chattering}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/chattering}"
 COMPOSE_DIR="${SCRIPT_DIR}"
+DOCKER_SERVICE="${CHATTERING_DOCKER_SERVICE:-chattering}"
+FORCE_DOCKER_VOLUME="0"
 SERVICE_NAME="${CHATTERING_SERVICE:-chattering}"
 USER_SYSTEMD="0"
 HUB_URL="${CHATTERING_URL:-http://127.0.0.1:${PORT:-7433}}"
@@ -43,6 +45,7 @@ SKIP_HUB_STATUS="0"
 FORCE="0"
 DRY_RUN="0"
 
+BACKUP_STRATEGY="host"
 BACKUP_ARCHIVE=""
 PREV_GIT_REV=""
 
@@ -57,9 +60,11 @@ Usage: bash deploy/server/upgrade.sh [options]
 Options:
   --mode MODE            Deployment mode: auto, systemd, docker, or manual (default: auto)
   --app-dir DIR          Chattering application directory (default: repo root)
-  --hub-dir DIR          Hub state directory for backup-restore.sh (default: /var/lib/chattering)
-  --backup-dir DIR       Directory for pre-upgrade backup archive (default: /var/backups/chattering)
+  --hub-dir DIR          Hub state directory for host backup-restore.sh (default: /var/lib/chattering)
+  --backup-dir DIR       Host directory for pre-upgrade backup archive (default: /var/backups/chattering)
   --compose-dir DIR      Directory containing docker-compose.yml (default: deploy/server)
+  --docker-service NAME  Docker Compose service name (default: chattering)
+  --docker-volume        Force taking pre-upgrade backup inside the Docker container (/var/lib/chattering)
   --service NAME         systemd service unit name (default: chattering)
   --user-systemd         Use `systemctl --user` instead of system `systemctl`
   --url URL              Loopback/internal Hub URL for /health & /ready probes (default: http://127.0.0.1:7433)
@@ -85,6 +90,8 @@ while [[ $# -gt 0 ]]; do
     --hub-dir) HUB_DIR="${2:?missing value for --hub-dir}"; shift 2 ;;
     --backup-dir) BACKUP_DIR="${2:?missing value for --backup-dir}"; shift 2 ;;
     --compose-dir) COMPOSE_DIR="${2:?missing value for --compose-dir}"; shift 2 ;;
+    --docker-service) DOCKER_SERVICE="${2:?missing value for --docker-service}"; shift 2 ;;
+    --docker-volume) FORCE_DOCKER_VOLUME="1"; shift ;;
     --service) SERVICE_NAME="${2:?missing value for --service}"; shift 2 ;;
     --user-systemd) USER_SYSTEMD="1"; shift ;;
     --url) HUB_URL="${2:?missing value for --url}"; shift 2 ;;
@@ -146,12 +153,106 @@ detect_mode() {
     fi
   fi
   if command -v docker >/dev/null 2>&1 && [[ -f "${COMPOSE_DIR}/docker-compose.yml" ]]; then
-    if docker compose -f "${COMPOSE_DIR}/docker-compose.yml" ps --services 2>/dev/null | grep -q '^chattering$'; then
+    if docker compose -f "${COMPOSE_DIR}/docker-compose.yml" ps --services 2>/dev/null | grep -qx "${DOCKER_SERVICE}"; then
       printf 'docker'
       return 0
     fi
   fi
   printf 'manual'
+}
+
+# Resolve whether pre-upgrade backup reads a host bind-mount directory or runs
+# inside the Docker Compose container (default named volume `chattering_state`).
+resolve_backup_strategy() {
+  local resolved_mode="$1"
+  if [[ "$resolved_mode" != "docker" ]]; then
+    printf 'host'
+    return 0
+  fi
+  if [[ "$FORCE_DOCKER_VOLUME" == "1" ]]; then
+    printf 'docker-container'
+    return 0
+  fi
+  if [[ -d "$HUB_DIR" ]] && ( [[ -d "${HUB_DIR}/config" ]] || [[ -d "${HUB_DIR}/data" ]] || [[ -d "${HUB_DIR}/notes" ]] ); then
+    printf 'host'
+    return 0
+  fi
+  printf 'docker-container'
+}
+
+prune_pre_upgrade_backups() {
+  local out_dir="$1"
+  if [[ "${KEEP_BACKUPS}" =~ ^[0-9]+$ && "${KEEP_BACKUPS}" -gt 0 ]]; then
+    local old_archives=()
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && old_archives+=("$line")
+    done < <(ls -1t "${out_dir}"/chattering-pre-upgrade-*.tar.gz 2>/dev/null | tail -n +"$((KEEP_BACKUPS + 1))" || true)
+    for old in "${old_archives[@]}"; do
+      log "Pruning old pre-upgrade backup: ${old}"
+      rm -f "$old"
+    done
+  fi
+}
+
+docker_container_backup() {
+  local compose_file="$1"
+  local archive_path="$2"
+  local out_dir
+  out_dir="$(dirname "$archive_path")"
+  if ! mkdir -p "$out_dir" 2>/dev/null || [[ ! -w "$out_dir" ]]; then
+    die "Backup directory '${out_dir}' is not writable. Pass --backup-dir ./backups or run with sudo."
+  fi
+  command -v docker >/dev/null 2>&1 || die "docker CLI is required to back up a Docker named volume."
+  [[ -f "$compose_file" ]] || die "docker-compose.yml not found at ${compose_file}"
+
+  local tmp_host
+  tmp_host="$(mktemp "${out_dir}/.chattering-pre-upgrade.XXXXXX.tmp")"
+  chmod 0600 "$tmp_host"
+  local container_tmp="/tmp/chattering-pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
+
+  local is_running="0"
+  if docker compose -f "$compose_file" ps --status running --services 2>/dev/null | grep -qx "${DOCKER_SERVICE}"; then
+    is_running="1"
+  fi
+
+  local container_script='
+    set -euo pipefail
+    umask 0077
+    out="$1"
+    trap '\''rm -f "$out"'\'' EXIT
+    bash /opt/chattering/deploy/server/backup-restore.sh backup --hub-dir /var/lib/chattering --out "$out" >&2
+    bash /opt/chattering/deploy/server/backup-restore.sh verify "$out" >&2
+    cat "$out"
+  '
+
+  if [[ "$is_running" == "1" ]]; then
+    log "Running online SQLite backup & verify inside running container '${DOCKER_SERVICE}'..."
+    if ! docker compose -f "$compose_file" exec -T "${DOCKER_SERVICE}" bash -c "$container_script" _ "$container_tmp" > "$tmp_host"; then
+      rm -f "$tmp_host"
+      die "Container pre-upgrade backup failed inside service '${DOCKER_SERVICE}'."
+    fi
+  else
+    log "Container '${DOCKER_SERVICE}' is not running; taking backup from Docker volume via one-shot container..."
+    if ! docker compose -f "$compose_file" run --rm --no-deps -T --entrypoint bash "${DOCKER_SERVICE}" -c "$container_script" _ "$container_tmp" > "$tmp_host"; then
+      rm -f "$tmp_host"
+      die "One-shot container backup failed for service '${DOCKER_SERVICE}'."
+    fi
+  fi
+
+  if [[ ! -s "$tmp_host" ]]; then
+    rm -f "$tmp_host"
+    die "Container backup produced an empty archive at ${archive_path}."
+  fi
+  chmod 0600 "$tmp_host"
+  mv -f "$tmp_host" "$archive_path"
+
+  if command -v sqlite3 >/dev/null 2>&1 || command -v node >/dev/null 2>&1; then
+    bash "$BACKUP_SCRIPT" verify "$archive_path"
+  else
+    log "Saved container-verified archive to ${archive_path} ($(wc -c < "$archive_path" | tr -d ' ') bytes)."
+  fi
+
+  prune_pre_upgrade_backups "$out_dir"
 }
 
 # HTTP helper using curl (or Node fetch fallback) returning "<http_code>\n<body>"
@@ -251,18 +352,29 @@ EOF
     fi
   elif [[ "$resolved_mode" == "docker" ]]; then
     cat >&2 <<EOF
-     docker compose -f "${COMPOSE_DIR}/docker-compose.yml" logs --tail 100 chattering
+     docker compose -f "${COMPOSE_DIR}/docker-compose.yml" logs --tail 100 "${DOCKER_SERVICE}"
 2. Roll back container image tag in ${COMPOSE_DIR}/.env and re-run:
      docker compose -f "${COMPOSE_DIR}/docker-compose.yml" up -d
 EOF
   fi
   if [[ -n "$BACKUP_ARCHIVE" ]]; then
-    cat >&2 <<EOF
+    if [[ "$BACKUP_STRATEGY" == "docker-container" ]]; then
+      cat >&2 <<EOF
+3. If hub SQLite/config state must also be restored into the Docker volume from the verified pre-upgrade snapshot:
+     docker compose -f "${COMPOSE_DIR}/docker-compose.yml" stop "${DOCKER_SERVICE}"
+     docker compose -f "${COMPOSE_DIR}/docker-compose.yml" run --rm --no-deps -T --entrypoint bash "${DOCKER_SERVICE}" -c \\
+       'umask 0077 && f="/tmp/restore.tar.gz" && trap "rm -f \$f" EXIT && cat > "\$f" && bash /opt/chattering/deploy/server/backup-restore.sh verify "\$f" && bash /opt/chattering/deploy/server/backup-restore.sh restore "\$f" --hub-dir /var/lib/chattering --force' \\
+       < "${BACKUP_ARCHIVE}"
+     docker compose -f "${COMPOSE_DIR}/docker-compose.yml" start "${DOCKER_SERVICE}"
+EOF
+    else
+      cat >&2 <<EOF
 3. If hub SQLite/config state must also be restored from the verified pre-upgrade snapshot:
      # Stop the hub first, then restore (backup-restore.sh saves .pre-restore-* automatically):
      bash "${BACKUP_SCRIPT}" verify "${BACKUP_ARCHIVE}"
      bash "${BACKUP_SCRIPT}" restore "${BACKUP_ARCHIVE}" --hub-dir "${HUB_DIR}" --force
 EOF
+    fi
   fi
   printf '========================================================================\n' >&2
 }
@@ -270,10 +382,17 @@ EOF
 main() {
   local resolved_mode
   resolved_mode="$(detect_mode)"
+  BACKUP_STRATEGY="$(resolve_backup_strategy "$resolved_mode")"
+  local compose_file="${COMPOSE_DIR}/docker-compose.yml"
 
   log "Mode        : ${resolved_mode}$([[ "$DRY_RUN" == "1" ]] && printf ' (DRY-RUN)' || true)"
   log "App dir     : ${APP_DIR}"
-  log "Hub dir     : ${HUB_DIR}"
+  if [[ "$BACKUP_STRATEGY" == "docker-container" ]]; then
+    log "Backup path : docker-container (service '${DOCKER_SERVICE}':/var/lib/chattering -> ${BACKUP_DIR})"
+  else
+    log "Hub dir     : ${HUB_DIR}"
+    log "Backup path : host (${HUB_DIR} -> ${BACKUP_DIR})"
+  fi
   log "Hub URL     : ${HUB_URL}"
   log "Wait idle   : ${WAIT_IDLE_SEC}s (poll every ${POLL_INTERVAL_SEC}s)"
 
@@ -292,7 +411,11 @@ main() {
   pre_ready_body="$(printf '%s' "$pre_ready" | tail -n +2)"
 
   if [[ "$pre_health_code" == "200" ]]; then
-    log "Hub /health=200, /ready=${pre_ready_code} (${pre_ready_body:-no-body})"
+    local ready_preview="${pre_ready_body:-no-body}"
+    if [[ "$ready_preview" == *"<html"* || "$ready_preview" == *"<!doctype"* || "${#ready_preview}" -gt 240 ]]; then
+      ready_preview="non-json (${#pre_ready_body} bytes)"
+    fi
+    log "Hub /health=200, /ready=${pre_ready_code} (${ready_preview})"
   else
     warn "Hub at ${HUB_URL}/health did not answer 200 (got ${pre_health_code}); continuing cautiously."
   fi
@@ -301,21 +424,46 @@ main() {
   if [[ "$SKIP_BACKUP" == "1" ]]; then
     warn "Step 2/5: Skipping pre-upgrade backup (--skip-backup)."
   else
-    [[ -x "$BACKUP_SCRIPT" || -f "$BACKUP_SCRIPT" ]] || die "Backup script not found: ${BACKUP_SCRIPT}"
     local ts
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
     BACKUP_ARCHIVE="${BACKUP_DIR}/chattering-pre-upgrade-${ts}.tar.gz"
-    log "Step 2/5: Taking consistent pre-upgrade SQLite backup -> ${BACKUP_ARCHIVE}"
-    if [[ "$DRY_RUN" == "1" ]]; then
-      if [[ -d "$HUB_DIR" ]]; then
-        bash "$BACKUP_SCRIPT" backup --hub-dir "$HUB_DIR" --out "$BACKUP_ARCHIVE" --keep "$KEEP_BACKUPS" --dry-run
+    if [[ "$BACKUP_STRATEGY" == "docker-container" ]]; then
+      log "Step 2/5: Taking consistent pre-upgrade SQLite backup from Docker service '${DOCKER_SERVICE}' -> ${BACKUP_ARCHIVE}"
+      if [[ "$DRY_RUN" == "1" ]]; then
+        if command -v docker >/dev/null 2>&1 && [[ -f "$compose_file" ]] && \
+           docker compose -f "$compose_file" ps --status running --services 2>/dev/null | grep -qx "${DOCKER_SERVICE}"; then
+          docker compose -f "$compose_file" exec -T "${DOCKER_SERVICE}" \
+            bash /opt/chattering/deploy/server/backup-restore.sh backup \
+            --hub-dir /var/lib/chattering \
+            --out "/tmp/chattering-pre-upgrade-${ts}.tar.gz" \
+            --dry-run
+          log "[dry-run] Would verify archive inside container '${DOCKER_SERVICE}' and copy atomically to host: ${BACKUP_ARCHIVE}"
+        else
+          log "[dry-run] Backup source: Docker volume inside service '${DOCKER_SERVICE}' (/var/lib/chattering)"
+          log "[dry-run] Would run inside container: docker compose -f ${compose_file} exec -T ${DOCKER_SERVICE} bash /opt/chattering/deploy/server/backup-restore.sh backup --hub-dir /var/lib/chattering --out /tmp/chattering-pre-upgrade-${ts}.tar.gz"
+          log "[dry-run] Would verify archive inside container and save atomically to host: ${BACKUP_ARCHIVE}"
+        fi
       else
-        log "[dry-run] Would run: bash ${BACKUP_SCRIPT} backup --hub-dir ${HUB_DIR} --out ${BACKUP_ARCHIVE} --keep ${KEEP_BACKUPS}"
-        log "[dry-run] Would run: bash ${BACKUP_SCRIPT} verify ${BACKUP_ARCHIVE}"
+        docker_container_backup "$compose_file" "$BACKUP_ARCHIVE"
       fi
     else
-      bash "$BACKUP_SCRIPT" backup --hub-dir "$HUB_DIR" --out "$BACKUP_ARCHIVE" --keep "$KEEP_BACKUPS"
-      bash "$BACKUP_SCRIPT" verify "$BACKUP_ARCHIVE"
+      [[ -x "$BACKUP_SCRIPT" || -f "$BACKUP_SCRIPT" ]] || die "Backup script not found: ${BACKUP_SCRIPT}"
+      log "Step 2/5: Taking consistent pre-upgrade SQLite backup from host (${HUB_DIR}) -> ${BACKUP_ARCHIVE}"
+      if [[ "$DRY_RUN" == "1" ]]; then
+        if [[ -d "$HUB_DIR" ]]; then
+          bash "$BACKUP_SCRIPT" backup --hub-dir "$HUB_DIR" --out "$BACKUP_ARCHIVE" --keep "$KEEP_BACKUPS" --dry-run
+        else
+          log "[dry-run] Would run: bash ${BACKUP_SCRIPT} backup --hub-dir ${HUB_DIR} --out ${BACKUP_ARCHIVE} --keep ${KEEP_BACKUPS}"
+          log "[dry-run] Would run: bash ${BACKUP_SCRIPT} verify ${BACKUP_ARCHIVE}"
+        fi
+      else
+        if ! mkdir -p "$BACKUP_DIR" 2>/dev/null || [[ ! -w "$BACKUP_DIR" ]]; then
+          die "Backup directory '${BACKUP_DIR}' is not writable. Pass --backup-dir ./backups or run with sudo."
+        fi
+        bash "$BACKUP_SCRIPT" backup --hub-dir "$HUB_DIR" --out "$BACKUP_ARCHIVE" --keep "$KEEP_BACKUPS"
+        bash "$BACKUP_SCRIPT" verify "$BACKUP_ARCHIVE"
+        prune_pre_upgrade_backups "$BACKUP_DIR"
+      fi
     fi
   fi
 
@@ -354,15 +502,14 @@ main() {
   # ---- Step 4: Apply update & restart cleanly ------------------------------
   log "Step 4/5: Applying update and restarting (${resolved_mode})..."
   if [[ "$resolved_mode" == "docker" ]]; then
-    local compose_file="${COMPOSE_DIR}/docker-compose.yml"
     [[ -f "$compose_file" ]] || die "docker-compose.yml not found at ${compose_file}"
     if [[ "$SKIP_PULL" != "1" ]]; then
       if [[ -e "${APP_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
         run_cmd git -C "$APP_DIR" pull --ff-only
       fi
-      run_cmd docker compose -f "$compose_file" build chattering
+      run_cmd docker compose -f "$compose_file" build "${DOCKER_SERVICE}"
     fi
-    run_cmd docker compose -f "$compose_file" up -d chattering
+    run_cmd docker compose -f "$compose_file" up -d "${DOCKER_SERVICE}"
   elif [[ "$resolved_mode" == "systemd" ]]; then
     if [[ "$SKIP_PULL" != "1" ]]; then
       [[ -e "${APP_DIR}/.git" ]] && run_cmd git -C "$APP_DIR" pull --ff-only
@@ -381,7 +528,9 @@ main() {
   log "Step 5/5: Post-upgrade verification..."
   if [[ "$DRY_RUN" == "1" ]]; then
     log "[dry-run] Would poll ${HUB_URL}/health (expect 200) and ${HUB_URL}/ready (expect 200 ready=true) up to ${VERIFY_TIMEOUT_SEC}s."
-    if [[ "$SKIP_HUB_STATUS" != "1" ]]; then
+    if [[ "$resolved_mode" == "docker" ]]; then
+      log "[dry-run] Skipping bare-metal unprivileged hub-status.js check in Docker mode."
+    elif [[ "$SKIP_HUB_STATUS" != "1" ]]; then
       log "[dry-run] Would run: CHATTERING_HUB_DIR=${HUB_DIR} node ${APP_DIR}/scripts/hub-status.js"
     fi
     log "[dry-run] Upgrade plan verified cleanly."
@@ -419,7 +568,9 @@ main() {
     die "Post-upgrade verification FAILED: ${HUB_URL}/health and /ready did not report ready within ${VERIFY_TIMEOUT_SEC}s."
   fi
 
-  if [[ "$SKIP_HUB_STATUS" != "1" && -f "${APP_DIR}/scripts/hub-status.js" ]] && command -v node >/dev/null 2>&1; then
+  if [[ "$resolved_mode" == "docker" ]]; then
+    log "Skipping bare-metal unprivileged hub-status.js check in Docker mode (/health and /ready verified)."
+  elif [[ "$SKIP_HUB_STATUS" != "1" && -f "${APP_DIR}/scripts/hub-status.js" ]] && command -v node >/dev/null 2>&1; then
     log "Running scripts/hub-status.js readiness check..."
     if ! CHATTERING_HUB_DIR="$HUB_DIR" node "${APP_DIR}/scripts/hub-status.js"; then
       warn "scripts/hub-status.js reported blockers/warnings (review output above)."

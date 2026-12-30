@@ -5,6 +5,15 @@
 #   cp .env.example .env    # set CHATTERING_DOMAIN, CHATTERING_PUBLIC_URL, keys
 #   docker compose up -d --build
 #
+# Scope note (Path A vs. Path B/C):
+#   This Compose stack launches the Team Hub ("Brain") paired with Remote Hands
+#   (`chattering node pair --mode server` / `--mode laptop`) and lightweight local
+#   git/Pi runs. Because `cap_drop: [ALL]` + `no-new-privileges: true` intentionally
+#   block container-in-container privileges (and no nested Docker/Podman daemon runs
+#   inside the Hub container), local Cloud Project Envs (Podman / bwrap) do NOT run
+#   inside this container. If you want Cloud Project Envs right on the Hub server
+#   itself, use Path B (`install-server.sh`) or Path C (`cloud-init.yaml`).
+#
 # Optional: bridge to self-hosted GPU services (`deploy/gpu-services/`):
 #   docker network create chattering-gpu   # once, if co-located on same host
 #   # then set SPEECH_URL=http://parakeet-stt:8078 etc. in .env
@@ -31,6 +40,7 @@ services:
       # Keep 0 inside Docker (container UID 990 already isolates hub state from host homes;
       # set CHATTERING_UNPRIVILEGED_HUB=1 on bare-metal/VM systemd installs with chattering-as).
       - CHATTERING_UNPRIVILEGED_HUB=${CHATTERING_UNPRIVILEGED_HUB:-0}
+      - CHATTERING_DRAIN_GRACE_MS=${CHATTERING_DRAIN_GRACE_MS:-3000}
       - CHATTERING_PUBLIC_URL=${CHATTERING_PUBLIC_URL:-}
       - CHATTERING_ALLOWED_HOSTS=${CHATTERING_ALLOWED_HOSTS:-}
     expose:
@@ -40,7 +50,16 @@ services:
     ports:
       - "127.0.0.1:${CHATTERING_LOCAL_PORT:-7433}:7433"
     volumes:
+      # Default: managed Docker named volume (`upgrade.sh --mode docker` backs it up
+      # cleanly from inside the container). To use a host folder instead, comment out
+      # the line below, pre-create `./data` (`sudo install -d -o 990 -g 990 -m 0755 ./data`),
+      # and uncomment `./data:/var/lib/chattering`.
       - chattering_state:/var/lib/chattering
+      # - ./data:/var/lib/chattering
+      #
+      # Optional: expose host-cloned private git repos inside the Hub container for
+      # lightweight git/Pi work (ensure UID/GID 990 has read/write access on /srv/repos).
+      # - /srv/repos:/srv/repos
     cap_drop:
       - ALL
     security_opt:

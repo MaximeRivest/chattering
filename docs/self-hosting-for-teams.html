@@ -853,7 +853,7 @@
     }
     .agent-prompt-meta {
       font-size: 0.84rem;
-      color: var(--text-muted);
+      color: var(--text-dim);
       margin: 0;
     }
     .agent-prompt-meta strong {
@@ -879,7 +879,7 @@
       outline-offset: 2px;
     }
     .agent-prompt-btn.copied {
-      background: var(--surface);
+      background: var(--surface-1);
       color: var(--accent);
     }
     :root[data-theme="eink"] .agent-prompt-btn {
@@ -1397,14 +1397,14 @@
         </div>
 
         <h3>Choose Your Hub Topology First</h3>
-        <p>Before you launch, pick how strongly you want the Hub server itself to separate teammates' files:</p>
+        <p>Before you launch, decide whether you want coding workspaces to run right on the Hub server itself or on separate machines:</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Setup Path</th>
                 <th>Setup Time</th>
-                <th>How Teammates Are Isolated</th>
+                <th>Isolation &amp; Compute Model</th>
                 <th>Best For</th>
               </tr>
             </thead>
@@ -1412,28 +1412,28 @@
               <tr>
                 <td><strong>Path A: Docker Compose + Caddy</strong><br><code>deploy/server/docker-compose.yml</code></td>
                 <td>~5–15 min</td>
-                <td>Runs inside a container as a non-root user (<code>chattering</code>, UID 990, <code>cap_drop: ALL</code>), paired with <code>isolation: per-person</code>, <code>provisioningMode: workspace-only</code>, Cloud Project Envs, and Remote Hands</td>
-                <td>Fastest cloud VM setup; nothing to install on the host; teams running code in containers or sandboxes</td>
+                <td>Runs the Team Hub (“Brain”) inside a sealed non-root container (<code>chattering</code>, UID 990, <code>cap_drop: ALL</code>, <code>no-new-privileges: true</code>), paired with <strong>Remote Hands</strong> (team GPU/devbox servers or laptops) and lightweight local git/Pi runs. Does <strong>not</strong> run nested Docker, Podman, or <code>bwrap</code> Cloud Project Environments inside the Hub container.</td>
+                <td>Fastest cloud Hub launch with nothing to install on the host, when heavier builds and containers run on paired Remote Hands machines</td>
               </tr>
               <tr>
                 <td><strong>Path B: Bare-Metal / Linux VM systemd</strong><br><code>deploy/server/install-server.sh</code></td>
                 <td>~10–15 min</td>
-                <td>Full <strong>Unprivileged Hub</strong> (<code>CHATTERING_UNPRIVILEGED_HUB=1</code>): dedicated <code>chattering</code> system user, root-owned <code>/usr/local/bin/chattering-as</code>, and a separate real Linux account (<code>%chattering-people</code>) per teammate</td>
-                <td>Strict operating-system walls where the Hub process itself cannot read anyone's <code>/home/*</code> folder</td>
+                <td>Full <strong>Unprivileged Hub</strong> (<code>CHATTERING_UNPRIVILEGED_HUB=1</code>): dedicated <code>chattering</code> system user, root-owned <code>/usr/local/bin/chattering-as</code>, a separate real Linux account (<code>%chattering-people</code>) per teammate, <strong>plus rootless Podman and Ubuntu 24.04 AppArmor-ready <code>bwrap</code></strong> installed automatically</td>
+                <td>Teams that want <strong>Cloud Project Environments (<code>.chattering/env.json</code>) right on the Hub server</strong> and/or hard operating-system walls where the Hub cannot read anyone's <code>/home/*</code> folder</td>
               </tr>
               <tr>
                 <td><strong>Path C: One-Paste Cloud-Init</strong><br><code>deploy/server/cloud-init.yaml</code></td>
                 <td>~5 min hands-off</td>
-                <td>Same as Path B, plus a pre-configured UFW firewall and daily verified backups (<code>chattering-backup.timer</code>)</td>
-                <td>Brand-new Ubuntu 24.04 VMs on AWS EC2, GCP Compute Engine, or Hetzner Cloud</td>
+                <td>Same as Path B (Unprivileged Hub + rootless Podman + AppArmor <code>bwrap</code>), plus a pre-configured UFW firewall and daily verified backups (<code>chattering-backup.timer</code>)</td>
+                <td>Brand-new Ubuntu 24.04 VMs on AWS EC2, GCP Compute Engine, DigitalOcean, or Hetzner Cloud</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="callout">
-          <div class="callout-title">An honest distinction: Docker vs. Bare-Metal Linux accounts</div>
-          <p>A Docker container seals Chattering in its own box and strips extra privileges (<code>no-new-privileges:true</code>), so when you run Docker Compose (<code>CHATTERING_UNPRIVILEGED_HUB=0</code>) the container cannot call <code>sudo chattering-as</code> on the host to switch between separate Linux users. Docker still isolates Hub state from host home folders and separates coding work through Cloud Project Environments and Remote Hands. Choose <strong>Path B</strong> or <strong>Path C</strong> if you want hard Linux kernel user-ID (UID) walls between employees right on the Hub host itself.</p>
+          <div class="callout-title">An honest distinction: Docker Compose vs. Linux VM install</div>
+          <p>Path A runs Chattering inside a sealed container that intentionally drops all Linux capabilities (<code>cap_drop: ALL</code>, <code>no-new-privileges: true</code>) and does not install Docker or Podman inside the container. That keeps the Hub container small and locked down—great when you pair it with Remote Hands servers or laptops and lightweight local git/Pi runs—but it means <strong>Path A cannot run nested Docker, Podman, or <code>bwrap</code> Cloud Project Environments inside the Hub container itself</strong>, nor switch between host Linux accounts via <code>sudo chattering-as</code>. Choose <strong>Path B</strong> or <strong>Path C</strong> whenever you want <strong>Cloud Project Environments (rootless Podman or <code>bwrap</code>) right on the Hub server</strong> or hard Linux kernel user-ID (UID) walls between teammates.</p>
         </div>
       </section>
 
@@ -1469,7 +1469,7 @@
 
         <h3>Prerequisites (All Paths)</h3>
         <ul>
-          <li><strong>A Linux server or virtual machine:</strong> Ubuntu 24.04 LTS or Debian 12+ (x86_64 or arm64). Starting with 2–4 vCPU and 4–8 GB of RAM is plenty; give it more CPU and memory if you plan to run local Docker project workspaces on the same box.</li>
+          <li><strong>A Linux server or virtual machine:</strong> Ubuntu 24.04 LTS or Debian 12+ (x86_64 or arm64). Starting with 2–4 vCPU and 4–8 GB of RAM is plenty; give it more CPU and memory if you plan to run local Cloud Project Environments (Podman/<code>bwrap</code> on Paths B &amp; C) on the same box.</li>
           <li><strong>A domain name:</strong> Point your chosen domain (using a DNS <code>A</code> or <code>AAAA</code> record for an address like <code>chattering.yourcompany.com</code>) to the server's public IP address.</li>
           <li><strong>Firewall rules:</strong> Open <code>80/tcp</code> (domain check and HTTPS redirect), <code>443/tcp</code> (HTTPS and WebSockets), <code>443/udp</code> (HTTP/3), and <code>22/tcp</code> (SSH for host admin, or keep SSH on a private VPN). <strong>Never expose port <code>7433</code> or <code>7435</code> to the public internet.</strong> Both paths keep internal ports private behind Caddy.</li>
         </ul>
@@ -1513,7 +1513,7 @@
               <span class="panel-spec">Starter: Droplet 2 vCPU / 4 GB · Ubuntu 24.04</span>
             </div>
             <ol>
-              <li>In the <span class="ui">DigitalOcean Control Panel</span>, click <span class="ui">Create → Droplets</span>, choose a region near your team, select <span class="ui">Ubuntu 24.04 (LTS) x64</span>, and pick the <code>2 vCPU / 4 GB</code> plan (step up to <code>4 vCPU / 8 GB</code> if running local Docker project workspaces on the Hub).</li>
+              <li>In the <span class="ui">DigitalOcean Control Panel</span>, click <span class="ui">Create → Droplets</span>, choose a region near your team, select <span class="ui">Ubuntu 24.04 (LTS) x64</span>, and pick the <code>2 vCPU / 4 GB</code> plan (step up to <code>4 vCPU / 8 GB</code> if running local Cloud Project Environments on the Hub).</li>
               <li>Pick <span class="ui">SSH Key</span> authentication. If you choose <strong>One-Paste Cloud-Init</strong> below, expand <span class="ui">Advanced Options</span>, check <span class="ui">Add Initialization scripts (User Data)</span>, and paste your personalized <code>cloud-init.yaml</code>.</li>
               <li>Go to <span class="ui">Networking → Firewalls</span>, create a <span class="ui">DigitalOcean Cloud Firewall</span>, attach your Droplet, and allow inbound <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (ideally restricted to your office or VPN IP). Leave <code>7433</code> and <code>7435</code> closed.</li>
               <li>Create a DNS <code>A</code> record pointing <code>chattering.yourcompany.com</code> to the Droplet's public IPv4 address (under <span class="ui">Networking → Domains</span> or at your DNS provider).</li>
@@ -1545,7 +1545,7 @@
               <span class="panel-spec">Starter: t3.medium or t4g.medium · Ubuntu 24.04</span>
             </div>
             <ol>
-              <li>In the <span class="ui">AWS EC2 Console</span>, click <span class="ui">Launch instance</span>, choose <span class="ui">Ubuntu Server 24.04 LTS</span>, pick <code>t3.medium</code> (x86_64) or <code>t4g.medium</code> (ARM64 Graviton, lower cost)—or <code>t3.large</code>/<code>t4g.large</code> if running local Docker workspaces—and give it a 30+ GB <code>gp3</code> disk.</li>
+              <li>In the <span class="ui">AWS EC2 Console</span>, click <span class="ui">Launch instance</span>, choose <span class="ui">Ubuntu Server 24.04 LTS</span>, pick <code>t3.medium</code> (x86_64) or <code>t4g.medium</code> (ARM64 Graviton, lower cost)—or <code>t3.large</code>/<code>t4g.large</code> if running local Cloud Project Environments on the Hub—and give it a 30+ GB <code>gp3</code> disk.</li>
               <li>Under <span class="ui">Network settings → Firewall (security groups)</span>, allow inbound <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (limit <code>22/tcp</code> to your office/VPN IP, or skip port <code>22</code> if you connect through AWS Systems Manager). Never open <code>7433</code> or <code>7435</code>.</li>
               <li>Expand <span class="ui">Advanced details</span> and lock down AWS metadata before launch: set <span class="ui">Metadata version</span> to <code>V2 only (token required)</code> and set <span class="ui">Metadata response hop limit</span> to <code>1</code>.</li>
               <li>Still under <span class="ui">Advanced details</span>, scroll to <span class="ui">User data</span> to paste your personalized <code>cloud-init.yaml</code> (or leave it empty if you prefer Docker Compose or <code>install-server.sh</code>).</li>
@@ -1618,22 +1618,31 @@
           <div class="seg-tabs" role="tablist" aria-label="Install style">
             <button type="button" class="seg-tab" role="tab" id="tab-install-docker" aria-selected="true" aria-controls="panel-install-docker" tabindex="0" data-select-value="docker">
               <span class="seg-title">Docker Compose + Caddy</span>
-              <span class="seg-sub">Fastest · Path A</span>
+              <span class="seg-sub">Fastest Hub + Remote Hands · Path A</span>
             </button>
             <button type="button" class="seg-tab" role="tab" id="tab-install-systemd" aria-selected="false" aria-controls="panel-install-systemd" tabindex="-1" data-select-value="systemd">
               <span class="seg-title">Linux Systemd / Unprivileged Hub</span>
-              <span class="seg-sub">Strictest isolation · Path B</span>
+              <span class="seg-sub">Cloud Project Envs + OS walls · Path B</span>
             </button>
             <button type="button" class="seg-tab" role="tab" id="tab-install-cloudinit" aria-selected="false" aria-controls="panel-install-cloudinit" tabindex="-1" data-select-value="cloudinit">
               <span class="seg-title">One-Paste Cloud-Init</span>
-              <span class="seg-sub">Hands-off VM boot · Path C</span>
+              <span class="seg-sub">Hands-off VM + Cloud Envs · Path C</span>
             </button>
           </div>
 
           <!-- Path A -->
           <div class="install-panel" role="tabpanel" id="panel-install-docker" aria-labelledby="tab-install-docker">
-            <h3>Path A — Docker Compose + Caddy Automatic HTTPS (Fastest)</h3>
-            <p>This path only needs Docker Engine and Docker Compose v2 on the server. First, download the repository and create a private <code>.env</code> file (<code>chmod 0600</code> restricts reading to your user).</p>
+            <h3>Path A — Docker Compose + Caddy Automatic HTTPS (Fastest Hub + Remote Hands)</h3>
+            <p>This path only needs Docker Engine and Docker Compose v2 on the server. It is the fastest way to launch the <strong>Team Hub (“Brain”)</strong> paired with <strong>Remote Hands</strong> (team GPU/devbox servers or laptops in Step 5) and lightweight local git/Pi runs.</p>
+            <div class="callout warn">
+              <div class="callout-title">Before choosing Path A: want Cloud Project Environments right on the Hub server?</div>
+              <p>Because <code>docker-compose.yml</code> intentionally drops all Linux capabilities (<code>cap_drop: ALL</code>, <code>no-new-privileges: true</code>) and does not nest Docker or Podman inside the Hub container, <strong>Cloud Project Environments (rootless Podman or <code>bwrap</code>) do not run inside this container</strong>. Switch to Path B or Path C if you want Cloud Project Environments directly on your Hub VM.</p>
+              <div class="inline-switch-row">
+                <button type="button" class="inline-switch-btn" data-jump-install="systemd">Switch to Path B (Linux Systemd)</button>
+                <button type="button" class="inline-switch-btn" data-jump-install="cloudinit">Switch to Path C (Cloud-Init)</button>
+              </div>
+            </div>
+            <p>First, download the repository and create a private <code>.env</code> file (<code>chmod 0600</code> restricts reading to your user).</p>
             <p>Chattering encrypts secrets in four separate vaults—project dev secrets, auxiliary AI service keys, company AI gateway keys, and company connector tokens—so generate four distinct 32-byte random master keys (64 hex characters each):</p>
             <div class="code-wrap">
               <div class="code-head"><span>bash — clone, initialize .env &amp; generate vault keys</span><button type="button" class="copy-btn">Copy</button></div>
@@ -1682,17 +1691,19 @@ curl -fsS http://127.0.0.1:7433/ready    # -&gt; {"ok":true,"ready":true,"draini
 docker compose exec chattering cat /var/lib/chattering/cache/lan-token</code></pre>
             </div>
             <p><code>/health</code> confirms the server process is alive; <code>/ready</code> confirms it is ready to accept traffic and shows how many agent runs are active.</p>
+            <p><em>Storage tip: <code>docker-compose.yml</code> stores Hub state in the managed Docker volume <code>chattering_state:/var/lib/chattering</code>, and <code>upgrade.sh --mode docker</code> backs it up straight from inside the container. If you prefer a host folder—or want to mount host-cloned private git repos at <code>/srv/repos</code> for lightweight local git/Pi runs—see the commented-out <code>./data:/var/lib/chattering</code> and <code>/srv/repos:/srv/repos</code> lines in <code>deploy/server/docker-compose.yml</code>.</em></p>
           </div>
 
           <!-- Path B -->
           <div class="install-panel" role="tabpanel" id="panel-install-systemd" aria-labelledby="tab-install-systemd" hidden>
-            <h3>Path B — Bare-Metal / Linux VM systemd (<code>install-server.sh</code>, Unprivileged Hub)</h3>
-            <p>On Ubuntu, Debian, or RHEL/Fedora, <code>deploy/server/install-server.sh</code> sets up a full <strong>Unprivileged Hub</strong> managed by <code>systemd</code> (Linux's built-in service manager that keeps programs running in the background and restarts them after a reboot). The script is safe to re-run (idempotent) at any time.</p>
+            <h3>Path B — Bare-Metal / Linux VM systemd (<code>install-server.sh</code>, Unprivileged Hub + Cloud Project Envs)</h3>
+            <p>On Ubuntu 24.04 LTS, Debian 12+, or RHEL/Fedora, <code>deploy/server/install-server.sh</code> sets up a full <strong>Unprivileged Hub</strong> managed by <code>systemd</code> (Linux's built-in service manager that keeps programs running in the background and restarts them after a reboot) and prepares the host for local <strong>Cloud Project Environments</strong>. The script is safe to re-run (idempotent) at any time.</p>
             <ul>
               <li>Creates a locked-down <code>chattering</code> system user (UID &lt; 1000, login shell <code>/usr/sbin/nologin</code>, kept out of <code>chattering-people</code> and <code>sudo</code>) so the web server cannot open anyone's <code>/home</code> folder.</li>
+              <li>Installs <strong>rootless Podman</strong> (<code>podman</code>, <code>uidmap</code>, <code>slirp4netns</code>, <code>fuse-overlayfs</code>, best-effort) and a minimal, targeted <strong>AppArmor profile</strong> at <code>/etc/apparmor.d/bwrap</code> on Ubuntu 24.04+—allowing <code>bwrap</code> user namespaces for <code>worktree-bwrap</code> sandboxes without turning off system-wide AppArmor.</li>
               <li>Installs Node.js 24 if needed and sets up <code>/var/lib/chattering/{config,data,cache,notes,people,runtime}</code> with tight <code>0700</code>/<code>0755</code> permissions and fine-grained Linux permission rules (POSIX ACLs).</li>
               <li>Installs a small root-owned launcher at <code>/usr/local/bin/chattering-as</code> (<code>0755</code>) and a <code>visudo</code>-checked <code>/etc/sudoers.d/chattering</code> rule so each person's tools run strictly under <em>their own</em> Linux account.</li>
-              <li>Writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>), enables <code>/etc/systemd/system/chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with unbuffered live streaming (<code>flush_interval -1</code>) and WebSockets, and runs <code>scripts/hub-status.js</code>.</li>
+              <li>Writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>) with four random 32-byte vault master keys and <code>CHATTERING_DRAIN_GRACE_MS=3000</code> set automatically, enables <code>/etc/systemd/system/chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with unbuffered live streaming (<code>flush_interval -1</code>) and WebSockets, and runs <code>scripts/hub-status.js</code>.</li>
             </ul>
 
             <div class="code-wrap">
@@ -1709,7 +1720,7 @@ sudo bash deploy/server/install-server.sh \
   --with-caddy \
   --dry-run
 
-# Run the real install
+# Run the real install (append --with-agent-clis to also install Claude Code &amp; Codex globally)
 sudo bash deploy/server/install-server.sh \
   --app-dir /opt/chattering \
   --hub-dir /var/lib/chattering \
@@ -1719,8 +1730,8 @@ sudo bash deploy/server/install-server.sh \
             </div>
 
             <div class="callout">
-              <div class="callout-title">Double-check vault keys and graceful drain</div>
-              <p>Inspect <code>/etc/chattering/env</code> after installing to verify that all four vault master keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, and <code>CHATTERING_CONNECTORS_KEY</code>) live there instead of inside <code>/var/lib/chattering</code> (generate any missing one with <code>openssl rand -hex 32</code>). Add <code>CHATTERING_DRAIN_GRACE_MS=3000</code> for zero-drop restarts behind Caddy, then run <code>sudo systemctl restart chattering</code>.</p>
+              <div class="callout-title">Back up your vault keys separately</div>
+              <p><code>install-server.sh</code> automatically generates all four vault master keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, and <code>CHATTERING_CONNECTORS_KEY</code>) and sets <code>CHATTERING_DRAIN_GRACE_MS=3000</code> inside <code>/etc/chattering/env</code>—kept outside <code>/var/lib/chattering</code>. Save a copy of <code>/etc/chattering/env</code> in your team password manager or KMS so you can decrypt backups on a fresh server later. After any edit to <code>/etc/chattering/env</code>, run <code>sudo systemctl restart chattering</code>.</p>
             </div>
 
             <p>Check health, run the unprivileged-hub self-check as the <code>chattering</code> user, and read your bootstrap owner token:</p>
@@ -1779,6 +1790,10 @@ packages:
   - sudo
   - sqlite3
   - bubblewrap
+  - podman
+  - uidmap
+  - slirp4netns
+  - fuse-overlayfs
   - ripgrep
   - ufw
   - openssl
@@ -1795,6 +1810,8 @@ write_files:
       CHATTERING_HUB_DIR="/var/lib/chattering"
       CHATTERING_APP_DIR="/opt/chattering"
       BACKUP_DIR="/var/backups/chattering"
+      # Set to "1" to also install optional global Claude Code &amp; Codex CLIs (`pi` is always bundled):
+      CHATTERING_WITH_AGENT_CLIS="0"
 
   - path: /etc/systemd/system/chattering-backup.service
     permissions: "0644"
@@ -1833,23 +1850,27 @@ runcmd:
   - ufw allow 443/udp
   - ufw --force enable
   - |
-    set -euo pipefail
+    set -eu
     . /etc/chattering/bootstrap.conf
     if [ ! -d "$CHATTERING_APP_DIR/.git" ]; then
       git clone --depth 1 --branch "$CHATTERING_BRANCH" "$CHATTERING_REPO" "$CHATTERING_APP_DIR"
     fi
-    bash "$CHATTERING_APP_DIR/deploy/server/install-server.sh" \
+    set -- \
       --app-dir "$CHATTERING_APP_DIR" \
       --hub-dir "$CHATTERING_HUB_DIR" \
       --domain "$CHATTERING_DOMAIN" \
       --email "$CADDY_EMAIL" \
       --with-caddy
+    if [ "${CHATTERING_WITH_AGENT_CLIS:-0}" = "1" ]; then
+      set -- "$@" --with-agent-clis
+    fi
+    bash "$CHATTERING_APP_DIR/deploy/server/install-server.sh" "$@"
   - install -d -o root -g root -m 0700 /var/backups/chattering
   - systemctl daemon-reload
   - systemctl enable --now chattering-backup.timer</code></pre>
             </div>
 
-            <p>Wait 3 to 5 minutes for installation to finish, then SSH in and verify. Cloud-Init runs the full Path B Unprivileged Hub install, enables Ubuntu's UFW firewall (allowing only <code>22/tcp</code>, <code>80/tcp</code>, <code>443/tcp</code>, and <code>443/udp</code>), and schedules daily verified online backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>:</p>
+            <p>Wait 3 to 5 minutes for installation to finish, then SSH in and verify. Cloud-Init runs the full Path B Unprivileged Hub install (including rootless Podman, the Ubuntu 24.04 AppArmor <code>bwrap</code> profile, and <code>CHATTERING_DRAIN_GRACE_MS=3000</code>), enables Ubuntu's UFW firewall (allowing only <code>22/tcp</code>, <code>80/tcp</code>, <code>443/tcp</code>, and <code>443/udp</code>), and schedules daily verified online backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>. <em>(Flip <code>CHATTERING_WITH_AGENT_CLIS="1"</code> in <code>bootstrap.conf</code> before pasting if you also want Claude Code and Codex installed at boot.)</em></p>
             <div class="code-wrap">
               <div class="code-head"><span>bash — inspect cloud-init result (~3–5 min after boot)</span><button type="button" class="copy-btn">Copy</button></div>
               <pre><code>tail -n 40 /var/log/cloud-init-output.log
@@ -1860,6 +1881,15 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
             </div>
           </div>
         </div>
+
+        <h3>Agent Harnesses Ready on Day 1 (and Optional CLIs)</h3>
+        <p>Every fresh Chattering Hub bundles <strong><code>pi</code></strong> inside its runtime, so your team can start conversations and run coding agents on Day 1 with nothing extra to install.</p>
+        <p>To also run <strong>Claude Code</strong> (<code>claude</code>) or <strong>Codex</strong> (<code>codex</code>) directly on a Linux Hub (Paths B &amp; C) or a Remote Hands server, install them globally once—or pass <code>--with-agent-clis</code> to <code>install-server.sh</code>:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — optional global Claude Code &amp; Codex CLIs (Linux Hub / Remote Hands)</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>sudo npm install -g @anthropic-ai/claude-code @openai/codex</code></pre>
+        </div>
+        <p>Then open <span class="ui">Settings → agents</span> to confirm Chattering detects each CLI. <em>(Antigravity <code>agy</code> and Muse <code>muse</code> are likewise optional native CLIs picked up automatically whenever installed. On Path A Docker Compose, <code>pi</code> is ready inside the container, while optional CLIs run on your paired Remote Hands servers or laptops.)</em></p>
       </section>
 
       <!-- ================================================================ -->
@@ -1909,7 +1939,7 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
               <li>Open <span class="ui">Google Cloud Console</span> (signed in to your Workspace organization) → <span class="ui">APIs &amp; Services → OAuth consent screen</span> (or <span class="ui">Google Auth Platform → Audience</span>) and set user type to <span class="ui">Internal</span> so only people in your company directory can sign in.</li>
               <li>Go to <span class="ui">APIs &amp; Services → Credentials → + Create Credentials → OAuth client ID</span> and pick <span class="ui">Web application</span>.</li>
               <li>Under <span class="ui">Authorized redirect URIs</span>, paste <code>https://chattering.yourcompany.com/auth/sso/callback</code> and click <span class="ui">Create</span>.</li>
-              <li>Copy the <span class="ui">Client ID</span> and <span class="ui">Client secret</span> into Chattering's <span class="ui">Team setup wizard</span> below, set <span class="ui">OIDC issuer URL</span> to <code>https://accounts.google.com</code>, and list your domain under <span class="ui">Allowed email domains</span>.</li>
+              <li>Copy the <span class="ui">Client ID</span> and <span class="ui">Client secret</span> into Chattering's <span class="ui">Team setup wizard</span> below, set <span class="ui">OIDC issuer URL</span> to <code>https://accounts.google.com</code>, and list your domain under <span class="ui">Allowed email domains</span> (comma-separated if you use more than one, such as <code>yourcompany.com, legacy.com</code>).</li>
             </ol>
             <div class="panel-note">
               <strong>Good to know for Google Workspace:</strong> Standard Google OIDC ID tokens do not carry Workspace group lists, and Google does not support RFC 8936 Back-Channel Logout. Leave <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> unchecked, manage team groups and admin roles inside <span class="ui">Settings → people</span>, and use <span class="ui">Offboard…</span> in <span class="ui">Settings → team</span> when someone leaves.
@@ -2041,10 +2071,10 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
           <ol>
             <li>Confirm <span class="ui">Public HTTPS URL</span> (locked automatically when <code>CHATTERING_PUBLIC_URL</code> is set in your server environment) and verify <span class="ui">OIDC Redirect URI</span> matches <code>https://chattering.yourcompany.com/auth/sso/callback</code> (use its <span class="ui">Copy</span> button if you have not registered it yet).</li>
             <li>Set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span> and optionally enter a starting <span class="ui">Default monthly limit ($ est.)</span> (you can set daily, monthly, project, and group caps in Step 3).</li>
-            <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients that do not use a shared secret), <span class="ui">Allowed email domains</span> (e.g. <code>yourcompany.com</code>—strongly recommended so external accounts cannot sign in), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>, range <code>1–720</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span> (e.g. <code>chattering-admins, ops</code>).</li>
+            <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients that do not use a shared secret), <span class="ui">Allowed email domains</span> (accepts one or more comma-separated domains, e.g. <code>yourcompany.com, legacy.com</code>—strongly recommended so external accounts cannot sign in), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>, range <code>1–720</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span> (e.g. <code>chattering-admins, ops</code>).</li>
             <li>Pick <span class="ui">SSO provisioning mode</span> for what happens on a new teammate's first sign-in:
               <ul>
-                <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose and Cloud Project Environments; teammates start working right away with no Linux account needed on the Hub host.</li>
+                <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose + Remote Hands setups and Cloud Project Environments where teammates do not need individual Linux login accounts on the Hub host.</li>
                 <li><code>manual-link</code> — Adds the person with an amber <code>OS account needed</code> badge until an admin links their Linux account under <span class="ui">Settings → people</span>.</li>
                 <li><code>os-account-helper</code> — Launches a root-vetted executable (<span class="ui">OS provisioning helper path</span> or <code>CHATTERING_OS_PROVISION_HELPER</code>) directly via <code>execFile</code>—never through a shell—with a 15-second timeout, piping <code>{ action: "provision", userId, name, email, groups, sub, issuer }</code> on stdin and reading <code>{ ok: true, account, models }</code> on stdout.</li>
               </ul>
@@ -2064,12 +2094,12 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
         <h3>Part A — Admin: Pooled Company Keys and Circuit Breakers</h3>
         <p>Open <span class="ui">Settings → company AI gateway</span>.</p>
         <ol>
-          <li>Under <span class="ui">Pooled company AI providers</span>, pick a <span class="ui">Provider type</span> (<code>Anthropic</code>, <code>OpenAI</code>, <code>Google Gemini API</code>, <code>Google Vertex AI</code>, <code>OpenRouter</code>, <code>AWS Bedrock (Compatible)</code>, <code>OpenAI-Compatible Endpoint</code> [LiteLLM, Azure OpenAI, vLLM, Groq, Ollama], or <code>Anthropic-Compatible Endpoint</code>), confirm <span class="ui">Provider ID</span>, <span class="ui">Display label</span>, <span class="ui">Default model (optional)</span>, and <span class="ui">Upstream Base URL</span>, paste the <span class="ui">Company API Key</span> (encrypted with AES-256-GCM in <code>DATA_DIR/ai-gateway/providers.enc.json</code>, mode <code>0600</code>, write-only), click <span class="ui">Test connection</span>, and click <span class="ui">Save provider</span>. On saved rows, use <span class="ui">Test</span>, <span class="ui">Edit / Rotate</span>, or <span class="ui">Remove</span> any time.</li>
+          <li>Under <span class="ui">Pooled company AI providers</span>, pick a <span class="ui">Provider type</span> (<code>Anthropic</code>, <code>OpenAI</code>, <code>Google Gemini API</code>, <code>Google Vertex AI</code>, <code>OpenRouter</code>, <code>AWS Bedrock (Compatible)</code>, <code>OpenAI-Compatible Endpoint</code> [LiteLLM, Azure OpenAI, vLLM, Groq, Ollama], or <code>Anthropic-Compatible Endpoint</code>), confirm <span class="ui">Provider ID</span>, <span class="ui">Display label</span>, <span class="ui">Default model (optional)</span>, and <span class="ui">Upstream Base URL</span>, paste the <span class="ui">Company API Key</span> (encrypted with AES-256-GCM in <code>DATA_DIR/ai-gateway/providers.enc.json</code>, mode <code>0600</code>, write-only), click <span class="ui">Test connection</span>, and click <span class="ui">Save provider</span>. On saved rows, use <span class="ui">Test</span>, <span class="ui">Edit / Rotate</span>, or <span class="ui">Remove</span> any time. <em>Google keys note:</em> choose <strong>Google Gemini API</strong> (<code>google-gemini</code>) or <strong>OpenRouter</strong> (<code>openrouter</code>) for standard static API keys—the <strong>Google Vertex AI</strong> (<code>google-vertex</code>) entry expects a static Vertex Express API key or an authenticating gateway/proxy and does not refresh short-lived <code>gcloud</code> Application Default Credentials (ADC) or Workload Identity Federation (WIF) tokens.</li>
           <li>Under <span class="ui">Billing mode &amp; multi-dimensional budgets</span>, select <span class="ui">Default billing mode</span>:
             <ul>
               <li><code>BYO personal subscriptions (off)</code> (<code>byo-own</code>) — Default on fresh installs; teammates bring their own (BYO) local harness logins untouched.</li>
               <li><code>Hybrid (company pool + personal BYO)</code> (<code>hybrid</code>) — Routes allowed providers through the company gateway while letting engineers keep personal Claude, ChatGPT, or Antigravity plans alongside it.</li>
-              <li><code>Company pool only (all 5 harnesses)</code> (<code>company-pool</code>) — Sends all five harnesses (<code>pi</code>, <code>claude</code>, <code>codex</code>, <code>agy</code>, <code>muse</code>) through the Company AI Gateway and turns off personal BYO overrides where supported.</li>
+              <li><code>Company pool only (all 5 harnesses)</code> (<code>company-pool</code>) — Sends all five harnesses (<code>pi</code>, <code>claude</code>, <code>codex</code>, <code>agy</code>, <code>muse</code>) through the Company AI Gateway and turns off personal BYO overrides where supported. <em>(Remember: <strong><code>pi</code> is bundled and ready on Day 1</strong>; to also use <strong>Claude Code</strong> or <strong>Codex</strong> on a Linux Hub, run <code>sudo npm install -g @anthropic-ai/claude-code @openai/codex</code> and verify in <span class="ui">Settings → agents</span>.)</em></li>
             </ul>
             Set <span class="ui">Company daily cap (USD)</span>, <span class="ui">Company monthly cap (USD)</span>, <span class="ui">Default person daily (USD)</span>, <span class="ui">Default person monthly (USD)</span>, <span class="ui">Default project daily (USD)</span>, and <span class="ui">Default project monthly (USD)</span>, then click <span class="ui">Save budgets &amp; billing policy</span>. Per-group, per-person, and per-project overrides are also supported via <code>PUT /api/ai-gateway/budgets</code> (and individual monthly caps can be edited in <span class="ui">Settings → team</span>).
           </li>
@@ -2101,9 +2131,40 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
       <section class="step" id="step-4">
         <h2>Step 4 — Standardize Project Environments (Default Cloud Compute)</h2>
         <p>Instead of losing hours to “works on my laptop,” check your project's build recipe into git so every teammate and every background automation runs inside the exact same toolchain.</p>
-        <p>Chattering discovers environment recipes in strict priority order: <code>.chattering/env.json</code> → <code>.devcontainer/devcontainer.json</code> → <code>.devcontainer.json</code> → <code>Dockerfile</code> → <code>flake.nix</code> → an automatic clean <code>worktree-bwrap</code> fallback (using a separate git working folder inside <strong>bubblewrap</strong>, a lightweight Linux sandbox tool) so every repository works immediately.</p>
+        <p><em>Running Cloud Project Environments directly on the Hub server requires <strong>Path B</strong> or <strong>Path C</strong> (which install rootless Podman and the Ubuntu 24.04 AppArmor <code>bwrap</code> profile automatically). If you chose <strong>Path A</strong> Docker Compose, skip ahead to Step 5 to run code on a paired Remote Hands server or laptop—or mount <code>/srv/repos:/srv/repos</code> in <code>docker-compose.yml</code> for lightweight local git/Pi work.</em></p>
 
-        <h3>1. Add <code>.chattering/env.json</code> to Your Repository</h3>
+        <h3>1. Bring Your First Private Repository Onto the Hub</h3>
+        <p>Cloud Project Environments work from a real git folder on disk (we recommend <code>/srv/repos/&lt;repo&gt;</code>). Instead of copying a founder's personal SSH key onto the server, create a dedicated <strong>read-only GitHub Deploy Key</strong> (or short-lived GitHub App token) so the Hub can clone and fetch cleanly while each engineer still pushes branches and PRs using their own personal <code>GH_TOKEN</code> and git identity from Step 3:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — clone a private repo &amp; set chattering-people worktree ACLs</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># 1. Create a shared repos folder on the Hub
+sudo mkdir -p /srv/repos
+
+# 2. Generate a dedicated read-only SSH deploy key for this repository
+sudo ssh-keygen -t ed25519 -f /etc/chattering/deploy-key-acme-web -N "" -C "chattering-hub-acme-web"
+sudo cat /etc/chattering/deploy-key-acme-web.pub
+# -&gt; Paste this key in GitHub: Repo -&gt; Settings -&gt; Deploy keys -&gt; Add deploy key (read-only)
+
+# 3. Clone cleanly using that deploy key
+sudo GIT_SSH_COMMAND="ssh -i /etc/chattering/deploy-key-acme-web -o IdentitiesOnly=yes" \
+  git clone git@github.com:your-org/acme-web.git /srv/repos/acme-web
+
+# 4. On Path B / C, grant group + default ACL permissions so every teammate in
+#    chattering-people can create isolated git worktrees safely
+sudo git -C /srv/repos/acme-web config core.sharedRepository group
+sudo chgrp -R chattering-people /srv/repos
+sudo chmod -R g+rwX /srv/repos
+sudo setfacl -R -m g:chattering-people:rwx -d -m g:chattering-people:rwx /srv/repos</code></pre>
+        </div>
+        <p>Then open Chattering, click <span class="ui">+ New project</span>, and point it at <code>/srv/repos/acme-web</code>.</p>
+
+        <div class="callout warn">
+          <div class="callout-title">Workflows that need Docker-in-Docker (like <code>supabase start</code> or <code>docker compose up</code>)</div>
+          <p>Chattering intentionally refuses to mount <code>docker.sock</code> or <code>podman.sock</code> inside <code>.chattering/env.json</code>, because handing a sandbox access to the host's container socket breaks isolation. Split your workloads cleanly: use <strong>Cloud Project Environments</strong> on the Hub for fast everyday runs (unit tests, typechecks, linting, builds, and Python/Node tasks), and pair a <strong>Remote Hands Devbox (<code>--mode server</code>, Step 5)</strong> whenever a workflow needs full multi-container stacks such as <code>supabase start</code> or Testcontainers.</p>
+        </div>
+
+        <h3>2. Add <code>.chattering/env.json</code> to Your Repository</h3>
+        <p>Chattering discovers environment recipes in strict priority order: <code>.chattering/env.json</code> → <code>.devcontainer/devcontainer.json</code> → <code>.devcontainer.json</code> → <code>Dockerfile</code> → <code>flake.nix</code> → an automatic clean <code>worktree-bwrap</code> fallback (using a separate git working folder inside <strong>bubblewrap</strong>, a lightweight Linux sandbox tool) so every repository works immediately.</p>
         <div class="code-wrap">
           <div class="code-head"><span>.chattering/env.json (JSONC comments &amp; trailing commas supported)</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>{
@@ -2147,11 +2208,11 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
           <li><strong>Hardened containers by default:</strong> Containers strip all extra Linux privileges (<code>--cap-drop=ALL</code>), set <code>--security-opt=no-new-privileges:true</code>, bind forwarded ports to <code>127.0.0.1</code> only, and disable repository git hooks (<code>core.hooksPath=/dev/null</code>, <code>core.fsmonitor=false</code>, <code>core.sshCommand=/bin/false</code>, <code>protocol.ext.allow=never</code>).</li>
         </ul>
 
-        <h3>2. Configure Write-Only Project Dev Secrets</h3>
+        <h3>3. Configure Write-Only Project Dev Secrets</h3>
         <p>On the project's <span class="ui">Project Overview</span> page, locate the <span class="ui">environment</span> card, confirm the detected recipe pill (e.g. <code>.chattering/env.json</code>, <code>#&lt;fingerprint&gt;</code>) and runtime driver (<code>docker</code>, <code>podman</code>, or <code>worktree-bwrap</code>), and expand <span class="ui">Project dev secrets</span>. Project owners and admins enter <code>SECRET_NAME</code> (such as <code>STAGING_API_KEY</code>) and <span class="ui">Secret value (write-only)</span> and click <span class="ui">Save secret</span>.</p>
         <p>Values are stored encrypted in <code>DATA_DIR/project-envs/secrets.enc.json</code> (<code>0600</code>), never sent back over HTTP, scrubbed from logs, and passed to containers via a short-lived <code>0600</code> <code>--env-file</code> deleted immediately after launch—never passed on command-line <code>argv</code> (where other processes could peek at them) and never baked into images via <code>--build-arg</code>.</p>
 
-        <h3>3. Launch, Auto-Sleep, Auto-Wake, and Teammate Forking</h3>
+        <h3>4. Launch, Auto-Sleep, Auto-Wake, and Teammate Forking</h3>
         <p>A <strong>git worktree</strong> is a separate working folder linked to the same repository, letting teammates—and delegated subagents—edit files on their own branches side by side without stepping on each other.</p>
         <ul>
           <li>Click <span class="ui">+ Launch workspace</span>, then <span class="ui">Open chat</span> to start a conversation tied to that isolated worktree and sandbox (the composer target chip shows <code>⬡ Env ▾</code>). Every workspace and delegated subagent gets its own isolated branch and worktree.</li>
@@ -2244,7 +2305,7 @@ chattering node forget                      # Remove local credentials</code></p
         <ul>
           <li><strong><span class="ui">+ Slack App</span>:</strong> Create a Slack App with Bot Token Scopes <code>channels:read</code>, <code>groups:read</code>, <code>channels:history</code>, <code>groups:history</code>, and <code>chat:write</code> (if posting approvals or digests). Enter <span class="ui">Bot OAuth Token (<code>xoxb-…</code>)</span>, <span class="ui">Signing Secret (Events API HMAC)</span>, optional <span class="ui">Channel IDs</span>, <span class="ui">Default Project</span>, <span class="ui">Allowed Groups</span> (blank = all company members), and optional <span class="ui">Channel / Repo → Project Map</span> lines (e.g. <code>#customer-bugs=web-app</code>) → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span>. Copy the card's signed webhook URL (<code>https://chattering.yourcompany.com/api/webhooks/slack/&lt;connectorId&gt;</code>) into Slack <span class="ui">Event Subscriptions → Request URL</span> and subscribe to <code>message.channels</code>, <code>message.groups</code>, and <code>app_mention</code>. Chattering checks <code>X-Slack-Signature</code> (<code>v0=</code> HMAC-SHA256) and <code>X-Slack-Request-Timestamp</code> (±5 min replay guard) on raw bytes before replying to <code>url_verification</code>.</li>
           <li><strong><span class="ui">+ GitHub App / Org</span>:</strong> Enter your <span class="ui">GitHub App / Org Token</span>, a random <span class="ui">Webhook Secret (<code>X-Hub-Signature-256</code>)</span>, <span class="ui">Organization</span>, and <span class="ui">Repositories</span> (comma-separated <code>owner/repo</code>) → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span>. Paste <code>https://chattering.yourcompany.com/api/webhooks/github/&lt;connectorId&gt;</code> into GitHub <span class="ui">Settings → Webhooks</span> (Content type <code>application/json</code>; events: Issues, Issue comments, Pull requests, Workflow runs).</li>
-          <li><strong><span class="ui">+ Google Workspace</span> &amp; <span class="ui">+ Microsoft 365</span>:</strong> Connect shared inboxes (such as <code>support@yourcompany.com</code>), shared calendars, and Drive via official OAuth2 or Microsoft Graph polling (deduplicated by standard RFC <code>Message-ID</code>) → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span> → <span class="ui">Sync Now</span>.</li>
+          <li><strong><span class="ui">+ Google Workspace</span> &amp; <span class="ui">+ Microsoft 365</span>:</strong> <strong>Google Workspace</strong> connects shared inboxes (such as <code>support@yourcompany.com</code>), shared calendars, and Drive over official Google APIs; right now it takes a pre-minted <span class="ui">OAuth Refresh Token</span> alongside your <span class="ui">OAuth Client ID</span> and <span class="ui">OAuth Client Secret</span> (grant only the read-only scopes you need: <code>gmail.readonly</code>, <code>calendar.readonly</code>, and <code>drive.readonly</code>—or <code>drive.metadata.readonly</code> for metadata-only Drive change feeds). <strong>Microsoft 365</strong> connects shared mailboxes via Microsoft Graph polling (<span class="ui">Tenant ID</span>, <span class="ui">Shared Mailbox</span>, <span class="ui">App Client ID</span>, <span class="ui">App Client Secret</span>). Both deduplicate emails by standard RFC <code>Message-ID</code> → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span> → <span class="ui">Sync Now</span>.</li>
           <li><strong><span class="ui">+ Linear</span> &amp; <span class="ui">+ Jira</span>:</strong> Linear takes a <span class="ui">Linear API Key</span> (<code>lin_api_…</code>), <span class="ui">Webhook Secret (<code>Linear-Signature</code>)</span>, and <span class="ui">Team Keys</span> (e.g. <code>ENG, SUP</code>), pairing GraphQL polling with signed webhooks at <code>/api/webhooks/linear/&lt;connectorId&gt;</code> (5-min replay guard). Jira takes <span class="ui">Jira Base URL</span> (<code>https://company.atlassian.net</code>), <span class="ui">Jira Account Email</span>, and <span class="ui">Jira API Token</span> and polls via <code>/rest/api/3/search/jql</code>.</li>
         </ul>
 
@@ -2380,7 +2441,7 @@ node register-hub.js \
         <p>Never back up a live SQLite WAL database using plain <code>tar</code> or <code>cp</code>—copying files mid-write can corrupt the database. Use <code>deploy/server/backup-restore.sh</code> instead.</p>
         <p>While the Hub keeps serving your team, the script snapshots every <code>.db</code> and <code>.sqlite</code> file safely (<code>sqlite3 .backup</code> or <code>node:sqlite VACUUM INTO</code>) and runs <code>PRAGMA integrity_check</code> to confirm every table and index reports <code>"ok"</code>. It writes <code>backup-manifest.json</code> and <code>SHA256SUMS</code>, skips rebuildable <code>cache/</code> and <code>runtime/</code> folders, and updates <code>DATA_DIR/last-backup.json</code> (shown in <span class="ui">Settings → team</span>). When verifying or restoring an archive, it also rejects malicious paths and symlinks (<strong>Tar-Slip</strong>).</p>
         <div class="code-wrap">
-          <div class="code-head"><span>bash — backup, verify &amp; restore</span><button type="button" class="copy-btn">Copy</button></div>
+          <div class="code-head"><span>bash — Path B / C (Linux systemd) backup, verify &amp; restore</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code># Preview an online backup without writing files
 sudo bash /opt/chattering/deploy/server/backup-restore.sh backup \
   --hub-dir /var/lib/chattering --out /var/backups/chattering --dry-run
@@ -2405,20 +2466,38 @@ sudo chown -R chattering:chattering /var/lib/chattering/{config,data,notes}
 sudo systemctl start chattering
 curl -fsS http://127.0.0.1:7433/health &amp;&amp; curl -fsS http://127.0.0.1:7433/ready</code></pre>
         </div>
-        <p><em>On Docker Compose, run <code>backup-restore.sh</code> against the host bind mount or inside the container against <code>/var/lib/chattering</code> mounted to a backup volume.</em></p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — Path A (Docker Compose) backup &amp; restore on default named volume</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Take a verified online backup straight from the running Docker container to ./backups/
+mkdir -p ./backups
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+docker compose -f deploy/server/docker-compose.yml exec -T chattering bash -c \
+  'umask 0077 &amp;&amp; f="/tmp/chattering-backup-'"$TS"'.tar.gz" &amp;&amp; trap "rm -f $f" EXIT &amp;&amp; bash /opt/chattering/deploy/server/backup-restore.sh backup --hub-dir /var/lib/chattering --out "$f" &gt;&amp;2 &amp;&amp; bash /opt/chattering/deploy/server/backup-restore.sh verify "$f" &gt;&amp;2 &amp;&amp; cat "$f"' \
+  &gt; "./backups/chattering-backup-${TS}.tar.gz"
+chmod 0600 "./backups/chattering-backup-${TS}.tar.gz"
+
+# Restore cleanly into the Docker named volume (stops chattering first; keeps .pre-restore-*)
+docker compose -f deploy/server/docker-compose.yml stop chattering
+docker compose -f deploy/server/docker-compose.yml run --rm --no-deps -T --entrypoint bash chattering -c \
+  'umask 0077 &amp;&amp; f="/tmp/restore.tar.gz" &amp;&amp; trap "rm -f $f" EXIT &amp;&amp; cat &gt; "$f" &amp;&amp; bash /opt/chattering/deploy/server/backup-restore.sh verify "$f" &amp;&amp; bash /opt/chattering/deploy/server/backup-restore.sh restore "$f" --hub-dir /var/lib/chattering --force' \
+  &lt; "./backups/chattering-backup-${TS}.tar.gz"
+docker compose -f deploy/server/docker-compose.yml start chattering
+curl -fsS http://127.0.0.1:7433/health &amp;&amp; curl -fsS http://127.0.0.1:7433/ready</code></pre>
+        </div>
+        <p><em>If you switched <code>docker-compose.yml</code> to a host bind mount such as <code>./data:/var/lib/chattering</code>, you can pass <code>--hub-dir deploy/server/data</code> to <code>backup-restore.sh</code> directly on the host instead.</em></p>
 
         <h3>4. Zero-Drop Drained Upgrades (<code>deploy/server/upgrade.sh</code>)</h3>
         <p><code>deploy/server/upgrade.sh</code> upgrades your Hub in five careful, reversible steps so no teammate's agent gets cut off mid-edit:</p>
         <ol>
           <li>Probes <code>/health</code> and <code>/ready</code> before touching anything.</li>
-          <li>Takes and verifies a pre-upgrade online backup via <code>backup-restore.sh</code> (<code>backup</code> + <code>verify</code>).</li>
+          <li>Takes and verifies a pre-upgrade online backup via <code>backup-restore.sh</code> (<code>backup</code> + <code>verify</code>)—running automatically inside the <code>chattering</code> container for default Docker named volumes, or directly against <code>--hub-dir</code> on bare-metal/bind-mount installs.</li>
           <li>Polls <code>GET /ready</code> until <code>activeRuns == 0</code> (waiting up to <code>--wait-idle</code> seconds, default <code>120</code>; refuses to interrupt live runs unless you pass <code>--force</code>).</li>
           <li>Applies the update: pulls the latest clean commit (<code>git pull --ff-only</code>), installs locked dependencies (<code>npm ci --prefix runtime --omit=dev</code>), and runs <code>systemctl restart chattering</code> on systemd—or pulls, runs <code>docker compose build chattering</code>, and runs <code>up -d chattering</code> on Docker.</li>
-          <li>Confirms <code>/health</code> (<code>200</code>), <code>/ready</code> (<code>200</code>, <code>ready: true</code>), and <code>scripts/hub-status.js</code>. If anything fails, it prints exact copy-pasteable rollback commands pointing to the previous commit and verified backup archive.</li>
+          <li>Confirms <code>/health</code> (<code>200</code>), <code>/ready</code> (<code>200</code>, <code>ready: true</code>), and <code>scripts/hub-status.js</code> (on systemd). If anything fails, it prints exact copy-pasteable rollback commands pointing to the previous commit and verified backup archive.</li>
         </ol>
         <div class="code-wrap">
           <div class="code-head"><span>bash — dry-run &amp; drained production upgrades</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code># Always preview first
+          <pre><code># Always preview first (bare-metal / VM systemd)
 bash /opt/chattering/deploy/server/upgrade.sh \
   --dry-run --hub-dir /var/lib/chattering --url http://127.0.0.1:7433
 
@@ -2426,9 +2505,11 @@ bash /opt/chattering/deploy/server/upgrade.sh \
 sudo bash /opt/chattering/deploy/server/upgrade.sh \
   --mode systemd --app-dir /opt/chattering --hub-dir /var/lib/chattering --wait-idle 300
 
-# Docker Compose upgrade
+# Docker Compose preview &amp; upgrade (backs up named volume from inside container to ./backups)
 bash deploy/server/upgrade.sh \
-  --mode docker --compose-dir deploy/server --hub-dir /var/lib/chattering --wait-idle 300</code></pre>
+  --mode docker --compose-dir deploy/server --backup-dir ./backups --dry-run
+bash deploy/server/upgrade.sh \
+  --mode docker --compose-dir deploy/server --backup-dir ./backups --wait-idle 300</code></pre>
         </div>
       </section>
 
@@ -2763,15 +2844,15 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
         'bare-metal': { label: 'Bare Metal / Office Server', spec: 'Bare-metal Linux server (Ubuntu 24.04 or Debian 12+, static LAN IP, router port-forward 80/443 or private Tailscale/VPN with internal TLS)' }
       };
       var INSTALL_INFO = {
-        'docker': { label: 'Docker Compose', spec: 'Path A: Docker Compose + Caddy (deploy/server/docker-compose.yml, deploy/server/.env, docker compose up -d --build)' },
-        'systemd': { label: 'Linux Systemd', spec: 'Path B: Bare-Metal / VM systemd Unprivileged Hub (sudo bash deploy/server/install-server.sh --domain <domain> --email <email> with CHATTERING_UNPRIVILEGED_HUB=1)' },
-        'cloud-init': { label: 'Cloud-Init', spec: 'Path C: One-Paste Cloud-Init (deploy/server/cloud-init.yaml with Unprivileged Hub, UFW firewall, and daily chattering-backup.timer)' }
+        'docker': { label: 'Docker Compose', spec: 'Path A: Docker Compose + Caddy (deploy/server/docker-compose.yml, deploy/server/.env, docker compose up -d --build; Hub "Brain" + Remote Hands + lightweight local git/Pi — does NOT run nested Podman/Docker/bwrap Cloud Project Envs inside the Hub container; switch to Path B/C if local Cloud Project Envs are wanted)' },
+        'systemd': { label: 'Linux Systemd', spec: 'Path B: Bare-Metal / VM systemd Unprivileged Hub + Local Cloud Project Envs (sudo bash deploy/server/install-server.sh --domain <domain> --email <email> --with-caddy; installs rootless Podman, Ubuntu 24.04 AppArmor /etc/apparmor.d/bwrap, CHATTERING_DRAIN_GRACE_MS=3000, and optional --with-agent-clis)' },
+        'cloudinit': { label: 'Cloud-Init', spec: 'Path C: One-Paste Cloud-Init (deploy/server/cloud-init.yaml with Unprivileged Hub, rootless Podman, Ubuntu 24.04 AppArmor bwrap profile, UFW firewall, and daily chattering-backup.timer)' }
       };
       var SSO_INFO = {
         'google': { label: 'Google Workspace', issuer: 'https://accounts.google.com' },
         'entra': { label: 'Microsoft Entra ID', issuer: 'https://login.microsoftonline.com/<tenant-id>/v2.0' },
         'okta': { label: 'Okta', issuer: 'https://<your-org>.okta.com/oauth2/default' },
-        'authentik': { label: 'Authentik / Keycloak', issuer: 'https://<your-idp>/application/o/chattering/' },
+        'selfhosted': { label: 'Authentik / Keycloak', issuer: 'https://<your-idp>/application/o/chattering/' },
         'invites': { label: 'Invite links (no SSO yet)', issuer: null }
       };
 
@@ -2788,8 +2869,8 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
       }
 
       function buildAgentPrompt() {
-        var domain = sanitizeDomain(domainInput ? domainInput.value : '') || DEFAULT_DOMAIN;
-        var email = sanitizeEmail(emailInput ? emailInput.value : '') || DEFAULT_EMAIL;
+        var domain = cleanDomain(domainInput ? domainInput.value : '');
+        var email = cleanEmail(emailInput ? emailInput.value : '');
         var pKey = providerSelector ? providerSelector.getValue() : 'hetzner';
         var iKey = installSelector ? installSelector.getValue() : 'docker';
         var sKey = ssoSelector ? ssoSelector.getValue() : 'google';
@@ -2805,15 +2886,16 @@ bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://12
           '- Domain: ' + domain,
           '- Admin email: ' + email,
           '- Hosting: ' + p.spec,
-          '- Install style: ' + ins.spec,
+          '- Install style: ' + ins.spec.replace(/<domain>/g, domain).replace(/<email>/g, email),
           '- Team login: ' + s.label + (s.issuer ? ' (OIDC issuer: ' + s.issuer + ', redirect URI: https://' + domain + '/auth/sso/callback, back-channel logout: https://' + domain + '/auth/sso/backchannel-logout)' : ' (Settings -> people -> add a person for one-time invite links; we can enable OIDC SSO later)'),
           '',
           'Requirements:',
-          '1. Generate 4 distinct 32-byte (64-hex) vault master keys via `openssl rand -hex 32` for CHATTERING_ENV_VAULT_KEY, CHATTERING_SECRETS_KEY, CHATTERING_AI_GATEWAY_KEY, and CHATTERING_CONNECTORS_KEY. Remind me to save them in our password manager separately from backups.',
+          '1. Generate 4 distinct 32-byte (64-hex) vault master keys via `openssl rand -hex 32` for CHATTERING_ENV_VAULT_KEY, CHATTERING_SECRETS_KEY, CHATTERING_AI_GATEWAY_KEY, and CHATTERING_CONNECTORS_KEY (auto-generated in /etc/chattering/env on Path B/C). Remind me to back them up in our password manager separately from backups.',
           '2. Set CHATTERING_PUBLIC_URL=https://' + domain + ', CHATTERING_ALLOWED_HOSTS=' + domain + ', and CHATTERING_DRAIN_GRACE_MS=3000. Never expose port 7433 or 7435 publicly (keep them bound to loopback behind Caddy HTTPS).',
           '3. After deployment, verify `curl -fsS http://127.0.0.1:7433/health`, `curl -fsS http://127.0.0.1:7433/ready`' + (iKey === 'docker' ? '' : ', and `node scripts/hub-status.js`') + ', then give me the one-time owner sign-in URL using the bootstrap lan-token.',
-          '4. Pause and ask me ONLY for steps that require browser-console clicks or secrets (e.g. pointing the DNS A record for ' + domain + ', pasting our company AI provider key, or copying the OAuth client ID/secret).',
-          '5. Once I am signed in, guide me through Settings -> team, Settings -> company AI gateway (with a monthly spending cap), and adding our first project.'
+          '4. Note that `pi` is bundled and ready on Day 1' + (iKey === 'docker' ? '; optional CLIs (Claude Code / Codex) and full Cloud Project Envs run on paired Remote Hands servers (`chattering node pair --mode server`), or switch to Path B/C for local Podman/bwrap Cloud Project Envs on the Hub.' : '; ask if I also want optional global Claude Code & Codex CLIs (`--with-agent-clis` or `sudo npm install -g @anthropic-ai/claude-code @openai/codex`).'),
+          '5. Pause and ask me ONLY for steps that require browser-console clicks or secrets (e.g. pointing the DNS A record for ' + domain + ', pasting our company AI provider key, adding a read-only GitHub Deploy Key for `/srv/repos/<repo>`, or copying the OAuth client ID/secret).',
+          '6. Once I am signed in, guide me through Settings -> team, Settings -> company AI gateway (with a monthly spending cap), and cloning our first private repo into `/srv/repos/<repo>`' + (iKey === 'docker' ? ' (or pairing a Remote Hands server).' : ' with `chattering-people` group ACLs.')
         ];
         return lines.join('\n');
       }

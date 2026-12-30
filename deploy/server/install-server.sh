@@ -4,11 +4,15 @@
 #
 # Sets up:
 #   - Dedicated `chattering` system user (UID < 1000, non-login) & `chattering-people` group
+#   - Rootless Podman (`podman`, `uidmap`, `slirp4netns`, `fuse-overlayfs`) + Ubuntu 24.04
+#     AppArmor userns profile (`/etc/apparmor.d/bwrap`) for Cloud Project Envs
 #   - /var/lib/chattering/{config,data,cache,notes,people,runtime} with design/120 modes & ACLs
 #   - Root-owned /usr/local/bin/chattering-as (0755) + visudo-validated /etc/sudoers.d/chattering
 #   - /etc/chattering/env (0640 root:chattering) with generated vault/secrets master keys
+#     and CHATTERING_DRAIN_GRACE_MS=3000
 #   - Hardened /etc/systemd/system/chattering.service with CHATTERING_UNPRIVILEGED_HUB=1
 #   - Optional Caddy automatic HTTPS reverse proxy (/etc/caddy/Caddyfile)
+#   - Optional global Claude Code & Codex CLIs (--with-agent-clis; `pi` is bundled by default)
 #   - Live /health check + `node scripts/hub-status.js` readiness verification
 #
 # Usage:
@@ -34,6 +38,7 @@ PREVIEW_PORT="7435"
 DOMAIN=""
 CADDY_EMAIL=""
 WITH_CADDY="0"
+WITH_AGENT_CLIS="0"
 NO_START="0"
 SKIP_NODE_INSTALL="0"
 DRY_RUN="0"
@@ -54,6 +59,7 @@ Options:
   --port PORT            Internal HTTP listen port (default: 7433)
   --with-caddy           Install and configure Caddy automatic HTTPS reverse proxy
   --no-caddy             Skip Caddy setup (default)
+  --with-agent-clis      Also install optional global Claude Code and Codex CLIs via npm
   --no-start             Do not start systemd services after installation
   --skip-node-install    Do not attempt to install Node.js via package manager
   --dry-run              Print planned actions without modifying the host
@@ -70,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="${2:?missing value for --port}"; shift 2 ;;
     --with-caddy) WITH_CADDY="1"; shift ;;
     --no-caddy) WITH_CADDY="0"; shift ;;
+    --with-agent-clis) WITH_AGENT_CLIS="1"; shift ;;
     --no-start) NO_START="1"; shift ;;
     --skip-node-install) SKIP_NODE_INSTALL="1"; shift ;;
     --dry-run) DRY_RUN="1"; shift ;;
@@ -138,17 +145,90 @@ resolve_system_node() {
 
 install_prereqs() {
   if [[ "$DRY_RUN" == "1" ]]; then
-    log "[dry-run] Would ensure packages: git curl ca-certificates acl sudo sqlite3 bubblewrap openssl"
+    log "[dry-run] Would ensure core packages: git curl ca-certificates acl sudo sqlite3 bubblewrap openssl"
+    log "[dry-run] Would ensure rootless container packages (best-effort): podman uidmap slirp4netns fuse-overlayfs"
     return 0
   fi
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq git curl ca-certificates gnupg acl sudo sqlite3 bubblewrap openssl
+    log "Installing rootless Podman packages for Cloud Project Envs (best-effort)..."
+    if ! apt-get install -y -qq podman uidmap slirp4netns fuse-overlayfs; then
+      warn "Could not install full rootless Podman suite (podman, uidmap, slirp4netns, fuse-overlayfs); trying podman alone..."
+      apt-get install -y -qq podman || warn "podman package unavailable; Cloud Project Envs will fall back to worktree-bwrap unless Docker/Podman is installed manually."
+    fi
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y -q git curl ca-certificates acl sudo sqlite bubblewrap openssl
+    log "Installing rootless Podman packages for Cloud Project Envs (best-effort)..."
+    if ! dnf install -y -q podman slirp4netns fuse-overlayfs shadow-utils; then
+      warn "Could not install full rootless Podman suite; Cloud Project Envs will fall back to worktree-bwrap unless Docker/Podman is installed manually."
+    fi
   else
-    warn "Unrecognized package manager; assuming git, acl, sudo, sqlite3, bubblewrap, and openssl are installed."
+    warn "Unrecognized package manager; assuming git, acl, sudo, sqlite3, bubblewrap, podman, and openssl are installed."
+  fi
+}
+
+configure_bwrap_apparmor() {
+  # Ubuntu 24.04 LTS enables kernel.apparmor_restrict_unprivileged_userns=1 by
+  # default, which blocks bubblewrap (`bwrap --unshare-pid`) unless a targeted
+  # AppArmor 4.0 profile grants `userns` to `/usr/bin/bwrap`.
+  local profile_dst="/etc/apparmor.d/bwrap"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "[dry-run] Would install minimal AppArmor userns profile at ${profile_dst} (when /etc/apparmor.d/abi/4.0 and apparmor_parser are present) and run apparmor_parser -r"
+    return 0
+  fi
+  if [[ ! -d /etc/apparmor.d ]] || ! command -v apparmor_parser >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ ! -f /etc/apparmor.d/abi/4.0 ]]; then
+    log "AppArmor < 4.0 detected (/etc/apparmor.d/abi/4.0 absent); skipping Ubuntu 24.04 bwrap userns profile."
+    return 0
+  fi
+  if [[ -f "${profile_dst}" ]] && ! grep -q 'Chattering install-server.sh' "${profile_dst}" 2>/dev/null; then
+    log "Existing ${profile_dst} found; leaving admin/distro AppArmor profile untouched."
+    apparmor_parser -r "${profile_dst}" 2>/dev/null || true
+    return 0
+  fi
+  log "Installing minimal AppArmor userns profile for /usr/bin/bwrap at ${profile_dst}..."
+  cat > "${profile_dst}" <<'EOF'
+# Managed by Chattering install-server.sh — permits unprivileged userns for
+# bubblewrap (`worktree-bwrap` Cloud Project Envs) on Ubuntu 24.04+ without
+# disabling system-wide kernel.apparmor_restrict_unprivileged_userns.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+EOF
+  chmod 0644 "${profile_dst}"
+  if apparmor_parser -r "${profile_dst}" 2>/dev/null; then
+    log "Loaded AppArmor profile ${profile_dst} cleanly."
+  else
+    warn "Wrote ${profile_dst}, but apparmor_parser -r could not load it (AppArmor kernel module may be inactive in this environment)."
+  fi
+}
+
+install_agent_clis_if_needed() {
+  [[ "$WITH_AGENT_CLIS" == "1" ]] || return 0
+  local npm_bin=""
+  local cand
+  for cand in "$(dirname "${1:-/usr/bin/node}")/npm" /usr/bin/npm /usr/local/bin/npm "$(command -v npm 2>/dev/null || true)"; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
+    npm_bin="$cand"
+    break
+  done
+  [[ -n "$npm_bin" ]] || npm_bin="npm"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log "[dry-run] Would install optional global agent CLIs: ${npm_bin} install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex"
+    return 0
+  fi
+  log "Installing optional global agent CLIs (@anthropic-ai/claude-code, @openai/codex)..."
+  if ! "${npm_bin}" install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex; then
+    warn "Optional agent CLI install failed; bundled 'pi' is still ready on Day 1. You can retry later with: sudo npm install -g @anthropic-ai/claude-code @openai/codex"
   fi
 }
 
@@ -243,6 +323,7 @@ main() {
 
   log "Starting Chattering Unprivileged Hub installation (app=${APP_DIR}, hub=${HUB_DIR})"
   install_prereqs
+  configure_bwrap_apparmor
 
   local node_bin=""
   if ! node_bin="$(resolve_system_node)"; then
@@ -326,6 +407,7 @@ main() {
     chown -R root:root "${APP_DIR}"
     chmod -R a+rX "${APP_DIR}"
   fi
+  install_agent_clis_if_needed "${node_bin}"
 
   # 4. Install root-owned chattering-as mediator (mode 0755)
   local mediator_src="${APP_DIR}/install/chattering-as"
@@ -360,7 +442,7 @@ EOF
   run_cmd install -d -o root -g "${SERVICE_GROUP}" -m 0750 "$(dirname "${ENV_FILE}")"
   if [[ ! -f "${ENV_FILE}" ]]; then
     if [[ "$DRY_RUN" == "1" ]]; then
-      log "[dry-run] Would generate ${ENV_FILE} with random vault/secrets keys"
+      log "[dry-run] Would generate ${ENV_FILE} with random vault/secrets keys and CHATTERING_DRAIN_GRACE_MS=3000"
     else
       local vault_key secrets_key gateway_key connectors_key
       vault_key="$(openssl rand -hex 32)"
@@ -376,6 +458,7 @@ CHATTERING_ENV_VAULT_KEY=${vault_key}
 CHATTERING_SECRETS_KEY=${secrets_key}
 CHATTERING_AI_GATEWAY_KEY=${gateway_key}
 CHATTERING_CONNECTORS_KEY=${connectors_key}
+CHATTERING_DRAIN_GRACE_MS=3000
 ${DOMAIN:+CHATTERING_PUBLIC_URL=https://${DOMAIN}}
 ${DOMAIN:+CHATTERING_ALLOWED_HOSTS=${DOMAIN}}
 EOF
@@ -383,9 +466,12 @@ EOF
       chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
       chmod 0640 "${ENV_FILE}"
     fi
-  elif [[ -n "$DOMAIN" && "$DRY_RUN" != "1" ]]; then
-    if ! grep -q '^CHATTERING_PUBLIC_URL=' "${ENV_FILE}"; then
+  elif [[ "$DRY_RUN" != "1" ]]; then
+    if [[ -n "$DOMAIN" ]] && ! grep -q '^CHATTERING_PUBLIC_URL=' "${ENV_FILE}"; then
       printf '\nCHATTERING_PUBLIC_URL=https://%s\nCHATTERING_ALLOWED_HOSTS=%s\n' "$DOMAIN" "$DOMAIN" >> "${ENV_FILE}"
+    fi
+    if ! grep -q '^CHATTERING_DRAIN_GRACE_MS=' "${ENV_FILE}"; then
+      printf '\nCHATTERING_DRAIN_GRACE_MS=3000\n' >> "${ENV_FILE}"
     fi
   fi
 
@@ -491,6 +577,11 @@ EOF
     bootstrap_url="https://${DOMAIN}"
   fi
 
+  local cli_summary="sudo npm install -g @anthropic-ai/claude-code @openai/codex"
+  if [[ "$WITH_AGENT_CLIS" == "1" ]]; then
+    cli_summary="installed via --with-agent-clis (claude, codex; verify in Settings -> agents)"
+  fi
+
   cat <<EOF
 
 ====================================================================
@@ -501,11 +592,14 @@ Chattering Team Hub installed!
   Service       : systemctl status chattering
   Bootstrap URL : ${bootstrap_url}
   Owner token   : sudo cat ${HUB_DIR}/cache/lan-token
+  Bundled agent : pi (ready on Day 1)
+  Optional CLIs : ${cli_summary}
 
 Next steps:
-  1. Sign in with the owner token above and open Settings -> Team.
+  1. Sign in with the owner token above and open Settings -> team.
   2. Complete the Team Setup Wizard (domain, OIDC SSO, isolation, budgets).
-  3. Add Linux team accounts to group '${PEOPLE_GROUP}' and link them in Settings -> People.
+  3. Add Linux team accounts to group '${PEOPLE_GROUP}' and link them in Settings -> people.
+  4. Optional: install Claude Code / Codex globally if desired and verify in Settings -> agents.
 ====================================================================
 EOF
 }
