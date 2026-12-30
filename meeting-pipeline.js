@@ -14,6 +14,7 @@ const http = require('http');
 const https = require('https');
 const M = require('./meetings.js');
 const VC = require('./voice-clusters.js');
+const aiProviders = require('./ai-service-providers.js');
 
 const RATE = 16000;
 const BYTES_PER_SEC = RATE * 2;
@@ -553,8 +554,10 @@ function fallbackEnhanced(meeting, rawNotes, turns, recipe) {
 
 function createMeetingPipeline({
   meetingsOp,
-  getSpeechUrl,
-  getSpeakerUrl,
+  getSpeechUrl = () => '',
+  getSpeakerUrl = () => '',
+  getSttConfig = null,
+  getDiarizationConfig = null,
   getSelfPrints = () => [],
   aiProgram = null,
   backgroundAllowed = () => false,
@@ -572,17 +575,36 @@ function createMeetingPipeline({
 
   function keyOf(lib, id) { return `${lib.root}|${id}`; }
 
+  function sttConfigFor(userId) {
+    if (typeof getSttConfig === 'function') return getSttConfig(userId);
+    const url = String(getSpeechUrl(userId) || '').trim().replace(/\/+$/, '');
+    if (!url) return { provider: 'none', configured: false, url: '', model: '' };
+    return { provider: 'local-parakeet', configured: true, url, model: 'parakeet-tdt-0.6b-v3' };
+  }
+
+  function diarConfig() {
+    if (typeof getDiarizationConfig === 'function') return getDiarizationConfig();
+    const url = String(getSpeakerUrl() || '').trim().replace(/\/+$/, '');
+    if (!url) return { provider: 'none', configured: false, url: '' };
+    return { provider: 'local-speaker', configured: true, url };
+  }
+
   async function transcribePcm(pcm, userId) {
-    const url = getSpeechUrl(userId);
-    if (!url || !pcm || pcm.length < MIN_SPEECH_BYTES) return '';
-    return postPcm(url.replace(/\/+$/, '') + '/transcribe', pcm, { timeoutMs: 90000 });
+    if (!pcm || pcm.length < MIN_SPEECH_BYTES) return '';
+    const cfg = sttConfigFor(userId);
+    if (!cfg || !cfg.configured || cfg.provider === 'none') return '';
+    if (cfg.provider === 'local-parakeet') {
+      return postPcm(cfg.url.replace(/\/+$/, '') + '/transcribe', pcm, { timeoutMs: 90000 });
+    }
+    const r = await aiProviders.transcribeAudio(cfg, pcm, { timeoutMs: 120000 });
+    return String((r && r.text) || '').trim();
   }
 
   async function embedPcm(pcm) {
-    const url = getSpeakerUrl();
-    if (!url || !pcm || pcm.length < MIN_EMBED_BYTES) return null;
+    const cfg = diarConfig();
+    if (!cfg || !cfg.configured || cfg.provider !== 'local-speaker' || !pcm || pcm.length < MIN_EMBED_BYTES) return null;
     try {
-      const r = await postPcm(url.replace(/\/+$/, '') + '/embed', pcm, { timeoutMs: 20000, expectJson: true });
+      const r = await postPcm(cfg.url.replace(/\/+$/, '') + '/embed', pcm, { timeoutMs: 20000, expectJson: true });
       return r && VC.isEmbedding(r.embedding) ? r.embedding : null;
     } catch (e) {
       log('embed warn:', e.message);
@@ -590,11 +612,17 @@ function createMeetingPipeline({
     }
   }
 
-  async function diarizePcm(pcm) {
-    const url = getSpeakerUrl();
-    if (!url || !pcm || pcm.length < BYTES_PER_SEC) return null;
+  async function diarizePcm(pcm, userId = null) {
+    const cfg = diarConfig();
+    if (!cfg || !cfg.configured || cfg.provider === 'none' || !pcm || pcm.length < BYTES_PER_SEC) return null;
     try {
-      return await postPcm(url.replace(/\/+$/, '') + '/diarize', pcm, { timeoutMs: 10 * 60 * 1000, expectJson: true });
+      if (cfg.provider === 'local-speaker') {
+        return await postPcm(cfg.url.replace(/\/+$/, '') + '/diarize', pcm, { timeoutMs: 10 * 60 * 1000, expectJson: true });
+      }
+      if (cfg.provider === 'provider-native') {
+        return await aiProviders.diarizeAudio(cfg, pcm, { sttConfig: sttConfigFor(userId) });
+      }
+      return null;
     } catch (e) {
       log('diarize warn:', e.message);
       return null;
@@ -602,24 +630,24 @@ function createMeetingPipeline({
   }
 
   async function speakerHealth() {
-    const url = getSpeakerUrl();
-    if (!url) return null;
+    const cfg = diarConfig();
+    if (!cfg || !cfg.configured || cfg.provider !== 'local-speaker') return null;
     try {
-      return await requestJson(url.replace(/\/+$/, '') + '/health', { method: 'GET', timeoutMs: 4000 });
+      return await requestJson(cfg.url.replace(/\/+$/, '') + '/health', { method: 'GET', timeoutMs: 4000 });
     } catch {
       return null;
     }
   }
 
   async function runAsrEnsemble(windows) {
-    const url = getSpeakerUrl();
-    if (!url || !windows.length) return null;
+    const cfg = diarConfig();
+    if (!cfg || !cfg.configured || cfg.provider !== 'local-speaker' || !windows.length) return null;
     const clips = windows.map(w => ({
       key: w.key,
       pcmBase64: w.pcm.toString('base64'),
       language: '',
     }));
-    return requestJson(url.replace(/\/+$/, '') + '/asr-ensemble', {
+    return requestJson(cfg.url.replace(/\/+$/, '') + '/asr-ensemble', {
       method: 'POST',
       body: { clips },
       timeoutMs: 12 * 60 * 1000,
@@ -627,9 +655,9 @@ function createMeetingPipeline({
   }
 
   async function runForcedAlign(items) {
-    const url = getSpeakerUrl();
-    if (!url || !items.length) return null;
-    return requestJson(url.replace(/\/+$/, '') + '/align', {
+    const cfg = diarConfig();
+    if (!cfg || !cfg.configured || cfg.provider !== 'local-speaker' || !items.length) return null;
+    return requestJson(cfg.url.replace(/\/+$/, '') + '/align', {
       method: 'POST',
       body: { items },
       timeoutMs: 4 * 60 * 1000,
@@ -1021,6 +1049,20 @@ function createMeetingPipeline({
         const hasSys = !!(sysPcm && sysPcm.length >= BYTES_PER_SEC);
         const hasMic = !!(micPcm && micPcm.length >= BYTES_PER_SEC);
 
+        const sttCfg = sttConfigFor(lib.person.id);
+        const dCfg = diarConfig();
+        const sttReady = !!(sttCfg && sttCfg.configured && sttCfg.provider !== 'none');
+
+        const buildWholeTrackSegments = (pcm, speakerId) => {
+          const totalSecs = pcm.length / BYTES_PER_SEC;
+          const out = [];
+          for (let s = 0; s < totalSecs; s += MAX_WINDOW_SPEECH_SEC) {
+            const e = Math.min(totalSecs, s + MAX_WINDOW_SPEECH_SEC);
+            if (e - s >= 0.25) out.push({ start: s, end: e, speaker: speakerId, overlap: false });
+          }
+          return out;
+        };
+
         const localSpeakers = [];
         const allWindows = [];
         const fallbackTurns = [];
@@ -1028,8 +1070,9 @@ function createMeetingPipeline({
         // ---- Track 1: system (remote call participants) ----
         let sysDiarized = false;
         let sysDiarRan = false;
+        const liveSysTurns = before.transcript.filter(x => x.track === 'system');
         if (hasSys) {
-          const diar = await diarizePcm(sysPcm);
+          const diar = await diarizePcm(sysPcm, lib.person.id);
           if (diar && Array.isArray(diar.speakers) && Array.isArray(diar.segments)) {
             sysDiarRan = true;
             if (diar.speakers.length && diar.segments.length) {
@@ -1037,14 +1080,64 @@ function createMeetingPipeline({
               for (const s of diar.speakers) {
                 localSpeakers.push({ ...s, track: 'system', assumeSelf: false });
               }
-              allWindows.push(...buildSpeakerAudioWindows(sysPcm, diar.segments, { track: 'system' }));
+              if (diar.hasProviderText) {
+                diar.segments.forEach((seg, idx) => {
+                  const text = String(seg.text || '').trim();
+                  if (!text) return;
+                  fallbackTurns.push({
+                    id: `t_${Math.round((seg.start || 0) * 1000)}_sys_${idx}`,
+                    t0: Math.round(Number(seg.start || 0) * 100) / 100,
+                    t1: Math.round(Number(seg.end || seg.start || 0) * 100) / 100,
+                    track: 'system',
+                    localSpeaker: seg.speaker || 'speaker_0',
+                    localKey: `system:${seg.speaker || 'speaker_0'}`,
+                    text,
+                    live: false,
+                  });
+                });
+              } else {
+                allWindows.push(...buildSpeakerAudioWindows(sysPcm, diar.segments, { track: 'system' }));
+              }
             }
           }
         }
-        // Fallback: keep live system turns ONLY if the diarizer wasn't available/failed.
+        // Fallback: keep live system turns ONLY if the diarizer wasn't available/failed,
+        // or transcribe the track cleanly when diarization is off (dual-track Me vs Remote).
         if (!sysDiarized && !sysDiarRan) {
-          for (const t of before.transcript.filter(x => x.track === 'system')) {
-            fallbackTurns.push({ ...t, live: false, localKey: `system:${t.localSpeaker || t.clusterId || 'speaker_0'}` });
+          if (liveSysTurns.length) {
+            const sysTalk = liveSysTurns.reduce((n, t) => n + Math.max(0.2, (t.t1 || 0) - (t.t0 || 0)), 0);
+            const firstKey = liveSysTurns[0].localSpeaker || liveSysTurns[0].clusterId || 'speaker_0';
+            if (dCfg.provider === 'none') {
+              localSpeakers.push({
+                id: firstKey,
+                track: 'system',
+                assumeSelf: false,
+                talkSecs: Math.round(sysTalk * 10) / 10,
+                cleanSecs: Math.round(sysTalk * 10) / 10,
+                turnCount: liveSysTurns.length,
+                consistency: 0.7,
+                embedding: null,
+                sample: { start: liveSysTurns[0].t0 || 0, end: Math.min(liveSysTurns[0].t1 || 5, (liveSysTurns[0].t0 || 0) + 5.5) },
+              });
+            }
+            for (const t of liveSysTurns) {
+              fallbackTurns.push({ ...t, live: false, localKey: `system:${t.localSpeaker || t.clusterId || 'speaker_0'}` });
+            }
+          } else if (hasSys && sttReady) {
+            const segs = buildWholeTrackSegments(sysPcm, 'speaker_0');
+            const dur = Math.round((sysPcm.length / BYTES_PER_SEC) * 10) / 10;
+            localSpeakers.push({
+              id: 'speaker_0',
+              track: 'system',
+              assumeSelf: false,
+              talkSecs: dur,
+              cleanSecs: dur,
+              turnCount: segs.length,
+              consistency: 0.7,
+              embedding: null,
+              sample: { start: 0, end: Math.min(dur, 5.5) },
+            });
+            allWindows.push(...buildSpeakerAudioWindows(sysPcm, segs, { track: 'system' }));
           }
         }
 
@@ -1052,7 +1145,7 @@ function createMeetingPipeline({
         let micDiarized = false;
         const liveMicTurns = before.transcript.filter(x => x.track === 'mic');
         if (hasMic) {
-          const diar = await diarizePcm(micPcm);
+          const diar = await diarizePcm(micPcm, lib.person.id);
           if (diar && Array.isArray(diar.speakers) && diar.speakers.length && Array.isArray(diar.segments) && diar.segments.length) {
             micDiarized = true;
             if (!hasSys) {
@@ -1064,10 +1157,27 @@ function createMeetingPipeline({
                   assumeSelf: diar.speakers.length === 1,
                 });
               }
-              allWindows.push(...buildSpeakerAudioWindows(micPcm, diar.segments, { track: 'mic' }));
+              if (diar.hasProviderText) {
+                diar.segments.forEach((seg, idx) => {
+                  const text = String(seg.text || '').trim();
+                  if (!text) return;
+                  fallbackTurns.push({
+                    id: `t_${Math.round((seg.start || 0) * 1000)}_mic_${idx}`,
+                    t0: Math.round(Number(seg.start || 0) * 100) / 100,
+                    t1: Math.round(Number(seg.end || seg.start || 0) * 100) / 100,
+                    track: 'mic',
+                    localSpeaker: seg.speaker || 'speaker_0',
+                    localKey: `mic:${seg.speaker || 'speaker_0'}`,
+                    text,
+                    live: false,
+                  });
+                });
+              } else {
+                allWindows.push(...buildSpeakerAudioWindows(micPcm, diar.segments, { track: 'mic' }));
+              }
             } else {
               // Dual-track call: mic belongs to self; collapse all speech intervals so offline
-              // uploads & reprocessing get full-context per-cluster Parakeet too!
+              // uploads & reprocessing get full-context per-cluster ASR too!
               const collapsed = collapseSegmentsToSingleSpeaker(diar.segments, 'self');
               const primary = [...diar.speakers].sort((a, b) => (b.cleanSecs || b.talkSecs || 0) - (a.cleanSecs || a.talkSecs || 0))[0];
               const talkSecs = collapsed.reduce((n, g) => n + Math.max(0.2, g.end - g.start), 0);
@@ -1082,20 +1192,37 @@ function createMeetingPipeline({
                 embedding: (primary && primary.embedding) || null,
                 sample: (primary && primary.sample) || (collapsed.length ? { start: collapsed[0].start, end: Math.min(collapsed[0].end, collapsed[0].start + 5.5) } : null),
               });
-              allWindows.push(...buildSpeakerAudioWindows(micPcm, collapsed, { track: 'mic' }));
+              if (diar.hasProviderText) {
+                diar.segments.forEach((seg, idx) => {
+                  const text = String(seg.text || '').trim();
+                  if (!text) return;
+                  fallbackTurns.push({
+                    id: `t_${Math.round((seg.start || 0) * 1000)}_mic_${idx}`,
+                    t0: Math.round(Number(seg.start || 0) * 100) / 100,
+                    t1: Math.round(Number(seg.end || seg.start || 0) * 100) / 100,
+                    track: 'mic',
+                    localSpeaker: 'self',
+                    localKey: 'mic:self',
+                    text,
+                    live: false,
+                  });
+                });
+              } else {
+                allWindows.push(...buildSpeakerAudioWindows(micPcm, collapsed, { track: 'mic' }));
+              }
             }
           }
         }
         if (!micDiarized) {
-          // Diarizer unavailable or returned no mic speech: preserve live mic turns cleanly
-          const micTalk = liveMicTurns.reduce((n, t) => n + Math.max(0.2, (t.t1 || 0) - (t.t0 || 0)), 0);
-          let micEmb = null;
-          if (hasMic && liveMicTurns.length) {
-            const firstLong = liveMicTurns.find(t => (t.t1 - t.t0) >= 2.0) || liveMicTurns[0];
-            const clip = slicePcm(micPcm, firstLong.t0, Math.min(firstLong.t1, firstLong.t0 + 15), 0.1);
-            if (clip.length >= MIN_EMBED_BYTES) micEmb = await embedPcm(clip);
-          }
-          if (liveMicTurns.length || micTalk > 0) {
+          // Diarizer unavailable or off: preserve live mic turns, or transcribe mic track cleanly on upload/import
+          if (liveMicTurns.length) {
+            const micTalk = liveMicTurns.reduce((n, t) => n + Math.max(0.2, (t.t1 || 0) - (t.t0 || 0)), 0);
+            let micEmb = null;
+            if (hasMic) {
+              const firstLong = liveMicTurns.find(t => (t.t1 - t.t0) >= 2.0) || liveMicTurns[0];
+              const clip = slicePcm(micPcm, firstLong.t0, Math.min(firstLong.t1, firstLong.t0 + 15), 0.1);
+              if (clip.length >= MIN_EMBED_BYTES) micEmb = await embedPcm(clip);
+            }
             localSpeakers.push({
               id: 'self',
               track: 'mic',
@@ -1105,18 +1232,33 @@ function createMeetingPipeline({
               turnCount: liveMicTurns.length,
               consistency: 0.75,
               embedding: micEmb,
-              sample: liveMicTurns.length ? { start: liveMicTurns[0].t0, end: Math.min(liveMicTurns[0].t1, liveMicTurns[0].t0 + 5.5) } : null,
+              sample: { start: liveMicTurns[0].t0, end: Math.min(liveMicTurns[0].t1, liveMicTurns[0].t0 + 5.5) },
             });
-          }
-          for (const t of liveMicTurns) {
-            fallbackTurns.push({
-              ...t,
-              localSpeaker: 'self',
-              localKey: 'mic:self',
-              clusterId: 'v_self',
-              speakerName: selfName,
-              live: false,
+            for (const t of liveMicTurns) {
+              fallbackTurns.push({
+                ...t,
+                localSpeaker: 'self',
+                localKey: 'mic:self',
+                clusterId: 'v_self',
+                speakerName: selfName,
+                live: false,
+              });
+            }
+          } else if (hasMic && sttReady) {
+            const segs = buildWholeTrackSegments(micPcm, 'self');
+            const dur = Math.round((micPcm.length / BYTES_PER_SEC) * 10) / 10;
+            localSpeakers.push({
+              id: 'self',
+              track: 'mic',
+              assumeSelf: true,
+              talkSecs: dur,
+              cleanSecs: dur,
+              turnCount: segs.length,
+              consistency: 0.75,
+              embedding: null,
+              sample: { start: 0, end: Math.min(dur, 5.5) },
             });
+            allWindows.push(...buildSpeakerAudioWindows(micPcm, segs, { track: 'mic' }));
           }
         }
 
@@ -1194,16 +1336,21 @@ function createMeetingPipeline({
 
         // Check whether Pass-2 local GPU ensemble is available on this host
         let willRefine = false;
-        if (refineTranscript && allWindows.length > 0) {
+        if (refineTranscript && allWindows.length > 0 && dCfg.provider === 'local-speaker' && sttCfg.provider === 'local-parakeet') {
           const h = await speakerHealth();
           willRefine = !!(h && h.asrEnsembleAvailable);
         }
 
+        const primaryModelTag = !sttReady
+          ? []
+          : (sttCfg.provider === 'local-parakeet'
+              ? ['parakeet-tdt-0.6b-v3']
+              : [`${sttCfg.provider}/${sttCfg.model || 'default'}`]);
         const done = await meetingsOp(lib, 'update', id, {
           status: 'ready',
           transcriptStage: 'pass1',
           transcriptRefining: willRefine,
-          transcriptModels: allWindows.length ? ['parakeet-tdt-0.6b-v3'] : [],
+          transcriptModels: (allWindows.length || fallbackTurns.length) ? primaryModelTag : [],
         });
         try { await indexMeeting(lib, id); } catch (e) { log('index warn:', e.message); }
         liveStates.delete(k);

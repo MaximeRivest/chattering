@@ -65,6 +65,12 @@ const ROUTES = {
   // machine's, so only its administrators sign in, add servers or test.
   '/api/ai': 'owner',
   '/api/ai/*': 'owner',
+  // Pluggable auxiliary AI services (design/123): members see capability status
+  // and masked key presence; only administrators configure providers, keys, or probes.
+  'GET /api/ai-services': 'member',
+  'PUT /api/ai-services': 'owner',
+  'POST /api/ai-services': 'owner',
+  '/api/ai-services/*': 'owner',
   // The frog (design/102): it steers every conversation, and its event route
   // is how this computer's own scripts wake it. /api/navigator/ is its
   // first day's name. Owner only: one frog, the owner's, for now.
@@ -577,6 +583,7 @@ const ACCOUNT_ROUTES = {
   'GET /api/hotkeys': 'index', 'PUT /api/hotkeys': 'index', 'POST /api/hotkeys/starter': 'index', 'GET /api/hotkeys/code': 'index',
   'POST /api/hotkeys/approve': 'index', 'POST /api/hotkeys/computers/forget': 'index',
   '/api/speech/transcribe': 'index', '/api/speech/stream': 'index', '/api/tts': 'index', '/api/tts/audio': 'index',
+  'GET /api/ai-services': 'index',
   'GET /api/anywhere': 'index', 'GET /api/anywhere/pairing': 'index', 'POST /api/anywhere/pair': 'index', 'POST /api/anywhere/cancel': 'index',
   'POST /api/anywhere/forget': 'index', 'GET /api/anywhere/links/check': 'index', 'POST /api/anywhere/links/add': 'index', 'POST /api/anywhere/links/remove': 'index',
   '/api/app/android': 'index', '/api/sync/feed': 'index', '/api/sync/push': 'index',

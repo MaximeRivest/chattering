@@ -2,6 +2,7 @@
 
 const os = require('os');
 const { PROMPT: DEFAULT_SIMPLIFY_PROMPT } = require('./pisdk-rewrite');
+const { normalizeAiServices } = require('./ai-service-providers');
 
 const DEFAULT_CONTEXT_TOKENS = 272000;
 
@@ -216,6 +217,10 @@ const DEFAULT_SETTINGS = {
   // Meetings & voice clusters (design/117): dual-track local capture, Parakeet
   // transcription, Sortformer + TitaNet clustering, Granola-style enhancement.
   meetings: { autoRecord: true, keepAudio: true, autoEnhance: true, refineTranscript: true, defaultRecipe: 'general', preBufferSec: 60 },
+  // Pluggable auxiliary AI services (design/123): STT, diarization, TTS, and
+  // semantic search. Never holds API keys (stored separately in 0600 encrypted
+  // store). 'auto' preserves 100% backwards compatibility with legacy URLs.
+  aiServices: normalizeAiServices({}),
 };
 
 // What an install from before version 2 ran on without having saved it:
@@ -601,6 +606,7 @@ function normalizeSettings(input) {
   const publicLinks = normalizePublicLinks(src.publicLinks);
   const liveTerminal = normalizeLiveTerminal(src.liveTerminal);
   const meetings = normalizeMeetings(src.meetings);
+  const aiServices = normalizeAiServices(src.aiServices);
   const delegationFavorites = normalizeDelegationFavorites(src.delegationFavorites);
   // A non-Pi harness needs a valid model id; Pi needs both provider & model.
   const nonPi = rawHarness !== 'pi' && src.usePiDefault !== true && MODEL_NAME.test(model);
@@ -665,6 +671,7 @@ function normalizeSettings(input) {
     publicLinks,
     liveTerminal,
     meetings,
+    aiServices,
     delegationFavorites,
   };
 }
@@ -707,6 +714,7 @@ function normalizeMeetings(raw) {
     autoRecord: src.autoRecord !== false,
     keepAudio: src.keepAudio !== false,
     autoEnhance: src.autoEnhance !== false,
+    refineTranscript: src.refineTranscript !== false,
     defaultRecipe: MEETING_RECIPES.includes(src.defaultRecipe) ? src.defaultRecipe : DEFAULT_SETTINGS.meetings.defaultRecipe,
     preBufferSec: Number.isFinite(pre) && pre >= 10 && pre <= 180 ? pre : DEFAULT_SETTINGS.meetings.preBufferSec,
   };

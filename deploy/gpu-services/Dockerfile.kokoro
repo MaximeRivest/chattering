@@ -1,0 +1,19 @@
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-pip espeak-ng libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip3 install --upgrade pip \
+ && pip3 install torch --index-url https://download.pytorch.org/whl/cu124 \
+ && pip3 install kokoro soundfile fastapi "uvicorn[standard]" numpy
+
+WORKDIR /app
+COPY deploy/gpu-services/kokoro_service.py /app/kokoro_service.py
+
+EXPOSE 8880
+CMD ["python3", "/app/kokoro_service.py"]

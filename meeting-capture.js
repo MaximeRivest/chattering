@@ -22,8 +22,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
-const pw = require('./pipewire-watch.js');
+const capPlatform = require('./meeting-capture-platform.js');
 
 const RATE = 16000;
 const BYTES_PER_SEC = RATE * 2;
@@ -265,44 +264,21 @@ class TrackSegmenter {
 }
 
 /**
- * Spawn one PipeWire `pw-cat -r` 16 kHz mono s16le stream.
- */
-function spawnPwTrack(track, target, onData, onExit) {
-  const props = track === 'system'
-    ? `{ stream.capture.sink = true node.name = "${pw.OWN_NODE_PREFIX}system" media.name = "Chattering Meeting Call Audio" }`
-    : `{ node.name = "${pw.OWN_NODE_PREFIX}mic" media.name = "Chattering Meeting Mic" }`;
-  const args = [
-    '-r',
-    '--rate', String(RATE),
-    '--channels', '1',
-    '--format', 's16',
-    '--latency', '100ms',
-    '-P', props,
-  ];
-  if (target) args.push('--target', String(target));
-  args.push('-');
-
-  const child = spawn('pw-cat', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout.on('data', onData);
-  let errText = '';
-  child.stderr.on('data', d => { errText = (errText + d).slice(-400); });
-  child.on('exit', (code, sig) => onExit(code, sig, errText));
-  child.on('error', e => onExit(-1, null, e.message));
-  return child;
-}
-
-/**
- * Meeting capture controller for a Linux PipeWire desktop (DGX Spark / lambda).
+ * Cross-platform desktop meeting capture controller (Linux PipeWire, macOS
+ * CoreAudio/ScreenCaptureKit, Windows WASAPI/DirectShow).
  */
 function createMeetingCapture({
   desk,
   getLink,
   callApi,
   spoolDir,
+  adapter = null,
+  platform = process.platform,
   getSettings = () => ({ autoRecord: true, keepAudio: true, preBufferSec: PREBUFFER_DEFAULT_SECS }),
   openMeetingUrl = null,
   log = (...a) => console.error('[meeting-capture]', ...a),
 }) {
+  const plat = adapter || capPlatform.createPlatformAdapter({ platform });
   let enabled = true;
   let running = false;
   let mode = 'idle'; // 'idle' | 'prebuffer' | 'recording'
@@ -336,10 +312,10 @@ function createMeetingCapture({
     const micRing = new PcmRingBuffer(preSecs);
     const sysRing = new PcmRingBuffer(preSecs);
     const sysVad = new TrackSegmenter('system', () => {});
-    const micChild = spawnPwTrack('mic', micTarget, buf => micRing.push(buf), () => {});
-    const sysChild = spawnPwTrack('system', sinkTarget, buf => { sysRing.push(buf); sysVad.feed(buf); }, () => {});
+    const micChild = plat.spawnTrack('mic', micTarget, buf => micRing.push(buf), () => {});
+    const sysChild = plat.spawnTrack('system', sinkTarget, buf => { sysRing.push(buf); sysVad.feed(buf); }, () => {});
     preStreams = { micChild, sysChild, micRing, sysRing, sysVad, micTarget, sinkTarget, startedAt: Date.now() };
-    log(`pre-buffering mic=${micTarget || 'default'} system=${sinkTarget || 'default'}`);
+    log(`pre-buffering (${plat.driver}) mic=${micTarget || 'default'} system=${sinkTarget || 'default'}`);
   }
 
   // ---- Reliable upload queue with local spool persistence ----
@@ -490,7 +466,7 @@ function createMeetingCapture({
 
     const launchTrack = (track, target, isRestart = false) => {
       let awaitingFirstData = isRestart;
-      const child = spawnPwTrack(
+      const child = plat.spawnTrack(
         track,
         target,
         buf => {
@@ -499,7 +475,7 @@ function createMeetingCapture({
           const seg = track === 'mic' ? s.micSeg : s.sysSeg;
           if (awaitingFirstData) {
             awaitingFirstData = false;
-            // Re-anchor timeline after a pw-cat restart / device hot-swap so this track
+            // Re-anchor timeline after a driver restart / device hot-swap so this track
             // never shifts early relative to the other track!
             const elapsedSec = Math.max(0, (nowMs - s.timelineOriginMs) / 1000 - buf.length / BYTES_PER_SEC);
             seg.advanceToElapsedSec(elapsedSec);
@@ -508,7 +484,7 @@ function createMeetingCapture({
         },
         (code, sig, errText) => {
           if (s.stopped) return;
-          log(`pw-cat ${track} exited (${code || sig}): ${errText || ''}; restarting in 1.5s`);
+          log(`${plat.driver} ${track} exited (${code || sig}): ${errText || ''}; restarting in 1.5s`);
           setTimeout(() => {
             if (!s.stopped && session === s) {
               const t = track === 'mic' ? s.micTarget : s.sinkTarget;
@@ -604,6 +580,8 @@ function createMeetingCapture({
   function statusSnapshot() {
     return {
       supported: enabled,
+      platform: plat.platform,
+      driver: plat.driver,
       mode,
       machine: os.hostname(),
       meetingId: session ? session.remoteId : null,
@@ -629,9 +607,7 @@ function createMeetingCapture({
   async function handleRemoteCommand(cmd) {
     if (!cmd || typeof cmd !== 'object') return;
     if (cmd.action === 'start') {
-      const graph = await pw.queryPipeWireGraph().catch(() => null);
-      const micTarget = graph && graph.defaultSource ? graph.defaultSource.name : null;
-      const sinkTarget = graph && graph.defaultSink ? graph.defaultSink.name : null;
+      const { micTarget, sinkTarget } = await plat.getDefaultTargets().catch(() => ({ micTarget: null, sinkTarget: null }));
       startRecording({
         sourceApp: cmd.sourceApp || 'Manual recording',
         windowTitle: cmd.title || 'Meeting',
@@ -649,12 +625,8 @@ function createMeetingCapture({
   async function tick() {
     if (!running || !enabled) return;
     try {
-      const [graph, windows] = await Promise.all([
-        pw.queryPipeWireGraph(),
-        pw.queryWindows(),
-      ]);
       const sysSpeech = !!(preStreams && preStreams.sysVad && preStreams.sysVad.hasRecentSpeech(8));
-      const det = pw.classifyCallState(graph, { windows, systemSpeechActive: sysSpeech, chatteringVoiceActive });
+      const det = await plat.detectCallState({ systemSpeechActive: sysSpeech, chatteringVoiceActive });
       const cfg = getSettings() || {};
       const autoRecord = cfg.autoRecord !== false; // default ON per Maxime's choice
 
@@ -690,7 +662,7 @@ function createMeetingCapture({
         let nextDet = det;
         if (det.isBrowser && (det.state === 'in-call' || (det.state === 'prebuffer' && mode === 'idle'))) {
           await pushCaptureStatus(true);
-          nextDet = pw.classifyCallState(graph, { windows, systemSpeechActive: sysSpeech, chatteringVoiceActive });
+          nextDet = await plat.detectCallState({ systemSpeechActive: sysSpeech, chatteringVoiceActive });
         }
         if (nextDet.state === 'prebuffer') {
           startPrebuffer(nextDet.micTarget, nextDet.sinkTarget);
@@ -735,13 +707,14 @@ function createMeetingCapture({
   }
 
   async function start() {
-    enabled = await pw.hasPipeWire();
+    const avail = await plat.isAvailable();
+    enabled = !!(avail && avail.available);
     if (!enabled) {
-      log('PipeWire pw-cat/pw-dump not found on this machine; automatic desktop call capture disabled');
+      log(`${plat.label}: ${(avail && avail.reason) || 'not available'}; automatic desktop call capture disabled`);
       return false;
     }
     running = true;
-    log('PipeWire call watcher active (auto-record ready)');
+    log(`${plat.label} call watcher active (auto-record ready)`);
     pollTimer = setInterval(() => { tick().catch(() => {}); }, POLL_MS);
     if (pollTimer.unref) pollTimer.unref();
     tick().catch(() => {});
@@ -762,7 +735,9 @@ function createMeetingCapture({
     startRecording,
     stopRecording,
     handleRemoteCommand,
+    doctor: () => plat.doctor(),
     status: statusSnapshot,
+    get adapter() { return plat; },
     get mode() { return mode; },
   };
 }

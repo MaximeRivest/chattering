@@ -331,6 +331,30 @@ async function meetingsCommand(cmd, rest, opts) {
     return;
   }
   const [sub, arg] = rest;
+  if (sub === 'doctor') {
+    const capPlatform = require(path.join(__dirname, 'meeting-capture-platform.js'));
+    const capture = await capPlatform.runMeetingsDoctor();
+    let hubServices = null;
+    try {
+      const sr = await request('GET', '/api/ai-services');
+      if (sr.status === 200 && sr.data && sr.data.services) hubServices = sr.data.services;
+    } catch {}
+    if (opts.json) {
+      return console.log(JSON.stringify({ capture, hubServices }, null, 2));
+    }
+    console.log(capPlatform.formatDoctorReport(capture));
+    if (hubServices) {
+      console.log('\nHub AI Services:');
+      for (const k of ['stt', 'diarization', 'tts', 'semantic']) {
+        const s = hubServices[k] && hubServices[k].resolved;
+        if (!s) continue;
+        const mark = s.provider === 'none' ? '-' : (s.configured ? '✓' : '!');
+        console.log(`  [${mark}] ${k.padEnd(11)} ${s.label}${s.model ? ' · ' + s.model : ''}${!s.configured && s.reason ? ' (' + s.reason + ')' : ''}`);
+      }
+    }
+    if (!capture.ok) process.exitCode = 1;
+    return;
+  }
   if (sub === 'show') {
     const id = arg || (cmd === 'meeting' && rest[0] !== 'show' ? rest[0] : null);
     if (!id) fail('usage: chattering meeting show ID [--transcript]');
