@@ -1,0 +1,152 @@
+# Chattering Self-Hosted GPU Services Stack (design/123)
+#
+# Run everything:
+#   docker compose --profile all up -d --build
+#
+# Or pick only the services your team wants:
+#   docker compose --profile speech --profile speaker up -d --build
+#   docker compose --profile tts up -d --build
+#   docker compose --profile semantic up -d --build
+#
+# Security: BIND_HOST defaults to 127.0.0.1. Set BIND_HOST to your private
+# Tailscale / WireGuard / LAN IP in `.env` — never expose unauthenticated GPU
+# services on 0.0.0.0 to the public internet.
+
+name: chattering-gpu-services
+
+services:
+  parakeet-stt:
+    profiles: ["speech", "all"]
+    build:
+      context: ../..
+      dockerfile: deploy/gpu-services/Dockerfile.parakeet
+    image: ${CHATTERING_PARAKEET_IMAGE:-chattering/parakeet-stt:latest}
+    restart: unless-stopped
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PARAKEET_PORT:-8078}:8078"
+    environment:
+      - PARAKEET_MODEL=${PARAKEET_MODEL:-nvidia/parakeet-tdt-0.6b-v3}
+      - PARAKEET_PORT=8078
+      - HF_HOME=/cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - hf_cache:/cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_SPEECH_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8078/health', timeout=3)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+
+  speaker-diarization:
+    profiles: ["speaker", "all"]
+    build:
+      context: ../..
+      dockerfile: deploy/gpu-services/Dockerfile.speaker
+    image: ${CHATTERING_SPEAKER_IMAGE:-chattering/speaker-service:latest}
+    restart: unless-stopped
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${SPEAKER_PORT:-8079}:8079"
+    environment:
+      - HF_HOME=/cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+      - DIARIZE_IDLE_SECS=${DIARIZE_IDLE_SECS:-600}
+    command:
+      - python3
+      - /app/speaker/speaker_service.py
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8079"
+      - --diarize-idle
+      - "${DIARIZE_IDLE_SECS:-600}"
+    volumes:
+      - hf_cache:/cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_SPEAKER_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8079/health', timeout=3)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+
+  kokoro-tts:
+    profiles: ["tts", "all"]
+    build:
+      context: ../..
+      dockerfile: deploy/gpu-services/Dockerfile.kokoro
+    image: ${CHATTERING_KOKORO_IMAGE:-chattering/kokoro-tts:latest}
+    restart: unless-stopped
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${KOKORO_PORT:-8880}:8880"
+    environment:
+      - KOKORO_PORT=8880
+      - KOKORO_DEFAULT_VOICE=${KOKORO_VOICE:-bm_george}
+      - KOKORO_LANG=${KOKORO_LANG:-a}
+      - HF_HOME=/cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - hf_cache:/cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_TTS_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8880/health', timeout=3)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+
+  colbert-semantic:
+    profiles: ["semantic", "all"]
+    build:
+      context: ../..
+      dockerfile: deploy/gpu-services/Dockerfile.semantic
+    image: ${CHATTERING_SEMANTIC_IMAGE:-chattering/colbert-semantic:latest}
+    restart: unless-stopped
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${SEMANTIC_PORT:-8090}:8090"
+    environment:
+      - SEMANTIC_MODEL=${SEMANTIC_MODEL:-lightonai/GTE-ModernColBERT-v1}
+      - SEMANTIC_DB=/data/units.db
+      - SEMANTIC_PORT=8090
+      - SEMANTIC_DEFAULT_NS=${SEMANTIC_DEFAULT_NS:-team}
+      - HF_HOME=/cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - hf_cache:/cache/huggingface
+      - semantic_data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_SEMANTIC_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+
+volumes:
+  hf_cache:
+  semantic_data:

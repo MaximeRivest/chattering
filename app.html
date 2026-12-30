@@ -2926,6 +2926,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <link rel="stylesheet" href="/conversation-draft.css">
 <link rel="stylesheet" href="/folder-picker.css">
 <link rel="stylesheet" href="/ai-connect.css">
+<link rel="stylesheet" href="/ai-services.css">
 <script src="/conversation-flow.js"></script>
 <script src="/reading-focus.js"></script>
 <script src="/conversation-tree.js"></script>
@@ -2956,6 +2957,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/folder-picker.js"></script>
 <script src="/conversation-draft.js"></script>
 <script src="/ai-connect.js"></script>
+<script src="/ai-services-ui.js"></script>
 <script src="/welcome.js"></script>
 <script src="/file-completion-ui.js"></script>
 <script src="/app-update-ui.js"></script>
@@ -20606,6 +20608,7 @@ let voiceMuteTimer = null;
 const SETTINGS_PANES = [
   ['profile', 'your profile', 'Your name, initials and picture.'],
   ['ai', 'AI accounts', 'Sign in with a Claude or ChatGPT plan, add a key, or use a model on your computer.'],
+  ['services', 'AI services', 'Cloud APIs or self-hosted GPU for speech-to-text, diarization, read-aloud, and semantic search.'],
   ['plans', 'plans', 'What each subscription still allows: its five hours, its week, a model\u2019s own limit, and when each resets.'],
   ['agents', 'agents', 'Continue Claude Code, Pi and Codex conversations in their own programs, shown here.'],
   ['model', 'model', 'Which model writes notes, titles, epics, and memory.'],
@@ -21658,6 +21661,7 @@ const SETTINGS_PANE_RENDER = {
   snippets: [paneSnippets, bindPaneSnippets],
   hotkeys: [() => window.Hotkeys ? Hotkeys.settingsHtml() : '', root => window.Hotkeys && Hotkeys.bindSettings(root)],
   ai: [paneAi, bindPaneAi],
+  services: [() => window.AiServicesUI ? AiServicesUI.paneHtml() : '', root => window.AiServicesUI && AiServicesUI.bindPane(root)],
   plans: [() => window.PlanLimits ? PlanLimits.paneHtml() : '', root => window.PlanLimits && PlanLimits.bindPane(root)],
   agents: [() => window.LiveTerminal ? LiveTerminal.settingsHtml(settingsState && settingsState.canEditSettings !== false) : '', root => window.LiveTerminal && LiveTerminal.bindSettings(root)],
   machines: [paneMachines, bindPaneMachines],
@@ -21887,8 +21891,10 @@ async function refreshSemanticStatus() {
     if (!s.enabled) { el.textContent = 'off — word search only.'; return; }
     if (s.error) { el.textContent = '● on, but the server is unreachable: ' + s.error; return; }
     const sync = s.sync ? ` · pushed ${s.sync.synced}/${s.sync.total} sources` : '';
-    const units = (s.health.spaces && s.ns in s.health.spaces) ? s.health.spaces[s.ns] : s.health.units;
-    el.textContent = `● reachable · ${s.health.model.split(/[\\/]/).pop()} on ${s.health.device} · ${units} units in “${s.ns}”${sync}`;
+    const units = (s.health && s.health.spaces && s.ns in s.health.spaces) ? s.health.spaces[s.ns] : ((s.health && s.health.units) || 0);
+    const modelName = String((s.health && s.health.model) || s.model || 'semantic').split(/[\\/]/).pop();
+    const where = (s.health && s.health.device) || s.provider || 'local';
+    el.textContent = `● reachable · ${modelName} on ${where} · ${units} units in “${s.ns}”${sync}`;
   } catch { el.textContent = 'status check failed.'; }
 }
 

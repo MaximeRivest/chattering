@@ -692,9 +692,11 @@ async function runHelper() {
   const frog = desk.supported && desk.watchSelection ? createFrog({ desk, helper }) : null;
   const stopSelection = frog ? desk.watchSelection(t => frog.onSelection(t)) : () => {};
   if (!frog) helper.frogStatus = { available: false, reason: desk.reason || 'The frog is not built for this desktop yet.' };
-  // PipeWire dual-track meeting recorder (design/117): auto-records browser & native calls on Linux desktops (DGX Spark, lambda, XPSwhite).
+  // Cross-platform dual-track meeting recorder (design/117, design/123):
+  // auto-records browser & native calls on Linux (PipeWire), macOS (CoreAudio /
+  // ScreenCaptureKit), and Windows (WASAPI / DirectShow).
   let meetingCapture = null;
-  if (process.platform === 'linux') {
+  if (['linux', 'darwin', 'win32'].includes(process.platform)) {
     try {
       const { createMeetingCapture } = require('./meeting-capture.js');
       meetingCapture = createMeetingCapture({
@@ -811,7 +813,15 @@ const USAGE = `chattering-app hotkeys: run your AI programs from hotkeys anywher
 
 Hotkeys are made in Chattering: settings → hotkeys.`;
 
-async function meetingCommand(sub = 'status') {
+async function meetingCommand(sub = 'status', rest = []) {
+  if (sub === 'doctor') {
+    const capPlatform = require('./meeting-capture-platform.js');
+    const report = await capPlatform.runMeetingsDoctor();
+    if (rest.includes('--json')) console.log(JSON.stringify(report, null, 2));
+    else console.log(capPlatform.formatDoctorReport(report));
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
   const action = ['start', 'stop', 'discard', 'status'].includes(sub) ? sub : 'status';
   await new Promise((resolve, reject) => {
     let out = '';
@@ -827,7 +837,7 @@ async function main(argv) {
   if (cmd === 'connect') return connect(rest);
   if (cmd === 'run') return runHelper();
   if (cmd === 'press') return pressCommand(rest[0]);
-  if (cmd === 'meeting') return meetingCommand(rest[0]);
+  if (cmd === 'meeting') return meetingCommand(rest[0], rest.slice(1));
   if (cmd === 'status' || !cmd) return status();
   if (cmd === 'forget') return forget();
   console.log(USAGE);

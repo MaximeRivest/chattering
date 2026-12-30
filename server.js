@@ -4040,13 +4040,46 @@ function watchNotes() {
   } catch (e) { console.error('notes watch failed:', e.message); }
 }
 
-// ---------- semantic stage (optional late-interaction search on the GPU server) ----------
-// The laptop stays authoritative: the GPU index is a derived cache fed from
-// the FTS unit store. When the server is unreachable, search silently stays
-// lexical-only. Off by default (settings → semantic search).
+// ---------- pluggable AI services layer (design/123) ----------
+// Unified provider layer for STT, diarization, TTS, and semantic search.
+// Preserves 100% backwards compatibility with legacy speechUrl/ttsUrl/
+// speakerUrl/semanticUrl settings and env vars while enabling zero-GPU cloud
+// APIs (OpenAI, Deepgram, ElevenLabs, OpenAI-compatible + local SQLite vectors).
+const aiProviders = require('./ai-service-providers.js');
+const aiSecrets = require('./ai-services-secrets.js').createSecretsStore({ dataDir: DATA_DIR });
+const semanticVecs = require('./semantic-embeddings.js').createVectorStore({ dbPath: path.join(CACHE_DIR, 'semantic-vectors.db') });
+
+function resolveAiService(kind) {
+  return aiProviders.resolveServiceConfig(kind, appSettings, aiSecrets.getAllSecrets(), process.env);
+}
+
+const aiServicesRoutes = require('./ai-services-routes.js').createAiServicesRoutes({
+  getSettings: () => appSettings,
+  saveSettings: patch => {
+    appSettings = settingsLib.normalizeSettings({ ...appSettings, ...patch });
+    saveAppSettings();
+  },
+  secretsStore: aiSecrets,
+  canManageUsers: identity => usersLib.canManageUsers(identity),
+  getSearchStats: () => (searchIdx ? searchIdx.semanticStats() : null),
+  getVectorStats: ns => (semanticVecs ? semanticVecs.stats(ns) : null),
+  onSemanticChanged: () => {
+    if (searchIdx) searchIdx.semanticResetSync();
+    if (semanticEnabled()) scheduleSemanticSync(500);
+  },
+  sendJson: json,
+});
+
+// ---------- semantic stage (ColBERT GPU server or local dense vectors) ----------
+// The laptop stays authoritative: the semantic index is a derived cache fed
+// from the FTS unit store. When unreachable, search stays lexical-only.
 
 function semanticEnabled() {
-  return !!(searchIdx && appSettings.semanticSearch && appSettings.semanticUrl);
+  if (!searchIdx) return false;
+  const cfg = resolveAiService('semantic');
+  if (cfg.provider === 'local-colbert') return !!cfg.configured;
+  if (cfg.provider === 'openai-embeddings' || cfg.provider === 'openai-compatible') return !!(cfg.configured && semanticVecs);
+  return false;
 }
 
 // One namespace per install on the shared GPU stage (settings → semanticNs).
@@ -4055,7 +4088,9 @@ function semNs() {
 }
 
 async function semFetch(route, body, ms = 20000) {
-  const r = await fetch(appSettings.semanticUrl + route, {
+  const cfg = resolveAiService('semantic');
+  const base = (cfg && cfg.url) || appSettings.semanticUrl;
+  const r = await fetch(base + route, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -4065,8 +4100,8 @@ async function semFetch(route, body, ms = 20000) {
   return r.json();
 }
 
-// Push changed sources to the GPU stage. The semsync ledger makes this
-// resumable: a dead server tonight is caught up tomorrow.
+// Push changed sources to the semantic stage (ColBERT GPU or local SQLite dense vectors).
+// The semsync ledger makes this resumable: an offline endpoint tonight catches up tomorrow.
 let semSyncRunning = false;
 async function syncSemantic() {
   if (!semanticEnabled() || semSyncRunning) return;
@@ -4074,26 +4109,44 @@ async function syncSemantic() {
   const t0 = Date.now();
   let pushed = 0, dropped = 0;
   try {
+    const cfg = resolveAiService('semantic');
+    const isDense = cfg.provider === 'openai-embeddings' || cfg.provider === 'openai-compatible';
+    if (isDense && semanticVecs) {
+      const mkey = `${cfg.provider}|${cfg.baseUrl}|${cfg.model}|${cfg.dimensions || 0}`;
+      if (semanticVecs.ensureModelKey(mkey, semNs())) {
+        searchIdx.semanticResetSync();
+      }
+    }
     for (;;) {
       const { push, drop } = searchIdx.semanticPending(50);
       if (!push.length && !drop.length) break;
       for (const src of drop) {
-        await semFetch('/remove', { ns: semNs(), prefix: src + '|' });
+        if (isDense && semanticVecs) semanticVecs.removeByPrefix(semNs(), src + '|');
+        else await semFetch('/remove', { ns: semNs(), prefix: src + '|' });
         searchIdx.semanticDrop(src);
         dropped++;
       }
       for (const { src, sig } of push) {
         const units = searchIdx.listUnits(src);
-        await semFetch('/remove', { ns: semNs(), prefix: src + '|' });
-        for (let i = 0; i < units.length; i += 48) {
-          await semFetch('/upsert', { ns: semNs(), units: units.slice(i, i + 48) }, 120000);
+        if (isDense && semanticVecs) {
+          semanticVecs.removeByPrefix(semNs(), src + '|');
+          for (let i = 0; i < units.length; i += 32) {
+            const batch = units.slice(i, i + 32);
+            const emb = await aiProviders.embedTexts(cfg, batch.map(u => u.text), { timeoutMs: 60000 });
+            semanticVecs.upsertUnits(semNs(), batch, emb.vectors);
+          }
+        } else {
+          await semFetch('/remove', { ns: semNs(), prefix: src + '|' });
+          for (let i = 0; i < units.length; i += 48) {
+            await semFetch('/upsert', { ns: semNs(), units: units.slice(i, i + 48) }, 120000);
+          }
         }
         searchIdx.semanticMark(src, sig);
         pushed++;
         await new Promise(r => setImmediate(r));
       }
     }
-    if (pushed || dropped) console.log(`semantic push: ${pushed} sources (+${dropped} removed) in ${Date.now() - t0} ms`);
+    if (pushed || dropped) console.log(`semantic push (${cfg.provider}): ${pushed} sources (+${dropped} removed) in ${Date.now() - t0} ms`);
   } catch (e) {
     console.error('semantic push paused:', e.message); // the ledger resumes later
   } finally {
@@ -13134,6 +13187,17 @@ const meetingPipeline = createMeetingPipeline({
     catch { return speechUrl(); }
   },
   getSpeakerUrl: () => speakerUrl(),
+  getSttConfig: userId => {
+    const resolved = resolveAiService('stt');
+    if (resolved.provider === 'local-parakeet') {
+      try {
+        const eng = speechEngines && speechEngines.resolve(userId);
+        if (eng && eng.url) return { ...resolved, url: eng.url };
+      } catch {}
+    }
+    return resolved;
+  },
+  getDiarizationConfig: () => resolveAiService('diarization'),
   getSelfPrints: userId => {
     try {
       const e = voiceSpeaker.entryFor(voiceSpeaker.loadStore(VOICE_PRINTS_FILE), userId);
@@ -13321,7 +13385,16 @@ async function meetingsRoute(u, req, res, identity) {
       recipes: meetingsLib.RECIPES,
       devices,
       settings: appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings,
-      services: { speech: !!speechUrl(), speaker: !!speakerUrl() },
+      services: (() => {
+        const stt = resolveAiService('stt');
+        const diar = resolveAiService('diarization');
+        return {
+          speech: !!(stt.configured || speechUrl()),
+          speaker: !!(diar.configured || speakerUrl()),
+          sttProvider: stt.provider,
+          diarizationProvider: diar.provider,
+        };
+      })(),
       voices: voiceClustersLib.publicDirectory(voicesDir),
     });
   }
@@ -27568,24 +27641,38 @@ function speechEngineFor(identity) {
   try { user = identity ? principalFor(identity).user.id : usersLib.ownerOf(roster).id; } catch {}
   return speechEngines.resolve(user);
 }
-// One transcription through the person's engine; when that engine is not
-// Parakeet and it fails (down, refused), Parakeet answers instead and the
-// result says so (engine.fallback), so neither the voice nor a comparison
-// is lost. Returns { text, engine: { id, name, fallback? } }.
+// One transcription through the person's engine or pluggable STT provider
+// (design/123). Preserves per-person local Parakeet/myvoice/bark selection and
+// fallback while seamlessly routing OpenAI, Deepgram, and OpenAI-compatible STT.
+function speechAvailableFor(identity) {
+  const stt = resolveAiService('stt');
+  if (stt.configured) return true;
+  return !!speechEngineFor(identity).url;
+}
 async function transcribeFor(identity, pcm, { contentType = 'audio/L16;rate=16000;channels=1', timeoutMs = 30000 } = {}) {
+  const stt = resolveAiService('stt');
   const engine = speechEngineFor(identity);
-  if (!engine.url) throw voiceServiceError('Speech-to-text');
+  // Respect an explicit non-default local speech engine (myvoice / bark) when set up.
+  const useAlternateLocal = engine.id !== speechEngines.DEFAULT_ENGINE && !!engine.url;
+  if (!useAlternateLocal && stt.provider !== 'local-parakeet') {
+    if (!stt.configured) throw voiceServiceError('Speech-to-text');
+    const r = await aiProviders.transcribeAudio(stt, pcm, { timeoutMs });
+    return { text: r.text, engine: { id: stt.provider, name: stt.label } };
+  }
+  const primaryUrl = useAlternateLocal ? engine.url : (stt.url || engine.url);
+  if (!primaryUrl) throw voiceServiceError('Speech-to-text');
   const ask = async url => {
     const out = await httpRaw(url + '/transcribe', pcm, contentType, timeoutMs);
     if (out.status !== 200) throw new Error(out.buf.toString('utf8').slice(0, 200) || 'status ' + out.status);
     return out.buf.toString('utf8').trim();
   };
   try {
-    return { text: await ask(engine.url), engine: { id: engine.id, name: engine.name, ...(engine.fallback ? { fallback: engine.fallback } : {}) } };
+    return { text: await ask(primaryUrl), engine: { id: engine.id, name: engine.name, ...(engine.fallback ? { fallback: engine.fallback } : {}) } };
   } catch (e) {
-    if (engine.id === speechEngines.DEFAULT_ENGINE || !speechUrl()) throw e;
+    const fallbackUrl = stt.provider === 'local-parakeet' ? (stt.url || speechUrl()) : speechUrl();
+    if (!useAlternateLocal || !fallbackUrl) throw e;
     console.log('[speech] ' + engine.name + ' failed (' + e.message + '); Parakeet answers this one');
-    return { text: await ask(speechUrl()), engine: { id: speechEngines.DEFAULT_ENGINE, name: 'Parakeet', fallback: engine.name + ' failed: ' + e.message.slice(0, 80) } };
+    return { text: await ask(fallbackUrl), engine: { id: speechEngines.DEFAULT_ENGINE, name: 'Parakeet', fallback: engine.name + ' failed: ' + e.message.slice(0, 80) } };
   }
 }
 const ttsUrl = () => voiceSetting('ttsUrl').replace(/\/+$/, '');
@@ -27634,13 +27721,28 @@ function voiceCapabilities() {
     const configured = keys.every(k => !!voiceSetting(k));
     return { configured, reason: configured ? '' : reason, source: keys.some(k => process.env[VOICE_ENV[k]]) ? 'environment' : 'settings' };
   };
+  const stt = resolveAiService('stt');
+  const tts = resolveAiService('tts');
+  const diar = resolveAiService('diarization');
+  const sem = resolveAiService('semantic');
+  const legacySpeech = one(['speechUrl'], 'no speech-to-text server is set up');
+  const legacyTts = one(['ttsUrl'], 'no read-aloud server is set up');
+  const legacySpeaker = one(['speakerUrl'], 'no voice-print server is set up');
   return {
-    speech: one(['speechUrl'], 'no speech-to-text server is set up'),
+    speech: stt.provider === 'local-parakeet'
+      ? { ...legacySpeech, configured: !!stt.configured, provider: stt.provider, streaming: true }
+      : { configured: !!stt.configured, reason: stt.configured ? '' : (stt.reason || 'no speech-to-text provider is set up'), source: stt.apiKeySource === 'env' ? 'environment' : 'settings', provider: stt.provider, streaming: !!stt.streaming },
     myVoice: one(['myVoiceUrl'], 'no “my voice” speech-to-text server is set up'),
     bark: one(['barkUrl'], 'no Bark speech-to-text server is set up'),
-    tts: one(['ttsUrl'], 'no read-aloud server is set up'),
+    tts: tts.provider === 'local-kokoro'
+      ? { ...legacyTts, configured: !!tts.configured, provider: tts.provider }
+      : { configured: !!tts.configured, reason: tts.configured ? '' : (tts.reason || 'no read-aloud provider is set up'), source: tts.apiKeySource === 'env' ? 'environment' : 'settings', provider: tts.provider },
     voiceModel: one(['voiceModelUrl', 'voiceModel'], 'no model for spoken digests is set up'),
-    speaker: one(['speakerUrl'], 'no voice-print server is set up'),
+    speaker: diar.provider === 'local-speaker'
+      ? { ...legacySpeaker, configured: !!diar.configured, provider: diar.provider }
+      : { configured: false, reason: 'voice-print filtering requires self-hosted speaker_service.py', source: 'settings', provider: diar.provider },
+    diarization: { configured: !!diar.configured, reason: diar.configured ? '' : (diar.reason || 'dual-track Me/Remote mode (no diarizer)'), provider: diar.provider },
+    semantic: { configured: !!sem.configured, reason: sem.configured ? '' : (sem.reason || 'lexical FTS5 search only'), provider: sem.provider },
   };
 }
 const REWRITE_API_KEY = process.env.REWRITE_API_KEY || 'inktype-local';
@@ -27745,9 +27847,11 @@ async function rewriteForSpeech(text) {
 async function synthesizeSpeech(text, rewrite, speed = 1, { segments = null } = {}) {
   const src = String(text || '').trim();
   if (!src && !(segments && segments.length)) throw new Error('No text to read.');
-  if (!ttsUrl()) throw voiceServiceError('Read-aloud');
+  const ttsCfg = resolveAiService('tts');
+  if (!ttsCfg.configured) throw voiceServiceError('Read-aloud');
+  const ttsTag = ttsCfg.provider === 'local-kokoro' ? '' : (`p:${ttsCfg.provider}|m:${ttsCfg.model || ''}|v:${ttsCfg.voice || ''}|`);
   // v4: louder (speech-level.js); clips made before are made again.
-  const id = crypto.createHash('sha256').update('v4|' + (rewrite ? 'r1|' : 'r0|') + (speed !== 1 ? 's' + speed + '|' : '') + (segments ? JSON.stringify(segments) : src)).digest('hex').slice(0, 24);
+  const id = crypto.createHash('sha256').update('v4|' + ttsTag + (rewrite ? 'r1|' : 'r0|') + (speed !== 1 ? 's' + speed + '|' : '') + (segments ? JSON.stringify(segments) : src)).digest('hex').slice(0, 24);
   const wavPath = path.join(TTS_DIR, id + '.wav');
   const metaPath = path.join(TTS_DIR, id + '.json');
   if (fs.existsSync(wavPath)) {
@@ -27783,9 +27887,16 @@ async function synthesizeSpeech(text, rewrite, speed = 1, { segments = null } = 
     await Promise.all(Array.from({ length: Math.min(3, runs.length) }, async () => {
       while (next < runs.length) {
         const i = next++;
-        const tts = await httpPcm(ttsUrl() + '/tts', { text: runs[i].text, ...(voiceName ? { voice: voiceName } : {}), speed }, 180000);
-        if (tts.status !== 200 || !tts.buf.length) throw new Error('The read-aloud server answered ' + tts.status + ' at ' + ttsUrl() + '. Is it running?');
-        made[i] = tts;
+        if (ttsCfg.provider === 'local-kokoro') {
+          const kokoroBase = ttsCfg.url || ttsUrl();
+          const vName = ttsCfg.voice || voiceName;
+          const tts = await httpPcm(kokoroBase + '/tts', { text: runs[i].text, ...(vName ? { voice: vName } : {}), speed }, 180000);
+          if (tts.status !== 200 || !tts.buf.length) throw new Error('The read-aloud server answered ' + tts.status + ' at ' + kokoroBase + '. Is it running?');
+          made[i] = tts;
+        } else {
+          const out = await aiProviders.synthesizeSpeechChunk(ttsCfg, runs[i].text, { voice: ttsCfg.voice || voiceName, speed, timeoutMs: 180000 });
+          made[i] = { status: 200, buf: out.pcm, headers: { 'x-sample-rate': String(out.sampleRate || 24000) } };
+        }
       }
     }));
     const rate = Number(made[0].headers['x-sample-rate'] || 24000);
@@ -27835,8 +27946,8 @@ const VOICE_SPEED = Number(process.env.CHATTERING_VOICE_SPEED) || 1.5;
 function doneSoundMode() {
   if (process.env.CHATTERING_SPEAK_DONE === '0') return 'off';
   let mode = settingsLib.DONE_SOUND_MODES.includes(appSettings.doneSound) ? appSettings.doneSound : 'chime';
-  if (mode === 'voice' && (process.env.CHATTERING_VOICE_REPLY === '0' || !speechUrl())) mode = 'summary';
-  if (mode !== 'off' && mode !== 'chime' && !ttsUrl()) mode = 'chime';
+  if (mode === 'voice' && (process.env.CHATTERING_VOICE_REPLY === '0' || !resolveAiService('stt').configured)) mode = 'summary';
+  if (mode !== 'off' && mode !== 'chime' && !resolveAiService('tts').configured) mode = 'chime';
   return mode;
 }
 
@@ -29116,6 +29227,8 @@ const APP_FILES = {
     '/folder-picker.css': { file: 'folder-picker.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/ai-connect.js': { file: 'ai-connect.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ai-connect.css': { file: 'ai-connect.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/ai-services-ui.js': { file: 'ai-services-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ai-services.css': { file: 'ai-services.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/welcome.js': { file: 'welcome.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/tokens.css': { file: 'design/tokens.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/surfaces.css': { file: 'design/surfaces.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
@@ -30146,23 +30259,53 @@ async function handleRequest(req, res) {
       }
       json(res, 200, { q, tookMs: Date.now() - t0, sem: semanticEnabled(), ...out });
     } else if (u.pathname === '/api/search/semantic') {
-      // Stage two: late-interaction hits from the GPU server. Failures are
-      // soft — the client silently keeps the lexical results.
+      // Stage two: ColBERT GPU late-interaction OR local SQLite dense vector
+      // cosine re-ranking over FTS5 candidates (design/123). Failures are soft.
       const q = (u.searchParams.get('q') || '').trim();
       if (!semanticEnabled() || q.length < 2) return json(res, 200, { q, semantic: semanticEnabled(), groups: [] });
       const t0 = Date.now();
       try {
-        const r = await semFetch('/search', { ns: semNs(), q, limit: 30 }, 8000);
-        json(res, 200, { q, semantic: true, tookMs: Date.now() - t0, groups: semanticGroups(r.hits || []).filter(g => g.key ? keyVisible(identity, g.key) : !!g.file && recordVisibleTo(identity, g.file)) });
+        const cfg = resolveAiService('semantic');
+        let hits = [];
+        if (cfg.provider === 'openai-embeddings' || cfg.provider === 'openai-compatible') {
+          if (searchIdx && searchIdx.semanticPending(1).push.length) {
+            // Kick off incremental catch-up if new units arrived
+            scheduleSemanticSync(50);
+          }
+          const emb = await aiProviders.embedTexts(cfg, [q], { timeoutMs: 8000 });
+          const lexicalBoosts = new Map();
+          if (searchIdx) {
+            try {
+              const lex = searchSvc ? await searchSvc.search(q, { limit: 60, snippets: false }) : searchIdx.search(q, { limit: 60, snippets: false });
+              const topScore = (lex.groups && lex.groups[0] && lex.groups[0].score) || 1;
+              for (const g of (lex.groups || [])) {
+                const gid = g.key ? 'c:' + g.key : (g.file ? 'f:' + g.file : '');
+                if (gid) lexicalBoosts.set(gid, Math.min(1, (g.score || 0) / Math.max(0.001, topScore)));
+              }
+            } catch {}
+          }
+          const r = semanticVecs.search(semNs(), emb.vectors[0], { limit: 30, lexicalBoosts });
+          hits = r.hits || [];
+        } else {
+          const r = await semFetch('/search', { ns: semNs(), q, limit: 30 }, 8000);
+          hits = r.hits || [];
+        }
+        json(res, 200, { q, semantic: true, provider: cfg.provider, tookMs: Date.now() - t0, groups: semanticGroups(hits).filter(g => g.key ? keyVisible(identity, g.key) : !!g.file && recordVisibleTo(identity, g.file)) });
       } catch (e) {
         json(res, 200, { q, semantic: true, groups: [], error: 'semantic stage unreachable' });
       }
     } else if (u.pathname === '/api/search/semantic-status') {
-      const out = { enabled: semanticEnabled(), url: appSettings.semanticUrl || '', ns: semNs() };
+      const cfg = resolveAiService('semantic');
+      const out = { enabled: semanticEnabled(), provider: cfg.provider, model: cfg.model || '', url: cfg.url || appSettings.semanticUrl || '', ns: semNs() };
       if (searchIdx) out.sync = searchIdx.semanticStats();
       if (out.enabled) {
-        try { out.health = await semFetch('/health', undefined, 4000); }
-        catch (e) { out.error = e.message; }
+        if (cfg.provider === 'openai-embeddings' || cfg.provider === 'openai-compatible') {
+          const st = semanticVecs ? semanticVecs.stats(semNs()) : { units: 0, dim: 0, spaces: {} };
+          out.health = { ok: true, model: cfg.model || 'embeddings', device: 'local-sqlite-vectors', units: st.units, dim: st.dim, spaces: st.spaces };
+        } else {
+          try { out.health = await semFetch('/health', undefined, 4000); }
+          catch (e) { out.error = e.message; }
+        }
       }
       json(res, 200, out);
     } else if (u.pathname === '/api/related') {
@@ -32699,6 +32842,9 @@ async function handleRequest(req, res) {
         if (route === 'POST /api/ai/test') { const p = await aiBody(req); return json(res, 200, await aiAccounts.test(p.provider ? String(p.provider) : '', p.model ? String(p.model) : '')); }
         return json(res, 404, { error: 'not found' });
       } catch (e) { return json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/ai-services' || u.pathname.startsWith('/api/ai-services/')) {
+      try { await aiServicesRoutes.handle(u, req, res, identity); }
+      catch (e) { return json(res, e.status || 500, { error: e.message }); }
     } else if (u.pathname === '/api/models') {
       const listed = await listPiModels(u.searchParams.get('refresh') === '1');
       // Reply-speed figures come from the usage index; bring it up to date
@@ -33417,7 +33563,7 @@ async function handleRequest(req, res) {
         chunks.push(chunk);
       }
       if (size < 3200) return json(res, 400, { error: 'Recording was too short.' });
-      if (!speechEngineFor(identity).url) return json(res, 503, { error: voiceServiceError('Speech-to-text').message });
+      if (!speechAvailableFor(identity)) return json(res, 503, { error: voiceServiceError('Speech-to-text').message });
       try {
         const pcm = Buffer.concat(chunks);
         // The person's engine (speech-engines.js); the one that answered is
@@ -35707,15 +35853,20 @@ function speechStreamUpgrade(req, socket, head) {
     socket.destroy();
     return;
   }
-  // The person's engine (speech-engines.js), decided when the dictation
-  // starts: a relay cannot change its far end midway.
-  const engine = speechEngineFor(identifyRequest(req));
-  if (!engine.url) {
-    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+  // The person's engine (speech-engines.js) or pluggable STT (design/123):
+  // live WebSocket relay applies to self-hosted local-parakeet endpoints.
+  const reqId = identifyRequest(req);
+  const stt = resolveAiService('stt');
+  const engine = speechEngineFor(reqId);
+  const useAltLocal = engine.id !== speechEngines.DEFAULT_ENGINE && !!engine.url;
+  const streamBase = useAltLocal ? engine.url : (stt.provider === 'local-parakeet' ? (stt.url || engine.url) : '');
+  if (!streamBase) {
+    const statusLine = stt.configured ? 'HTTP/1.1 501 Not Implemented' : 'HTTP/1.1 503 Service Unavailable';
+    socket.write(statusLine + '\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
   }
-  const target = new URL(engine.url);
+  const target = new URL(streamBase);
   // What the page may ask of the speech service: interim=<ms>, a preview
   // during speech as well as at pauses. Nothing else of the page's query
   // reaches it.
