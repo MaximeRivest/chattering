@@ -11290,6 +11290,9 @@ function stopGuestProcesses(userId, { skipV2 = false, skipRemoteNodes = false } 
   if (!skipRemoteNodes && remoteHandsRegistryInstance) {
     try { stopped += remoteHandsRegistryInstance.revokeAllForUser(userId, 'User access removed'); } catch {}
   }
+  if (aiGatewaySystemInstance && aiGatewaySystemInstance.proxy) {
+    try { stopped += aiGatewaySystemInstance.proxy.revokeGrantsForUser(userId, 'User access removed'); } catch {}
+  }
   return stopped;
 }
 // Attribution for sends that cannot write into the session file (the
@@ -12153,10 +12156,34 @@ function budgetStatus(user) {
 }
 function assertWithinBudget(user) {
   const b = budgetStatus(user);
-  if (b.limit == null || !b.over) return;
-  const e = new Error(`${user.name} has used this month's AI budget ($${b.spent.toFixed(2)} of $${b.limit.toFixed(2)}). It renews on the 1st; the owner can raise it in settings → people.`);
-  e.status = 402;
-  throw e;
+  if (b.limit != null && b.over) {
+    const e = new Error(`${user.name} has used this month's AI budget ($${b.spent.toFixed(2)} of $${b.limit.toFixed(2)}). It renews on the 1st; the owner can raise it in settings → people.`);
+    e.status = 402;
+    throw e;
+  }
+  if (user && user.id && appSettings && appSettings.aiGateway) {
+    const gwBudgets = appSettings.aiGateway.budgets || {};
+    const hasGwLimits = Boolean(
+      (gwBudgets.company && (gwBudgets.company.dailyUsd != null || gwBudgets.company.monthlyUsd != null))
+      || (gwBudgets.defaultPerson && (gwBudgets.defaultPerson.dailyUsd != null || gwBudgets.defaultPerson.monthlyUsd != null))
+      || (gwBudgets.people && gwBudgets.people[user.id])
+      || (Array.isArray(user.groups) && gwBudgets.groups && user.groups.some(g => gwBudgets.groups[g]))
+    );
+    if (hasGwLimits) {
+      const standing = getAiGatewaySystem().proxy.evaluateStandingForContext({
+        userId: user.id,
+        userName: user.name || user.id,
+        groups: Array.isArray(user.groups) ? user.groups : [],
+      });
+      if (!standing.allowed && standing.hardViolations.length) {
+        const v = standing.hardViolations[0];
+        const e = new Error(v.message);
+        e.status = 402;
+        e.code = v.code || 'BUDGET_EXCEEDED';
+        throw e;
+      }
+    }
+  }
 }
 // ---- AI programs (design/74) ----
 // The FunctAI call log (the folder FunctAI in any language writes its calls
@@ -29421,6 +29448,8 @@ const APP_FILES = {
     '/ai-services.css': { file: 'ai-services.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/team-setup-ui.js': { file: 'team-setup-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/team-setup.css': { file: 'team-setup.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/ai-gateway-ui.js': { file: 'ai-gateway-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ai-gateway.css': { file: 'ai-gateway.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/welcome.js': { file: 'welcome.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/tokens.css': { file: 'design/tokens.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/surfaces.css': { file: 'design/surfaces.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
@@ -33127,6 +33156,12 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/ai-services' || u.pathname.startsWith('/api/ai-services/')) {
       try { await aiServicesRoutes.handle(u, req, res, identity); }
       catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    } else if (u.pathname === '/api/ai-gateway/my-standing' || u.pathname === '/api/ai-gateway' || u.pathname.startsWith('/api/ai-gateway/')) {
+      try { await getAiGatewaySystem().routes.handleRequest(req, res, u, identity); }
+      catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    } else if (u.pathname === '/api/tool-credentials' || u.pathname.startsWith('/api/tool-credentials/')) {
+      try { await getAiGatewaySystem().routes.handleRequest(req, res, u, identity); }
+      catch (e) { return json(res, e.status || 500, { error: e.message }); }
     } else if (u.pathname === '/api/models') {
       const listed = await listPiModels(u.searchParams.get('refresh') === '1');
       // Reply-speed figures come from the usage index; bring it up to date
@@ -35811,6 +35846,83 @@ function getProjectEnvSystem() {
   return projectEnvSystemInstance;
 }
 
+let aiGatewaySystemInstance = null;
+let aiGatewayAuditHook = null;
+function setAiGatewayAuditHook(fn) {
+  aiGatewayAuditHook = typeof fn === 'function' ? fn : null;
+}
+function getAiGatewaySystem() {
+  if (aiGatewaySystemInstance) return aiGatewaySystemInstance;
+  const gwCore = require('./ai-gateway.js');
+  const { createAiGatewayVault } = require('./ai-gateway-vault.js');
+  const { createAiGatewayProxy } = require('./ai-gateway-proxy.js');
+  const { createAiGatewayRoutes } = require('./ai-gateway-routes.js');
+
+  const emitAudit = ev => {
+    if (typeof aiGatewayAuditHook === 'function') {
+      try { aiGatewayAuditHook(ev); } catch {}
+    }
+  };
+
+  const vault = createAiGatewayVault({ dataDir: DIRS.data });
+  const proxy = createAiGatewayProxy({
+    dataDir: DIRS.data,
+    vault,
+    getConfig: () => (appSettings && appSettings.aiGateway) || gwCore.normalizeAiGatewayConfig({}),
+    getLegacyBudgets: () => (appSettings && appSettings.budgets) || null,
+    resolveUserGroups: uid => {
+      const u = usersLib.findUser(roster, usersLib.resolveId(roster, uid));
+      return (u && Array.isArray(u.groups)) ? u.groups : [];
+    },
+    onAlert: ev => {
+      const recipients = new Set();
+      if (ev && ev.userId) recipients.add(usersLib.resolveId(roster, ev.userId));
+      for (const u of roster.users) {
+        if (u && (u.role === 'owner' || u.role === 'admin')) recipients.add(u.id);
+      }
+      for (const rid of recipients) {
+        try { broadcastToPerson(rid, ev); } catch {}
+      }
+    },
+    onRunTrip: info => {
+      if (info && info.runId && v2BridgeInstance && typeof v2BridgeInstance.abortRunById === 'function') {
+        v2BridgeInstance.abortRunById(info.runId, {
+          reason: info.reason || 'budget',
+          message: info.message || 'Stopped by Company AI Gateway.',
+        }).catch(() => {});
+      }
+    },
+    recordAuditEvent: emitAudit,
+    log: m => console.error(m),
+  });
+
+  const routes = createAiGatewayRoutes({
+    vault,
+    proxy,
+    getConfig: () => (appSettings && appSettings.aiGateway) || gwCore.normalizeAiGatewayConfig({}),
+    saveConfig: nextGw => {
+      appSettings = settingsLib.normalizeSettings({ ...appSettings, aiGateway: nextGw });
+      saveAppSettings();
+    },
+    getLegacyBudgets: () => (appSettings && appSettings.budgets) || null,
+    canManageGateway: identity => usersLib.canManageUsers(identity),
+    isGuest: identity => !!(identity && identity.user && usersLib.isWalled(identity.user)),
+    resolveUser: uid => usersLib.findUser(roster, usersLib.resolveId(roster, uid)),
+    listRosterSummary: () => ({
+      users: roster.users.map(u => ({ id: u.id, name: u.name, role: u.role, groups: [...(u.groups || [])] })),
+      groups: [...(roster.groups || [])],
+    }),
+    onConfigChanged: () => {
+      broadcast({ type: 'ai-gateway' });
+    },
+    recordAuditEvent: emitAudit,
+    sendJson: json,
+  });
+
+  aiGatewaySystemInstance = { vault, proxy, routes, gwCore };
+  return aiGatewaySystemInstance;
+}
+
 function getV2Bridge() {
   if (v2BridgeInstance) return v2BridgeInstance;
   const { createV2Bridge } = require('./v2/brain/v1-bridge.js');
@@ -35829,6 +35941,61 @@ function getV2Bridge() {
     isOwnerTier: policy.isOwnerTier,
     isGuestUser: identity => !!(identity && identity.user && usersLib.isWalled(identity.user)),
     projectEnvManager: projectEnvMgr,
+    prepareRunEnv: async ({ runId, target, isRemoteRun, identity, accountName, projectId }) => {
+      if (isRemoteRun || !identity || !identity.user || usersLib.isWalled(identity.user)) return null;
+      const uid = usersLib.resolveId(roster, identity.user.id);
+      const person = usersLib.findUser(roster, uid) || identity.user;
+      const groups = Array.isArray(person.groups) ? person.groups : [];
+      const extraEnv = {};
+      let lease = null;
+
+      // 1. Per-person private tool credentials & git identity (strictly run owner's own vault)
+      if (aiGatewaySystemInstance || (appSettings && appSettings.aiGateway)) {
+        try {
+          const sys = getAiGatewaySystem();
+          const toolEnv = sys.vault.resolveToolEnvForRun(uid);
+          if (toolEnv && Object.keys(toolEnv).length) Object.assign(extraEnv, toolEnv);
+
+          // 2. Company AI Gateway pooled keys + scoped short-lived cgw_... grant
+          const cfg = sys.gwCore.normalizeAiGatewayConfig(appSettings && appSettings.aiGateway);
+          const bp = sys.gwCore.resolveEffectiveBillingPolicy(cfg, { userId: uid, groups });
+          if (bp.useCompanyPool) {
+            const gwUrl = await sys.proxy.url();
+            const issued = sys.proxy.issueGrant({
+              userId: uid,
+              userName: person.name || uid,
+              account: accountName || '',
+              projectId: projectId || null,
+              groups,
+              runId,
+              harness: (target && target.agentId) || 'pi',
+              allowedProviders: bp.allowedProviders,
+            });
+            const built = sys.gwCore.buildHarnessGatewayConfig({
+              harness: (target && target.agentId) || 'pi',
+              gatewayUrl: gwUrl,
+              grantToken: issued.token,
+              providers: cfg.providers,
+              billingPolicy: bp,
+            });
+            if (built && built.routed && built.env) {
+              Object.assign(extraEnv, built.env);
+              lease = { grantId: issued.grant.grantId, runId };
+            } else {
+              sys.proxy.revokeGrant(issued.grant.grantId, 'not_routed');
+            }
+          }
+        } catch (e) {
+          console.error('[ai-gateway] prepareRunEnv:', e.message);
+        }
+      }
+      return (Object.keys(extraEnv).length || lease) ? { extraEnv, lease } : null;
+    },
+    releaseRunEnv: ({ lease }) => {
+      if (lease && lease.grantId && aiGatewaySystemInstance && aiGatewaySystemInstance.proxy) {
+        try { aiGatewaySystemInstance.proxy.revokeGrant(lease.grantId, 'run_settled'); } catch {}
+      }
+    },
     resolveAccountForOwnerId: ownerId => {
       const u = usersLib.findUser(roster, usersLib.resolveId(roster, ownerId));
       return ownAccountOf(u) || '';
@@ -36323,6 +36490,7 @@ async function shutdownGracefully() {
   try { if (artifactGalleryInst) { await artifactGalleryInst.thumbs.close(); artifactGalleryInst.idx.close(); } } catch {}
   try { if (v2BridgeInstance) await v2BridgeInstance.shutdown(); } catch {}
   try { if (projectEnvSystemInstance) projectEnvSystemInstance.manager.close(); } catch {}
+  try { if (aiGatewaySystemInstance) await aiGatewaySystemInstance.proxy.close(); } catch {}
   try { if (remoteHandsRegistryInstance) remoteHandsRegistryInstance.close(); } catch {}
   try { stopAllEngineSessions(); } catch {}
   saveAgentRunsNow();

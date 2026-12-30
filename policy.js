@@ -74,6 +74,14 @@ const ROUTES = {
   'PUT /api/ai-services': 'owner',
   'POST /api/ai-services': 'owner',
   '/api/ai-services/*': 'owner',
+  // Company AI Gateway & Per-Person Tool Credentials Vault (design/125):
+  // administrators manage pooled keys, budgets, spend, circuit breakers & grants;
+  // members read ONLY their own standing and manage ONLY their own private tool credentials.
+  'GET /api/ai-gateway/my-standing': 'member',
+  '/api/ai-gateway': 'owner',
+  '/api/ai-gateway/*': 'owner',
+  '/api/tool-credentials': 'member',
+  '/api/tool-credentials/*': 'member',
   // The frog (design/102): it steers every conversation, and its event route
   // is how this computer's own scripts wake it. /api/navigator/ is its
   // first day's name. Owner only: one frog, the owner's, for now.
@@ -589,6 +597,9 @@ const ACCOUNT_ROUTES = {
   'GET /api/ai-services': 'index',
   '/api/team': 'index',
   '/api/team/*': 'index',
+  'GET /api/ai-gateway/my-standing': 'index',
+  '/api/tool-credentials': 'index',
+  '/api/tool-credentials/*': 'index',
   'GET /api/anywhere': 'index', 'GET /api/anywhere/pairing': 'index', 'POST /api/anywhere/pair': 'index', 'POST /api/anywhere/cancel': 'index',
   'POST /api/anywhere/forget': 'index', 'GET /api/anywhere/links/check': 'index', 'POST /api/anywhere/links/add': 'index', 'POST /api/anywhere/links/remove': 'index',
   '/api/app/android': 'index', '/api/sync/feed': 'index', '/api/sync/push': 'index',
@@ -914,6 +925,10 @@ const EVENTS = {
   },
   'artifacts-changed': ev => can => !ev.project || can.project(ev.project),
   'project-env': ev => can => can.member && (!ev.project || can.project(ev.project)),
+  // Company AI Gateway config pings & budget/circuit-breaker alerts (design/125):
+  // user-specific alerts are dispatched via broadcastToPerson to that user + admins.
+  'ai-gateway': () => can => can.member,
+  'ai-gateway-alert': () => can => can.member,
   'voice-state': () => can => can.member,
 };
 function narrowKeyMaps(ev, can) {

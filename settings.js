@@ -3,6 +3,7 @@
 const os = require('os');
 const { PROMPT: DEFAULT_SIMPLIFY_PROMPT } = require('./pisdk-rewrite');
 const { normalizeAiServices } = require('./ai-service-providers');
+const { normalizeAiGatewayConfig } = require('./ai-gateway');
 
 const DEFAULT_CONTEXT_TOKENS = 272000;
 
@@ -238,6 +239,10 @@ const DEFAULT_SETTINGS = {
   // semantic search. Never holds API keys (stored separately in 0600 encrypted
   // store). 'auto' preserves 100% backwards compatibility with legacy URLs.
   aiServices: normalizeAiServices({}),
+  // Company AI Gateway non-secret policy (design/125): pooled providers,
+  // billing mode, multi-dimensional budgets, and mid-run circuit breakers.
+  // Never holds API keys or tool secrets (encrypted in DATA_DIR/ai-gateway/).
+  aiGateway: normalizeAiGatewayConfig({}),
 };
 
 // What an install from before version 2 ran on without having saved it:
@@ -653,6 +658,7 @@ function normalizeSettings(input) {
   const liveTerminal = normalizeLiveTerminal(src.liveTerminal);
   const meetings = normalizeMeetings(src.meetings);
   const aiServices = normalizeAiServices(src.aiServices);
+  const aiGateway = normalizeAiGatewayConfig(src.aiGateway);
   const delegationFavorites = normalizeDelegationFavorites(src.delegationFavorites);
   // A non-Pi harness needs a valid model id; Pi needs both provider & model.
   const nonPi = rawHarness !== 'pi' && src.usePiDefault !== true && MODEL_NAME.test(model);
@@ -719,6 +725,7 @@ function normalizeSettings(input) {
     liveTerminal,
     meetings,
     aiServices,
+    aiGateway,
     delegationFavorites,
   };
 }
