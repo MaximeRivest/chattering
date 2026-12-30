@@ -136,8 +136,8 @@ function resolvePiCommand(env = process.env) {
     '/usr/local/bin/pi',
   ]);
   if (bin) return { file: bin, prefixArgs: [] };
-  const pkgDir = env.CHATTERING_PI_PACKAGE_DIR;
-  if (pkgDir) {
+  const pkgDir = env.CHATTERING_PI_PACKAGE_DIR || path.resolve(__dirname, '..', '..', '..', 'runtime', 'node_modules', '@earendil-works', 'pi-coding-agent');
+  if (pkgDir && fs.existsSync(path.join(pkgDir, 'package.json'))) {
     try {
       const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
       const relBin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin && pkg.bin.pi;
