@@ -4,10 +4,87 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Self-Hosting Chattering for Startups &amp; Teams — Rockfrog</title>
-  <meta name="description" content="Operator and founder guide to deploying a self-hosted Chattering Team Hub with OIDC SSO, Company AI Gateway, Cloud Project Environments, Remote Hands, Two-Lane Team Signals, AI Services, instant offboarding, backups, and drained upgrades.">
+  <meta name="description" content="A clear, step-by-step guide to running a self-hosted Chattering Team Hub for 3 to 50 people, with company sign-in, shared AI budgets, cloud workspaces, GPU and laptop bridges, Slack and GitHub automations, voice and meetings, instant offboarding, backups, and safe upgrades.">
   <style>
-    /* Rockfrog editorial tokens (aligned with design/tokens.css) */
-    :root {
+    /* Rockfrog editorial tokens (aligned with design/tokens.css + Chattering MCP Apps variables in Auto theme) */
+    :root,
+    :root[data-theme="auto"] {
+      --bg: var(--color-background-primary, #f3f5f1);
+      --surface-1: var(--color-background-secondary, #fbfcfa);
+      --surface-2: var(--color-background-tertiary, #eceee9);
+      --surface-3: #e1e5df;
+      --border: var(--color-border-primary, #dce2db);
+      --border-strong: var(--color-border-secondary, #b7beb6);
+
+      --text: var(--color-text-primary, #101412);
+      --text-dim: var(--color-text-secondary, #4f5751);
+      --text-faint: var(--color-text-tertiary, #6c756e);
+
+      --accent: var(--color-text-info, #377a4c);
+      --accent-strong: #2f6c42;
+      --accent-soft: #e6f0e9;
+      --accent-ink: #ffffff;
+
+      --warn: var(--color-text-warning, #85650f);
+      --warn-soft: #f6f0dc;
+      --danger: var(--color-text-danger, #a4443a);
+      --danger-soft: #f8e8e6;
+
+      --code-bg: var(--color-background-tertiary, #eef1ec);
+      --pre-bg: #151a17;
+      --pre-text: #dce3dd;
+      --pre-border: #2a322d;
+      --pre-dim: #98a29a;
+
+      --shadow: 0 1px 2px rgba(16, 20, 18, 0.04), 0 8px 24px rgba(16, 20, 18, 0.05);
+      --r: 10px;
+      --r-sm: 6px;
+      --r-pill: 999px;
+
+      --font: var(--font-sans, Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+      --mono: var(--font-mono, "IBM Plex Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace);
+
+      --toc-w: 248px;
+      --prose-w: 760px;
+      --t: 110ms ease;
+      color-scheme: light dark;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root[data-theme="auto"] {
+        --bg: var(--color-background-primary, #101412);
+        --surface-1: var(--color-background-secondary, #1a1f1b);
+        --surface-2: var(--color-background-tertiary, #232824);
+        --surface-3: #2d332e;
+        --border: var(--color-border-primary, #3a423c);
+        --border-strong: var(--color-border-secondary, #5a635c);
+
+        --text: var(--color-text-primary, #e1e6e1);
+        --text-dim: var(--color-text-secondary, #c2cac3);
+        --text-faint: var(--color-text-tertiary, #98a19a);
+
+        --accent: var(--color-text-info, #99d1a4);
+        --accent-strong: #377a4c;
+        --accent-soft: #1d2e22;
+        --accent-ink: #ffffff;
+
+        --warn: var(--color-text-warning, #dbc183);
+        --warn-soft: #2a2518;
+        --danger: var(--color-text-danger, #f9b2a7);
+        --danger-soft: #2e1d1b;
+
+        --code-bg: var(--color-background-tertiary, #222824);
+        --pre-bg: #141916;
+        --pre-text: #e1e6e1;
+        --pre-border: #353e37;
+        --pre-dim: #9ba59d;
+
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.32);
+        color-scheme: dark;
+      }
+    }
+
+    :root[data-theme="light"] {
       --bg: #f3f5f1;
       --surface-1: #fbfcfa;
       --surface-2: #eceee9;
@@ -36,51 +113,7 @@
       --pre-dim: #98a29a;
 
       --shadow: 0 1px 2px rgba(16, 20, 18, 0.04), 0 8px 24px rgba(16, 20, 18, 0.05);
-      --r: 10px;
-      --r-sm: 6px;
-      --r-pill: 999px;
-
-      --font: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
-
-      --toc-w: 248px;
-      --prose-w: 760px;
-      --t: 110ms ease;
       color-scheme: light;
-    }
-
-    @media (prefers-color-scheme: dark) {
-      :root[data-theme="auto"] {
-        --bg: #101412;
-        --surface-1: #1a1f1b;
-        --surface-2: #232824;
-        --surface-3: #2d332e;
-        --border: #3a423c;
-        --border-strong: #5a635c;
-
-        --text: #e1e6e1;
-        --text-dim: #c2cac3;
-        --text-faint: #98a19a;
-
-        --accent: #99d1a4;
-        --accent-strong: #377a4c;
-        --accent-soft: #1d2e22;
-        --accent-ink: #ffffff;
-
-        --warn: #dbc183;
-        --warn-soft: #2a2518;
-        --danger: #f9b2a7;
-        --danger-soft: #2e1d1b;
-
-        --code-bg: #222824;
-        --pre-bg: #141916;
-        --pre-text: #e1e6e1;
-        --pre-border: #353e37;
-        --pre-dim: #9ba59d;
-
-        --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.32);
-        color-scheme: dark;
-      }
     }
 
     :root[data-theme="dark"] {
@@ -207,7 +240,7 @@
       color: var(--text);
       font-family: var(--font);
       font-size: 15.5px;
-      line-height: 1.68;
+      line-height: 1.7;
       -webkit-font-smoothing: antialiased;
       text-rendering: optimizeLegibility;
     }
@@ -413,11 +446,12 @@
       font-weight: 700;
     }
     .hero-lead {
-      font-size: 17px;
-      line-height: 1.6;
+      font-size: 16.5px;
+      line-height: 1.65;
       color: var(--text-dim);
-      margin: 0 0 18px;
+      margin: 0 0 14px;
     }
+    .hero-lead:last-of-type { margin-bottom: 18px; }
     .hero-chips {
       display: flex;
       flex-wrap: wrap;
@@ -464,12 +498,12 @@
       margin: 0 0 16px;
       padding-left: 22px;
     }
-    li { margin-bottom: 6px; }
+    li { margin-bottom: 7px; }
     li > ul, li > ol { margin-top: 6px; margin-bottom: 6px; }
 
     /* Inline code & UI labels */
     code {
-      font-family: var(--font-mono);
+      font-family: var(--mono);
       font-size: 0.87em;
       background: var(--code-bg);
       padding: 1.5px 5px;
@@ -501,7 +535,7 @@
       justify-content: space-between;
       padding: 6px 12px;
       border-bottom: 1px solid var(--pre-border);
-      font-family: var(--font-mono);
+      font-family: var(--mono);
       font-size: 11.5px;
       color: var(--pre-dim);
     }
@@ -533,7 +567,7 @@
       margin: 0;
       padding: 14px 16px;
       overflow-x: auto;
-      font-family: var(--font-mono);
+      font-family: var(--mono);
       font-size: 13px;
       line-height: 1.55;
       color: var(--pre-text);
@@ -621,7 +655,7 @@
     }
     .arch-edge {
       text-align: center;
-      font-family: var(--font-mono);
+      font-family: var(--mono);
       font-size: 12px;
       color: var(--text-dim);
       padding: 6px 12px;
@@ -766,7 +800,7 @@
     <aside class="toc-aside" aria-label="Table of contents">
       <p class="toc-heading">On this page</p>
       <ul class="toc-list" id="tocDesktop">
-        <li><a href="#mental-model">Architecture &amp; Mental Model</a></li>
+        <li><a href="#mental-model">How the Pieces Fit Together</a></li>
         <li><a href="#step-1">1. Launch Your Team Hub</a></li>
         <li><a href="#step-2">2. First Sign-In &amp; Setup Wizard</a></li>
         <li><a href="#step-3">3. AI Gateway &amp; Tool Vault</a></li>
@@ -779,7 +813,7 @@
         <li><a href="#sandbox">Appendix: 5-Min Local Sandbox</a></li>
       </ul>
       <div class="toc-meta">
-        Built for teams of <strong>3–50 people</strong> on one self-hosted Hub. Apache 2.0.
+        Built for teams of <strong>3–50 people</strong> sharing one self-hosted Hub. Apache 2.0.
       </div>
     </aside>
 
@@ -787,7 +821,8 @@
       <header class="hero">
         <p class="eyebrow">Chattering by Rockfrog · Operator &amp; Founder Guide</p>
         <h1>Self-Hosting Chattering for Startups &amp; Teams</h1>
-        <p class="hero-lead">Go from a fresh Linux VM to an HTTPS-protected Team Hub with company SSO, pooled AI keys and mid-run spend caps, reproducible cloud project environments, zero-SSH GPU and laptop bridges, official Slack/GitHub/email connectors, voice and meetings, instant offboarding, online backups, and drained upgrades.</p>
+        <p class="hero-lead">This guide walks you from a brand-new Linux server to a private Chattering workspace built for a team of <strong>3 to 50 people</strong>.</p>
+        <p class="hero-lead">By the end, everyone on your team will sign in with their regular company account, share company-paid AI models with live spending limits, and run code inside identical cloud workspaces. You can also connect a team GPU server or an engineer's own laptop folder, pull in company Slack channels, GitHub repos, and shared inboxes, record calls without meeting bots, and handle offboarding, backups, and upgrades safely.</p>
         <div class="hero-chips">
           <span class="chip">3–50 person sweet spot</span>
           <span class="chip">Zero external databases</span>
@@ -799,7 +834,7 @@
       <details class="toc-mobile">
         <summary>Table of contents</summary>
         <ul class="toc-list">
-          <li><a href="#mental-model">Architecture &amp; Mental Model</a></li>
+          <li><a href="#mental-model">How the Pieces Fit Together</a></li>
           <li><a href="#step-1">1. Launch Your Team Hub (15 Minutes)</a></li>
           <li><a href="#step-2">2. First Sign-In &amp; Team Setup Wizard</a></li>
           <li><a href="#step-3">3. Company AI Gateway, Budgets &amp; Tool Vault</a></li>
@@ -815,18 +850,20 @@
 
       <!-- ================================================================ -->
       <section class="step" id="mental-model">
-        <h2>Architecture &amp; Mental Model</h2>
-        <p>A team Chattering deployment separates control-plane state, compute execution, and auxiliary AI services into three clean layers:</p>
+        <h2>How the Pieces Fit Together</h2>
+        <p>A team Chattering installation separates the coordination server, the machines that run code, and the optional speech and search services into <strong>three clean layers</strong>.</p>
+        <p>In front of everything sits <strong>Caddy</strong>, a web server that acts as your front door on the internet. It fetches your site's security certificate automatically—giving browsers the padlock icon (HTTPS for pages and WSS for live two-way updates)—and hands traffic safely to Chattering inside the server.</p>
+        <p>Behind Caddy runs the <strong>Team Hub</strong>: a single Node.js program backed by <strong>SQLite</strong>, a fast database kept in ordinary files on disk so you never have to run a separate database server. Chattering opens SQLite in Write-Ahead Logging (<strong>WAL</strong>) mode so many teammates can read at once while writes are happening.</p>
 
         <div class="arch-diagram" role="region" aria-label="Three-layer Chattering Team Hub architecture">
-          <div class="arch-edge">HTTPS / WSS Termination (Caddy · ports 80 &amp; 443 · unbuffered SSE &amp; WebSockets)</div>
+          <div class="arch-edge">Front Door: Caddy (ports 80 &amp; 443 · automatic HTTPS, unbuffered live streaming &amp; WebSockets)</div>
           <div class="arch-arrow" aria-hidden="true">▼</div>
           <div class="arch-hub">
-            <div class="arch-hub-title">1. Team Hub (“Brain”) — Single Node.js + SQLite WAL Control Plane</div>
+            <div class="arch-hub-title">1. Team Hub (“Brain”) — Single Node.js + SQLite WAL Server</div>
             <ul>
-              <li>OIDC SSO + live group sync + one-click instant offboarding + append-only secret-scrubbed audit log</li>
-              <li>Company AI Gateway (short-lived <code>cgw_...</code> grants, live multi-dimensional budgets &amp; runaway circuit breakers)</li>
-              <li>Write-only AES-256-GCM vaults (company AI keys, strictly private personal tool tokens, project dev secrets)</li>
+              <li>Company sign-in (OIDC SSO), live group sync, one-click offboarding, and secret-scrubbed audit log</li>
+              <li>Company AI Gateway (short-lived <code>cgw_...</code> passes, live budgets, and runaway circuit breakers)</li>
+              <li>Encrypted write-only vaults (company AI keys, private personal work tokens, and project dev secrets)</li>
               <li>Two-lane Signals &amp; Automations with a hard wall between <strong>Personal · Private</strong> and <strong>Team · Shared</strong></li>
             </ul>
           </div>
@@ -835,38 +872,39 @@
             <div class="arch-box">
               <h4>2a. Cloud Compute (“Hands”)</h4>
               <ul>
-                <li>Git-tracked <code>.chattering/env.json</code> / Devcontainer / Dockerfile / Nix recipes</li>
-                <li>Isolated worktrees in Docker, Podman, or Linux <code>bwrap</code></li>
-                <li>Optional per-person Linux OS accounts on bare-metal VMs</li>
+                <li>Git-tracked <code>.chattering/env.json</code>, Devcontainer, Dockerfile, or Nix recipes</li>
+                <li>Separate git worktrees in Docker, Podman, or Linux <code>bwrap</code></li>
+                <li>Optional per-person Linux accounts on bare-metal VMs</li>
               </ul>
             </div>
             <div class="arch-box">
               <h4>2b. Remote Hands (Optional)</h4>
               <ul>
-                <li>Outbound WSS, zero SSH, zero open inbound ports</li>
-                <li>Shared GPU/build boxes (<code>--mode server</code>, group-scoped)</li>
-                <li>Opt-in employee laptops (<code>--mode laptop</code>, invisible to admins)</li>
+                <li>Outbound WSS, zero SSH keys, zero open inbound ports</li>
+                <li>Shared GPU or build boxes (<code>--mode server</code>, group-scoped)</li>
+                <li>Opt-in laptops (<code>--mode laptop</code>, invisible to admins)</li>
               </ul>
             </div>
             <div class="arch-box">
               <h4>3. Pluggable AI Services</h4>
               <ul>
-                <li>STT, Diarization, TTS &amp; Semantic Search</li>
+                <li>Speech-to-Text, Speaker Diarization, Read Aloud &amp; Semantic Search</li>
                 <li>Day 1 (0 GPUs): OpenAI, Deepgram, ElevenLabs</li>
-                <li>Day 30 (1 GPU): <code>deploy/gpu-services/</code> (~3.1 GB resident VRAM)</li>
+                <li>Day 30 (1 GPU): <code>deploy/gpu-services/</code> (~3.1 GB VRAM at rest)</li>
               </ul>
             </div>
           </div>
         </div>
 
         <h3>Choose Your Hub Topology First</h3>
+        <p>Before you launch, pick how strongly you want the Hub server itself to separate teammates' files:</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Topology</th>
+                <th>Setup Path</th>
                 <th>Setup Time</th>
-                <th>Isolation Model</th>
+                <th>How Teammates Are Isolated</th>
                 <th>Best For</th>
               </tr>
             </thead>
@@ -874,44 +912,47 @@
               <tr>
                 <td><strong>Path A: Docker Compose + Caddy</strong><br><code>deploy/server/docker-compose.yml</code></td>
                 <td>~5–15 min</td>
-                <td>Non-root container user (<code>chattering</code>, UID 990, <code>cap_drop: ALL</code>) + <code>isolation: per-person</code> + <code>workspace-only</code> + Cloud Project Envs &amp; Remote Hands</td>
-                <td>Fastest cloud VM deployment with zero host package management</td>
+                <td>Runs inside a container as a non-root user (<code>chattering</code>, UID 990, <code>cap_drop: ALL</code>), paired with <code>isolation: per-person</code>, <code>provisioningMode: workspace-only</code>, Cloud Project Envs, and Remote Hands</td>
+                <td>Fastest cloud VM setup; nothing to install on the host; teams running code in containers or sandboxes</td>
               </tr>
               <tr>
                 <td><strong>Path B: Bare-Metal / Linux VM systemd</strong><br><code>deploy/server/install-server.sh</code></td>
                 <td>~10–15 min</td>
-                <td>Full <strong>Unprivileged Hub</strong> (<code>CHATTERING_UNPRIVILEGED_HUB=1</code>): dedicated <code>chattering</code> system user, root-owned <code>chattering-as</code>, per-person Linux OS accounts (<code>%chattering-people</code>)</td>
-                <td>Strict OS-level multi-tenant filesystem walls where the Hub process cannot read any <code>/home/*</code></td>
+                <td>Full <strong>Unprivileged Hub</strong> (<code>CHATTERING_UNPRIVILEGED_HUB=1</code>): dedicated <code>chattering</code> system user, root-owned <code>/usr/local/bin/chattering-as</code>, and a separate real Linux account (<code>%chattering-people</code>) per teammate</td>
+                <td>Strict operating-system walls where the Hub process itself cannot read anyone's <code>/home/*</code> folder</td>
               </tr>
               <tr>
                 <td><strong>Path C: One-Paste Cloud-Init</strong><br><code>deploy/server/cloud-init.yaml</code></td>
                 <td>~5 min hands-off</td>
-                <td>Same as Path B + UFW firewall + automated daily verified backups</td>
-                <td>Fresh Ubuntu 24.04 AWS EC2, GCP Compute Engine, or Hetzner Cloud VMs</td>
+                <td>Same as Path B, plus a pre-configured UFW firewall and daily verified backups (<code>chattering-backup.timer</code>)</td>
+                <td>Brand-new Ubuntu 24.04 VMs on AWS EC2, GCP Compute Engine, or Hetzner Cloud</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="callout">
-          <div class="callout-title">Honest trade-off: Docker vs. Bare-Metal OS accounts</div>
-          <p>Inside Docker Compose (<code>CHATTERING_UNPRIVILEGED_HUB=0</code>), an unprivileged container (<code>no-new-privileges:true</code>) cannot run host <code>sudo chattering-as</code> across multiple Linux users. Docker isolates Hub state from host homes and isolates per-person compute via Cloud Project Environments and Remote Hands. Choose <strong>Path B</strong> or <strong>Path C</strong> if you want per-person kernel UID isolation on the Hub host itself.</p>
+          <div class="callout-title">An honest distinction: Docker vs. Bare-Metal Linux accounts</div>
+          <p>A Docker container seals Chattering in its own box and strips extra privileges (<code>no-new-privileges:true</code>), so when you run Docker Compose (<code>CHATTERING_UNPRIVILEGED_HUB=0</code>) the container cannot call <code>sudo chattering-as</code> on the host to switch between separate Linux users. Docker still isolates Hub state from host home folders and separates coding work through Cloud Project Environments and Remote Hands. Choose <strong>Path B</strong> or <strong>Path C</strong> if you want hard Linux kernel user-ID (UID) walls between employees right on the Hub host itself.</p>
         </div>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-1">
         <h2>Step 1 — Launch Your Team Hub (15 Minutes)</h2>
+
         <h3>Prerequisites (All Paths)</h3>
         <ul>
-          <li>A Linux VM or bare-metal server (Ubuntu 24.04 LTS / Debian 12+, x86_64 or arm64; 2–4 vCPU and 4–8 GB RAM to start).</li>
-          <li>A DNS <code>A</code> / <code>AAAA</code> record pointing your chosen domain (e.g. <code>chattering.yourcompany.com</code>) to the server's public IP.</li>
-          <li><strong>Firewall / Security Group:</strong> allow <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (or VPN). <strong>Never expose port <code>7433</code> or <code>7435</code> directly to the public internet.</strong></li>
+          <li><strong>A Linux server or virtual machine:</strong> Ubuntu 24.04 LTS or Debian 12+ (x86_64 or arm64). Starting with 2–4 vCPU and 4–8 GB of RAM is plenty; give it more CPU and memory if you plan to run local Docker project workspaces on the same box.</li>
+          <li><strong>A domain name:</strong> Point your chosen domain (using a DNS <code>A</code> or <code>AAAA</code> record for an address like <code>chattering.yourcompany.com</code>) to the server's public IP address.</li>
+          <li><strong>Firewall rules:</strong> Open <code>80/tcp</code> (domain check and HTTPS redirect), <code>443/tcp</code> (HTTPS and WebSockets), <code>443/udp</code> (HTTP/3), and <code>22/tcp</code> (SSH for host admin, or keep SSH on a private VPN). <strong>Never expose port <code>7433</code> or <code>7435</code> to the public internet.</strong> Both paths keep internal ports private behind Caddy.</li>
         </ul>
 
         <h3>Path A — Docker Compose + Caddy Automatic HTTPS (Fastest)</h3>
+        <p>This path only needs Docker Engine and Docker Compose v2 on the server. First, download the repository and create a private <code>.env</code> file (<code>chmod 0600</code> restricts reading to your user).</p>
+        <p>Chattering encrypts secrets in four separate vaults—project dev secrets, auxiliary AI service keys, company AI gateway keys, and company connector tokens—so generate four distinct 32-byte random master keys (64 hex characters each):</p>
         <div class="code-wrap">
-          <div class="code-head"><span>bash — clone &amp; initialize .env</span><button type="button" class="copy-btn">Copy</button></div>
+          <div class="code-head"><span>bash — clone, initialize .env &amp; generate vault keys</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>git clone https://github.com/MaximeRivest/chattering.git
 cd chattering/deploy/server
 cp .env.example .env
@@ -923,60 +964,79 @@ for k in CHATTERING_ENV_VAULT_KEY CHATTERING_SECRETS_KEY CHATTERING_AI_GATEWAY_K
 done</code></pre>
         </div>
 
-        <p>Edit <code>.env</code> with your domain, email, vault keys, and optional Day-1 cloud API keys:</p>
+        <p>Edit <code>.env</code> with your domain, email, vault keys, and any optional Day-1 cloud AI keys. Setting <code>CHATTERING_DRAIN_GRACE_MS=3000</code> gives live requests three seconds to finish cleanly whenever Caddy or Docker restarts the server:</p>
         <div class="code-wrap">
           <div class="code-head"><span>deploy/server/.env</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>CHATTERING_DOMAIN=chattering.yourcompany.com
 CADDY_EMAIL=ops@yourcompany.com
 CHATTERING_PUBLIC_URL=https://chattering.yourcompany.com
 CHATTERING_ALLOWED_HOSTS=chattering.yourcompany.com
+
+# Recommended behind Caddy / load balancers for zero-drop drain on restart
 CHATTERING_DRAIN_GRACE_MS=3000
 
-# Back up .env separately in your team password manager or KMS
+# Vault master keys (back up .env separately in your team password manager or KMS!)
 CHATTERING_ENV_VAULT_KEY=&lt;64-hex&gt;
 CHATTERING_SECRETS_KEY=&lt;64-hex&gt;
 CHATTERING_AI_GATEWAY_KEY=&lt;64-hex&gt;
 CHATTERING_CONNECTORS_KEY=&lt;64-hex&gt;
 
-# Optional Day-1 Cloud AI Services (can also be added in Settings -> AI services)
+# Optional Day-1 Cloud AI Service keys (can also be added in Settings -&gt; AI services)
 OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 DEEPGRAM_API_KEY=
 ELEVENLABS_API_KEY=</code></pre>
         </div>
 
-        <p>Launch the stack, verify <code>/health</code> and <code>/ready</code> on loopback, and read your bootstrap owner token:</p>
+        <p>Start the stack, test Chattering on <strong>loopback</strong> (<code>127.0.0.1</code>—the server's private address for talking only to itself), and print your one-time bootstrap owner token:</p>
         <div class="code-wrap">
-          <div class="code-head"><span>bash — start &amp; verify</span><button type="button" class="copy-btn">Copy</button></div>
+          <div class="code-head"><span>bash — start, verify &amp; print bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>docker compose up -d --build
 docker compose ps
-curl -fsS http://127.0.0.1:7433/health   # -> {"ok":true}
-curl -fsS http://127.0.0.1:7433/ready    # -> {"ok":true,"ready":true,"draining":false,"activeRuns":0}
+curl -fsS http://127.0.0.1:7433/health   # -&gt; {"ok":true}
+curl -fsS http://127.0.0.1:7433/ready    # -&gt; {"ok":true,"ready":true,"draining":false,"activeRuns":0}
 docker compose exec chattering cat /var/lib/chattering/cache/lan-token</code></pre>
         </div>
+        <p><code>/health</code> confirms the server process is alive; <code>/ready</code> confirms it is ready to accept traffic and shows how many agent runs are active.</p>
 
         <h3>Path B — Bare-Metal / Linux VM systemd (<code>install-server.sh</code>, Unprivileged Hub)</h3>
-        <p><code>deploy/server/install-server.sh</code> idempotently creates the dedicated <code>chattering</code> system account (UID &lt; 1000, <code>/usr/sbin/nologin</code>, excluded from <code>chattering-people</code> and <code>sudo</code>), provisions <code>/var/lib/chattering/{config,data,cache,notes,people,runtime}</code>, installs root-owned <code>/usr/local/bin/chattering-as</code> and a <code>visudo</code>-validated <code>/etc/sudoers.d/chattering</code> rule, writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>), enables <code>chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with <code>flush_interval -1</code> for unbuffered SSE and WebSockets, and runs <code>node scripts/hub-status.js</code>.</p>
+        <p>On Ubuntu, Debian, or RHEL/Fedora, <code>deploy/server/install-server.sh</code> sets up a full <strong>Unprivileged Hub</strong> managed by <code>systemd</code> (Linux's built-in service manager that keeps programs running in the background and restarts them after a reboot). The script is safe to re-run (idempotent) at any time.</p>
+        <ul>
+          <li>Creates a locked-down <code>chattering</code> system user (UID &lt; 1000, login shell <code>/usr/sbin/nologin</code>, kept out of <code>chattering-people</code> and <code>sudo</code>) so the web server cannot open anyone's <code>/home</code> folder.</li>
+          <li>Installs Node.js 24 if needed and sets up <code>/var/lib/chattering/{config,data,cache,notes,people,runtime}</code> with tight <code>0700</code>/<code>0755</code> permissions and fine-grained Linux permission rules (POSIX ACLs).</li>
+          <li>Installs a small root-owned launcher at <code>/usr/local/bin/chattering-as</code> (<code>0755</code>) and a <code>visudo</code>-checked <code>/etc/sudoers.d/chattering</code> rule so each person's tools run strictly under <em>their own</em> Linux account.</li>
+          <li>Writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>), enables <code>/etc/systemd/system/chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with unbuffered live streaming (<code>flush_interval -1</code>) and WebSockets, and runs <code>scripts/hub-status.js</code>.</li>
+        </ul>
 
         <div class="code-wrap">
           <div class="code-head"><span>bash — bare-metal systemd install</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>git clone https://github.com/MaximeRivest/chattering.git /opt/chattering
 cd /opt/chattering
 
-# Optional preview first:
+# Optional: inspect planned actions without modifying the host
 sudo bash deploy/server/install-server.sh \
-  --app-dir /opt/chattering --hub-dir /var/lib/chattering \
-  --domain chattering.yourcompany.com --email ops@yourcompany.com \
-  --with-caddy --dry-run
+  --app-dir /opt/chattering \
+  --hub-dir /var/lib/chattering \
+  --domain chattering.yourcompany.com \
+  --email ops@yourcompany.com \
+  --with-caddy \
+  --dry-run
 
-# Real install:
+# Run the real install
 sudo bash deploy/server/install-server.sh \
-  --app-dir /opt/chattering --hub-dir /var/lib/chattering \
-  --domain chattering.yourcompany.com --email ops@yourcompany.com \
+  --app-dir /opt/chattering \
+  --hub-dir /var/lib/chattering \
+  --domain chattering.yourcompany.com \
+  --email ops@yourcompany.com \
   --with-caddy</code></pre>
         </div>
 
-        <p>Verify liveness, readiness, unprivileged-hub status, and read the owner token:</p>
+        <div class="callout">
+          <div class="callout-title">Double-check vault keys and graceful drain</div>
+          <p>Inspect <code>/etc/chattering/env</code> after installing to verify that all four vault master keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, and <code>CHATTERING_CONNECTORS_KEY</code>) live there instead of inside <code>/var/lib/chattering</code> (generate any missing one with <code>openssl rand -hex 32</code>). Add <code>CHATTERING_DRAIN_GRACE_MS=3000</code> for zero-drop restarts behind Caddy, then run <code>sudo systemctl restart chattering</code>.</p>
+        </div>
+
+        <p>Check health, run the unprivileged-hub self-check as the <code>chattering</code> user, and read your bootstrap owner token:</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — verify &amp; read bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>curl -fsS http://127.0.0.1:7433/health
@@ -992,106 +1052,119 @@ sudo -u chattering env \
 sudo cat /var/lib/chattering/cache/lan-token</code></pre>
         </div>
 
-        <p>To add a per-person Linux OS account (including the owner in Unprivileged Hub mode) and grant the Hub read-only ACL access to their transcript dropbox:</p>
+        <p>To give a teammate their own Linux account (including yourself as owner in Unprivileged Hub mode) and grant the Hub read-only permission (<code>setfacl</code>) to their transcript folder alone:</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — provision Linux OS account</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>sudo useradd -m -G chattering-people alice
 sudo install -d -o alice -g alice -m 0750 /var/lib/chattering/people/alice/sessions
 sudo setfacl -m u:chattering:rX /var/lib/chattering/people/alice /var/lib/chattering/people/alice/sessions</code></pre>
         </div>
-        <p>Then link <code>alice</code> under <span class="ui">Settings → people</span> (or automate via <code>provisioningMode: os-account-helper</code> in Step 2).</p>
+        <p>Then link <code>alice</code> under <span class="ui">Settings → people</span>—or automate account creation on first company sign-in using <code>provisioningMode: os-account-helper</code> in Step 2.</p>
 
-        <h3>Path C — One-Paste Cloud-Init (AWS / GCP / Hetzner)</h3>
-        <p>Edit <code>deploy/server/cloud-init.yaml</code> to replace <code>chattering.example.com</code> and <code>ops@example.com</code>, then paste it into EC2 User Data, GCP <code>user-data</code>, or Hetzner Cloud-Init on a fresh Ubuntu 24.04 VM. It configures UFW (<code>22</code>, <code>80</code>, <code>443</code> only), runs <code>install-server.sh --with-caddy</code>, and enables daily verified backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>.</p>
+        <h3>Path C — One-Paste Cloud-Init (AWS EC2 / GCP / Hetzner)</h3>
+        <p>Cloud-Init is a startup script that cloud providers run automatically the first time a fresh virtual machine boots. Open <code>deploy/server/cloud-init.yaml</code>, replace <code>chattering.example.com</code> and <code>ops@example.com</code> under <code>/etc/chattering/bootstrap.conf</code>, and paste the file into AWS EC2 User Data, GCP <code>user-data</code> metadata, or Hetzner Cloud-Init on a new Ubuntu 24.04 LTS VM.</p>
+        <p>Wait 3 to 5 minutes for installation to finish, then SSH in and verify. Cloud-Init also enables Ubuntu's UFW firewall (allowing only <code>22/tcp</code>, <code>80/tcp</code>, <code>443/tcp</code>, and <code>443/udp</code>) and schedules daily verified online backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>:</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — inspect cloud-init result (~3–5 min after boot)</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>sudo systemctl status chattering caddy chattering-backup.timer --no-pager
+          <pre><code>tail -n 40 /var/log/cloud-init-output.log
+sudo systemctl status chattering caddy chattering-backup.timer --no-pager
+curl -fsS http://127.0.0.1:7433/health &amp;&amp; echo ""
+curl -fsS http://127.0.0.1:7433/ready &amp;&amp; echo ""
 sudo cat /var/lib/chattering/cache/lan-token</code></pre>
         </div>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-2">
-        <h2>Step 2 — First Sign-In &amp; Team Setup Wizard</h2>
+        <h2>Step 2 — First Sign-In and Team Setup Wizard</h2>
         <ol>
-          <li>Open <code>https://chattering.yourcompany.com</code>, paste the bootstrap token into <span class="ui">token</span>, and click <span class="ui">open Chattering</span>.</li>
+          <li>Open <code>https://chattering.yourcompany.com</code>, paste the bootstrap owner token from Step 1 into <span class="ui">token</span>, and click <span class="ui">open Chattering</span>. A browser cookie keeps you signed in. <em>(On a bare-metal Unprivileged Hub, link your own Linux account under <span class="ui">Settings → people</span> right after Team settings.)</em></li>
           <li>Open <span class="ui">Settings</span> (press <code>,</code> or click your initials) and choose <span class="ui">team</span> in the left sidebar.</li>
-          <li>Inspect the 6-card <span class="ui">Deployment &amp; readiness checklist</span> at the top (<code>Public domain &amp; HTTPS</code>, <code>Hub &amp; tenant isolation</code>, <code>Company SSO (OIDC)</code>, <code>AI model providers &amp; auxiliary services</code>, <code>Cloud project environments</code>, <code>Backups &amp; SQLite WAL health</code>).</li>
+          <li>Review the six live checks in the <span class="ui">Deployment &amp; readiness checklist</span> at the top: <code>Public domain &amp; HTTPS</code>, <code>Hub &amp; tenant isolation</code>, <code>Company SSO (OIDC)</code>, <code>AI model providers &amp; auxiliary services</code>, <code>Cloud project environments</code>, and <code>Backups &amp; SQLite WAL health</code>.</li>
         </ol>
 
-        <h3>Connect Your Identity Provider (OIDC)</h3>
+        <h3>Connect Your Company Sign-In (OIDC SSO)</h3>
+        <p>Single Sign-On (<strong>SSO</strong>) lets teammates log in with their existing company email rather than another password. The service that verifies who they are—Google Workspace, Okta, Microsoft Entra ID, Keycloak, or Authentik—is your <strong>Identity Provider</strong> (IdP), and <strong>OpenID Connect (OIDC)</strong> is the standard way web apps talk to it.</p>
         <p>In the <span class="ui">Team setup wizard</span> card:</p>
         <ol>
-          <li>Confirm <span class="ui">Public HTTPS URL</span> (locked if <code>CHATTERING_PUBLIC_URL</code> is set in env) and click <span class="ui">Copy</span> beside <span class="ui">OIDC Redirect URI</span> (<code>https://chattering.yourcompany.com/auth/sso/callback</code>).</li>
-          <li>Register that Redirect URI in your IdP:
+          <li>Confirm <span class="ui">Public HTTPS URL</span> (locked automatically when <code>CHATTERING_PUBLIC_URL</code> is set in your server environment) and click <span class="ui">Copy</span> beside <span class="ui">OIDC Redirect URI</span> (<code>https://chattering.yourcompany.com/auth/sso/callback</code>)—the exact return address your Identity Provider sends people back to after sign-in.</li>
+          <li>Register that Redirect URI in your provider:
             <ul>
-              <li><strong>Google Workspace:</strong> OAuth 2.0 Web Client · Issuer <code>https://accounts.google.com</code></li>
-              <li><strong>Okta:</strong> OIDC Web App · Issuer <code>https://&lt;your-org&gt;.okta.com/oauth2/default</code></li>
-              <li><strong>Microsoft Entra ID:</strong> App Registration · Issuer <code>https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0</code></li>
-              <li><strong>Keycloak / Authentik:</strong> Standard OIDC client with <code>openid email profile</code> + group claim</li>
+              <li><strong>Google Workspace:</strong> Google Cloud Console → APIs &amp; Services → Credentials → OAuth 2.0 Client ID (Web application) · Issuer <code>https://accounts.google.com</code></li>
+              <li><strong>Okta:</strong> Admin Console → Applications → OIDC Web Application · Issuer <code>https://&lt;your-org&gt;.okta.com/oauth2/default</code> (or custom auth server)</li>
+              <li><strong>Microsoft Entra ID:</strong> App registrations → Web redirect URI · Issuer <code>https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0</code></li>
+              <li><strong>Keycloak / Authentik:</strong> Standard OIDC client with <code>openid email profile</code> scopes and a groups claim mapping</li>
             </ul>
           </li>
-          <li>Set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span> and optionally set a <span class="ui">Default monthly limit ($ est.)</span>.</li>
-          <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients), <span class="ui">Allowed email domains</span> (e.g. <code>yourcompany.com</code>), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span>.</li>
-          <li>Pick <span class="ui">SSO provisioning mode</span>:
+          <li>Set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span> and optionally enter a starting <span class="ui">Default monthly limit ($ est.)</span> (you can set daily, monthly, project, and group caps in Step 3).</li>
+          <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients that do not use a shared secret), <span class="ui">Allowed email domains</span> (e.g. <code>yourcompany.com</code>—strongly recommended so external accounts cannot sign in), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>, range <code>1–720</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span> (e.g. <code>chattering-admins, ops</code>).</li>
+          <li>Pick <span class="ui">SSO provisioning mode</span> for what happens on a new teammate's first sign-in:
             <ul>
-              <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose &amp; Cloud Project Envs; no Linux OS account needed.</li>
-              <li><code>manual-link</code> — Flags new users as <code>OS account needed</code> until an admin links them in <span class="ui">Settings → people</span>.</li>
-              <li><code>os-account-helper</code> — Invokes a root-vetted executable (<code>CHATTERING_OS_PROVISION_HELPER</code>) via <code>execFile</code> (no shell, 15s timeout).</li>
+              <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose and Cloud Project Environments; teammates start working right away with no Linux account needed on the Hub host.</li>
+              <li><code>manual-link</code> — Adds the person with an amber <code>OS account needed</code> badge until an admin links their Linux account under <span class="ui">Settings → people</span>.</li>
+              <li><code>os-account-helper</code> — Launches a root-vetted executable (<span class="ui">OS provisioning helper path</span> or <code>CHATTERING_OS_PROVISION_HELPER</code>) directly via <code>execFile</code>—never through a shell—with a 15-second timeout, piping <code>{ action: "provision", userId, name, email, groups, sub, issuer }</code> on stdin and reading <code>{ ok: true, account, models }</code> on stdout.</li>
             </ul>
           </li>
-          <li>Check <span class="ui">Auto-provision new teammates on first SSO sign-in</span>, keep <span class="ui">Sync OIDC groups claim into Chattering team groups on every sign-in</span> checked, and check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> (<code>/auth/sso/backchannel-logout</code>) if supported by your IdP.</li>
-          <li>Click <span class="ui">Test SSO Discovery</span> to run a live uncached <code>.well-known/openid-configuration</code> + JWKS signing key verification, then click <span class="ui">Save Team Configuration</span>.</li>
+          <li>Check <span class="ui">Auto-provision new teammates on first SSO sign-in</span> and keep <span class="ui">Sync OIDC groups claim into Chattering team groups on every sign-in</span> checked so GPU node policies and team signals stay synced with your company directory. If your provider supports RFC 8936 Back-Channel Logout (Okta, Keycloak, Authentik, Entra ID), check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> and register <code>https://chattering.yourcompany.com/auth/sso/backchannel-logout</code> so sign-outs and suspensions reach Chattering immediately.</li>
+          <li>Click <span class="ui">Test SSO Discovery</span>. Chattering runs a live, uncached check of <code>&lt;issuer&gt;/.well-known/openid-configuration</code> and verifies the provider's public signing keys at <code>jwks_uri</code> (<code>RS256/384/512</code>, <code>PS256/384</code>, <code>ES256/384</code>, <code>EdDSA</code>). Once it reports green (<code>✓ ... signing key(s)</code>), click <span class="ui">Save Team Configuration</span>.</li>
         </ol>
+        <p>Open a private browser window to <code>https://chattering.yourcompany.com</code> and verify your SSO button (<code>Sign in with Acme SSO</code>) appears immediately.</p>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-3">
-        <h2>Step 3 — Company AI Gateway, Budgets &amp; Personal Tool Credentials</h2>
-        <h3>Admin Path: Settings → company AI gateway</h3>
+        <h2>Step 3 — Company AI Gateway, Budgets, and Personal Tool Credentials</h2>
+        <p>Chattering keeps <strong>company-paid AI keys</strong> (managed by admins and never exposed to workspaces) strictly separate from <strong>personal work tokens</strong> like GitHub or Linear keys (owned solely by each engineer and invisible even to Hub admins).</p>
+
+        <h3>Part A — Admin: Pooled Company Keys and Circuit Breakers</h3>
+        <p>Open <span class="ui">Settings → company AI gateway</span>.</p>
         <ol>
-          <li>Under <span class="ui">Pooled company AI providers</span>, pick a <span class="ui">Provider type</span> (<code>Anthropic</code>, <code>OpenAI</code>, <code>Google Gemini API</code>, <code>Google Vertex AI</code>, <code>OpenRouter</code>, <code>AWS Bedrock (Compatible)</code>, <code>OpenAI-Compatible Endpoint</code>, or <code>Anthropic-Compatible Endpoint</code>), paste the company API key, click <span class="ui">Test connection</span>, and click <span class="ui">Save provider</span>. Use <span class="ui">Test</span>, <span class="ui">Edit / Rotate</span>, or <span class="ui">Remove</span> on saved rows later.</li>
+          <li>Under <span class="ui">Pooled company AI providers</span>, pick a <span class="ui">Provider type</span> (<code>Anthropic</code>, <code>OpenAI</code>, <code>Google Gemini API</code>, <code>Google Vertex AI</code>, <code>OpenRouter</code>, <code>AWS Bedrock (Compatible)</code>, <code>OpenAI-Compatible Endpoint</code> [LiteLLM, Azure OpenAI, vLLM, Groq, Ollama], or <code>Anthropic-Compatible Endpoint</code>), confirm <span class="ui">Provider ID</span>, <span class="ui">Display label</span>, <span class="ui">Default model (optional)</span>, and <span class="ui">Upstream Base URL</span>, paste the <span class="ui">Company API Key</span> (encrypted with AES-256-GCM in <code>DATA_DIR/ai-gateway/providers.enc.json</code>, mode <code>0600</code>, write-only), click <span class="ui">Test connection</span>, and click <span class="ui">Save provider</span>. On saved rows, use <span class="ui">Test</span>, <span class="ui">Edit / Rotate</span>, or <span class="ui">Remove</span> any time.</li>
           <li>Under <span class="ui">Billing mode &amp; multi-dimensional budgets</span>, select <span class="ui">Default billing mode</span>:
             <ul>
-              <li><code>byo-own</code> — Teammates use personal harness logins untouched (default on fresh installs).</li>
-              <li><code>hybrid</code> — Company-pooled gateway for allowed providers, while personal BYO plans still coexist.</li>
-              <li><code>company-pool</code> — Company-pooled gateway across all 5 harnesses (<code>pi</code>, <code>claude</code>, <code>codex</code>, <code>agy</code>, <code>muse</code>).</li>
+              <li><code>BYO personal subscriptions (off)</code> (<code>byo-own</code>) — Default on fresh installs; teammates bring their own (BYO) local harness logins untouched.</li>
+              <li><code>Hybrid (company pool + personal BYO)</code> (<code>hybrid</code>) — Routes allowed providers through the company gateway while letting engineers keep personal Claude, ChatGPT, or Antigravity plans alongside it.</li>
+              <li><code>Company pool only (all 5 harnesses)</code> (<code>company-pool</code>) — Sends all five harnesses (<code>pi</code>, <code>claude</code>, <code>codex</code>, <code>agy</code>, <code>muse</code>) through the Company AI Gateway and turns off personal BYO overrides where supported.</li>
             </ul>
-            Set Company, Default person, and Default project daily/monthly USD caps and click <span class="ui">Save budgets &amp; billing policy</span>. (Per-person, per-project, and per-group overrides are also enforced via <code>PUT /api/ai-gateway/budgets</code>.)
+            Set <span class="ui">Company daily cap (USD)</span>, <span class="ui">Company monthly cap (USD)</span>, <span class="ui">Default person daily (USD)</span>, <span class="ui">Default person monthly (USD)</span>, <span class="ui">Default project daily (USD)</span>, and <span class="ui">Default project monthly (USD)</span>, then click <span class="ui">Save budgets &amp; billing policy</span>. Per-group, per-person, and per-project overrides are also supported via <code>PUT /api/ai-gateway/budgets</code> (and individual monthly caps can be edited in <span class="ui">Settings → team</span>).
           </li>
-          <li>Under <span class="ui">Mid-run circuit breakers</span>, keep <span class="ui">Enable live mid-run circuit breakers &amp; runaway-loop protection</span> checked (defaults: 80% soft warning, $15/run, 120 calls/run, 30 calls/min, 5 identical errors, 8 identical requests/min) and click <span class="ui">Save circuit breakers</span>.</li>
+          <li>Under <span class="ui">Mid-run circuit breakers</span>, keep <span class="ui">Enable live mid-run circuit breakers &amp; runaway-loop protection</span> checked. Like electrical breakers in a house, these stop a stuck or runaway turn immediately. Defaults: <span class="ui">Soft warning (%)</span> <code>80</code>, <span class="ui">Max single-run USD</span> <code>15</code>, <span class="ui">Max calls per run</span> <code>120</code>, <span class="ui">Max calls / minute / run</span> <code>30</code>, <span class="ui">Identical errors cutoff</span> <code>5</code>, and <span class="ui">Identical requests / min</span> <code>8</code>. Click <span class="ui">Save circuit breakers</span>.</li>
         </ol>
 
         <div class="callout privacy">
-          <div class="callout-title">Agents never see raw company API keys</div>
-          <p>For each eligible turn, the Hub mints a short-lived, memory-only scoped grant (<code>cgw_&lt;48-char base64url&gt;</code>, 288 bits of entropy) bound to the user, project, groups, run, and harness. Only <code>cgw_...</code> enters the agent's environment. The Hub loopback proxy swaps it for the real key strictly in memory, taps SSE/WebSocket usage into <code>DATA_DIR/ai-gateway/spend.db</code>, aborts runaway loops with HTTP <code>429</code>, and revokes the grant when the turn settles or the user is offboarded.</p>
+          <div class="callout-title">How Chattering keeps raw company keys out of workspaces</div>
+          <p>When an agent starts a turn, the Hub creates a short-lived, memory-only pass (<code>cgw_&lt;48-char base64url&gt;</code>, with 288 bits of randomness) bound to <code>(userId, projectId, groups, runId, harness, allowedProviders)</code>. Only that <code>cgw_...</code> placeholder enters the agent's environment.</p>
+          <p>Inside the Hub, a private loopback gateway swaps that placeholder for the real company key strictly in memory and streams live replies straight through with zero delay (over one-way Server-Sent Events, or SSE, and two-way WebSockets). Along the way, it logs token spend right away in <code>DATA_DIR/ai-gateway/spend.db</code>, cuts off runaway loops with HTTP <code>429</code>, and deletes the pass the instant the turn finishes or the user is offboarded. Raw keys never touch a sandbox, worktree, container, log, or HTTP response.</p>
         </div>
 
-        <h3>Teammate Path: Settings → my tool credentials</h3>
-        <p>Every engineer configures their own attribution and private tokens once:</p>
+        <p>When non-admin teammates open <span class="ui">Settings → company AI gateway</span>, they see a clean read-only <span class="ui">Your budget standing</span> panel (their own daily and monthly bars, single-run cap, and allowed providers)—never company keys or anyone else's spend.</p>
+
+        <h3>Part B — Every Teammate: Private Tool Credentials and Git Identity</h3>
+        <p>Each engineer visits <span class="ui">Settings → my tool credentials</span> once:</p>
         <ul>
-          <li>Under <span class="ui">Git author identity</span>, enter <span class="ui">Git user.name</span> and <span class="ui">Git user.email</span> → <span class="ui">Save git identity</span> (injected as <code>GIT_AUTHOR_*</code> / <code>GIT_COMMITTER_*</code>).</li>
-          <li>Under <span class="ui">Your personal work tokens</span>, add private tokens for <code>GitHub PAT / OAuth Token</code> (<code>GH_TOKEN</code>, <code>GITHUB_TOKEN</code>), <code>GitLab Personal Access Token</code> (<code>GITLAB_TOKEN</code>, <code>GL_TOKEN</code>), <code>Linear Personal API Key</code> (<code>LINEAR_API_KEY</code>), <code>Jira Personal Token</code> (<code>JIRA_API_TOKEN</code> + email &amp; base URL), or <code>MCP Bearer Token</code> → <span class="ui">Save personal credential</span>.</li>
+          <li>Under <span class="ui">Git author identity</span>, enter your <span class="ui">Git user.name</span> and <span class="ui">Git user.email</span> and click <span class="ui">Save git identity</span>. Chattering injects <code>GIT_AUTHOR_*</code> and <code>GIT_COMMITTER_*</code> into your isolated runs so every commit and PR carries your real name.</li>
+          <li>Under <span class="ui">Your personal work tokens</span>, add tokens for <code>GitHub PAT / OAuth Token</code> (<code>GH_TOKEN</code>, <code>GITHUB_TOKEN</code>), <code>GitLab Personal Access Token</code> (<code>GITLAB_TOKEN</code>, <code>GL_TOKEN</code>), <code>Linear Personal API Key</code> (<code>LINEAR_API_KEY</code>), <code>Jira Personal Token</code> (<code>JIRA_API_TOKEN</code>, plus email and base URL), or <code>MCP Bearer Token</code> (custom safe env var such as <code>MCP_BEARER_NOTION</code>), then click <span class="ui">Save personal credential</span>.</li>
         </ul>
 
         <div class="callout privacy">
           <div class="callout-title">Hard privacy guarantee: invisible even to Hub admins</div>
-          <p>Personal tool credentials are encrypted with per-user AES-256-GCM AAD (<code>chattering-ai-gateway:v1:person:&lt;userId&gt;:&lt;toolKind&gt;:&lt;credId&gt;</code>). The write-only <code>/api/tool-credentials</code> API binds unconditionally to the signed-in caller; passing another <code>userId</code> — even as a Hub owner or admin — returns <code>403 PERSONAL_CREDENTIALS_PRIVATE</code>.</p>
+          <p>Each personal credential is encrypted with AES-256-GCM and cryptographically stamped to its exact owner (via Additional Authenticated Data: <code>chattering-ai-gateway:v1:person:&lt;userId&gt;:&lt;toolKind&gt;:&lt;credId&gt;</code>), so one person's locked secret can never be swapped into another person's account. The write-only <code>/api/tool-credentials</code> route is bound unconditionally to the signed-in caller—even a Hub owner or admin requesting another person's credentials gets <code>403 PERSONAL_CREDENTIALS_PRIVATE</code>.</p>
         </div>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-4">
         <h2>Step 4 — Standardize Project Environments (Default Cloud Compute)</h2>
-        <p>Chattering auto-detects project compute recipes in priority order: <code>.chattering/env.json</code> → <code>.devcontainer/devcontainer.json</code> → <code>.devcontainer.json</code> → <code>Dockerfile</code> → <code>flake.nix</code> → automatic clean <code>worktree-bwrap</code> fallback.</p>
+        <p>Instead of losing hours to “works on my laptop,” check your project's build recipe into git so every teammate and every background automation runs inside the exact same toolchain.</p>
+        <p>Chattering discovers environment recipes in strict priority order: <code>.chattering/env.json</code> → <code>.devcontainer/devcontainer.json</code> → <code>.devcontainer.json</code> → <code>Dockerfile</code> → <code>flake.nix</code> → an automatic clean <code>worktree-bwrap</code> fallback (using a separate git working folder inside <strong>bubblewrap</strong>, a lightweight Linux sandbox tool) so every repository works immediately.</p>
 
-        <h3>1. Drop a Copy-Pasteable <code>.chattering/env.json</code> in Your Repo</h3>
+        <h3>1. Add <code>.chattering/env.json</code> to Your Repository</h3>
         <div class="code-wrap">
-          <div class="code-head"><span>.chattering/env.json (JSONC supported)</span><button type="button" class="copy-btn">Copy</button></div>
+          <div class="code-head"><span>.chattering/env.json (JSONC comments &amp; trailing commas supported)</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>{
   "name": "Acme Web App",
   "driver": "auto",                     // "auto" | "docker" | "podman" | "worktree-bwrap"
-  "image": "node:24-bookworm-slim",     // or "dockerfile": "Dockerfile", "buildContext": "."
+  "image": "node:24-bookworm-slim",     // or use "dockerfile": "Dockerfile", "buildContext": "."
   "setupCommands": [
     "npm ci"
   ],
@@ -1099,7 +1172,7 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
     "NODE_ENV": "development",
     "APP_REGION": "us-east-1"
   },
-  // List NAMES only — inline secret values in git are rejected at validation time
+  // Declare NAMES only — inline secret values in git are rejected!
   "requiredSecrets": [
     "STAGING_API_KEY",
     "DATABASE_URL"
@@ -1117,32 +1190,42 @@ sudo cat /var/lib/chattering/cache/lan-token</code></pre>
     { "name": "npm-cache", "target": "/workspace/.npm-cache" }
   ],
   "idleTimeoutMinutes": 30,
-  "networkMode": "bridge"               // "bridge" | "none" | "host" (host needs admin approval)
+  "networkMode": "bridge"               // "bridge" | "none" | "host" (host requires admin approval)
 }</code></pre>
         </div>
 
-        <p>Recipes are strictly validated: host bind mounts, <code>docker.sock</code>, path traversal, inline secret values, and reserved env overrides (<code>PATH</code>, <code>LD_PRELOAD</code>, <code>NODE_OPTIONS</code>, <code>CHATTERING_TOKEN</code>, etc.) are rejected. Privileged options (<code>privileged: true</code>, <code>networkMode: "host"</code>, <code>capabilities</code>) require explicit admin approval (<span class="ui">Approve for #&lt;shortHash&gt;</span>) cryptographically bound to the recipe's SHA-256 fingerprint.</p>
-
-        <h3>2. Add Write-Only Project Dev Secrets</h3>
-        <p>On the project's <span class="ui">Project Overview</span> page, open the <span class="ui">environment</span> card and expand <span class="ui">Project dev secrets</span>. Project owners and admins enter <code>SECRET_NAME</code> (e.g. <code>STAGING_API_KEY</code>) and <span class="ui">Secret value (write-only)</span> and click <span class="ui">Save secret</span>. Values live encrypted in <code>DATA_DIR/project-envs/secrets.enc.json</code> (<code>0600</code>), are redacted from logs, and enter containers solely via an ephemeral <code>0600</code> <code>--env-file</code> (never CLI <code>argv</code> or <code>--build-arg</code>).</p>
-
-        <h3>3. Launch, Auto-Sleep, Auto-Wake &amp; Non-Destructive Forking</h3>
+        <p>Built-in safety checks run automatically on every recipe:</p>
         <ul>
-          <li>Click <span class="ui">+ Launch workspace</span>, then <span class="ui">Open chat</span> to start a conversation pinned to that isolated branch/worktree (the composer target chip shows <code>⬡ Env ▾</code>).</li>
-          <li><strong>Auto-sleep &amp; auto-wake:</strong> After <code>idleTimeoutMinutes</code> (default 30 min) with no active run, containers sleep automatically while preserving the git worktree and uncommitted edits; the next message transparently wakes the workspace. Manual <span class="ui">Sleep</span>, <span class="ui">Wake</span>, <span class="ui">Logs</span>, and <span class="ui">Destroy</span> buttons are always on the card.</li>
-          <li><strong>Teammate Fork:</strong> Clicking <span class="ui">Fork</span> on Teammate A's workspace snapshots both committed <em>and</em> uncommitted/untracked files using a temporary <code>GIT_INDEX_FILE</code> (<code>refs/chattering-envs/snapshots/&lt;wsId&gt;/&lt;ts&gt;</code>) without touching Teammate A's working tree, handing Teammate B an identical clean workspace.</li>
+          <li><strong>No secrets in git:</strong> Inline secret values in <code>env</code> or <code>buildArgs</code> (or a key/value <code>secrets</code> map) are rejected during validation.</li>
+          <li><strong>No host escape hatches:</strong> Mounting arbitrary host folders (<code>bind</code> mounts), attaching <code>docker.sock</code> or <code>podman.sock</code>, sneaking up directories with <code>..</code>, and overriding reserved variables (<code>PATH</code>, <code>LD_PRELOAD</code>, <code>NODE_OPTIONS</code>, <code>CHATTERING_TOKEN</code>, and similar) are all rejected.</li>
+          <li><strong>Tamper-evident admin approval:</strong> Privileged options (<code>privileged: true</code>, <code>networkMode: "host"</code>, <code>capabilities</code>) stay blocked until a Hub admin clicks <span class="ui">Approve for #&lt;shortHash&gt;</span>. That approval is tied to the recipe's SHA-256 fingerprint, so editing even one line cancels prior approval automatically.</li>
+          <li><strong>Hardened containers by default:</strong> Containers strip all extra Linux privileges (<code>--cap-drop=ALL</code>), set <code>--security-opt=no-new-privileges:true</code>, bind forwarded ports to <code>127.0.0.1</code> only, and disable repository git hooks (<code>core.hooksPath=/dev/null</code>, <code>core.fsmonitor=false</code>, <code>core.sshCommand=/bin/false</code>, <code>protocol.ext.allow=never</code>).</li>
+        </ul>
+
+        <h3>2. Configure Write-Only Project Dev Secrets</h3>
+        <p>On the project's <span class="ui">Project Overview</span> page, locate the <span class="ui">environment</span> card, confirm the detected recipe pill (e.g. <code>.chattering/env.json</code>, <code>#&lt;fingerprint&gt;</code>) and runtime driver (<code>docker</code>, <code>podman</code>, or <code>worktree-bwrap</code>), and expand <span class="ui">Project dev secrets</span>. Project owners and admins enter <code>SECRET_NAME</code> (such as <code>STAGING_API_KEY</code>) and <span class="ui">Secret value (write-only)</span> and click <span class="ui">Save secret</span>.</p>
+        <p>Values are stored encrypted in <code>DATA_DIR/project-envs/secrets.enc.json</code> (<code>0600</code>), never sent back over HTTP, scrubbed from logs, and passed to containers via a short-lived <code>0600</code> <code>--env-file</code> deleted immediately after launch—never passed on command-line <code>argv</code> (where other processes could peek at them) and never baked into images via <code>--build-arg</code>.</p>
+
+        <h3>3. Launch, Auto-Sleep, Auto-Wake, and Teammate Forking</h3>
+        <p>A <strong>git worktree</strong> is a separate working folder linked to the same repository, letting teammates—and delegated subagents—edit files on their own branches side by side without stepping on each other.</p>
+        <ul>
+          <li>Click <span class="ui">+ Launch workspace</span>, then <span class="ui">Open chat</span> to start a conversation tied to that isolated worktree and sandbox (the composer target chip shows <code>⬡ Env ▾</code>). Every workspace and delegated subagent gets its own isolated branch and worktree.</li>
+          <li><strong>Auto-sleep and auto-wake:</strong> After <code>idleTimeoutMinutes</code> (default 30 min) with no active run, containers stop automatically (<code>sleeping</code>) to save RAM and CPU while keeping your worktree, branch, and uncommitted edits intact on disk. Sending your next message wakes the workspace transparently (<code>sleeping → waking → ready</code>). Manual <span class="ui">Sleep</span>, <span class="ui">Wake</span>, <span class="ui">Logs</span>, and <span class="ui">Destroy</span> buttons are always on the card.</li>
+          <li><strong>Non-destructive Teammate Fork:</strong> If Teammate B wants to pick up Teammate A's half-finished branch—<em>including uncommitted and untracked edits</em>—Teammate B clicks <span class="ui">Fork</span> on Teammate A's workspace. Chattering captures the exact folder state using a temporary <code>GIT_INDEX_FILE</code> snapshot (<code>refs/chattering-envs/snapshots/&lt;wsId&gt;/&lt;ts&gt;</code>) without touching Teammate A's checkout or staging area, handing Teammate B an identical clean workspace.</li>
         </ul>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-5">
-        <h2>Step 5 — Plug In GPU Servers &amp; Optional Laptop Bridges (Zero SSH)</h2>
-        <p>The Remote Hands Bridge connects <strong>outbound</strong> over WebSocket (<code>wss://&lt;hub&gt;/api/v2/remote-hands/ws</code>) — zero SSH keys and zero open inbound ports. Outside loopback, the CLI refuses plaintext <code>http://</code> / <code>ws://</code> unless <code>--insecure-ws</code> is explicitly passed (never use <code>--insecure-ws</code> on untrusted networks).</p>
+        <h2>Step 5 — Plug In GPU Servers and Optional Laptop Bridges (Zero SSH)</h2>
+        <p>When a task genuinely needs a shared GPU server, a dedicated build box, or a folder on an engineer's own laptop, Chattering's <strong>Remote Hands Bridge</strong> dials <strong>outbound</strong> to your Hub over an encrypted WebSocket (<code>wss://&lt;hub&gt;/api/v2/remote-hands/ws</code>). That means <strong>zero SSH keys and zero open inbound firewall ports</strong>.</p>
+        <p>Run <code>chattering node ...</code> if <code>chattering</code> is on your <code>PATH</code>, or <code>node /path/to/chattering/chattering-node.js ...</code> directly from a git checkout. Outside <code>localhost</code> and <code>127.0.0.1</code>, the CLI refuses unencrypted <code>http://</code> and <code>ws://</code> URLs unless you explicitly pass <code>--insecure-ws</code> (never use <code>--insecure-ws</code> on an untrusted network).</p>
 
-        <h3>Part A — Shared Team GPU / Build Server (<code>--mode server</code>)</h3>
+        <h3>Part A — Shared Team GPU or Build Server (<code>--mode server</code>)</h3>
+        <p>Run this on your GPU or build server. It works even inside a private office network or cloud VPC behind NAT (where machines can dial out over HTTPS even though outsiders cannot dial in):</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — run on the GPU / build server</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code># Pair (prints an 8-char code valid for 10 min; use `node chattering-node.js` if `chattering` is not on PATH)
+          <pre><code># Prints an 8-char TV pairing code (valid 10 min) and approval link (#remote-node-pair=XXXX-XXXX)
 chattering node pair https://chattering.yourcompany.com \
   --mode server \
   --name gpu-01 \
@@ -1150,194 +1233,251 @@ chattering node pair https://chattering.yourcompany.com \
   --no-browser</code></pre>
         </div>
         <ol>
-          <li>As a <strong>Hub admin</strong>, open <span class="ui">Settings → compute nodes</span>, enter the 8-character code, and click <span class="ui">Inspect code</span>.</li>
-          <li>Choose <span class="ui">Ownership scope</span> → <span class="ui">Team — shared compute node (admin-managed)</span>.</li>
-          <li>To scope the server to an SSO-synced team group (e.g. <code>ml-eng</code>), uncheck <span class="ui">Allow everyone on team (non-guests)</span> and enter <code>ml-eng</code> under <span class="ui">Or restrict to groups (comma-separated)</span>.</li>
-          <li>Click <span class="ui">Approve &amp; Enroll</span>, then start the daemon on the GPU server:</li>
+          <li>As a <strong>Hub admin</strong>, open <span class="ui">Settings → compute nodes</span> (or open the printed link), enter the 8-character code, and click <span class="ui">Inspect code</span> to review the machine's CPUs, RAM, GPUs, and detected harnesses.</li>
+          <li>Under <span class="ui">Ownership scope</span>, select <span class="ui">Team — shared compute node (admin-managed)</span>.</li>
+          <li>To limit access to a specific SSO-synced group (such as <code>ml-eng</code>), uncheck <span class="ui">Allow everyone on team (non-guests)</span> and enter <code>ml-eng</code> under <span class="ui">Or restrict to groups (comma-separated)</span>.</li>
+          <li>Click <span class="ui">Approve &amp; Enroll</span>. The CLI receives its one-time <code>chn_&lt;64-hex&gt;</code> token, saves it to <code>~/.config/chattering/remote-node.json</code> (<code>0600</code>), and exits. Start the persistent background daemon (or wrap it in a <code>systemd</code> service):</li>
         </ol>
         <div class="code-wrap">
           <div class="code-head"><span>bash — start the compute node daemon</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>chattering node run</code></pre>
         </div>
-        <p>Authorized members select the node directly from the composer's execution target chip (<code>◎ Hub ▾</code> → <code>● gpu-01</code>).</p>
+        <p>Members of <code>ml-eng</code> now see <code>● gpu-01</code> in the composer's execution target menu (<code>◎ Hub ▾</code> → <code>gpu-01</code>). Removing someone from <code>ml-eng</code> in your Identity Provider revokes access immediately on their next sign-in or live group sync.</p>
 
         <h3>Part B — Optional Employee Laptop Escape Hatch (<code>--mode laptop</code>)</h3>
+        <p>To let Chattering agents work inside one specific folder on your own laptop, pair as yourself, approve with scope <span class="ui">Personal — exclusively yours (invisible to admins &amp; teammates)</span>, and start the bridge. Local controls talk over an owner-only <code>0600</code> Unix socket (or Windows named pipe), so they work even if the Hub is unreachable:</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — run on the employee's own laptop</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code># Pair with strict client-side folder allowlist &amp; approval cap
+          <pre><code># Pair with a strict folder allowlist and approval cap
 chattering node pair https://chattering.yourcompany.com \
   --mode laptop \
   --allow-dir ~/Projects/app \
   --max-access ask
 
-# After approving in Settings -> compute nodes (Scope: Personal — exclusively yours):
+# After approving in Settings -&gt; compute nodes (Scope: Personal — exclusively yours):
 chattering node run
 
-# Instant local controls (talk to local 0600 control socket, even if Hub is unreachable):
-chattering node status
-chattering node pause
-chattering node resume
-chattering node allow-dir ~/Projects/other</code></pre>
+# Instant local controls (work even if the Hub or Wi-Fi is down):
+chattering node status                      # Show config, connection &amp; active runs
+chattering node pause                       # Immediately block new remote runs (stays paired)
+chattering node resume                      # Allow runs again
+chattering node allow-dir ~/Projects/other  # Add another allowed folder (restart `run` to apply)
+chattering node forget                      # Remove local credentials</code></pre>
         </div>
+        <p><em>Tip: If you already run Chattering's desktop hotkeys helper on your laptop, <code>node hotkeys-device.js ... --with-remote-hands</code> or <code>CHATTERING_LAPTOP_BRIDGE=1</code> runs both in one companion process.</em></p>
 
         <div class="callout privacy">
-          <div class="callout-title">Ironclad Laptop Privacy &amp; Client-Side Rails</div>
+          <div class="callout-title">Ironclad laptop privacy and local safety rails</div>
           <ul>
-            <li><strong>Only the laptop owner can see or reach their laptop:</strong> Hub admins and teammates receive <code>403 PERSONAL_NODE_FORBIDDEN</code> across listing, inspection, pausing, editing, revoking, and execution.</li>
-            <li><strong>Fail-closed allowlist:</strong> <code>--mode laptop</code> with zero <code>--allow-dir</code> denies all path operations. Symlinks, broken symlinks, <code>..</code> traversal, and enclosing <code>.git</code> roots outside <code>--allow-dir</code> are blocked on the laptop itself.</li>
-            <li><strong>Client-enforced access cap:</strong> <code>--max-access look</code> or <code>ask</code> clamps every incoming request on the laptop before reaching the worker.</li>
+            <li><strong>Invisible to admins and teammates:</strong> Personal laptop nodes belong strictly to <code>ownerUserId</code>. Hub admins and teammates receive <code>403 PERSONAL_NODE_FORBIDDEN</code> across listing, inspection, pausing, editing, revoking, and execution.</li>
+            <li><strong>Fail-closed folder allowlist:</strong> Running <code>--mode laptop</code> with zero <code>--allow-dir</code> flags denies every path operation by default. Shortcut links (<code>symlinks</code>), broken links, parent-folder tricks (<code>..</code>), and outer <code>.git</code> folders outside <code>--allow-dir</code> are blocked right on the laptop.</li>
+            <li><strong>Client-enforced access ceiling:</strong> <code>--max-access look</code> (read-only) or <code>--max-access ask</code> (default; approval required) is enforced on the laptop before a request reaches the local worker—even if the Hub were misconfigured or compromised.</li>
+            <li><strong>Clean lid-close handling:</strong> Heartbeat pings (<code>20s</code>) and a <code>50s</code> silence timeout fail active runs cleanly when a laptop sleeps instead of leaving them stuck, then reconnect automatically with jittered backoff (slightly staggered retries) when it wakes.</li>
           </ul>
         </div>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-6">
-        <h2>Step 6 — Connect Company Slack, GitHub, Email &amp; Safe Team Automations</h2>
-        <p>Open <span class="ui">Automations</span> in the space bar (shortcut <code>Shift+Y</code>, hash <code>#systems</code>). A lane bar at the top enforces an unmistakable privacy wall:</p>
+        <h2>Step 6 — Connect Company Slack, GitHub, Email, and Safe Team Automations</h2>
+        <p>Open <span class="ui">Automations</span> in the left space bar (shortcut <code>Shift+Y</code>, URL hash <code>#systems</code>). A lane bar at the top enforces a hard wall between two separate databases and permission worlds:</p>
 
         <div class="lanes">
           <div class="lane-card personal">
             <span class="lane-badge">Personal · Private</span>
-            <p>Stored strictly in each person's own <code>~/notes/chattering/signals/signals.sqlite</code>. Holds personal email, Slack DMs, Android/Desktop notifications, and personal meetings. <strong>Never enters team memory or team automations.</strong></p>
+            <p>Lives in each person's own <code>~/notes/chattering/signals/signals.sqlite</code> (under their OS account). Holds personal Gmail/IMAP, personal Slack DMs, Android or desktop notifications, and personal meetings. <strong>Strictly private—never enters team memory or team automations.</strong></p>
           </div>
           <div class="lane-card team">
             <span class="lane-badge">Team · Shared</span>
-            <p>Stored in Hub-owned <code>DATA_DIR/team-signals/signals.sqlite</code> (<code>0600</code>). Filtered per viewer's groups and project permissions; guests and walled accounts are always denied. <strong>Slack DMs (<code>im</code>, <code>mpim</code>, <code>D*</code>) are hard-blocked.</strong></p>
+            <p>Lives in Hub-owned <code>DATA_DIR/team-signals/signals.sqlite</code> (<code>0600</code>). Filtered per viewer's group and project permissions; guests and walled accounts are always denied. <strong>Company Slack requests only <code>public_channel,private_channel</code> and hard-blocks DMs (<code>im</code>, <code>mpim</code>, <code>D*</code>, case-insensitive) on both polling and webhooks.</strong></p>
           </div>
         </div>
 
-        <h3>Configure Official Company Connectors</h3>
-        <p>Switch to <span class="ui">Team · Shared</span> → <span class="ui">Company Connectors</span> (tokens are stored write-only in an AES-256-GCM vault):</p>
+        <h3>Connect Official Company Sources</h3>
+        <p>Switch to <span class="ui">Team · Shared</span> → <span class="ui">Company Connectors</span> (admins configure connectors; non-admin teammates see a read-only summary with masked tokens).</p>
+        <p>A <strong>webhook</strong> is a real-time push message sent to your Hub the instant something happens. To prevent forged events, Chattering checks a shared-secret cryptographic seal (<strong>HMAC-SHA256</strong>) on the exact raw bytes received, along with a 5-minute timestamp window (<strong>replay guard</strong>) so old payloads cannot be re-sent.</p>
         <ul>
-          <li><strong><span class="ui">+ Slack App</span>:</strong> Enter Bot OAuth Token (<code>xoxb-…</code>, scopes <code>channels:read</code>, <code>groups:read</code>, <code>channels:history</code>, <code>groups:history</code>, <code>chat:write</code>) and Signing Secret → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span>. Copy the card's signed webhook URL (<code>/api/webhooks/slack/&lt;connectorId&gt;</code>) into Slack Event Subscriptions.</li>
-          <li><strong><span class="ui">+ GitHub App / Org</span>:</strong> Enter Org/App token, Webhook Secret (<code>X-Hub-Signature-256</code>), Organization, and Repos → save and point GitHub Webhooks to <code>/api/webhooks/github/&lt;connectorId&gt;</code>.</li>
-          <li><strong><span class="ui">+ Google Workspace</span> &amp; <span class="ui">+ Microsoft 365</span>:</strong> Connect shared inboxes (e.g. <code>support@yourcompany.com</code>), calendars, and Drive via official OAuth2 / Microsoft Graph polling (deduplicated by RFC <code>Message-ID</code>).</li>
-          <li><strong><span class="ui">+ Linear</span> &amp; <span class="ui">+ Jira</span>:</strong> Linear supports both GraphQL polling and signed webhooks (<code>/api/webhooks/linear/&lt;connectorId&gt;</code>, <code>Linear-Signature</code> + 5-min replay guard); Jira polls via REST <code>/rest/api/3/search/jql</code>.</li>
+          <li><strong><span class="ui">+ Slack App</span>:</strong> Create a Slack App with Bot Token Scopes <code>channels:read</code>, <code>groups:read</code>, <code>channels:history</code>, <code>groups:history</code>, and <code>chat:write</code> (if posting approvals or digests). Enter <span class="ui">Bot OAuth Token (<code>xoxb-…</code>)</span>, <span class="ui">Signing Secret (Events API HMAC)</span>, optional <span class="ui">Channel IDs</span>, <span class="ui">Default Project</span>, <span class="ui">Allowed Groups</span> (blank = all company members), and optional <span class="ui">Channel / Repo → Project Map</span> lines (e.g. <code>#customer-bugs=web-app</code>) → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span>. Copy the card's signed webhook URL (<code>https://chattering.yourcompany.com/api/webhooks/slack/&lt;connectorId&gt;</code>) into Slack <span class="ui">Event Subscriptions → Request URL</span> and subscribe to <code>message.channels</code>, <code>message.groups</code>, and <code>app_mention</code>. Chattering checks <code>X-Slack-Signature</code> (<code>v0=</code> HMAC-SHA256) and <code>X-Slack-Request-Timestamp</code> (±5 min replay guard) on raw bytes before replying to <code>url_verification</code>.</li>
+          <li><strong><span class="ui">+ GitHub App / Org</span>:</strong> Enter your <span class="ui">GitHub App / Org Token</span>, a random <span class="ui">Webhook Secret (<code>X-Hub-Signature-256</code>)</span>, <span class="ui">Organization</span>, and <span class="ui">Repositories</span> (comma-separated <code>owner/repo</code>) → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span>. Paste <code>https://chattering.yourcompany.com/api/webhooks/github/&lt;connectorId&gt;</code> into GitHub <span class="ui">Settings → Webhooks</span> (Content type <code>application/json</code>; events: Issues, Issue comments, Pull requests, Workflow runs).</li>
+          <li><strong><span class="ui">+ Google Workspace</span> &amp; <span class="ui">+ Microsoft 365</span>:</strong> Connect shared inboxes (such as <code>support@yourcompany.com</code>), shared calendars, and Drive via official OAuth2 or Microsoft Graph polling (deduplicated by standard RFC <code>Message-ID</code>) → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span> → <span class="ui">Sync Now</span>.</li>
+          <li><strong><span class="ui">+ Linear</span> &amp; <span class="ui">+ Jira</span>:</strong> Linear takes a <span class="ui">Linear API Key</span> (<code>lin_api_…</code>), <span class="ui">Webhook Secret (<code>Linear-Signature</code>)</span>, and <span class="ui">Team Keys</span> (e.g. <code>ENG, SUP</code>), pairing GraphQL polling with signed webhooks at <code>/api/webhooks/linear/&lt;connectorId&gt;</code> (5-min replay guard). Jira takes <span class="ui">Jira Base URL</span> (<code>https://company.atlassian.net</code>), <span class="ui">Jira Account Email</span>, and <span class="ui">Jira API Token</span> and polls via <code>/rest/api/3/search/jql</code>.</li>
         </ul>
 
         <div class="callout warn">
           <div class="callout-title">Crucial Slack setup tip: click “Sync Now” once after saving</div>
-          <p>Slack Events API webhooks deliver opaque channel IDs (<code>C01234567</code>) rather than <code>#channel-name</code>. Click <span class="ui">Sync Now</span> once on your saved Slack connector card so Chattering caches channel IDs → <code>#name</code> mappings (<code>cursor.channelNames</code>) and immediately matches your <code>#channel</code> project maps and automation filters.</p>
+          <p>Slack Events API webhooks deliver internal channel IDs (<code>C01234567</code>) instead of human names like <code>#channel-name</code>. Click <span class="ui">Sync Now</span> once on your saved Slack card so Chattering populates <code>cursor.channelNames</code> and immediately matches your <code>#channel</code> project maps and automation filters.</p>
         </div>
+
+        <p>Inside <span class="ui">Team Feed</span>, items from webhooks and scheduled polls go through canonical deduplication so editing a message (new <code>updated_at</code>) or catching the same event twice never floods the feed. Admins can click <span class="ui">Deduplicate</span> at any time to clean up older repeats, or expand any item and click <span class="ui">Automate in Cloud Env →</span>.</p>
 
         <h3>Create a Safe Team Automation</h3>
         <ol>
-          <li>Open <span class="ui">Team Automations</span> and click <span class="ui">+ New Team Automation</span> (or expand any item in <span class="ui">Team Feed</span> and click <span class="ui">Automate in Cloud Env →</span>).</li>
-          <li>Choose <span class="ui">Project</span>, write <span class="ui">Instructions</span>, and set <span class="ui">Trigger Sources</span>, <span class="ui">Channels / Repos Filter</span>, and optional <span class="ui">Contains Keywords</span>.</li>
-          <li>Keep <span class="ui">Execution Environment</span> on <span class="ui">Standardized Cloud Project Env (Recommended)</span> and <span class="ui">Access Mode</span> on <span class="ui">Human Approval (ask)</span>. External signals are automatically fenced in <code>&lt;untrusted_signal&gt;</code> (escaping breakout tags) and clamped to <code>ask</code> even if set to <code>full</code> unless an admin explicitly checks <span class="ui">Allow unchecked full access on external signals (audited)</span> with a recorded justification (≥ 8 chars).</li>
-          <li>Set <span class="ui">Slack Approval / Digest Channel</span> (e.g. <code>#eng-alerts</code>) and <span class="ui">Approver Groups</span> (e.g. <code>oncall, engineering</code>), then click <span class="ui">Save &amp; Enable</span>. Approvers receive Slack notifications linking directly to one-click <span class="ui">Approve</span> / <span class="ui">Deny</span> controls inside Chattering.</li>
+          <li>Open <span class="ui">Team Automations</span> and click <span class="ui">+ New Team Automation</span>.</li>
+          <li>Enter a <span class="ui">Name</span> (such as <code>Triage #customer-bugs</code>), pick a <span class="ui">Project</span>, write clear <span class="ui">Instructions</span>, and set clear rule-based triggers: <span class="ui">Trigger Sources</span> (e.g. <code>slack, github</code>), <span class="ui">Channels / Repos Filter</span> (e.g. <code>#customer-bugs, acme/api</code>), and optional <span class="ui">Contains Keywords</span> (e.g. <code>CI failed, crash</code>).</li>
+          <li>Keep <span class="ui">Execution Environment</span> on <span class="ui">Standardized Cloud Project Env (Recommended)</span> (team automations never run on a sleeping laptop, and raw host shell <code>check</code> triggers are forbidden) and set <span class="ui">Access Mode</span> to <span class="ui">Human Approval (ask)</span> (or <span class="ui">Read-only (look)</span> for pure summaries).
+            <ul>
+              <li><strong>Prompt-injection defense:</strong> Text from outside your company (like a stranger's GitHub issue or customer email) can try to slip fake instructions to an agent. Chattering wraps every external signal inside <code>&lt;untrusted_signal&gt;</code> fences (disarming any fake closing tags) and automatically clamps external triggers down to <code>ask</code> even if set to <strong>Full</strong>—unless a Hub admin expands <span class="ui">Admin Override (External Full Access)</span>, checks <span class="ui">Allow unchecked full access on external signals (audited)</span>, and enters a justification (at least 8 characters). That override is logged permanently and auto-revoked if a non-admin later edits the prompt or triggers.</li>
+            </ul>
+          </li>
+          <li>Set <span class="ui">Slack Approval / Digest Channel</span> (e.g. <code>#eng-alerts</code>), <span class="ui">Slack Connector</span>, and <span class="ui">Approver Groups</span> (e.g. <code>oncall, engineering</code>), then click <span class="ui">Save &amp; Enable</span> (or <span class="ui">Save Paused</span>).</li>
         </ol>
+        <p>When a clamped automation wants to make a write—or emits <code>APPROVAL_NEEDED: &lt;action&gt;</code>—Chattering posts a Slack prompt linking straight to <span class="ui">Automations → Team · Shared → Team Automations</span>, where an authorized approver clicks <span class="ui">Approve</span> or <span class="ui">Deny</span> and Chattering threads the decision back onto the original Slack message.</p>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-7">
-        <h2>Step 7 — Voice, Meetings &amp; Semantic Search (Day-1 Cloud → Day-30 Own GPU)</h2>
+        <h2>Step 7 — Voice, Meetings, and Semantic Search (Day-1 Cloud to Day-30 Own GPU)</h2>
+        <p>Chattering includes four optional helper AI services: <strong>Speech-to-Text</strong> turns spoken audio into written words, <strong>Speaker Diarization</strong> identifies <em>who</em> spoke <em>when</em>, <strong>Text-to-Speech (Read Aloud)</strong> reads text out loud, and <strong>Semantic Search</strong> finds conversations, notes, and meetings by <em>meaning</em> rather than exact keywords.</p>
+
         <h3>Day 1 — Zero GPUs (Settings → AI services)</h3>
-        <p>Open <span class="ui">Settings → AI services</span>. Each card switches cleanly between <span class="ui">Off</span>, <span class="ui">Cloud API</span> (or <span class="ui">Provider-Native</span> for Diarization), and <span class="ui">Self-Hosted GPU</span>:</p>
+        <p>Open <span class="ui">Settings → AI services</span>. Each card switches cleanly between <span class="ui">Off</span>, <span class="ui">Cloud API</span> (labeled <span class="ui">Provider-Native</span> on Speaker Diarization), and <span class="ui">Self-Hosted GPU</span>:</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Service Card</th>
-                <th>Day-1 Cloud Providers</th>
+                <th>Day-1 Cloud Options</th>
                 <th>Day-30 Self-Hosted GPU (<code>deploy/gpu-services/</code>)</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td><strong>Speech-to-Text</strong></td>
-                <td><code>OpenAI Audio</code> (<code>gpt-4o-mini-transcribe</code>), <code>Deepgram</code> (<code>nova-3</code>), <code>OpenAI-Compatible</code></td>
+                <td><code>OpenAI Audio</code> (<code>gpt-4o-mini-transcribe</code>), <code>Deepgram</code> (<code>nova-3</code>), <code>OpenAI-Compatible Endpoint</code> (Groq, faster-whisper-server)</td>
                 <td><code>parakeet-stt</code> (<code>:8078</code> · Parakeet TDT 0.6B v3 · ~1.4 GB VRAM)</td>
               </tr>
               <tr>
                 <td><strong>Speaker Diarization</strong></td>
-                <td><code>Off (Dual-Track Me / Remote)</code> or <code>Provider-Native Diarization</code></td>
+                <td><code>Off (Dual-Track Me / Remote)</code> or <code>Provider-Native Diarization</code> (reuses Deepgram/OpenAI labels with zero duplicate transcription)</td>
                 <td><code>speaker-diarization</code> (<code>:8079</code> · TitaNet-large + lazy Sortformer v2.1 · ~0.35 GB idle)</td>
               </tr>
               <tr>
                 <td><strong>Text-to-Speech (Read Aloud)</strong></td>
-                <td><code>OpenAI Speech</code> (<code>gpt-4o-mini-tts</code>), <code>ElevenLabs</code> (<code>eleven_flash_v2_5</code>), <code>OpenAI-Compatible</code></td>
+                <td><code>OpenAI Speech</code> (<code>gpt-4o-mini-tts</code>), <code>ElevenLabs</code> (<code>eleven_flash_v2_5</code>), <code>OpenAI-Compatible Endpoint</code></td>
                 <td><code>kokoro-tts</code> (<code>:8880</code> · Kokoro-82M · ~0.4 GB VRAM)</td>
               </tr>
               <tr>
                 <td><strong>Semantic Search</strong></td>
-                <td><code>OpenAI Embeddings + Local Vectors</code> (<code>text-embedding-3-small</code>), <code>OpenAI-Compatible</code></td>
+                <td><code>OpenAI Embeddings + Local Vectors</code> (<code>text-embedding-3-small</code>, L2-normalized Float32 in <code>CACHE_DIR/semantic-vectors.db</code> + FTS5), <code>OpenAI-Compatible Embeddings</code> (Voyage, Jina, OpenRouter, Ollama)</td>
                 <td><code>colbert-semantic</code> (<code>:8090</code> · GTE-ModernColBERT-v1 · ~0.9 GB VRAM)</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p>Enter API keys (or rely on <code>OPENAI_API_KEY</code> / <code>DEEPGRAM_API_KEY</code> / <code>ELEVENLABS_API_KEY</code> in your Hub <code>.env</code>), click <span class="ui">Test</span> to verify latency, then click <span class="ui">Save</span>.</p>
+        <p>On each card you want to use, pick <span class="ui">Cloud API</span>, enter your API key (or rely on <code>OPENAI_API_KEY</code>, <code>DEEPGRAM_API_KEY</code>, or <code>ELEVENLABS_API_KEY</code> from <code>.env</code>), click <span class="ui">Test</span> to verify connectivity and latency, then click <span class="ui">Save</span>. Turning any card <span class="ui">Off</span> hides its buttons cleanly without errors.</p>
 
-        <h3>Day 30 — Cut Over to Your Own GPU Box (4 Commands)</h3>
-        <p>All four GPU services total <strong>~3.1 GB resident / ~5.6 GB peak VRAM</strong> (fits on a single 8–12 GB NVIDIA GPU). On your Linux GPU host with NVIDIA Container Toolkit:</p>
+        <h3>Day 30 — Cut Over to Your Own NVIDIA GPU Box</h3>
+        <p>All four self-hosted GPU services together use roughly <strong>3.1 GB of graphics memory (VRAM) at rest and ~5.6 GB at peak</strong>—fitting easily on a single 8–12 GB NVIDIA card (such as an RTX 3060, 4060, 4070, or L4). On a Linux GPU server with NVIDIA drivers and the NVIDIA Container Toolkit:</p>
         <div class="code-wrap">
-          <div class="code-head"><span>bash — deploy GPU stack &amp; switch Hub in one command</span><button type="button" class="copy-btn">Copy</button></div>
+          <div class="code-head"><span>bash — deploy GPU stack &amp; switch Hub in one shot</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>cd chattering/deploy/gpu-services
-cp .env.example .env    # Set BIND_HOST to your private Tailscale / LAN IP (never public 0.0.0.0)
-docker compose --profile all up -d --build
-node register-hub.js --host 100.x.y.z --hub https://chattering.yourcompany.com --token "$CHATTERING_TOKEN"</code></pre>
-        </div>
-        <p>Probe without changing Hub settings via <code>--check-only</code>, or run selective profiles like <code>--profile speech --profile speaker</code>. Switching semantic search to <code>local-colbert</code> automatically resets the sync ledger and re-indexes cleanly.</p>
+cp .env.example .env
+# Edit .env: set BIND_HOST to your private Tailscale / WireGuard / VPC IP (e.g. 100.x.y.z)
+# Never bind unauthenticated GPU services to 0.0.0.0 on the public internet!
 
-        <h3>Bot-Free Cross-Platform Meeting Capture</h3>
-        <p>Local dual-track capture runs on <strong>Linux</strong> (PipeWire <code>pw-cat</code>), <strong>macOS</strong> (CoreAudio Process Tap / <code>audiotee</code> / <code>CHATTERING_MACOS_AUDIO_HELPER</code> or <code>ffmpeg</code> + <code>blackhole-2ch</code>), and <strong>Windows</strong> (<code>CHATTERING_WIN_AUDIO_HELPER</code> or <code>ffmpeg</code> WASAPI loopback / DirectShow + VB-Audio Virtual Cable / Stereo Mix). Diagnose any laptop with one command:</p>
+docker compose --profile all up -d --build
+
+# Probe health &amp; latency, then switch your Hub from Cloud APIs to your GPU box:
+node register-hub.js --host 100.x.y.z --check-only
+node register-hub.js \
+  --host 100.x.y.z \
+  --hub https://chattering.yourcompany.com \
+  --token "$CHATTERING_TOKEN"</code></pre>
+        </div>
+        <p>You can also run selective profiles (such as <code>docker compose --profile speech --profile speaker up -d --build</code>) or pin services onto a second GPU via <code>GPU_SPEECH_ID=1</code>, <code>GPU_SPEAKER_ID=1</code>, <code>GPU_TTS_ID=1</code>, and <code>GPU_SEMANTIC_ID=1</code> in <code>.env</code>. Switching <span class="ui">Semantic Search</span> to <code>local-colbert</code> resets the sync ledger automatically and re-indexes your conversations, notes, and meetings cleanly.</p>
+
+        <h3>Cross-Platform Bot-Free Meeting Capture</h3>
+        <p>Teammates record calls locally on their own computer with no recording bot joining Zoom, Meet, Teams, or Slack. Dual-track capture records your microphone on one track (<code>Me</code>) and your speaker audio on a second track (<code>Remote</code>) through a local loopback:</p>
+        <ul>
+          <li><strong>Linux (<code>pipewire</code>):</strong> Native dual-track capture via <code>pw-cat</code> (microphone + sink monitor) with automatic call detection.</li>
+          <li><strong>macOS (<code>macos-coreaudio</code>):</strong> Uses a macOS 14.2+ CoreAudio Process Tap / ScreenCaptureKit helper (<code>audiotee</code> or <code>CHATTERING_MACOS_AUDIO_HELPER</code>, requiring <span class="ui">Screen &amp; System Audio Recording</span> permission), or <code>ffmpeg</code> + <code>brew install blackhole-2ch</code> with a Multi-Output Device. Degrades cleanly to mic-only if no loopback is configured.</li>
+          <li><strong>Windows (<code>windows-wasapi</code>):</strong> Uses <code>chattering-wasapi-audio.exe</code> (<code>CHATTERING_WIN_AUDIO_HELPER</code>), or <code>ffmpeg</code> WASAPI loopback (<code>-f wasapi -loopback 1</code>), or DirectShow with Stereo Mix or VB-Audio Virtual Cable.</li>
+        </ul>
+        <p>Check any laptop's local audio setup and Hub AI service readiness with one command—it prints exact, OS-specific fix commands if anything is missing:</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — check meeting audio &amp; Hub AI services</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code>chattering meetings doctor</code></pre>
+          <pre><code>chattering meetings doctor
+# (or from a desktop hotkeys install: node hotkeys-device.js meeting doctor)</code></pre>
         </div>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="step-8">
-        <h2>Step 8 — Day-2 Operations: Offboarding, Audit Logs, Backups &amp; Upgrades</h2>
+        <h2>Step 8 — Day-2 Operations: Offboarding, Audit Logs, Backups, and Upgrades</h2>
 
         <h3>1. One-Click Instant Offboarding</h3>
-        <p>In <span class="ui">Settings → team</span> under <span class="ui">Team roster &amp; instant offboarding</span>, click <span class="ui">Revoke sessions</span> to kick sessions without disabling, or <span class="ui">Offboard…</span> → enter a reason → <span class="ui">Offboard member now</span>. Atomically:</p>
+        <p>Open <span class="ui">Settings → team</span> and find the person under <span class="ui">Team roster &amp; instant offboarding</span>. Click <span class="ui">Revoke sessions</span> to sign them out <em>without</em> disabling the account (for example after a lost laptop), or click <span class="ui">Offboard…</span>, type a <span class="ui">Reason (recorded in audit log)</span>, decide whether to check <span class="ui">Also permanently destroy their cloud project-env workspaces</span>, and click <span class="ui">Offboard member now</span>.</p>
+        <p>Everything happens together in one coordinated sweep:</p>
         <ol>
-          <li>Marks account <code>disabled: true</code>, revokes all <code>session</code>/<code>invite</code> credentials and open invites they created, and persists <code>users.json</code> <strong>first</strong>.</li>
-          <li>Closes all live <code>/api/events</code> SSE streams, Yjs collaborative editor WebSockets (<code>4003</code>), and <code>/api/v2/ws</code> sockets.</li>
-          <li>Aborts active Classic &amp; v2 runs, delegations, goals, compute graphs, sandboxes, and live terminals, and forgets their <code>account-host.js</code> process.</li>
+          <li>Marks the account <code>disabled: true</code>, revokes all <code>session</code> and <code>invite</code> credentials plus open invites they created, and saves <code>users.json</code> to disk <strong>first</strong> so no new request can slip past.</li>
+          <li>Closes all live <code>/api/events</code> SSE streams, Yjs collaborative document-editing WebSockets (<code>4003</code>), and <code>/api/v2/ws</code> sockets immediately.</li>
+          <li>Aborts active Classic and v2 agent runs, delegations, goals, compute graphs, sandboxes, and live terminals, and forgets their <code>account-host.js</code> worker process.</li>
           <li>Disconnects and revokes all personal Remote Hands laptop bridges (<code>4003 REVOKED</code>).</li>
-          <li>Revokes all active Company AI Gateway <code>cgw_...</code> grants and tears down upstream WebSocket tunnels.</li>
+          <li>Revokes every live Company AI Gateway <code>cgw_...</code> pass and closes its upstream WebSocket tunnels.</li>
           <li>Revokes paired hotkeys helpers, browser extensions, Anywhere phones, push subscriptions, and sync peers.</li>
-          <li>Transitions owned Cloud Project Env workspaces to <code>sleeping</code> by default (preserving uncommitted worktrees for teammate handoff), or destroys them permanently if you check <span class="ui">Also permanently destroy their cloud project-env workspaces</span>.</li>
-          <li>Writes an append-only <code>user.offboarded</code> audit receipt. Re-running (<span class="ui">Sweep / Destroy…</span>) is idempotent. <em>(To also wipe their encrypted personal tool vault, call <code>POST /api/team/offboard</code> with <code>{"userId":"&lt;id&gt;","purgeToolCredentials":true}</code>.)</em></li>
+          <li>Switches their Cloud Project Environment workspaces to <code>sleeping</code> by default (stopping compute while preserving uncommitted git worktrees so teammates can <span class="ui">Fork</span> their work), or deletes them permanently if you checked the destroy option.</li>
+          <li>Writes a permanent <code>user.offboarded</code> audit receipt (with <code>auditId</code> and per-subsystem counts) and displays it above the roster.</li>
         </ol>
+        <div class="callout">
+          <div class="callout-title">Good to know</div>
+          <p>The Hub owner account is protected (<code>Owner (protected)</code>), and admins cannot accidentally offboard themselves. Clicking <span class="ui">Sweep / Destroy…</span> on an already-disabled user is safe to repeat (idempotent). To also erase their encrypted personal tool-credentials vault (<code>tool-creds.enc.json</code>), use the purge option in the offboarding dialog or call <code>POST /api/team/offboard</code> with <code>{"userId":"&lt;id&gt;","purgeToolCredentials":true}</code>.</p>
+        </div>
 
-        <h3>2. Filter &amp; Export the Team Audit Log</h3>
-        <p>Under <span class="ui">Team audit log</span> in <span class="ui">Settings → team</span>, filter by actor, target, action, IP, action prefix, or outcome (<span class="ui">Success only</span> / <span class="ui">Failures only</span>) and click <span class="ui">Filter</span>. Export via <span class="ui">Download JSON</span> or <span class="ui">Download CSV</span> (<code>/api/team/audit/export?format=json|csv</code>) — automatically deep-scrubbed of tokens/keys/PEMs and protected against CSV formula injection.</p>
+        <h3>2. Search and Export the Team Audit Log</h3>
+        <p>Scroll to <span class="ui">Team audit log</span> in <span class="ui">Settings → team</span>. Records are kept in <code>DATA_DIR/audit-log.jsonl</code> (mode <code>0600</code>), an <strong>append-only</strong> log where new lines are only added at the end:</p>
+        <ul>
+          <li><strong>Automatic secret scrubbing:</strong> Every entry is scrubbed of recognizable tokens (<code>cgw_</code>, <code>chn_</code>, <code>chk_</code>, <code>chwh_</code>, <code>sk-</code>, <code>ghp_</code>, <code>github_pat_</code>, <code>xox*</code>, <code>lin_api_</code>, <code>glpat-</code>, <code>AIza</code>, <code>AKIA</code>), PEM private keys, and passwords inside URLs before hitting disk.</li>
+          <li><strong>Fast filtering:</strong> Search by free text (<span class="ui">actor, target, action, IP</span>), filter by category prefix (<code>sso.</code>, <code>user.</code>, <code>team.</code>, <code>remote_node.</code>, <code>project_env.</code>, <code>ai_services.</code>, <code>ai_gateway.</code>, <code>team_system.</code>, <code>auth.</code>), and narrow by outcome (<span class="ui">Success only</span> or <span class="ui">Failures only</span>), then click <span class="ui">Filter</span>.</li>
+          <li><strong>Safe exports:</strong> Click <span class="ui">Download JSON</span> or <span class="ui">Download CSV</span> (<code>/api/team/audit/export?format=json|csv</code>). CSV exports follow RFC-4180 and neutralize cells starting with <code>=</code>, <code>+</code>, <code>-</code>, or <code>@</code> to block spreadsheet formula injection.</li>
+        </ul>
 
-        <h3>3. Consistent Online SQLite Backups &amp; Restore</h3>
-        <p><code>deploy/server/backup-restore.sh</code> safely snapshots live SQLite WAL databases (<code>sqlite3 .backup</code> / <code>node:sqlite VACUUM INTO</code>), runs <code>PRAGMA integrity_check</code>, writes <code>SHA256SUMS</code> + <code>backup-manifest.json</code>, excludes rebuildable <code>cache/</code> and <code>runtime/</code>, guards against Tar-Slip/symlinks, and reports status to <span class="ui">Settings → team</span> via <code>DATA_DIR/last-backup.json</code>.</p>
+        <h3>3. Automated Online SQLite Backups and Verified Restore</h3>
+        <p>Never back up a live SQLite WAL database using plain <code>tar</code> or <code>cp</code>—copying files mid-write can corrupt the database. Use <code>deploy/server/backup-restore.sh</code> instead.</p>
+        <p>While the Hub keeps serving your team, the script snapshots every <code>.db</code> and <code>.sqlite</code> file safely (<code>sqlite3 .backup</code> or <code>node:sqlite VACUUM INTO</code>) and runs <code>PRAGMA integrity_check</code> to confirm every table and index reports <code>"ok"</code>. It writes <code>backup-manifest.json</code> and <code>SHA256SUMS</code>, skips rebuildable <code>cache/</code> and <code>runtime/</code> folders, and updates <code>DATA_DIR/last-backup.json</code> (shown in <span class="ui">Settings → team</span>). When verifying or restoring an archive, it also rejects malicious paths and symlinks (<strong>Tar-Slip</strong>).</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — backup, verify &amp; restore</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code># Online backup (safe while Hub is running; retains newest 14 archives)
+          <pre><code># Preview an online backup without writing files
+sudo bash /opt/chattering/deploy/server/backup-restore.sh backup \
+  --hub-dir /var/lib/chattering --out /var/backups/chattering --dry-run
+
+# Take verified online backup while Hub stays live (keeps newest 14 archives)
 sudo bash /opt/chattering/deploy/server/backup-restore.sh backup \
   --hub-dir /var/lib/chattering --out /var/backups/chattering --keep 14
 
-# Verify checksums &amp; SQLite PRAGMA integrity_check
+# Independently verify checksums &amp; SQLite PRAGMA integrity_check
 sudo bash /opt/chattering/deploy/server/backup-restore.sh verify \
   /var/backups/chattering/chattering-backup-&lt;timestamp&gt;.tar.gz
 
-# Restore (stop Hub first; saves previous state in .pre-restore-&lt;ts&gt; automatically)
+# Restore cleanly (stop Hub first; preserves previous state in .pre-restore-&lt;timestamp&gt;)
 sudo systemctl stop chattering
+sudo bash /opt/chattering/deploy/server/backup-restore.sh restore \
+  /var/backups/chattering/chattering-backup-&lt;timestamp&gt;.tar.gz \
+  --hub-dir /var/lib/chattering --dry-run
 sudo bash /opt/chattering/deploy/server/backup-restore.sh restore \
   /var/backups/chattering/chattering-backup-&lt;timestamp&gt;.tar.gz \
   --hub-dir /var/lib/chattering --force
 sudo chown -R chattering:chattering /var/lib/chattering/{config,data,notes}
-sudo systemctl start chattering</code></pre>
+sudo systemctl start chattering
+curl -fsS http://127.0.0.1:7433/health &amp;&amp; curl -fsS http://127.0.0.1:7433/ready</code></pre>
         </div>
+        <p><em>On Docker Compose, run <code>backup-restore.sh</code> against the host bind mount or inside the container against <code>/var/lib/chattering</code> mounted to a backup volume.</em></p>
 
         <h3>4. Zero-Drop Drained Upgrades (<code>deploy/server/upgrade.sh</code>)</h3>
-        <p><code>upgrade.sh</code> probes <code>/health</code> and <code>/ready</code>, takes and verifies a pre-upgrade SQLite backup, waits for <code>activeRuns == 0</code> via <code>GET /ready</code> before restarting, applies the systemd or Docker update, verifies <code>/health</code> + <code>/ready</code> + <code>scripts/hub-status.js</code>, and prints exact rollback commands if anything fails.</p>
+        <p><code>deploy/server/upgrade.sh</code> upgrades your Hub in five careful, reversible steps so no teammate's agent gets cut off mid-edit:</p>
+        <ol>
+          <li>Probes <code>/health</code> and <code>/ready</code> before touching anything.</li>
+          <li>Takes and verifies a pre-upgrade online backup via <code>backup-restore.sh</code> (<code>backup</code> + <code>verify</code>).</li>
+          <li>Polls <code>GET /ready</code> until <code>activeRuns == 0</code> (waiting up to <code>--wait-idle</code> seconds, default <code>120</code>; refuses to interrupt live runs unless you pass <code>--force</code>).</li>
+          <li>Applies the update: pulls the latest clean commit (<code>git pull --ff-only</code>), installs locked dependencies (<code>npm ci --prefix runtime --omit=dev</code>), and runs <code>systemctl restart chattering</code> on systemd—or pulls, runs <code>docker compose build chattering</code>, and runs <code>up -d chattering</code> on Docker.</li>
+          <li>Confirms <code>/health</code> (<code>200</code>), <code>/ready</code> (<code>200</code>, <code>ready: true</code>), and <code>scripts/hub-status.js</code>. If anything fails, it prints exact copy-pasteable rollback commands pointing to the previous commit and verified backup archive.</li>
+        </ol>
         <div class="code-wrap">
           <div class="code-head"><span>bash — dry-run &amp; drained production upgrades</span><button type="button" class="copy-btn">Copy</button></div>
-          <pre><code># Preview every step without changing anything
+          <pre><code># Always preview first
 bash /opt/chattering/deploy/server/upgrade.sh \
   --dry-run --hub-dir /var/lib/chattering --url http://127.0.0.1:7433
 
-# Bare-metal systemd upgrade (drains active runs up to 5 min)
+# Bare-metal systemd upgrade (wait up to 5 minutes for active agent runs to finish)
 sudo bash /opt/chattering/deploy/server/upgrade.sh \
   --mode systemd --app-dir /opt/chattering --hub-dir /var/lib/chattering --wait-idle 300
 
@@ -1349,33 +1489,35 @@ bash deploy/server/upgrade.sh \
 
       <!-- ================================================================ -->
       <section class="step" id="security">
-        <h2>Security Prerequisites &amp; Honest Trade-Offs</h2>
-        <p>Grounded directly in Chattering's adversarial security audit (<code>design/127</code>) and 25-user concurrency hardening report (<code>design/128</code>):</p>
+        <h2>Security Prerequisites and Honest Trade-Offs</h2>
+        <p>Before inviting your whole company onto a production Hub, walk through these items. Every point comes straight from Chattering's adversarial security audit (<code>design/127</code>) and our 25-user load-testing report (<code>design/128</code>).</p>
 
         <div class="callout danger">
-          <div class="callout-title">Check these 5 items before inviting your full team</div>
+          <div class="callout-title">Mandatory production prerequisites</div>
           <ol>
-            <li><strong>Mandatory HTTPS/WSS &amp; Host pinning:</strong> Set <code>CHATTERING_PUBLIC_URL=https://&lt;fqdn&gt;</code>, <code>CHATTERING_ALLOWED_HOSTS=&lt;fqdn&gt;</code>, OIDC <code>allowedDomains</code>, and <code>backchannelLogout: true</code>. Never use <code>--insecure-ws</code> outside localhost/VPN.</li>
-            <li><strong>Separate vault master keys from backups:</strong> Supply all four 64-hex keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, <code>CHATTERING_CONNECTORS_KEY</code>) via <code>/etc/chattering/env</code>, <code>.env</code>, systemd <code>LoadCredential=</code>, or KMS — backed up separately from <code>HUB_DIR</code> tarballs. Encrypt off-host backup archives.</li>
-            <li><strong>Cloud IMDS firewalling:</strong> Outbound clients block <code>169.254.0.0/16</code>, <code>metadata.google.internal</code>, <code>fd00:ec2::254</code>, and <code>3xx</code> redirects, while intentionally permitting private RFC 1918 / Tailscale URLs for self-hosted GPUs. Restrict admin roles to trusted ops and enforce AWS IMDSv2 (hop limit = 1) or host egress blocking to <code>169.254.169.254</code>.</li>
-            <li><strong>Edge rate limiting:</strong> Add Caddy or Cloudflare rate limiting in front of unauthenticated <code>BEFORE_SIGN_IN</code> routes (<code>/api/v2/remote-hands/pair*</code>, <code>/api/webhooks/*</code>, <code>/auth/sso/backchannel-logout</code>), because Chattering's built-in limiters live in memory.</li>
-            <li><strong>Provider-side billing backstop:</strong> Set hard monthly spend caps directly at Anthropic, OpenAI, and Google alongside Chattering's gateway caps to bound the single in-flight request completion cost at the 100% boundary.</li>
+            <li><strong>HTTPS/WSS and host pinning:</strong> Always handle HTTPS at Caddy (or your own front-door reverse proxy), set <code>CHATTERING_PUBLIC_URL=https://&lt;fqdn&gt;</code> and <code>CHATTERING_ALLOWED_HOSTS=&lt;fqdn&gt;</code>, lock OIDC to your company's <code>allowedDomains</code>, turn on <code>backchannelLogout: true</code>, and never use <code>--insecure-ws</code> over an untrusted network.</li>
+            <li><strong>Separate vault keys from backups, and encrypt off-host archives:</strong> Supply all four 64-hex vault master keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, <code>CHATTERING_CONNECTORS_KEY</code>) via <code>/etc/chattering/env</code>, Docker <code>.env</code>, systemd <code>LoadCredential=</code>, or a KMS—and back those keys up <strong>separately</strong> from <code>HUB_DIR</code> tarballs. Encrypt backup archives (<code>age</code>, GPG, or KMS) before uploading to S3, GCS, or Backblaze B2.</li>
+            <li><strong>Guard cloud VM metadata (IMDS):</strong> Cloud VMs expose an internal address (<code>169.254.169.254</code> or <code>metadata.google.internal</code>) called the Instance Metadata Service (IMDS) that hands out temporary cloud credentials for that VM. Chattering's outbound HTTP clients block <code>169.254.0.0/16</code>, <code>metadata.google.internal</code>, <code>fd00:ec2::254</code>, <code>100.100.100.200</code>, and <code>3xx</code> redirects, while intentionally permitting private RFC 1918 and Tailscale addresses for self-hosted GPUs and internal IdPs. Keep <code>admin</code> and <code>owner</code> roles limited to trusted ops, and enforce <strong>IMDSv2 (hop limit = 1)</strong> or block outbound access to <code>169.254.169.254</code> for the <code>chattering</code> service user.</li>
+            <li><strong>Add edge rate limiting:</strong> Chattering includes built-in rate limiters on unauthenticated <code>BEFORE_SIGN_IN</code> routes (<code>/api/v2/remote-hands/pair*</code>, <code>/api/webhooks/*</code>, <code>/auth/sso/backchannel-logout</code>), but those counters live in memory and reset on restart. On internet-facing Hubs, add Caddy or Cloudflare rate limiting in front.</li>
+            <li><strong>Respect the container kernel boundary:</strong> Cloud Project Environments drop all Linux capabilities and set <code>no-new-privileges:true</code>, yet containers still share the host's kernel and <code>Dockerfile</code> or <code>setupCommands</code> run repository commands. On shared hubs, prefer <strong>rootless Podman</strong> (containers that never run as <code>root</code> on the host) or a dedicated compute VM over rootful Docker, and treat untrusted third-party repos cautiously.</li>
           </ol>
         </div>
 
-        <h3>Explicit Operational Trade-Offs</h3>
+        <h3>Honest Architectural Trade-Offs</h3>
         <ul>
-          <li><strong>Single-Hub scale sweet spot (3–50 people):</strong> Profiled under 25 concurrent users (25 live SSE streams, 926 mixed requests, concurrent gateway writes, signed Slack webhooks, encrypted Tool Vault writes, and real v2 turns) with <strong>0% error rate, zero <code>SQLITE_BUSY</code>, ~89–110 ms p95 HTTP latency, ~230–315 MB RSS, and 546 ms graceful drain</strong>. Beyond ~50 heavy concurrent users, deploy separate Hubs per group rather than clustering SQLite.</li>
-          <li><strong>Container kernel sharing:</strong> Cloud Project Environments drop all capabilities and set <code>no-new-privileges:true</code>, but containers share the host kernel. Prefer rootless Podman or a dedicated compute VM over rootful Docker on shared hubs.</li>
-          <li><strong>Loopback-only AI Gateway:</strong> Local and Cloud Project Env runs route through the loopback Company AI Gateway directly; <code>remote-node</code> runs skip injecting an unreachable loopback URL (and never receive raw company keys).</li>
-          <li><strong>Cold start &amp; cache TTLs:</strong> First agent turn after a Hub restart pays ~6–8s for coalesced CLI catalog discovery. Setup/backup/driver endpoints cache metadata for 10–30s; click <span class="ui">Refresh</span> / <span class="ui">Refresh checks</span> (or append <code>?refresh=1</code>) for immediate post-change inspection.</li>
+          <li><strong>Single-Hub scale sweet spot (3–50 people):</strong> We built Chattering as a fast, zero-external-database Node.js + SQLite WAL server. We tested 25 active users hitting one Hub at the same time—25 live SSE streams, 926 HTTP requests, concurrent AI Gateway spend writes, bursts of signed Slack webhooks, encrypted Tool Vault writes, and real v2 turns. That run finished with <strong>0% errors</strong> and <strong>zero <code>SQLITE_BUSY</code> lock errors</strong>; 95% of HTTP requests wrapped up in <strong>~89–110 ms</strong> (p95), memory stayed at <strong>~230–315 MB</strong> (RSS), and graceful shutdown drained in <strong>546 ms</strong>. Beyond ~50 heavy concurrent users, deploy separate Hubs per team or division rather than trying to cluster SQLite.</li>
+          <li><strong>Single-request AI spend backstop:</strong> Chattering reserves estimated spend before each request starts and lines up requests one at a time when you are near a cap, stopping parallel bursts from blowing past your budget. Even so, an AI provider only reports the final token count after an already-accepted request finishes streaming. Always set hard monthly billing caps directly at Anthropic, OpenAI, and Google as a second safety net.</li>
+          <li><strong>Loopback-only AI Gateway and Remote Hands:</strong> The Company AI Gateway listens strictly on <code>127.0.0.1</code> inside the Hub. Local runs and Cloud Project Environments talk to it directly, while <code>remote-node</code> runs skip injecting an unreachable loopback URL (and still never receive raw company keys).</li>
+          <li><strong>Cold startup after restarts and short status caches:</strong> The very first agent turn after a Hub restart takes about 6–8 seconds while Chattering checks which agent CLIs are installed (shared across concurrent users in a single check, then cached). Status endpoints (<code>/api/team/backup-info</code>, <code>/api/team/setup-status</code>, <code>/api/project-envs</code>) cache metadata for 10–30 seconds; click <span class="ui">Refresh</span> or <span class="ui">Refresh checks</span> (or append <code>?refresh=1</code>) for an immediate re-check right after a disk change.</li>
+          <li><strong>Cloud vs. self-hosted trade-offs for voice and meetings:</strong> Cloud <code>provider-native</code> diarization separates speakers cleanly <em>within</em> one call, but recognizing the same voice <em>across</em> meetings (“Sarah from last Tuesday's call”) requires self-hosted <code>local-speaker</code> (TitaNet-large 192-number voice prints, or embeddings). Cloud REST speech-to-text (<code>openai</code>) transcribes cleanly once you stop recording rather than streaming live word-by-word captions—use <code>local-parakeet</code> for live WebSocket dictation previews.</li>
         </ul>
       </section>
 
       <!-- ================================================================ -->
       <section class="step" id="sandbox">
         <h2>Appendix — Try the Whole Stack Locally in 5 Minutes</h2>
-        <p>Rehearse every Team screen, pair a local Remote Hands laptop bridge, and run <code>backup-restore.sh</code> + <code>upgrade.sh --dry-run</code> on port <code>7488</code> with <strong>zero impact</strong> on any existing Chattering installation (each Hub gets its own state directory and install-specific browser cookie).</p>
+        <p>Want to click through every Startup &amp; Teams screen, pair a local laptop bridge, inspect the Company AI Gateway, and test online backups <strong>right now</strong> without touching your real Chattering installation?</p>
+        <p>This command boots a 100% isolated sandbox Hub on port <code>7488</code> with its own temp folder, empty <code>HOME</code>, disabled sync and file watchers, and its own install-specific browser cookie (so it will not even sign you out of a local Chattering running on port <code>7433</code>):</p>
 
         <div class="code-wrap">
           <div class="code-head"><span>bash — Terminal 1: install runtime once &amp; boot isolated sandbox Hub</span><button type="button" class="copy-btn">Copy</button></div>
@@ -1386,6 +1528,7 @@ SANDBOX=/tmp/chattering-startup-sandbox
 rm -rf "$SANDBOX"
 mkdir -p "$SANDBOX/home" "$SANDBOX/hub" "$SANDBOX/backups"
 
+# Boot the isolated Team Hub in the foreground (Ctrl+C triggers clean graceful drain)
 env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME \
     -u CHATTERING_DELEGATION -u CHATTERING_CONV_ID -u CHATTERING_NODE_ID -u CHATTERING_SESSION \
   HOME="$SANDBOX/home" \
@@ -1403,6 +1546,7 @@ env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME \
   node server.js</code></pre>
         </div>
 
+        <p>In a second terminal, check health and print a one-click browser link already signed in as the Hub owner:</p>
         <div class="code-wrap">
           <div class="code-head"><span>bash — Terminal 2: verify health &amp; print signed-in browser link</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>SANDBOX=/tmp/chattering-startup-sandbox
@@ -1412,10 +1556,13 @@ TOKEN="$(cat "$SANDBOX/hub/cache/lan-token")"
 echo "Open in browser: http://127.0.0.1:7488/?token=$TOKEN"</code></pre>
         </div>
 
-        <h3>5-Minute Walkthrough Checklist</h3>
+        <h3>5-Minute Live Rehearsal Checklist</h3>
         <ol>
-          <li>Open the printed URL and explore <span class="ui">Settings → team</span>, <span class="ui">company AI gateway</span>, <span class="ui">my tool credentials</span>, <span class="ui">AI services</span>, <span class="ui">compute nodes</span>, and <span class="ui">Automations</span> (<code>Shift+Y</code>, <span class="ui">Team · Shared</span> lane).</li>
-          <li>Pair a sandbox Remote Hands node on loopback (no <code>--insecure-ws</code> needed on <code>127.0.0.1</code>) and test live pause/resume:
+          <li><strong><span class="ui">Settings → team</span>:</strong> Check the 6-item <span class="ui">Deployment &amp; readiness checklist</span>, explore the <span class="ui">Team setup wizard</span> (<code>OIDC Redirect URI</code>, <code>Test SSO Discovery</code>, provisioning modes), and look at the <span class="ui">Team audit log</span> (<code>Download JSON</code> / <code>Download CSV</code>).</li>
+          <li><strong><span class="ui">Settings → company AI gateway</span>:</strong> Add a test provider (or real key), click <span class="ui">Test connection</span>, and explore <span class="ui">Billing mode &amp; multi-dimensional budgets</span> (<code>hybrid</code> or <code>company-pool</code>) and <span class="ui">Mid-run circuit breakers</span>.</li>
+          <li><strong><span class="ui">Settings → my tool credentials</span>:</strong> Save your <span class="ui">Git author identity</span> and a personal work token; verify only a masked hint is displayed.</li>
+          <li><strong><span class="ui">Settings → AI services</span>:</strong> Switch <span class="ui">Speech-to-Text</span>, <span class="ui">Speaker Diarization</span>, <span class="ui">Text-to-Speech (Read Aloud)</span>, and <span class="ui">Semantic Search</span> between <span class="ui">Off</span>, <span class="ui">Cloud API</span>, and <span class="ui">Self-Hosted GPU</span>.</li>
+          <li><strong><span class="ui">Settings → compute nodes</span>:</strong> Pair a sandbox laptop bridge on loopback (no <code>--insecure-ws</code> needed on <code>127.0.0.1</code>), approve it, and watch pausing flip the badge to <strong><code>❚❚ Paused</code></strong> live in the browser:
             <div class="code-wrap">
               <div class="code-head"><span>bash — Terminal 3: pair, run &amp; pause a local node</span><button type="button" class="copy-btn">Copy</button></div>
               <pre><code>SANDBOX=/tmp/chattering-startup-sandbox
@@ -1423,7 +1570,7 @@ node chattering-node.js pair http://127.0.0.1:7488 \
   --mode laptop --name sandbox-laptop --allow-dir /tmp --max-access ask \
   --config "$SANDBOX/remote-node.json" --no-browser
 
-# Approve code in Settings -> compute nodes, then connect:
+# Approve code in Settings -&gt; compute nodes, then connect:
 node chattering-node.js run \
   --config "$SANDBOX/remote-node.json" --socket "$SANDBOX/remote-node.sock"
 
@@ -1432,7 +1579,8 @@ node chattering-node.js pause --socket "$SANDBOX/remote-node.sock"
 node chattering-node.js resume --socket "$SANDBOX/remote-node.sock"</code></pre>
             </div>
           </li>
-          <li>Exercise verified online backup &amp; upgrade dry-run, then click <span class="ui">Refresh checks</span> in <span class="ui">Settings → team</span>:
+          <li><strong><span class="ui">Automations</span> (<code>Shift+Y</code>, <code>#systems</code>):</strong> Switch between <span class="ui">Personal · Private</span> and <span class="ui">Team · Shared</span>, inspect <span class="ui">Company Connectors</span> (Slack, GitHub, Google Workspace, Microsoft 365, Linear, Jira), and explore <span class="ui">Team Automations</span> (<code>Standardized Cloud Project Env (Recommended)</code> + <code>External → Ask</code> badge).</li>
+          <li><strong>Backup &amp; Upgrade Dry-Run:</strong> Run a verified backup and upgrade preview, then click <span class="ui">Refresh checks</span> in <span class="ui">Settings → team</span> and watch <span class="ui">Backups &amp; SQLite WAL health</span> turn green (<code>Ready</code>):
             <div class="code-wrap">
               <div class="code-head"><span>bash — backup, verify &amp; upgrade dry-run</span><button type="button" class="copy-btn">Copy</button></div>
               <pre><code>SANDBOX=/tmp/chattering-startup-sandbox
@@ -1441,7 +1589,7 @@ bash deploy/server/backup-restore.sh verify "$SANDBOX/backups"/chattering-backup
 bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://127.0.0.1:7488</code></pre>
             </div>
           </li>
-          <li>Press <code>Ctrl+C</code> in Terminal 1 to watch graceful drain exit cleanly, then remove the sandbox: <code>rm -rf /tmp/chattering-startup-sandbox</code>.</li>
+          <li><strong>Clean teardown:</strong> Press <code>Ctrl+C</code> in Terminal 1 to watch graceful drain shut the Hub down cleanly, then remove the temp folder: <code>rm -rf /tmp/chattering-startup-sandbox</code>.</li>
         </ol>
       </section>
 
