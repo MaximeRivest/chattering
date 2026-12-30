@@ -324,6 +324,7 @@ function createTeamAdminRoutes({
   unprivilegedHubEnvLocked = false,
   getAiReadiness = async () => ({ configured: false, modelProviders: [], services: {} }),
   getProjectEnvDrivers = async () => null,
+  teamRelay = null,
   env = process.env,
   onSettingsChanged = () => {},
 } = {}) {
@@ -529,6 +530,7 @@ function createTeamAdminRoutes({
         groups: Array.isArray(roster.groups) ? roster.groups : [],
       },
       users: allUsers.map(usersLib.publicUser),
+      relay: teamRelay ? teamRelay.status() : null,
       checklist,
     };
   }
@@ -806,6 +808,136 @@ function createTeamAdminRoutes({
         const refresh = u.searchParams.get('refresh') === '1';
         const info = await getCachedBackupInfo({ refresh });
         return sendJson(res, 200, info);
+      }
+
+      // GET /api/team/relay — Zero-DNS Rockfrog Team Relay status (never exposes plaintext token)
+      if (method === 'GET' && pathname === '/api/team/relay') {
+        if (!teamRelay) return sendJson(res, 503, { error: 'Team relay is not available on this server.' });
+        return sendJson(res, 200, teamRelay.status());
+      }
+
+      // POST /api/team/relay/claim — claim a *.rockfrog.team slug (or reconnect an existing paused claim)
+      if (method === 'POST' && pathname === '/api/team/relay/claim') {
+        if (!teamRelay) return sendJson(res, 503, { error: 'Team relay is not available on this server.' });
+        const body = await readJsonBody(req, 16 * 1024);
+        const extraSecrets = body && body.inviteCode ? [String(body.inviteCode)] : [];
+        if (body.reconnect === true && !body.slug) {
+          try {
+            const relay = await teamRelay.connect();
+            auditLog.record({
+              action: 'team_relay.connected',
+              actor: identity && identity.user,
+              targetType: 'team_relay',
+              targetId: relay.slug || 'none',
+              ip: clientIp,
+              ok: true,
+              detail: {
+                slug: relay.slug,
+                publicUrl: relay.publicUrl,
+                relayUrl: relay.relayUrl,
+                state: relay.state,
+                tokenHint: relay.tokenHint,
+              },
+            });
+            return sendJson(res, 200, { ok: true, relay });
+          } catch (err) {
+            auditLog.record({
+              action: 'team_relay.connected',
+              actor: identity && identity.user,
+              targetType: 'team_relay',
+              targetId: (teamRelay.status() || {}).slug || 'none',
+              ip: clientIp,
+              ok: false,
+              detail: { error: (err && err.message) || String(err), code: (err && err.code) || '' },
+            });
+            return sendJson(res, (err && err.status) || 400, {
+              error: (err && err.message) || 'Could not reconnect team relay.',
+              ...(err && err.code ? { code: err.code } : {}),
+            });
+          }
+        }
+        try {
+          const relay = await teamRelay.claimSlug({
+            relayUrl: body.relayUrl,
+            slug: body.slug,
+            inviteCode: body.inviteCode,
+          });
+          auditLog.record({
+            action: 'team_relay.claimed',
+            actor: identity && identity.user,
+            targetType: 'team_relay',
+            targetId: relay.slug,
+            ip: clientIp,
+            ok: true,
+            detail: {
+              slug: relay.slug,
+              publicUrl: relay.publicUrl,
+              relayUrl: relay.relayUrl,
+              state: relay.state,
+              tokenHint: relay.tokenHint,
+            },
+            extraSecrets,
+          });
+          return sendJson(res, 200, { ok: true, relay });
+        } catch (err) {
+          auditLog.record({
+            action: 'team_relay.claimed',
+            actor: identity && identity.user,
+            targetType: 'team_relay',
+            targetId: String(body.slug || '').trim().toLowerCase() || 'unknown',
+            ip: clientIp,
+            ok: false,
+            detail: {
+              slug: String(body.slug || '').trim().toLowerCase(),
+              error: (err && err.message) || String(err),
+              code: (err && err.code) || '',
+            },
+            extraSecrets,
+          });
+          return sendJson(res, (err && err.status) || 400, {
+            error: (err && err.message) || 'Could not claim team address.',
+            ...(err && err.code ? { code: err.code } : {}),
+          });
+        }
+      }
+
+      // POST /api/team/relay/disconnect — pause tunnel or permanently release slug (release: true)
+      if (method === 'POST' && pathname === '/api/team/relay/disconnect') {
+        if (!teamRelay) return sendJson(res, 503, { error: 'Team relay is not available on this server.' });
+        const body = await readJsonBody(req, 16 * 1024);
+        const prev = teamRelay.status();
+        if (body.release === true) {
+          const out = await teamRelay.releaseSlug({ force: body.force === true });
+          auditLog.record({
+            action: 'team_relay.released',
+            actor: identity && identity.user,
+            targetType: 'team_relay',
+            targetId: prev.slug || 'none',
+            ip: clientIp,
+            ok: true,
+            detail: {
+              slug: prev.slug,
+              publicUrl: prev.publicUrl,
+              relayUrl: prev.relayUrl,
+            },
+          });
+          return sendJson(res, 200, { ok: true, released: true, relay: out.relay });
+        }
+        const relay = await teamRelay.disconnect({ persist: true });
+        auditLog.record({
+          action: 'team_relay.disconnected',
+          actor: identity && identity.user,
+          targetType: 'team_relay',
+          targetId: prev.slug || 'none',
+          ip: clientIp,
+          ok: true,
+          detail: {
+            slug: prev.slug,
+            publicUrl: prev.publicUrl,
+            relayUrl: prev.relayUrl,
+          },
+        });
+        return sendJson(res, 200, { ok: true, released: false, relay });
       }
 
       return sendJson(res, 404, { error: `Unknown team admin route: ${method} ${pathname}` });
