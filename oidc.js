@@ -297,4 +297,4 @@ function admission(config, claims) {
   return { ok: true, email, name, role: admin ? 'admin' : 'member', groups };
 }
 
-module.exports = { createOidc, admission, ALGS };
+module.exports = { createOidc, admission, ALGS, assertSafeOidcUrl };

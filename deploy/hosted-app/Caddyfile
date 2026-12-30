@@ -1,0 +1,77 @@
+# Caddyfile — Automatic HTTPS reverse proxy for Hosted app.rockfrog.ai (design/134)
+#
+# Install to /etc/caddy/Caddyfile (or import from /etc/caddy/Caddyfile) and load
+# environment variables from /etc/chattering/hosted-app.env.
+#
+# Features:
+#   - Automatic Let's Encrypt / ZeroSSL TLS for {$CHATTERING_DOMAIN:app.rockfrog.ai}
+#   - Unbuffered SSE (/api/events) and live streaming via flush_interval -1
+#   - Native WebSocket proxying (/api/v2/ws, /api/collab/*, /api/v2/remote-hands/ws, /api/ink/live)
+#   - Disabled read/write timeouts so long agent turns never drop
+#   - Separate sandboxed origin for interactive HTML artifacts (design/67)
+
+{
+	email {$CADDY_EMAIL:ops@rockfrog.ai}
+}
+
+{$CHATTERING_DOMAIN:app.rockfrog.ai} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy {$CHATTERING_UPSTREAM:127.0.0.1:7433} {
+		# Flush SSE and streaming responses immediately
+		flush_interval -1
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+
+		transport http {
+			dial_timeout 10s
+			read_timeout 0
+			write_timeout 0
+			response_header_timeout 0
+		}
+	}
+}
+
+# Dedicated origin for sandboxed HTML artifact previews (design/67).
+# Set CHATTERING_PREVIEW_DOMAIN=preview.rockfrog.ai and
+# CHATTERING_PREVIEW_BASE=https://preview.rockfrog.ai in hosted-app.env.
+{$CHATTERING_PREVIEW_DOMAIN:preview.rockfrog.ai} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy {$CHATTERING_PREVIEW_UPSTREAM:127.0.0.1:7435} {
+		flush_interval -1
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+
+		transport http {
+			dial_timeout 10s
+			read_timeout 0
+			write_timeout 0
+			response_header_timeout 0
+		}
+	}
+}

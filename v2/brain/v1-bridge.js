@@ -212,6 +212,7 @@ function createV2Bridge({
   remoteHandsRegistry = null,
   prepareRunEnv = null,
   releaseRunEnv = null,
+  defaultWorkspaceFor = null,
   resolveUser = null,
   watchHooks = null,
   log = () => {},
@@ -513,7 +514,13 @@ function createV2Bridge({
       },
       osAccount: acctName,
       resolveMode,
-      resolveDefaultCwd: conv => (conv && looseDirs.get(conv.id)) || '',
+      resolveDefaultCwd: conv => {
+        if (conv && looseDirs.get(conv.id)) return looseDirs.get(conv.id);
+        if (typeof defaultWorkspaceFor === 'function') {
+          try { return defaultWorkspaceFor(entry.latestIdentity || identity) || ''; } catch {}
+        }
+        return '';
+      },
       prepareExecutionTarget: projectEnvManager
         ? async ({ conv, runId, executionTarget }) => {
             if (!executionTarget || executionTarget.kind !== 'project-env') return null;
@@ -1649,6 +1656,9 @@ function createV2Bridge({
           authorizeRemoteTarget(identity, execTarget);
         }
         let cwd = String((isRemoteTarget && execTarget.cwd) || body.cwd || '');
+        if (!isRemoteTarget && !cwd && typeof defaultWorkspaceFor === 'function') {
+          try { cwd = String(defaultWorkspaceFor(identity) || ''); } catch {}
+        }
         let projectId = isRemoteTarget ? String(body.projectId || '') : syncProjectName(cwd, body.projectId || '');
         if (!isRemoteTarget && cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
         if (isGuest(identity)) {
@@ -3275,6 +3285,15 @@ function createV2Bridge({
     }
   }
 
+  function invalidateUserDiscovery(userId) {
+    const uid = String(userId || '').trim();
+    if (!uid) return;
+    const pool = pools.get(`local:${uid}`);
+    if (!pool) return;
+    if (pool.coordinator) pool.coordinator.catalogCache = null;
+    try { pool.hands.call('discover', [{ refresh: true }], 15000).catch(() => {}); } catch {}
+  }
+
   function hasActiveClaudeAccountRun(accountId) {
     const target = String(accountId || 'default');
     for (const p of pools.values()) {
@@ -3338,6 +3357,7 @@ function createV2Bridge({
     abortRunById,
     stopUser,
     invalidateDiscovery,
+    invalidateUserDiscovery,
     hasActiveClaudeAccountRun,
     getActiveRunCount,
     shutdown,

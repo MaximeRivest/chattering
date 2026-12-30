@@ -173,6 +173,10 @@ const DEFAULT_SETTINGS = {
   // included — executes file, git, agent and collab operations strictly through
   // their linked OS account actor, never with the hub's own filesystem rights.
   unprivilegedHub: false,
+  // Hosted public app.rockfrog.ai mode (design/134). When on (or locked via
+  // CHATTERING_HOSTED_APP=1), enables public Google & GitHub OAuth self-signup
+  // with strictly isolated per-user cloud workspaces and BYO AI subscriptions.
+  hostedApp: false,
   // Optional OS account name to delegate rotating OAuth subscription refreshes
   // to for the key proxy (design/106 #5) when the hub does not hold its own API
   // keys. Empty: use only the hub's own credential store.
@@ -649,6 +653,7 @@ function normalizeSettings(input) {
   const isolation = src.isolation === 'per-person' ? 'per-person' : 'household';
   const accountsRequired = src.accountsRequired === true;
   const unprivilegedHub = src.unprivilegedHub === true;
+  const hostedApp = src.hostedApp === true;
   const rawDelegate = String(src.keyProxyDelegateAccount || '').trim();
   const keyProxyDelegateAccount = /^[a-z_][a-z0-9_-]{0,31}$/.test(rawDelegate) ? rawDelegate : '';
   const publicUrl = normalizePublicUrl(src.publicUrl);
@@ -718,6 +723,7 @@ function normalizeSettings(input) {
     isolation,
     accountsRequired,
     unprivilegedHub,
+    hostedApp,
     keyProxyDelegateAccount,
     publicUrl,
     sso,

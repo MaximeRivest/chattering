@@ -1134,6 +1134,7 @@
   };
 
   UI.shouldAutoOpen = function shouldAutoOpen() {
+    if (getSettingsState()?.hostedApp === true) return false;
     const forcedOnboarding = /(?:^|[?&])onboarding=1(?:&|$)/.test(location.search.slice(1));
     if (forcedOnboarding) return isOwner();
     const forcedClassicWelcome = /(?:^|[?&])welcome(?:[=&]|$)/.test(location.search.slice(1));
@@ -1153,6 +1154,10 @@
     if (typeof projectFoldsLoaded !== 'undefined' && !projectFoldsLoaded) return;
     if (!getSettingsState()) return;
     autoChecked = true;
+    if (getSettingsState().hostedApp === true) {
+      if (window.HostedHubUI) HostedHubUI.maybeAutoOpen();
+      return;
+    }
     if (UI.shouldAutoOpen()) UI.open({ step: 1 });
   };
 

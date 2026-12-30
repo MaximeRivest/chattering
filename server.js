@@ -399,16 +399,26 @@ function linkReturnUrl(req, identity, linkId, nextPath = '/') {
 const FAVICON_LINK = (() => {
   try { return `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,${fs.readFileSync(path.join(__dirname, 'icons', 'favicon.svg')).toString('base64')}">`; } catch { return ''; }
 })();
-// ---- company sign-in (design/72) ----
+// ---- company sign-in (design/72) & hosted app self-signup (design/134) ----
 const oidc = require('./oidc.js').createOidc();
+const hostedAuthLib = require('./hosted-auth.js');
+const hostedUserEnvLib = require('./hosted-user-env.js');
+const hostedAiAccountsLib = require('./hosted-ai-accounts.js');
+const hostedAuth = hostedAuthLib.createHostedAuth({ oidc });
+const HOSTED_APP_ENV = process.env.CHATTERING_HOSTED_APP === '1' || process.env.CHATTERING_HOSTED_APP === 'true';
+const hostedAppConfigNow = () => hostedAuthLib.hostedAppConfig(process.env, typeof appSettings !== 'undefined' ? appSettings : null);
+const isHostedApp = () => HOSTED_APP_ENV || !!(typeof appSettings !== 'undefined' && appSettings && appSettings.hostedApp === true);
 const ssoConfigured = () => !!(appSettings && appSettings.sso && appSettings.sso.issuer && appSettings.sso.clientId);
 // Where the provider sends people back: the public address when there is
 // one (what the provider has registered), else the name this request used.
-function ssoRedirectUri(req) {
+function authCallbackUri(req, callbackPath) {
   const pub = effectivePublicUrl();
-  if (pub) return pub + '/auth/sso/callback';
+  if (pub) return pub + callbackPath;
   const proto = req.socket.encrypted || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ? 'https' : 'http';
-  return proto + '://' + req.headers.host + '/auth/sso/callback';
+  return proto + '://' + req.headers.host + callbackPath;
+}
+function ssoRedirectUri(req) {
+  return authCallbackUri(req, '/auth/sso/callback');
 }
 // Only a path of this site, never another site (an open redirect).
 const safeNext = n => (typeof n === 'string' && /^\/(?!\/)[^\\]*$/.test(n) ? n : '/');
@@ -431,6 +441,17 @@ function ssoPerson(claims) {
   return user;
 }
 function lanLoginPage(error = '', { link = '', next = '' } = {}) {
+  if (isHostedApp()) {
+    return hostedAuthLib.renderHostedLoginPage({
+      error,
+      config: hostedAppConfigNow(),
+      link,
+      next,
+      faviconLink: FAVICON_LINK,
+      ssoConfigured: ssoConfigured(),
+      ssoName: (appSettings && appSettings.sso && appSettings.sso.name) || '',
+    });
+  }
   const linkId = /^[A-Za-z0-9_-]{1,40}$/.test(String(link || '')) ? String(link) : '';
   const nextPath = next ? safeNext(next) : '';
   const ssoHref = linkId
@@ -2011,6 +2032,9 @@ function broadcast(ev) {
     try { view = policy.eventView(ev, client.receiver || (client.receiver = receiverFor(client.identity))); }
     catch (e) { console.error('[events] ' + (ev && ev.type) + ': ' + e.message); view = null; }
     if (!view) continue;
+    if (isHostedApp() && view.type === 'users' && client.identity && !usersLib.canManageUsers(client.identity)) {
+      view = { ...view, users: visibleUsersFor(client.identity), groups: [] };
+    }
     writeSseFrame(client, view === ev ? line : 'data: ' + JSON.stringify(view) + '\n\n');
   }
 }
@@ -10477,6 +10501,7 @@ function loadAppSettings() {
   const { settings, migrated } = settingsLib.migrateSettings(raw, { priorInstall });
   const normalized = settingsLib.normalizeSettings(settings);
   if (UNPRIVILEGED_HUB_ENV) normalized.unprivilegedHub = true;
+  if (HOSTED_APP_ENV) normalized.hostedApp = true;
   if (!migrated) return normalized;
   // An unreadable file is the person's data, not ours to overwrite: keep
   // a copy beside it before the migrated settings take its place.
@@ -10923,6 +10948,12 @@ function wallsFor(identity) {
   return { ...identity, user: { ...identity.user, walled: true } };
 }
 const publicUsers = () => roster.users.map(usersLib.publicUser);
+function visibleUsersFor(identity) {
+  if (isHostedApp() && identity && identity.user && !usersLib.canManageUsers(identity)) {
+    return [usersLib.publicUser(identity.user)];
+  }
+  return publicUsers();
+}
 const userById = id => usersLib.publicUser(usersLib.findUser(roster, id));
 // The execution principal: what the agent runs as. In this deployment
 // mode every person runs as the account (a household shares it); the
@@ -11770,6 +11801,10 @@ function keyVisible(identity, key) {
       if (conv) return b.canSeeConversation(identity, conv);
     } catch {}
   }
+  if (isHostedApp() && identity && !accessLib.seesAll(identity)) {
+    const rules = (accessRules && accessRules.rules) || {};
+    if (!rules['conversation:' + key]) return false;
+  }
   return visibleKeysFor(identity)(targetOf(key));
 }
 function projectCreatorOf(name) {
@@ -11976,6 +12011,11 @@ function projectOfPath(abs, folders = projectFolders()) {
   return m ? canonicalProjectName(m[1]) : null;
 }
 function assertPathAccess(identity, abs, right, folders) {
+  if (isHostedApp() && identity && identity.user && !policy.isOwnerTier(identity)) {
+    const uid = usersLib.resolveId(roster, identity.user.id);
+    if (hostedUserEnvLib.isInsideHostedWorkspace(DATA_DIR, uid, abs)) return;
+    throw Object.assign(new Error('You can only access files inside your own hosted workspace.'), { status: 403 });
+  }
   const project = projectOfPath(abs, folders);
   assertCan(identity, right, { project, creator: projectCreatorOf(project) }, project ? 'project ' + project : 'this file');
 }
@@ -11994,6 +12034,7 @@ function inviteLinkFor(secret) {
 // Presence goes to each live browser filtered by what that person may see:
 // a private conversation's key never reaches someone it is hidden from.
 function presenceFor(identity, exceptConn = null) {
+  if (isHostedApp() && identity && !usersLib.canManageUsers(identity)) return [];
   return presence.snapshot().filter(r => r.conn !== exceptConn).filter(r => {
     const m = /^conversation:(.+)$/.exec(r.route);
     if (m) return keyVisible(identity, m[1]);
@@ -12458,8 +12499,8 @@ function settingsResponse(identity = ownerIdentity()) {
     ssoRedirectUri: effectivePublicUrl() ? effectivePublicUrl() + '/auth/sso/callback' : null,
     me: usersLib.publicUser(identity.user),
     tier: identity.tier,
-    users: publicUsers(),
-    groups: roster.groups,
+    users: visibleUsersFor(identity),
+    groups: isHostedApp() && !manages ? [] : roster.groups,
     // The handoff signing key of this install, exchanged at pairing.
     publicKey: installKey.publicKey,
     canManageUsers: manages,
@@ -12501,6 +12542,11 @@ function settingsResponse(identity = ownerIdentity()) {
     conversations: Object.keys(index).length,
     hubMode: isUnprivilegedHub() ? 'unprivileged' : 'household',
     unprivilegedHubLocked: UNPRIVILEGED_HUB_ENV,
+    hostedApp: isHostedApp(),
+    hostedAppLocked: HOSTED_APP_ENV,
+    ...(isHostedApp() && identity && identity.user
+      ? { hostedWorkspace: hostedUserEnvLib.hostedUserPaths(DATA_DIR, usersLib.resolveId(roster, identity.user.id)).workspace }
+      : {}),
   };
 }
 
@@ -19765,7 +19811,24 @@ function agentEnv(principal = null) {
 
   const managedBin = harnessInstaller.managedBinDirIfExists();
   const entries = agentPath(platform.pathEntries(process.env).join(path.delimiter)).split(path.delimiter);
-  return platform.withPath(env, managedBin ? [managedBin, ...entries] : entries);
+  const fullEnv = platform.withPath(env, managedBin ? [managedBin, ...entries] : entries);
+  // Hosted app.rockfrog.ai Mode (design/134): isolate every user's agent worker
+  // and CLI credentials strictly inside DATA_DIR/hosted-users/<userId>/home,
+  // scrubbing Hub operator secrets and provider keys.
+  if (isHostedApp() && principal && principal.user && principal.user.id) {
+    const uid = usersLib.resolveId(roster, principal.user.id);
+    return hostedUserEnvLib.hostedUserEnv(uid, {
+      dataDir: DATA_DIR,
+      baseEnv: fullEnv,
+      harnessBinDir: managedBin || harnessInstaller.managedBinDir(),
+      extraEnv: {
+        CHATTERING_USER: uid,
+        CHATTERING_USER_NAME: String(principal.user.name || ''),
+        CHATTERING_PORT: String(PORT),
+      },
+    });
+  }
+  return fullEnv;
 }
 
 // The one place a command is wrapped for whoever is driving: the owner's
@@ -29908,6 +29971,8 @@ const APP_FILES = {
     '/welcome.js': { file: 'welcome.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/solo-onboarding-ui.js': { file: 'solo-onboarding-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/solo-onboarding.css': { file: 'solo-onboarding.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/hosted-hub-ui.js': { file: 'hosted-hub-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/hosted-hub.css': { file: 'hosted-hub.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/tokens.css': { file: 'design/tokens.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/surfaces.css': { file: 'design/surfaces.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/recent-files.js': { file: 'recent-files.js', type: 'application/javascript; charset=utf-8', cache: 'no-cache' },
@@ -30378,6 +30443,81 @@ async function handleRequest(req, res) {
     if ((u.pathname === '/api/webhooks/slack' || u.pathname.startsWith('/api/webhooks/slack/') || u.pathname === '/api/webhooks/github' || u.pathname.startsWith('/api/webhooks/github/') || u.pathname === '/api/webhooks/linear' || u.pathname.startsWith('/api/webhooks/linear/')) && req.method === 'POST') {
       return getTeamSignalsSystem().routes.handleWebhookRequest(req, res, u);
     }
+    // Hosted app.rockfrog.ai public self-signup (Google OIDC + GitHub OAuth2, design/134).
+    if (u.pathname === '/login' && req.method === 'GET') {
+      const existingId = identifyRequest(req);
+      if (existingId) {
+        const dest = safeNext(u.searchParams.get('next'));
+        res.writeHead(302, { Location: dest, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(lanLoginPage('', { link: u.searchParams.get('link') || '', next: u.searchParams.get('next') || '' }));
+    }
+    if ((u.pathname === '/auth/google' || u.pathname === '/auth/github') && req.method === 'GET') {
+      const hcfg = hostedAppConfigNow();
+      if (!hcfg.enabled) return json(res, 404, { error: 'hosted self-signup is not enabled on this server' });
+      const prov = u.pathname === '/auth/google' ? 'google' : 'github';
+      try {
+        const redirectUri = authCallbackUri(req, `/auth/${prov}/callback`);
+        const next = safeNext(u.searchParams.get('next'));
+        const started = prov === 'google'
+          ? await hostedAuth.startGoogle(hcfg, { redirectUri, next })
+          : hostedAuth.startGithub(hcfg, { redirectUri, next });
+        res.writeHead(302, { Location: started.url, 'Cache-Control': 'no-store' });
+        return res.end();
+      } catch (e) {
+        const status = (e && e.status) || 502;
+        res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(lanLoginPage(`${prov === 'google' ? 'Google' : 'GitHub'} sign-in could not start: ${e.message}`));
+      }
+    }
+    if ((u.pathname === '/auth/google/callback' || u.pathname === '/auth/github/callback') && req.method === 'GET') {
+      const hcfg = hostedAppConfigNow();
+      if (!hcfg.enabled) return json(res, 404, { error: 'hosted self-signup is not enabled on this server' });
+      if (!(await gate())) return;
+      const prov = u.pathname === '/auth/google/callback' ? 'google' : 'github';
+      try {
+        const query = Object.fromEntries(u.searchParams);
+        const claim = prov === 'google'
+          ? await hostedAuth.finishGoogle(hcfg, query)
+          : await hostedAuth.finishGithub(hcfg, query);
+        const admitted = hostedAuthLib.admitHostedUser({
+          roster,
+          claim,
+          config: hcfg,
+          usersLib,
+          ensureWorkspace: uid => hostedUserEnvLib.ensureHostedUserDirs(DATA_DIR, uid),
+        });
+        saveRoster();
+        recordAuditEvent({
+          action: admitted.created ? 'hosted.signup' : 'hosted.signin',
+          actor: admitted.user,
+          targetType: 'user',
+          targetId: admitted.user.id,
+          ip: clientIp,
+          ok: true,
+          detail: { provider: prov, email: claim.email, created: admitted.created },
+        });
+        if (admitted.created) {
+          broadcast({ type: 'users', users: publicUsers(), groups: roster.groups });
+        }
+        return setSignInCookie(admitted.secret, claim.next, admitted.user);
+      } catch (e) {
+        noteSignIn('fail', { via: 'hosted-' + prov, reason: String((e && e.message) || '').slice(0, 200) });
+        recordAuditEvent({
+          action: 'hosted.signin_failed',
+          targetType: 'hosted',
+          targetId: prov,
+          ip: clientIp,
+          ok: false,
+          detail: { provider: prov, reason: String((e && e.message) || '').slice(0, 200) },
+        });
+        const status = (e && e.status) || 403;
+        res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(lanLoginPage(`${prov === 'google' ? 'Google' : 'GitHub'} sign-in did not let you in: ${e.message}`));
+      }
+    }
     // Company sign-in (OpenID Connect, design/72): before any credential,
     // like the invite and token doors below, and behind the same limiter.
     if (u.pathname === '/auth/sso' && req.method === 'GET') {
@@ -30536,6 +30676,12 @@ async function handleRequest(req, res) {
       const clear = stale ? clearSignInCookieHeaders(req) : [];
       if (clear.length) res.setHeader('Set-Cookie', clear);
       if (u.pathname.startsWith('/api/')) return json(res, 401, { error: 'sign in first' });
+      if (isHostedApp() && req.method === 'GET' && u.pathname !== '/login') {
+        const destNext = u.pathname === '/' ? '' : safeNext(u.pathname + (u.search || ''));
+        const loginLoc = destNext && destNext !== '/' ? '/login?next=' + encodeURIComponent(destNext) : '/login';
+        res.writeHead(302, { Location: loginLoc, 'Cache-Control': 'no-store' });
+        return res.end();
+      }
       res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(lanLoginPage('', { link: u.searchParams.get('link') || '', next: u.searchParams.get('next') || '' }));
     }
@@ -32992,11 +33138,12 @@ async function handleRequest(req, res) {
       res.writeHead(200, { ...headers, 'Content-Length': bytes.length });
       return res.end(req.method === 'HEAD' ? undefined : bytes);
     } else if (u.pathname === '/api/users' && req.method === 'GET') {
-      json(res, 200, { users: publicUsers(), groups: roster.groups, me: usersLib.publicUser(identity.user), tier: identity.tier, canManage: usersLib.canManageUsers(identity), aliases: roster.aliases || {},
+      const manages = usersLib.canManageUsers(identity);
+      json(res, 200, { users: visibleUsersFor(identity), groups: isHostedApp() && !manages ? [] : roster.groups, me: usersLib.publicUser(identity.user), tier: identity.tier, canManage: manages, aliases: isHostedApp() && !manages ? {} : (roster.aliases || {}),
         walls: { available: !!BWRAP, keyProxy: !!guestProxyPort, providers: guestProvidersCache.list.map(p => p.id),
           // enforced: null until the first guest launch probed the user manager.
           limits: { ...guestLimitsNow(), enforced: cgroupState } },
-        ...(usersLib.canManageUsers(identity) ? { guestActivity: guestUsage.slice(-200) } : {}) });
+        ...(manages ? { guestActivity: guestUsage.slice(-200) } : {}) });
     } else if (u.pathname.startsWith('/api/users/') && req.method === 'POST') {
       // Members can edit their own profile and make their own device links;
       // roster membership and roles remain owner/admin actions.
@@ -33164,6 +33311,79 @@ async function handleRequest(req, res) {
       return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
     } else if (u.pathname === '/api/team/mobile-qr' && req.method === 'GET') {
       return getTeamAdminRoutes().handleMobileQr(req, res, u, identity);
+    } else if (u.pathname === '/api/hosted/ai-accounts' || u.pathname.startsWith('/api/hosted/ai-accounts/')) {
+      // Hosted app.rockfrog.ai Mode (design/134): per-user isolated BYO AI subscriptions.
+      // Strictly scoped to req.identity.user.id; never touches Hub owner creds or other users.
+      if (!identity || !identity.user || identity.user.scope === 'guest') {
+        return json(res, 403, { error: 'Personal AI subscription accounts are not available to guests.' });
+      }
+      const uid = usersLib.resolveId(roster, identity.user.id);
+      const hostedAi = getHostedAiAccounts();
+      try {
+        if (u.pathname === '/api/hosted/ai-accounts' && req.method === 'GET') {
+          return json(res, 200, hostedAi.getUserStatus(uid));
+        }
+        if (u.pathname === '/api/hosted/ai-accounts/api-key' && req.method === 'POST') {
+          const p = await readJsonBody(req, 16 * 1024);
+          const out = hostedAi.saveUserApiKey(uid, p.provider, p.apiKey);
+          return json(res, 200, out);
+        }
+        if (u.pathname === '/api/hosted/ai-accounts/oauth/start' && req.method === 'POST') {
+          const p = await readJsonBody(req, 16 * 1024);
+          const out = await hostedAi.startUserOAuth(uid, p.provider);
+          return json(res, 200, out);
+        }
+        if (u.pathname === '/api/hosted/ai-accounts/oauth/status' && req.method === 'GET') {
+          const flowId = u.searchParams.get('id') || '';
+          return json(res, 200, hostedAi.getUserOAuthStatus(uid, flowId));
+        }
+        if (u.pathname === '/api/hosted/ai-accounts/oauth/submit' && req.method === 'POST') {
+          const p = await readJsonBody(req, 32 * 1024);
+          return json(res, 200, hostedAi.submitUserOAuthCode(uid, p.id, p.code));
+        }
+        if (u.pathname === '/api/hosted/ai-accounts/oauth/cancel' && req.method === 'POST') {
+          const p = await readJsonBody(req, 8 * 1024);
+          return json(res, 200, hostedAi.cancelUserOAuth(uid, p.id));
+        }
+        if (req.method === 'DELETE' && u.pathname.startsWith('/api/hosted/ai-accounts/')) {
+          const provider = decodeURIComponent(u.pathname.slice('/api/hosted/ai-accounts/'.length));
+          if (!provider || provider.includes('/')) return json(res, 400, { error: 'Specify a provider to disconnect.' });
+          return json(res, 200, hostedAi.deleteUserCredential(uid, provider));
+        }
+        return json(res, 404, { error: 'Unknown hosted AI accounts route.' });
+      } catch (e) {
+        return json(res, (e && e.status) || 400, { error: (e && e.message) || 'Hosted AI accounts error.' });
+      }
+    } else if (u.pathname === '/api/hosted/export' && req.method === 'GET') {
+      // Hosted app.rockfrog.ai Mode (design/134): zero-lock-in export of the caller's own workspace & conversations.
+      if (!identity || !identity.user || identity.user.scope === 'guest') {
+        return json(res, 403, { error: 'Workspace export is not available to guests.' });
+      }
+      const uid = usersLib.resolveId(roster, identity.user.id);
+      try {
+        const userRec = usersLib.findUser(roster, uid) || identity.user;
+        const ownConvs = [];
+        try {
+          const bridge = getV2Bridge();
+          const listed = bridge.notebook.listConversations({ ownerId: uid, limit: 1000 });
+          for (const c of listed) {
+            if (!c || String(c.ownerId || '') !== uid) continue;
+            const nodes = bridge.notebook.getConversationNodes(c.id) || [];
+            ownConvs.push({ conversation: c, nodes });
+          }
+        } catch {}
+        const bundle = getHostedAiAccounts().buildUserExport(uid, { user: userRec, conversations: ownConvs });
+        const day = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="chattering-workspace-${uid}-${day}.json"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        return res.end(JSON.stringify(bundle, null, 2) + '\n');
+      } catch (e) {
+        return json(res, (e && e.status) || 500, { error: (e && e.message) || 'Could not export workspace.' });
+      }
     } else if (u.pathname === '/api/team' || u.pathname.startsWith('/api/team/')) {
       // Team Setup Wizard, SSO verification, instant offboarding, audit trail & backups (design/124).
       return getTeamAdminRoutes().handleRequest(req, res, u, identity, clientIp);
@@ -33646,6 +33866,7 @@ async function handleRequest(req, res) {
       // When launched with CHATTERING_UNPRIVILEGED_HUB=1, unprivileged-hub mode
       // cannot be relaxed via API settings.
       if (UNPRIVILEGED_HUB_ENV) parsed.unprivilegedHub = true;
+      if (HOSTED_APP_ENV) parsed.hostedApp = true;
       const prevSemTarget = (appSettings.semanticUrl || '') + '|' + semNs();
       const prevLan = lanWanted();
       const prevKeyProxyDelegate = keyProxyDelegateName();
@@ -35274,7 +35495,7 @@ async function handleRequest(req, res) {
       // (a finished-run sound plays here, not in the page).
       const sseEntry = { res, identity, conn, local: isLocalRequest(req), beat };
       sseByConn.set(conn, sseEntry);
-      writeSseFrame(sseEntry, 'data: ' + JSON.stringify({ type: 'hello', conn, me: usersLib.publicUser(identity.user), tier: identity.tier, users: publicUsers(), people: presenceFor(identity, conn) }) + '\n\n');
+      writeSseFrame(sseEntry, 'data: ' + JSON.stringify({ type: 'hello', conn, me: usersLib.publicUser(identity.user), tier: identity.tier, users: visibleUsersFor(identity), people: presenceFor(identity, conn) }) + '\n\n');
       // Seed the working-agent set right away: the periodic diff below only
       // broadcasts on change, so a fresh client would otherwise start blind.
       // boot + runs let a reconnecting client drop stale run cards and notice
@@ -36778,6 +36999,25 @@ function getTeamSignalsSystem() {
   return teamSignalsSystemInstance;
 }
 
+let hostedAiAccountsInstance = null;
+function getHostedAiAccounts() {
+  if (hostedAiAccountsInstance) return hostedAiAccountsInstance;
+  hostedAiAccountsInstance = hostedAiAccountsLib.createHostedAiAccounts({
+    dataDir: DATA_DIR,
+    baseEnv: process.env,
+    nodePath: process.env.CHATTERING_NODE || process.execPath,
+    getHarnessBinDir: () => harnessInstaller.managedBinDirIfExists() || harnessInstaller.managedBinDir(),
+    onUserCredsChanged: uid => {
+      if (v2BridgeInstance && typeof v2BridgeInstance.invalidateUserDiscovery === 'function') {
+        try { v2BridgeInstance.invalidateUserDiscovery(uid); } catch {}
+      }
+      try { broadcastToPerson(uid, { type: 'ai-accounts', person: true }); } catch {}
+    },
+    log: msg => console.log(msg),
+  });
+  return hostedAiAccountsInstance;
+}
+
 function getV2Bridge() {
   if (v2BridgeInstance) return v2BridgeInstance;
   const { createV2Bridge } = require('./v2/brain/v1-bridge.js');
@@ -36851,11 +37091,21 @@ function getV2Bridge() {
         try { aiGatewaySystemInstance.proxy.revokeGrant(lease.grantId, 'run_settled'); } catch {}
       }
     },
+    defaultWorkspaceFor: identity => {
+      if (!isHostedApp() || !identity || !identity.user) return '';
+      const uid = usersLib.resolveId(roster, identity.user.id);
+      return hostedUserEnvLib.ensureHostedUserDirs(DATA_DIR, uid).workspace;
+    },
     resolveAccountForOwnerId: ownerId => {
       const u = usersLib.findUser(roster, usersLib.resolveId(roster, ownerId));
       return ownAccountOf(u) || '';
     },
     assertPathAccess: (identity, abs, right) => {
+      if (isHostedApp() && identity && identity.user && !policy.isOwnerTier(identity)) {
+        const uid = usersLib.resolveId(roster, identity.user.id);
+        if (hostedUserEnvLib.isInsideHostedWorkspace(DATA_DIR, uid, abs)) return;
+        throw Object.assign(new Error('You can only access files inside your own hosted workspace.'), { status: 403 });
+      }
       const envWs = projectEnvMgr.findWorkspaceByPath(abs);
       if (envWs) {
         if (!policy.isOwnerTier(identity)) {
@@ -36966,6 +37216,13 @@ function getV2Bridge() {
         return accessLib.can(accessRules, identity, right, targetOf(v1Key));
       }
 
+      // 1b. Hosted app.rockfrog.ai Mode (design/134): strict multi-tenant isolation.
+      //     Non-owner users ONLY see/act on conversations they own (unless explicitly shared above).
+      if (isHostedApp()) {
+        const viewerId = identity.user ? usersLib.resolveId(roster, identity.user.id) : '';
+        return !!(viewerId && creator && viewerId === creator);
+      }
+
       // 2. Real Linux folder sharing (ACLs, design/105): shared projects between family accounts (e.g. Maxime <-> Lilly).
       if (conv.cwd) {
         const sharing = projectSharingFor(conv.cwd, identity);
@@ -36991,6 +37248,11 @@ function getV2Bridge() {
       return false;
     },
     resolvePiSessionDir: (principal, cwd) => {
+      if (isHostedApp() && principal && principal.user && principal.user.id) {
+        const uid = usersLib.resolveId(roster, principal.user.id);
+        const p = hostedUserEnvLib.hostedUserPaths(DATA_DIR, uid);
+        return path.join(p.piAgentDir, 'sessions', piSessionDirName(cwd || p.workspace));
+      }
       const acctHome = (principal && principal.walls && principal.walls.account && principal.walls.account.home)
         || (principal && principal.account && typeof principal.account === 'object' && principal.account.home)
         || os.homedir();
@@ -37004,6 +37266,20 @@ function getV2Bridge() {
       return null;
     },
     listSharedProjects: async identity => {
+      if (isHostedApp() && identity && identity.user && !policy.isOwnerTier(identity)) {
+        const uid = usersLib.resolveId(roster, identity.user.id);
+        const p = hostedUserEnvLib.ensureHostedUserDirs(DATA_DIR, uid);
+        return [{
+          id: 'workspace',
+          name: 'workspace',
+          title: 'My Workspace',
+          path: p.workspace,
+          cwd: p.workspace,
+          isGit: false,
+          hasMemory: false,
+          canAct: true,
+        }];
+      }
       try {
         if (Date.now() - projectSharingCache.at > 60000) await refreshProjectSharing();
       } catch {}
@@ -37431,6 +37707,7 @@ async function shutdownGracefully() {
     try { if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections(); } catch {}
   }
   try { if (artifactGalleryInst) { await artifactGalleryInst.thumbs.close(); artifactGalleryInst.idx.close(); } } catch {}
+  try { if (hostedAiAccountsInstance) hostedAiAccountsInstance.shutdown(); } catch {}
   try { if (v2BridgeInstance) await v2BridgeInstance.shutdown(); } catch {}
   try { if (teamSignalsSystemInstance) teamSignalsSystemInstance.store.close(); } catch {}
   try { if (projectEnvSystemInstance) projectEnvSystemInstance.manager.close(); } catch {}

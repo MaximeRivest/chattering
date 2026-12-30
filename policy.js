@@ -95,6 +95,12 @@ const ROUTES = {
   '/api/ai-gateway/*': 'owner',
   '/api/tool-credentials': 'member',
   '/api/tool-credentials/*': 'member',
+  // Hosted app.rockfrog.ai Mode (design/134): per-user isolated BYO AI subscriptions
+  // and zero-lock-in workspace export. Strictly scoped to req.identity.user.id in
+  // the handler; never guests; never touches Hub owner credentials or other users.
+  '/api/hosted/ai-accounts': 'member',
+  '/api/hosted/ai-accounts/*': 'member',
+  'GET /api/hosted/export': 'member',
   // The frog (design/102): it steers every conversation, and its event route
   // is how this computer's own scripts wake it. /api/navigator/ is its
   // first day's name. Owner only: one frog, the owner's, for now.
@@ -697,6 +703,10 @@ const ACCOUNT_ROUTES = {
   'GET /api/ai-gateway/my-standing': 'index',
   '/api/tool-credentials': 'index',
   '/api/tool-credentials/*': 'index',
+  // Hosted app.rockfrog.ai Mode (design/134): hub-owned per-user isolated dirs only.
+  '/api/hosted/ai-accounts': 'index',
+  '/api/hosted/ai-accounts/*': 'index',
+  'GET /api/hosted/export': 'index',
   'GET /api/anywhere': 'index', 'GET /api/anywhere/pairing': 'index', 'POST /api/anywhere/pair': 'index', 'POST /api/anywhere/cancel': 'index',
   'POST /api/anywhere/forget': 'index', 'GET /api/anywhere/links/check': 'index', 'POST /api/anywhere/links/add': 'index', 'POST /api/anywhere/links/remove': 'index',
   '/api/app/android': 'index', '/api/sync/feed': 'index', '/api/sync/push': 'index',
