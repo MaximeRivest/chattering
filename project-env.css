@@ -1,0 +1,371 @@
+/* Standardized Cloud Project Environments panel (design/121).
+   Uses only Chattering design tokens from design/tokens.css so Light, Dark,
+   custom themes, and Binary E-Ink all render cleanly. */
+
+.pprojectenv {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface-1);
+  padding: 14px 16px;
+}
+
+.pe-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.pe-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pe-title {
+  margin: 0;
+  font-size: var(--fs-label);
+  font-weight: 600;
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+  color: var(--text);
+}
+
+.pe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: var(--fs-micro);
+  font-family: var(--font-mono);
+  line-height: 1.4;
+}
+
+.pe-pill-ok {
+  border-color: var(--success);
+  color: var(--text);
+}
+
+.pe-pill-warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.pe-pill-err {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.pe-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  display: inline-block;
+  flex: none;
+}
+
+.pe-dot-ready,
+.pe-dot-running {
+  background: var(--success);
+}
+
+.pe-dot-sleeping,
+.pe-dot-waking {
+  background: var(--warn);
+}
+
+.pe-dot-error {
+  background: var(--danger);
+}
+
+.pe-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pe-btn {
+  padding: 4px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-micro);
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.pe-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+
+.pe-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pe-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.pe-btn-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+.pe-btn-danger {
+  color: var(--danger);
+  border-color: var(--border);
+  background: transparent;
+}
+
+.pe-btn-danger:hover:not(:disabled) {
+  border-color: var(--danger);
+}
+
+.pe-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+  padding: 6px 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pe-summary code {
+  font-family: var(--font-mono);
+  color: var(--text);
+  font-size: var(--fs-micro);
+}
+
+.pe-banner {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: var(--fs-micro);
+  color: var(--text);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pe-banner-err {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.pe-banner-warn {
+  border-color: var(--warn);
+}
+
+.pe-ws-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.pe-empty {
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+  padding: 6px 0;
+}
+
+.pe-ws-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  padding: 10px 12px;
+}
+
+.pe-ws-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pe-ws-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pe-ws-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pe-ws-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-micro);
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+}
+
+.pe-ws-meta {
+  margin-top: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+}
+
+.pe-ws-err {
+  margin-top: 6px;
+  font-size: var(--fs-micro);
+  color: var(--danger);
+}
+
+.pe-ws-logs {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.pe-secrets {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.pe-secrets summary {
+  cursor: pointer;
+  font-size: var(--fs-label);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+}
+
+.pe-secrets-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pe-secret-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pe-secret-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  font-size: var(--fs-micro);
+}
+
+.pe-secret-name {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pe-secret-mask {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+}
+
+.pe-secret-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.pe-input {
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--fs-micro);
+  font-family: var(--font-mono);
+  min-width: 140px;
+}
+
+.pe-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.pe-status-msg {
+  font-size: var(--fs-micro);
+  color: var(--text-dim);
+}
+
+/* Binary E-Ink theme: crisp borders, solid markers, zero translucent tints. */
+:root[data-theme-mode="binary"] .pprojectenv,
+:root[data-theme-mode="binary"] .pe-ws-card,
+:root[data-theme-mode="binary"] .pe-secret-row,
+:root[data-theme-mode="binary"] .pe-banner,
+:root[data-theme-mode="binary"] .pe-pill {
+  background: var(--bg);
+  border: 1.5px solid var(--text);
+  color: var(--text);
+}
+
+:root[data-theme-mode="binary"] .pe-btn-primary {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+}
+
+:root[data-theme-mode="binary"] .pe-dot {
+  border: 1.5px solid var(--text);
+  background: var(--bg);
+}
+
+:root[data-theme-mode="binary"] .pe-dot-ready,
+:root[data-theme-mode="binary"] .pe-dot-running {
+  background: var(--text);
+}
+
+:root[data-theme-mode="binary"] .pe-btn:disabled {
+  opacity: 1;
+  border-style: dashed;
+}

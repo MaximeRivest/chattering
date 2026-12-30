@@ -2946,6 +2946,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/meetings-ui.js"></script>
 <link rel="stylesheet" href="/signals-systems.css">
 <script src="/signals-systems-ui.js"></script>
+<link rel="stylesheet" href="/project-env.css">
+<script src="/project-env-ui.js"></script>
 <link rel="stylesheet" href="/reading-reader.css">
 <script src="/reading-reader.js"></script>
 <script src="/navigation.js"></script>
@@ -10847,6 +10849,7 @@ function renderProjectPanel(d) {
         <button type="button" class="ghost pa-start" data-area-start="${esc(a.rel)}" title="Start a conversation in this area — area memory briefs first">+ start here</button>
       </div>`).join('')}</div>` : ''}${areaCandidates.length ? `<div class="pareahint dim"><span>conversations also ran in</span>${areaCandidates.map(c => `<button type="button" class="fp-chip" data-area-suggest="${esc(c.rel)}" title="${c.n} conversations ran in ${esc(c.rel)} — declare it as an area?">${esc(c.rel)}<span class="n">${c.n}</span></button>`).join('')}<span>— declare one as an area?</span></div>` : ''}<div id="pAreaSuggestions" class="psugg-wrap" hidden></div></section>` : '<section class="psection pareas" id="pAreaSuggestionsWrap" hidden><h3>suggested areas <span class="dim">detected packages &amp; edit clusters</span></h3><div id="pAreaSuggestions" class="psugg-wrap"></div></section>'}
     <section id="pWorktrees" class="psection pworktrees" hidden></section>
+    <section id="pProjectEnv" class="psection pprojectenv" hidden></section>
     <section class="psection part-lib" id="pArtifacts" hidden></section>
     <div class="ptoolbar">
       ${projectSwitchHtml('overview')}
@@ -10947,6 +10950,7 @@ function renderProjectPanel(d) {
   });
   loadProjectAreaSuggestions(d.project);
   loadProjectWorktreesSection(d.project);
+  if (window.ProjectEnvUI) window.ProjectEnvUI.mountProjectPanel($('pProjectEnv'), d);
   wireProjectDeepDive(d.project, pArtifactsCountPromise);
 }
 

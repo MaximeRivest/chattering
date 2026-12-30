@@ -23,6 +23,56 @@ const NODE_STATUSES = new Set([
   'queued', 'running', 'waiting_approval', 'completed', 'incomplete', 'cancelled', 'failed',
 ]);
 
+// Shared executionTarget contract across local Hands, standardized cloud
+// project environments (design/121), and networked remote nodes.
+const EXECUTION_TARGET_KINDS = Object.freeze(['local', 'project-env', 'remote-node']);
+const EXECUTION_TARGET_KIND_SET = new Set(EXECUTION_TARGET_KINDS);
+
+function normalizeExecutionTarget(raw, { strict = false } = {}) {
+  if (raw == null || raw === '') return { kind: 'local' };
+  if (typeof raw === 'string') {
+    const kind = raw.trim().toLowerCase();
+    if (kind === 'local') return { kind: 'local' };
+    if (kind === 'project-env') return { kind: 'project-env' };
+    if (strict) throw Object.assign(new Error(`Invalid executionTarget: ${raw}`), { status: 400, code: 'INVALID_EXECUTION_TARGET' });
+    return { kind: 'local' };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    if (strict) throw Object.assign(new Error('executionTarget must be an object.'), { status: 400, code: 'INVALID_EXECUTION_TARGET' });
+    return { kind: 'local' };
+  }
+  const kind = String(raw.kind || 'local').trim().toLowerCase();
+  if (!EXECUTION_TARGET_KIND_SET.has(kind)) {
+    if (strict) {
+      throw Object.assign(
+        new Error(`Unsupported executionTarget.kind "${kind}". Expected one of: ${EXECUTION_TARGET_KINDS.join(', ')}.`),
+        { status: 400, code: 'INVALID_EXECUTION_TARGET' }
+      );
+    }
+    return { kind: 'local' };
+  }
+  if (kind === 'local') return { kind: 'local' };
+  if (kind === 'project-env') {
+    const out = { kind: 'project-env' };
+    const envId = raw.envId != null ? String(raw.envId).trim() : '';
+    const workspaceId = raw.workspaceId != null ? String(raw.workspaceId).trim() : '';
+    const projectPath = raw.projectPath != null ? String(raw.projectPath).trim() : '';
+    if (envId) out.envId = envId.slice(0, 160);
+    if (workspaceId) out.workspaceId = workspaceId.slice(0, 120);
+    if (projectPath) out.projectPath = projectPath.slice(0, 1024);
+    return out;
+  }
+  // kind === 'remote-node'
+  const nodeId = raw.nodeId != null ? String(raw.nodeId).trim() : '';
+  if (!nodeId && strict) {
+    throw Object.assign(new Error('executionTarget.nodeId is required when kind is "remote-node".'), { status: 400, code: 'INVALID_EXECUTION_TARGET' });
+  }
+  const out = { kind: 'remote-node', nodeId: nodeId.slice(0, 160) };
+  const cwd = raw.cwd != null ? String(raw.cwd).trim() : '';
+  if (cwd) out.cwd = cwd.slice(0, 1024);
+  return out;
+}
+
 // Map a unified effort id ('quick'|'normal'|'deep'|'max') to the closest
 // native effort supported by a model/agent, or null if unsupported.
 function mapEffortToNative(unifiedEffort, supportedNative) {
@@ -346,6 +396,8 @@ module.exports = {
   EFFORT_IDS,
   NODE_KINDS,
   NODE_STATUSES,
+  EXECUTION_TARGET_KINDS,
+  normalizeExecutionTarget,
   mapEffortToNative,
   mapNativeToUnifiedEffort,
   capabilitySupported,

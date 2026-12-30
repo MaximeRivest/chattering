@@ -29276,6 +29276,8 @@ const APP_FILES = {
     '/meetings.css': { file: 'meetings.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/signals-systems-ui.js': { file: 'signals-systems-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/signals-systems.css': { file: 'signals-systems.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/project-env-ui.js': { file: 'project-env-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/project-env.css': { file: 'project-env.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/programs.css': { file: 'programs.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/program-form.js': { file: 'program-form.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/programs-make.js': { file: 'programs-make.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -34497,6 +34499,9 @@ async function handleRequest(req, res) {
       // Autonomous Persistent Systems (design/118): the requester's own systems only.
       try { await systemsRoute(u, req, res, identity); }
       catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); else res.destroy(); }
+    } else if (u.pathname === '/api/project-envs' || u.pathname.startsWith('/api/project-envs/')) {
+      // Standardized Cloud Project Environments (design/121).
+      return getProjectEnvSystem().routes.handleRequest(req, res, u, identity);
     } else if (u.pathname.startsWith('/api/records/') && req.method === 'GET') {
       // The agent-facing read API: same text the CLI and the Pi tools print.
       // Failures are plain text too, so a shell or a tool call reads them as is.
@@ -35301,12 +35306,92 @@ function removeV2ConversationFromIndex(convId) {
 }
 
 let v2BridgeInstance = null;
+let projectEnvSystemInstance = null;
+function getProjectEnvSystem() {
+  if (projectEnvSystemInstance) return projectEnvSystemInstance;
+  const { createProjectEnvVault } = require('./project-env-vault.js');
+  const { createProjectEnvManager } = require('./project-env-manager.js');
+  const { createProjectEnvRoutes } = require('./project-env-routes.js');
+
+  const vault = createProjectEnvVault({ dataDir: DIRS.data });
+  const dbPath = process.env.CHATTERING_PROJECT_ENV_DB || path.join(DIRS.data, 'project-envs', 'state.db');
+
+  const executorForIdentity = (identity, { project = null } = {}) => (op, args = [], opts = {}) =>
+    getV2Bridge().callHands(identity, op, args, { project, timeoutMs: opts && opts.timeoutMs });
+
+  const executorForWorkspace = ws => {
+    const ownerUser = ws && ws.ownerId ? usersLib.findUser(roster, usersLib.resolveId(roster, ws.ownerId)) : null;
+    const synthIdentity = ownerUser
+      ? { user: ownerUser, tier: ownerUser.role === 'owner' || ownerUser.role === 'admin' ? ownerUser.role : 'member' }
+      : { user: usersLib.ownerOf(roster) || { id: 'owner' }, tier: 'owner' };
+    return executorForIdentity(synthIdentity, { project: (ws && ws.projectId) || null });
+  };
+
+  const manager = createProjectEnvManager({
+    dbPath,
+    vault,
+    executorForWorkspace,
+    allowMockDriver: process.env.CHATTERING_PROJECT_ENV_ALLOW_MOCK === '1',
+    onEvent: ev => {
+      if (ev && ev.type === 'project-env') broadcast(ev);
+    },
+    log: m => console.error(m),
+  });
+
+  const routes = createProjectEnvRoutes({
+    manager,
+    vault,
+    isOwnerTier: policy.isOwnerTier,
+    isProjectOwner: (identity, projectId, projectPath) => {
+      if (policy.isOwnerTier(identity)) return true;
+      const u = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
+      if (!u) return false;
+      if (projectPath && ownAccountOf(u)) {
+        const pathOwner = accountPersonOfPath(projectPath);
+        if (pathOwner && pathOwner.id === u.id) return true;
+      }
+      const creator = projectId ? projectCreatorOf(projectId) : null;
+      return Boolean(creator && creator === u.id);
+    },
+    canAccessProject: (identity, projectId, projectPath, right = 'see') => {
+      if (policy.isOwnerTier(identity)) return true;
+      if (projectPath) {
+        try { assertPathAccess(identity, projectPath, right); return true; } catch { return false; }
+      }
+      return canDo(identity, right, { project: projectId, creator: projectCreatorOf(projectId) });
+    },
+    resolveProjectTarget: ({ project, projectPath }) => {
+      const name = String(project || '').trim();
+      const rawPath = String(projectPath || '').trim();
+      if (rawPath) {
+        const resolvedId = name || projectNameOf(rawPath, '') || path.basename(rawPath);
+        return { projectId: resolvedId !== '?' && resolvedId !== LOOSE_PROJECT ? resolvedId : path.basename(rawPath), projectPath: rawPath };
+      }
+      if (name) {
+        const meta = projectMetaFor(name);
+        return { projectId: name, projectPath: (meta && meta.cwd) || '' };
+      }
+      return { projectId: '', projectPath: '' };
+    },
+    accountNameOf: identity => {
+      const u = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
+      return ownAccountOf(u) || '';
+    },
+    executorForIdentity,
+    executorForWorkspace,
+  });
+
+  projectEnvSystemInstance = { vault, manager, routes };
+  return projectEnvSystemInstance;
+}
+
 function getV2Bridge() {
   if (v2BridgeInstance) return v2BridgeInstance;
   const { createV2Bridge } = require('./v2/brain/v1-bridge.js');
   const { createHost } = require('./account-manager.js');
   const { piSessionDirName } = require('./runtime.js');
   const dbPath = process.env.CHATTERING_V2_DB || path.join(DIRS.data, 'v2-notebook.db');
+  const projectEnvMgr = getProjectEnvSystem().manager;
   v2BridgeInstance = createV2Bridge({
     dbPath,
     appDir: __dirname,
@@ -35316,11 +35401,23 @@ function getV2Bridge() {
     localAgentEnv: agentEnv,
     isOwnerTier: policy.isOwnerTier,
     isGuestUser: identity => !!(identity && identity.user && usersLib.isWalled(identity.user)),
+    projectEnvManager: projectEnvMgr,
     resolveAccountForOwnerId: ownerId => {
       const u = usersLib.findUser(roster, usersLib.resolveId(roster, ownerId));
       return ownAccountOf(u) || '';
     },
     assertPathAccess: (identity, abs, right) => {
+      const envWs = projectEnvMgr.findWorkspaceByPath(abs);
+      if (envWs) {
+        if (!policy.isOwnerTier(identity)) {
+          const uid = identity && identity.user ? String(identity.user.id) : '';
+          if (right === 'act' && envWs.ownerId && envWs.ownerId !== uid) {
+            throw Object.assign(new Error('Only the workspace owner or an administrator can edit files inside this cloud workspace.'), { status: 403 });
+          }
+          assertPathAccess(identity, envWs.projectPath, right);
+        }
+        return;
+      }
       const full = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
       const hasOwnAcct = !!(full && ownAccountOf(full));
       const proj = projectOfPath(abs);
@@ -35388,6 +35485,8 @@ function getV2Bridge() {
       }
     },
     resolveProjectName: (cwd, key = '') => {
+      const envWs = cwd ? projectEnvMgr.findWorkspaceByPath(cwd) : null;
+      if (envWs && envWs.projectId) return envWs.projectId;
       const n = projectNameOf(cwd || '', key || '');
       return n && n !== '?' && n !== LOOSE_PROJECT ? n : '';
     },
@@ -35796,6 +35895,7 @@ async function shutdownGracefully() {
   } catch {}
   try { if (artifactGalleryInst) { await artifactGalleryInst.thumbs.close(); artifactGalleryInst.idx.close(); } } catch {}
   try { if (v2BridgeInstance) await v2BridgeInstance.shutdown(); } catch {}
+  try { if (projectEnvSystemInstance) projectEnvSystemInstance.manager.close(); } catch {}
   try { stopAllEngineSessions(); } catch {}
   saveAgentRunsNow();
   // Flush debounced sidebar marks, project assignments, and index cache so
