@@ -67,6 +67,8 @@
 
     <!-- Main Conversation Column -->
     <main class="main-col" id="mainCol">
+      <div class="v2-read-progress" id="readProgress" aria-hidden="true"><div class="v2-read-progress-fill" id="readProgressFill"></div></div>
+      <div class="v2-top-reveal-zone" id="topRevealZone" title="Tap to show header"></div>
       <header class="conv-header" id="convHeader">
         <div class="hdr-left">
           <button type="button" class="icon-btn mobile-only" id="openSidebarBtn" aria-label="Open sidebar">☰</button>
@@ -74,6 +76,8 @@
           <span class="folder-badge" id="folderBadge" title="Workspace folder"></span>
         </div>
         <div class="hdr-right">
+          <button type="button" class="ghost-btn v2-goal-btn" id="goalBtn" hidden title="Active goal details"></button>
+          <button type="button" class="ghost-btn v2-cg-btn" id="cgBtn" hidden title="Open Compute Graph Studio"></button>
           <button type="button" class="ghost-btn v2-graph-btn" id="graphBtn" hidden title="Open cross-harness delegation graph"></button>
           <button type="button" class="ghost-btn" id="traceBtn" hidden title="Inspect complete conversation trace &amp; exact provider wire payload (Shift+X)">◫ Trace</button>
           <button type="button" class="ghost-btn" id="toggleTreeBtn" title="Conversation branches and tree (Shift+T)">⑂ Tree</button>
@@ -81,7 +85,11 @@
           <div class="menu-wrap">
             <button type="button" class="icon-btn" id="moreMenuBtn" aria-label="More conversation actions" aria-haspopup="true" aria-expanded="false">⋯</button>
             <div class="popover-menu" id="moreMenu" hidden>
+              <button type="button" data-action="open-goal">◎ Start a goal…</button>
+              <button type="button" data-action="open-cg-studio">❖ Compute Graph Studio</button>
+              <button type="button" data-action="open-cg">❖ New Compute Graph…</button>
               <button type="button" data-action="open-trace">Trace &amp; wire inspector (Shift+X)</button>
+              <button type="button" data-action="toggle-step-display">Tool steps: Step Ribbon</button>
               <button type="button" data-action="fork-conv">Fork conversation</button>
               <button type="button" data-action="git-diff">Inspect git changes</button>
               <button type="button" data-action="export-md">Copy conversation as Markdown</button>
@@ -94,38 +102,56 @@
         </div>
       </header>
 
+      <div class="v2-goal-banner" id="goalBanner" hidden></div>
+      <div class="v2-cg-banner" id="cgBanner" hidden></div>
       <div class="v2-deleg-banner" id="delegationBanner" hidden></div>
 
       <!-- ONE Single Live Timeline (never two competing boxes!) -->
-      <section class="timeline-scroll" id="timelineScroll" aria-label="Conversation timeline">
-        <div class="timeline-inner" id="timelineInner">
-          <div class="empty-welcome" id="emptyWelcome">
-            <h1>One chat. Every AI.</h1>
-            <p class="welcome-sub">Start typing below. Pick one AI or check several to compare side by side. Switch models mid-conversation anytime without losing your thread.</p>
-            <div class="welcome-hints">
-              <div class="hint-card">
-                <strong>Project memory everywhere</strong>
-                <span>Pick a project in the sidebar and its memory clips on automatically for any AI — Antigravity, Claude, Codex, Pi, or Muse.</span>
-              </div>
-              <div class="hint-card">
-                <strong>Clickable approvals in chat</strong>
-                <span>Use <em>Ask me first</em> for Claude Code or Codex to approve commands and edits right inside the timeline.</span>
-              </div>
-              <div class="hint-card">
-                <strong>Files beside chat + Ctrl+K</strong>
-                <span>Open <em>Files</em> to inspect code side by side and ask about selected lines with the exact same chat box.</span>
+      <div class="timeline-stage" id="timelineStage">
+        <section class="timeline-scroll" id="timelineScroll" aria-label="Conversation timeline">
+          <div class="timeline-inner" id="timelineInner">
+            <div class="empty-welcome" id="emptyWelcome">
+              <h1>One chat. Every AI.</h1>
+              <p class="welcome-sub">Start typing below. Pick one AI or check several to compare side by side. Switch models mid-conversation anytime without losing your thread.</p>
+              <div class="welcome-hints">
+                <div class="hint-card">
+                  <strong>Project memory everywhere</strong>
+                  <span>Pick a project in the sidebar and its memory clips on automatically for any AI — Antigravity, Claude, Codex, Pi, or Muse.</span>
+                </div>
+                <div class="hint-card">
+                  <strong>Clickable approvals in chat</strong>
+                  <span>Use <em>Ask me first</em> for Claude Code or Codex to approve commands and edits right inside the timeline.</span>
+                </div>
+                <div class="hint-card">
+                  <strong>Files beside chat + Ctrl+K</strong>
+                  <span>Open <em>Files</em> to inspect code side by side and ask about selected lines with the exact same chat box.</span>
+                </div>
               </div>
             </div>
+            <div class="timeline-list" id="timelineList"></div>
+            <div class="queue-area" id="queueArea" hidden></div>
           </div>
-          <div class="timeline-list" id="timelineList"></div>
-          <div class="queue-area" id="queueArea" hidden></div>
-        </div>
-      </section>
+        </section>
+        <nav class="v2-step-rail" id="stepRail" hidden aria-label="Conversation steps"></nav>
+      </div>
 
       <!-- ONE Reusable Floating Composer Dock + Live Strip -->
       <div class="composer-dock" id="composerDock">
         <div class="v2-live-strip-host" id="liveStripHost"></div>
         <div id="mainComposerHost"></div>
+      </div>
+
+      <div class="v2-thumb-capsule-wrap" id="thumbCapsuleWrap" hidden>
+        <div class="v2-thumb-capsule" id="thumbCapsule">
+          <button type="button" class="v2-cap-mic" id="capMic" hidden title="Start dictation" aria-label="Start dictation">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="12" rx="4"></rect><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M8 22h8"></path></svg>
+          </button>
+          <button type="button" class="v2-cap-reply" id="capReply">
+            <span class="v2-cap-draft-dot" id="capDraftDot" hidden></span>
+            <span id="capReplyText">Reply…</span>
+          </button>
+          <button type="button" class="v2-cap-meta" id="capMeta" hidden title="Model and context"></button>
+        </div>
       </div>
     </main>
 
@@ -135,6 +161,7 @@
         <button type="button" class="rp-tab active" data-tab="files" id="tabFilesBtn">Files</button>
         <button type="button" class="rp-tab" data-tab="diff" id="tabDiffBtn">Git diff</button>
         <button type="button" class="rp-tab" data-tab="tree" id="tabTreeBtn">Tree</button>
+        <button type="button" class="rp-tab" data-tab="goal" id="tabGoalBtn" hidden>Goal</button>
         <button type="button" class="icon-btn rp-close" id="closeRightPanelBtn" aria-label="Close side panel">✕</button>
       </div>
       <div class="rp-body" id="rpBody"></div>
@@ -142,6 +169,8 @@
 
     <!-- Full-Workspace & Split-Dockable Trace Studio -->
     <section class="ts-studio" id="traceStudio" hidden aria-label="Conversation trace and wire inspector"></section>
+    <!-- Artifact-First Compute Graph Studio -->
+    <section class="cg-studio" id="cgStudio" hidden aria-label="Compute Graph Studio"></section>
   </div>
 
   <!-- Modal Host (memory viewer, raw terminal fallback, floating Ctrl+K Ask box) -->

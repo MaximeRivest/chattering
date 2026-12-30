@@ -145,3 +145,23 @@ test('AI programs live: the household only, and of each call what the person may
   assert.equal(policy.eventView({ type: 'program-live', ops: [{ op: 'text', id: 'b', scope: { key: 'secret' } }] }, member), null, 'nothing left: nothing sent');
   assert.equal(policy.eventView(ev, { ...member, all: true }), ev, 'the owner tier sees every call');
 });
+
+test('artifact-enriched narrows patched items per viewer and drops hidden projects', () => {
+  const can = { all: false, member: true, key: k => k === 'open', project: p => p === 'open', path: a => a.startsWith('/p/open/') };
+  const ev = {
+    type: 'artifact-enriched',
+    project: '',
+    items: [
+      { id: 'a1', key: 'open', project: 'open', path: '/p/open/chart.png', title: 'Visible' },
+      { id: 'a2', key: 'secret', project: 'open', path: '/p/open/secret.png', title: 'Hidden conv' },
+      { id: 'a3', key: 'open', project: 'secret', path: '/p/open/p.png', title: 'Hidden proj' },
+      { id: 'a4', key: 'open', project: 'open', path: '/p/secret/f.png', title: 'Hidden path' },
+      { id: 'a5', title: 'Untagged' },
+    ],
+  };
+  const narrowed = policy.eventView(ev, can);
+  assert.deepEqual(narrowed.items.map(i => i.id), ['a1']);
+  assert.equal(policy.eventView({ ...ev, project: 'secret' }, can), null);
+  assert.equal(policy.eventView({ type: 'artifact-enriched', project: '', items: [ev.items[1]] }, can), null);
+  assert.equal(policy.eventView(ev, { ...can, all: true }), ev);
+});

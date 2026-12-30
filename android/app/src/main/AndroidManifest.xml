@@ -27,6 +27,7 @@
          Tailscale nor send it the CONNECT_VPN request. -->
     <queries>
         <package android:name="com.tailscale.ipn" />
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <application
@@ -135,5 +136,35 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <!-- Local dual-track call & meeting recorder (design/117): watches
+             cellular and VoIP calls via Shizuku and records room meetings with
+             the screen locked, spooling chunks locally and uploading to lambda. -->
+        <service
+            android:name=".MeetingRecorderService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Detects active phone and VoIP calls via Shizuku and uploads dual-track meeting audio to the user's private Chattering server." />
+        </service>
+        <!-- Opt-in Android Notification Listener for Chattering Signals (design/118):
+             captures notifications from user-selected apps (X, SMS, Slack, Gmail,
+             Prolific, Shopify, etc.) with offline spooling and zero feedback loops. -->
+        <service
+            android:name=".SignalNotifListener"
+            android:label="Chattering Signals"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 </manifest>

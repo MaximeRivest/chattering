@@ -311,8 +311,10 @@ async function parseCodexUsageFile(file, context, catalog) {
 
 function parseV2Usage(v2Data, context = {}, catalog = new PricingCatalog()) {
   const facts = [];
-  if (!v2Data || !Array.isArray(v2Data.nodes)) return { facts, speed: [] };
+  const speed = [];
+  if (!v2Data || !Array.isArray(v2Data.nodes)) return { facts, speed };
   const conv = v2Data.conv || {};
+  const ownerAccount = conv.ownerAccount ? String(conv.ownerAccount) : '';
   const defaultPerson = (conv.ownerId && conv.ownerId !== 'owner') ? conv.ownerId : (context.createdBy || null);
   let activePerson = defaultPerson;
 
@@ -326,14 +328,10 @@ function parseV2Usage(v2Data, context = {}, catalog = new PricingCatalog()) {
     }
     if (!n.usage || typeof n.usage !== 'object') continue;
     const u = n.usage;
-    const rawIn = number(u.inputTokens ?? u.input ?? u.input_tokens ?? 0);
-    const rawOut = number(u.outputTokens ?? u.output ?? u.output_tokens ?? 0);
-    const cacheRead = number(u.cacheRead ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? 0);
-    const cacheWrite = number(u.cacheWrite ?? u.cache_creation_input_tokens ?? 0);
-    const reasoning = number(u.reasoningTokens ?? u.reasoning ?? u.reasoning_output_tokens ?? 0);
-    if (!rawIn && !rawOut && !cacheRead && !cacheWrite) continue;
-
     const agentId = String(n.agentId || 'pi');
+    const accountId = (n.accountId && String(n.accountId) !== 'default') ? String(n.accountId) : '';
+    const source = ownerAccount ? `${agentId}@${ownerAccount}` : agentId;
+    const api = accountId ? `v2-${agentId}:${accountId}` : `v2-${agentId}`;
     const rawModel = String(n.modelId || n.modelLabel || 'unknown');
     const slash = rawModel.indexOf('/');
     const provider = slash > 0
@@ -343,7 +341,48 @@ function parseV2Usage(v2Data, context = {}, catalog = new PricingCatalog()) {
         : agentId === 'agy' ? 'google'
         : agentId);
     const model = slash > 0 ? rawModel.slice(slash + 1) : rawModel;
-    const nonCachedIn = Math.max(0, rawIn >= cacheRead ? rawIn - cacheRead : rawIn);
+
+    // Aggregate across multi-step tool-calling turns when `u.calls` is present;
+    // otherwise use `turnInputTotal`/`turnOutputTotal` or normalized single-call fields
+    // without double-counting `cacheWrite` (schema.js sets `u.input = contextTokens = inputNew + cacheRead + cacheWrite`).
+    let nonCachedIn = 0;
+    let rawOut = 0;
+    let cacheRead = 0;
+    let cacheWrite = 0;
+    let reasoning = number(u.reasoningTokens ?? u.reasoning ?? u.reasoning_output_tokens ?? 0);
+
+    if (Array.isArray(u.calls) && u.calls.length > 1) {
+      for (const c of u.calls) {
+        if (!c || typeof c !== 'object') continue;
+        const cRead = number(c.cacheRead ?? 0);
+        const cWrite = number(c.cacheWrite ?? 0);
+        const cNew = c.inputNew != null
+          ? number(c.inputNew)
+          : Math.max(0, number(c.contextTokens ?? c.input ?? 0) - cRead - cWrite);
+        nonCachedIn += cNew;
+        cacheRead += cRead;
+        cacheWrite += cWrite;
+        rawOut += number(c.output ?? 0);
+      }
+      if (!rawOut) rawOut = number(u.turnOutputTotal ?? u.outputTokens ?? u.output ?? u.output_tokens ?? 0);
+    } else {
+      cacheRead = number(u.cacheRead ?? u.cache_read_input_tokens ?? u.cached_input_tokens ?? 0);
+      cacheWrite = number(u.cacheWrite ?? u.cache_creation_input_tokens ?? 0);
+      rawOut = number(u.turnOutputTotal ?? u.outputTokens ?? u.output ?? u.output_tokens ?? 0);
+      if (u.inputNew != null && Number.isFinite(Number(u.inputNew))) {
+        nonCachedIn = Math.max(0, number(u.inputNew));
+      } else if (u.turnInputTotal != null && Number.isFinite(Number(u.turnInputTotal))) {
+        nonCachedIn = Math.max(0, number(u.turnInputTotal) - cacheRead - cacheWrite);
+      } else {
+        const rawIn = number(u.inputTokens ?? u.input ?? u.input_tokens ?? 0);
+        const combinedCache = cacheRead + cacheWrite;
+        nonCachedIn = rawIn >= combinedCache
+          ? rawIn - combinedCache
+          : (rawIn >= cacheRead ? rawIn - cacheRead : rawIn);
+      }
+    }
+    if (!nonCachedIn && !rawOut && !cacheRead && !cacheWrite) continue;
+
     const usage = {
       input: nonCachedIn,
       output: rawOut,
@@ -360,14 +399,16 @@ function parseV2Usage(v2Data, context = {}, catalog = new PricingCatalog()) {
     const cost = price ? calculateCost(price.rates, usage) : null;
     const estTotal = usage.cost != null ? usage.cost : (cost ? cost.total : null);
     const ts = timestampMs(n.finishedAt || n.updatedAt || n.createdAt, context.mtimeMs);
+    const eventKey = `v2:${conv.id || context.sessionId || 'conv'}:${n.id}`;
     facts.push({
-      eventKey: `v2:${conv.id || context.sessionId || 'conv'}:${n.id}`,
+      eventKey,
       id: n.id,
       ts,
-      source: agentId,
+      source,
       provider,
       model,
-      api: `v2-${agentId}`,
+      api,
+      accountId: accountId || 'default',
       category: 'assistant',
       stopReason: n.status === 'completed' ? 'stop' : String(n.status || ''),
       ...usage,
@@ -380,8 +421,28 @@ function parseV2Usage(v2Data, context = {}, catalog = new PricingCatalog()) {
       priceConfidence: price ? price.confidence : (usage.cost != null ? 'exact' : null),
       person: activePerson,
     });
+
+    if (u.timing && typeof u.timing === 'object') {
+      const t = u.timing;
+      const sample = normalizeSpeedSample({
+        at: number(t.finishedAt) || ts,
+        provider,
+        model,
+        stopReason: n.status === 'completed' ? 'stop' : String(n.status || ''),
+        thinkingLevel: n.effort || null,
+        waitMs: t.waitMs ?? null,
+        startMs: t.startMs ?? null,
+        text: t.text || { chars: 0, timedChars: 0, ms: 0, chunks: 0 },
+        thinking: t.thinking || { chars: 0, timedChars: 0, ms: 0, chunks: 0 },
+        tool: t.tool || { chars: 0, timedChars: 0, ms: 0, chunks: 0 },
+        usage: { output: rawOut, reasoning: reasoning > 0 ? reasoning : null },
+      }, { provider, model });
+      if (sample && responseSpeed.sampleHasContent(sample)) {
+        speed.push({ ...sample, sampleKey: `speed:v2:${conv.id || context.sessionId || 'conv'}:${n.id}`, ts: sample.at || ts, usageEventKey: eventKey });
+      }
+    }
   }
-  return { facts, speed: [] };
+  return { facts, speed };
 }
 
 async function parseUsageFile(file, context = {}, catalog = new PricingCatalog()) {
@@ -761,7 +822,7 @@ class UsageIndex {
 
   status() {
     const files = this.db.prepare('SELECT COUNT(*) n, SUM(CASE WHEN error IS NOT NULL THEN 1 ELSE 0 END) errors FROM usage_files').get();
-    const events = this.db.prepare('SELECT COUNT(*) n FROM usage_events WHERE event_key IN (SELECT event_key FROM usage_owners)').get();
+    const events = this.db.prepare('SELECT COUNT(*) n FROM usage_events e WHERE EXISTS (SELECT 1 FROM usage_owners o WHERE o.event_key = e.event_key)').get();
     return { ...this.progress, indexedFiles: number(files.n), indexedEvents: number(events.n), storedErrors: number(files.errors) };
   }
 
@@ -823,7 +884,7 @@ class UsageIndex {
           s.text.chars, s.text.timedChars, s.text.ms, s.text.chunks,
           s.thinking.chars, s.thinking.timedChars, s.thinking.ms, s.thinking.chunks,
           s.tool.chars, s.tool.timedChars, s.tool.ms, s.tool.chunks,
-          s.usage.output, s.usage.reasoning, s.entryId ? 'pi:' + s.entryId + ':assistant' : null);
+          s.usage.output, s.usage.reasoning, s.usageEventKey || (s.entryId ? 'pi:' + s.entryId + ':assistant' : null));
         putOwner.run(s.sampleKey, key);
       }
       this.db.prepare(`INSERT INTO usage_files(session_key,source,mtime_ms,size,project,first_ts,scanned_at,error)
@@ -836,72 +897,136 @@ class UsageIndex {
     if (error) throw new Error(error);
   }
 
+  async _pruneStaleSessions(stale) {
+    const selOwners = this.db.prepare('SELECT event_key FROM usage_owners WHERE session_key=?');
+    const delOwners = this.db.prepare('DELETE FROM usage_owners WHERE session_key=?');
+    const delFiles = this.db.prepare('DELETE FROM usage_files WHERE session_key=?');
+    const hasOwner = this.db.prepare('SELECT 1 FROM usage_owners WHERE event_key=? LIMIT 1');
+    const delEvent = this.db.prepare('DELETE FROM usage_events WHERE event_key=?');
+    const delSpeed = this.db.prepare('DELETE FROM usage_speed WHERE sample_key=?');
+    const MAX_SESSIONS_PER_TX = 10;
+    const MAX_KEYS_PER_TX = 400;
+    let i = 0;
+    while (i < stale.length) {
+      const candidates = new Set();
+      let sessionsInTx = 0;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        while (i < stale.length && sessionsInTx < MAX_SESSIONS_PER_TX && candidates.size < MAX_KEYS_PER_TX) {
+          const key = stale[i++];
+          for (const r of selOwners.all(key)) candidates.add(r.event_key);
+          delOwners.run(key);
+          delFiles.run(key);
+          sessionsInTx++;
+        }
+        const candList = [...candidates];
+        const firstSliceEnd = Math.min(candList.length, MAX_KEYS_PER_TX);
+        for (let j = 0; j < firstSliceEnd; j++) {
+          const ek = candList[j];
+          if (!hasOwner.get(ek)) {
+            delEvent.run(ek);
+            delSpeed.run(ek);
+          }
+        }
+        this.db.exec('COMMIT');
+        this.revision++;
+        candidates._rem = candList.slice(firstSliceEnd);
+      } catch (e) {
+        try { this.db.exec('ROLLBACK'); } catch {}
+        throw e;
+      }
+      // If a single session owned > MAX_KEYS_PER_TX events, sweep the remainder
+      // in yielded slices so even massive deletes never stall the event loop.
+      const rem = candidates._rem || [];
+      for (let offset = 0; offset < rem.length; offset += MAX_KEYS_PER_TX) {
+        await new Promise(r => setImmediate(r));
+        const end = Math.min(rem.length, offset + MAX_KEYS_PER_TX);
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          for (let j = offset; j < end; j++) {
+            const ek = rem[j];
+            if (!hasOwner.get(ek)) {
+              delEvent.run(ek);
+              delSpeed.run(ek);
+            }
+          }
+          this.db.exec('COMMIT');
+        } catch (e) { try { this.db.exec('ROLLBACK'); } catch {} throw e; }
+      }
+      if (i < stale.length) await new Promise(r => setImmediate(r));
+    }
+  }
+
   startSync(entries, absPathForKey, catalog) {
     if (this.syncPromise) return this.syncPromise;
     const live = new Set(entries.map(([key]) => key));
-    for (const row of this.db.prepare('SELECT session_key FROM usage_files').all()) {
-      if (live.has(row.session_key)) continue;
-      this.db.prepare('DELETE FROM usage_owners WHERE session_key=?').run(row.session_key);
-      this.db.prepare('DELETE FROM usage_files WHERE session_key=?').run(row.session_key);
-      this.revision++;
+    const existing = new Map();
+    const stale = [];
+    for (const row of this.db.prepare('SELECT session_key, mtime_ms, size, project FROM usage_files').all()) {
+      if (!live.has(row.session_key)) stale.push(row.session_key);
+      else existing.set(row.session_key, row);
     }
-    this.db.exec('DELETE FROM usage_events WHERE event_key NOT IN (SELECT event_key FROM usage_owners)');
-    this.db.exec('DELETE FROM usage_speed WHERE sample_key NOT IN (SELECT event_key FROM usage_owners)');
-    const pending = entries.filter(([key, entry]) => this.needs(entry, key))
-      .sort((a, b) => String(b[1].lastTs || '').localeCompare(String(a[1].lastTs || '')));
-    if (!pending.length) {
+    const pending = entries.filter(([key, entry]) => {
+      const row = existing.get(key);
+      const project = entry.project || 'Unknown project';
+      return !row || row.mtime_ms !== entry.mtimeMs || row.size !== entry.size || row.project !== project;
+    }).sort((a, b) => String(b[1].lastTs || '').localeCompare(String(a[1].lastTs || '')));
+    if (!stale.length && !pending.length) {
       this.progress = { running: false, total: 0, done: 0, errors: 0, current: null, startedAt: null, finishedAt: Date.now() };
       return Promise.resolve();
     }
     this.progress = { running: true, total: pending.length, done: 0, errors: 0, current: null, startedAt: Date.now(), finishedAt: null };
     this.syncPromise = (async () => {
-      let next = 0;
-      const worker = async () => {
-        while (next < pending.length) {
-          const [key, entry] = pending[next++];
-          this.progress.current = key;
-          try { await this.updateFile(key, entry, absPathForKey(key), catalog); }
-          catch { this.progress.errors++; }
-          this.progress.done++;
+      try {
+        // Yield before starting background SQLite work so fire-and-forget HTTP callers
+        // (e.g. /api/models) never stall on the first pruning/indexing tick.
+        await new Promise(r => setImmediate(r));
+        if (stale.length) await this._pruneStaleSessions(stale);
+        if (pending.length) {
+          let next = 0;
+          const worker = async () => {
+            while (next < pending.length) {
+              const [key, entry] = pending[next++];
+              this.progress.current = key;
+              try { await this.updateFile(key, entry, absPathForKey(key), catalog); }
+              catch { this.progress.errors++; }
+              this.progress.done++;
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(2, pending.length) }, worker));
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(2, pending.length) }, worker));
-      this.progress.running = false;
-      this.progress.current = null;
-      this.progress.finishedAt = Date.now();
-      this.syncPromise = null;
+      } finally {
+        this.progress.running = false;
+        this.progress.current = null;
+        this.progress.finishedAt = Date.now();
+        this.syncPromise = null;
+      }
     })();
     return this.syncPromise;
   }
 
   facts(fromMs, toMs) {
     return this.db.prepare(`
-      WITH chosen AS (
-        SELECT event_key, MIN(session_key) AS session_key FROM usage_owners GROUP BY event_key
-      )
       SELECT e.ts,e.source,e.provider,e.model,e.api,e.category,e.stop_reason AS stopReason,
         e.input_tokens AS input,e.output_tokens AS output,e.cache_read AS cacheRead,e.cache_write AS cacheWrite,
         e.cache_write_1h AS cacheWrite1h,e.reasoning,e.total_tokens AS totalTokens,e.estimated_cost AS estimatedCost,
-        e.price_source AS priceSource,e.price_confidence AS priceConfidence,e.person,f.project,c.session_key AS sessionKey
-      FROM usage_events e JOIN chosen c ON c.event_key=e.event_key
-      JOIN usage_files f ON f.session_key=c.session_key
+        e.price_source AS priceSource,e.price_confidence AS priceConfidence,e.person,f.project,f.session_key AS sessionKey
+      FROM usage_events e
+      JOIN usage_files f ON f.session_key = (SELECT MIN(o.session_key) FROM usage_owners o WHERE o.event_key = e.event_key)
       WHERE e.ts>=? AND e.ts<=? ORDER BY e.ts`).all(fromMs, toMs);
   }
 
   // Reply-speed samples in the range, as speedStatistics() reads them.
   speedSamples(fromMs, toMs) {
     return this.db.prepare(`
-      WITH chosen AS (
-        SELECT event_key, MIN(session_key) AS session_key FROM usage_owners GROUP BY event_key
-      )
       SELECT s.ts,s.provider,s.model,s.stop_reason AS stopReason,s.thinking_level AS thinkingLevel,
         s.wait_ms AS waitMs,s.start_ms AS startMs,
         s.text_chars,s.text_timed,s.text_ms,s.text_chunks,
         s.think_chars,s.think_timed,s.think_ms,s.think_chunks,
         s.tool_chars,s.tool_timed,s.tool_ms,s.tool_chunks,
         s.output_tokens,s.reasoning_tokens,f.project,e.estimated_cost AS estimatedCost
-      FROM usage_speed s JOIN chosen c ON c.event_key=s.sample_key
-      JOIN usage_files f ON f.session_key=c.session_key
+      FROM usage_speed s
+      JOIN usage_files f ON f.session_key = (SELECT MIN(o.session_key) FROM usage_owners o WHERE o.event_key = s.sample_key)
       LEFT JOIN usage_events e ON e.event_key=s.usage_event_key
       WHERE s.ts>=? AND s.ts<=? ORDER BY s.ts`).all(fromMs, toMs).map(r => ({
       ts: r.ts, source: 'pi', estimatedCost: r.estimatedCost, provider: r.provider, model: r.model, stopReason: r.stopReason, thinkingLevel: r.thinkingLevel,
@@ -911,6 +1036,11 @@ class UsageIndex {
       tool: { chars: r.tool_chars, timedChars: r.tool_timed, ms: r.tool_ms, chunks: r.tool_chunks },
       usage: { output: r.output_tokens, reasoning: r.reasoning_tokens },
     }));
+  }
+
+  close() {
+    try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
+    try { this.db.close(); } catch {}
   }
 }
 

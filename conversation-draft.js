@@ -65,6 +65,7 @@ function saveDraft(d) {
   d.imagesVolatile = draftVolatileImages.has(d.id);
 }
 function deleteDraft(id) {
+  if (typeof cancelAgentSpeechFor === 'function') cancelAgentSpeechFor('classic-draft:' + id);
   try { localStorage.removeItem(DRAFT_STORE_PREFIX + id); } catch {}
   draftVolatileImages.delete(id);
 }

@@ -35,7 +35,24 @@ test('image routing is case-insensitive and leaves text, SVG and other binary fi
   assert.equal(context.fileWsKind('/a.md'), 'md');
   for (const ext of ['svg', 'html', 'js']) assert.equal(context.fileWsKind('/a.' + ext), 'code');
   for (const ext of ['mp4', 'm4v', 'webm', 'ogv', 'mov']) assert.equal(context.fileWsKind('/a.' + ext), 'video');
+  for (const ext of ['WAV', 'mp3', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac', 'weba']) assert.equal(context.fileWsKind('/a.' + ext), 'audio');
   assert.equal(context.fileWsKind('/a.PDF'), 'pdf');
+});
+
+test('WAV header metadata parser extracts sample rate, channels and PCM bit depth', () => {
+  const { context } = viewer();
+  const buf = new ArrayBuffer(44);
+  const v = new DataView(buf);
+  const put = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  put(0, 'RIFF'); v.setUint32(4, 36, true); put(8, 'WAVE');
+  put(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 24000, true); v.setUint32(28, 48000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  put(36, 'data'); v.setUint32(40, 0, true);
+  const meta = context.parseWavHeaderMeta(buf);
+  assert.equal(meta.sampleRate, 24000);
+  assert.equal(meta.channels, 1);
+  assert.equal(meta.bitsPerSample, 16);
+  assert.equal(meta.codec, '16-bit PCM');
 });
 
 test('images mount without a text editor, preserve the path, and offer fit/actual sizing', async () => {

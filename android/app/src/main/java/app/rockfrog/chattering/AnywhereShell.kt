@@ -45,6 +45,8 @@ class AnywhereShell(private val context: Context) {
         private val CARRIER = setOf("carrier.html", "carrier.js")
         private fun shellCsp(host: String) = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; " +
             "connect-src 'self' wss: ws:; frame-src 'self' $PREVIEW_LABEL$host; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        private fun uploaderCsp() =
+            "default-src 'none'; script-src 'self'; connect-src 'self' wss: ws:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         private fun carrierCsp(relayHost: String) =
             "default-src 'none'; script-src 'self'; frame-ancestors $relayHost; base-uri 'none'; form-action 'none'"
     }
@@ -131,6 +133,7 @@ class AnywhereShell(private val context: Context) {
         )
         if (name == "sw.js") headers["Service-Worker-Allowed"] = "/"
         if (name == "shell.html") headers["Content-Security-Policy"] = shellCsp(uri.host!!)
+        if (name == "uploader.html") headers["Content-Security-Policy"] = uploaderCsp()
         return asset(name, bytes, headers)
     }
 

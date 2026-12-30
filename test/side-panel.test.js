@@ -129,7 +129,7 @@ test('side panel layout, inbox marks, and recent files', { timeout: 60000 }, asy
   assert.equal(await evaluate(`$('agentsPop').dataset.panel`), 'inbox');
   await evaluate(`setSidePanel('conversations')`);
   assert.equal(await evaluate(`$('agentsPop').dataset.panel`), 'inbox', 'an old panel choice opens Agents');
-  assert.equal(await evaluate(`$('railMachine').querySelector('.rail-initials').textContent.length>0 && $('railMachine').closest('.side-project-row')!==null`), true, 'the machine anchors the top row');
+  assert.equal(await evaluate(`$('railMachine').querySelector('.rail-initials').textContent.length>0 && $('railMachine').closest('#sideFootSlot')!==null`), true, 'the machine sits legibly beside your profile in the footer');
   assert.equal(await evaluate(`!!document.querySelector('#side .ag-files-block')`), false, 'files are not mixed into the agents panel');
 
   // Marks made on the server before the page loaded show on the rows: the

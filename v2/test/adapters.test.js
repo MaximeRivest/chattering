@@ -135,6 +135,13 @@ test('Antigravity high-water-mark merger blocks lagging WAL snapshots from emitt
   assert.equal(grouped[0].id, 'gemini-4-neon');
   assert.deepEqual(grouped[0].efforts, ['low', 'high', 'xhigh']);
   assert.equal(agy.resolveConcreteModel('gemini-4-neon', 'max', grouped).modelArg, 'gemini-4-neon-xhigh');
+  assert.equal(agy.resolveConcreteModel('gemini-4-neon', 'max', grouped).effortArg, 'xhigh');
+
+  // Cold-cache fallback must never emit unsupported `--effort max`
+  assert.deepEqual(agy.resolveConcreteModel('gemini-4-neon', 'max', []), {
+    modelArg: 'gemini-4-neon',
+    effortArg: 'xhigh',
+  });
 });
 
 test('All 5 Adapters: subprocess protocol tests (Pi, Agy, Claude approvals, Codex approvals, Muse)', async t => {
@@ -1574,4 +1581,405 @@ test('v2 Store persists bootstrap/snapshot to localStorage and wakeReconnect cat
     globalThis.fetch = origFetch;
     clearClientCaches();
   }
+});
+
+test('Agy adapter: cold worker cache uses modelDescriptor from Brain and avoids invalid --effort max', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-cold-'));
+  const argvLog = path.join(tmp, 'argv.json');
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const fakeAgy = makeFakeBin(tmp, 'agy', `
+    const fs = require('node:fs');
+    fs.writeFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)));
+    process.stdin.resume();
+    process.stdin.on('data', () => {
+      console.log(JSON.stringify({ event: 'init', conversation_id: 'agy-cold-1' }));
+      console.log(JSON.stringify({ event: 'step_update', step_index: 1, delta: 'ok', status: 'DONE' }));
+      console.log(JSON.stringify({ event: 'result', conversation_id: 'agy-cold-1' }));
+      process.exit(0);
+    });
+  `);
+
+  // Use a fresh HOME that has never had `discover()` called in this process (cold modelCache).
+  const coldEnv = { ...process.env, HOME: tmp, CHATTERING_AGY: fakeAgy, PATH: `${tmp}:${process.env.PATH || ''}` };
+  const [neonFam] = agy.groupAgyModels([
+    { id: 'gemini-4-neon-low', label: 'Gemini Neon (Low)' },
+    { id: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)' },
+    { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+    { id: 'gemini-4-neon-xhigh', label: 'Gemini Neon (XHigh)' },
+  ]);
+  const [opusFam] = agy.groupAgyModels([
+    { id: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)' },
+    { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
+    { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+  ]);
+
+  // 1. With modelDescriptor forwarded from Brain, Gemini Neon + max -> gemini-4-neon-xhigh + xhigh
+  await agy.runTurn({
+    cwd: tmp,
+    env: coldEnv,
+    modelId: 'gemini-4-neon',
+    modelDescriptor: neonFam,
+    effort: 'max',
+    accessMode: 'full',
+    promptText: 'hi',
+  }, () => {}).done;
+  let argv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+  assert.equal(argv[argv.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
+  assert.equal(argv[argv.indexOf('--effort') + 1], 'xhigh');
+
+  // 2. With modelDescriptor for a high-capped model, Claude Opus + max -> claude-opus-5-5-high + high
+  await agy.runTurn({
+    cwd: tmp,
+    env: coldEnv,
+    modelId: 'claude-opus-5-5',
+    modelDescriptor: opusFam,
+    effort: 'max',
+    accessMode: 'full',
+    promptText: 'hi',
+  }, () => {}).done;
+  argv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+  assert.equal(argv[argv.indexOf('--model') + 1], 'claude-opus-5-5-high');
+  assert.equal(argv[argv.indexOf('--effort') + 1], 'high');
+
+  // 3. Even with NO modelDescriptor and cold cache, max falls back to xhigh (never max)
+  await agy.runTurn({
+    cwd: tmp,
+    env: coldEnv,
+    modelId: 'gemini-4-neon',
+    effort: 'max',
+    accessMode: 'full',
+    promptText: 'hi',
+  }, () => {}).done;
+  argv = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
+  assert.equal(argv[argv.indexOf('--model') + 1], 'gemini-4-neon');
+  assert.equal(argv[argv.indexOf('--effort') + 1], 'xhigh');
+});
+
+test('Antigravity disables slash-command expansion unless the user prompt explicitly invokes one, and neutralizes injected /goal tokens', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-agy-slash-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const captureFile = path.join(tmp, 'capture.json');
+  const bin = makeFakeBin(tmp, 'agy', `
+    const fs = require('node:fs');
+    const chunks = [];
+    process.stdin.on('data', c => chunks.push(c));
+    process.stdin.on('end', () => {
+      fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+        argv: process.argv.slice(2),
+        stdin: Buffer.concat(chunks).toString('utf8'),
+      }));
+      console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-slash' }));
+      console.log(JSON.stringify({ event: 'step_update', step_index: 1, delta: 'ok', status: 'DONE' }));
+      console.log(JSON.stringify({ event: 'result', conversation_id: 'conv-slash' }));
+    });
+  `);
+  const env = { ...process.env, HOME: tmp, CHATTERING_AGY: bin };
+
+  // 1. Plain user prompt with /goal buried inside <project_memory> -> --disable-slash-commands is passed
+  const memWithGoal = '<project_memory label="Project Memory · chattering">\nCore vision: a Chattering-owned /goal loop.\n</project_memory>\n\nFind the root cause in /home/maxime/Projects/chattering or https://example.com/plan.';
+  assert.equal(agy.hasExplicitUserSlashCommand(memWithGoal), false);
+  await agy.runTurn({ cwd: tmp, env, accessMode: 'full', promptText: memWithGoal }, () => {}).done;
+  let cap = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+  assert.ok(cap.argv.includes('--disable-slash-commands'), 'ordinary turn with /goal in project_memory passes --disable-slash-commands');
+  assert.ok(cap.stdin.includes('/goal'), 'project memory text stays unmodified when slash commands are disabled');
+
+  // 2. Explicit user slash command (/plan) with /goal in <project_memory> -> slash commands stay enabled,
+  //    user /plan is preserved, and injected /goal is neutralized with U+200B so it cannot hijack the turn.
+  const explicitPlan = '<project_memory label="Project Memory · chattering">\nCore vision: a Chattering-owned /goal loop.\n</project_memory>\n\n/plan refactor auth';
+  assert.equal(agy.hasExplicitUserSlashCommand(explicitPlan), true);
+  await agy.runTurn({ cwd: tmp, env, accessMode: 'full', promptText: explicitPlan }, () => {}).done;
+  cap = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+  assert.equal(cap.argv.includes('--disable-slash-commands'), false, 'explicit user /plan keeps slash commands enabled');
+  const sent = JSON.parse(cap.stdin.trim()).message.content[0].text;
+  assert.ok(sent.includes('/plan refactor auth'), 'user /plan command is preserved');
+  assert.ok(sent.includes('/\u200Bgoal'), 'injected /goal inside <project_memory> is neutralized');
+  assert.equal(sent.includes('Chattering-owned /goal'), false, 'raw /goal no longer appears inside <project_memory>');
+});
+
+test('Pi stages leading Chattering context wrappers via extensions/v2-context.ts so input hooks only see human text', async t => {
+  const { splitLeadingInjectedContext } = require('../protocol/handoff.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-pi-ctx-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // Unit-check splitLeadingInjectedContext edge cases
+  const plain = splitLeadingInjectedContext('Check @server.js please');
+  assert.equal(plain.injectedContext, '');
+  assert.equal(plain.userText, 'Check @server.js please');
+
+  const mixed = splitLeadingInjectedContext(
+    '<!-- chattering-mode {"key":"coding"} -->\n# Mode\n<!-- /chattering-mode -->\n\n' +
+    '<project_memory label="Project Memory · chattering">\n> @README.md @server.js quote\n</project_memory>\n\n' +
+    '<attached_file path="a.py">\n@dataclass\nclass A: pass\n</attached_file>\n\n' +
+    'Inspect @AGENTS.md and keep <attached_file> literal in user text'
+  );
+  assert.ok(mixed.injectedContext.includes('@README.md @server.js'));
+  assert.ok(mixed.injectedContext.includes('@dataclass'));
+  assert.equal(mixed.userText, 'Inspect @AGENTS.md and keep <attached_file> literal in user text');
+
+  // Adapter-level check: stages context file, passes -e extensions/v2-context.ts, keeps RPC prompt clean, and cleans up temp file
+  const captureFile = path.join(tmp, 'capture.json');
+  const fakePi = makeFakeBin(tmp, 'pi', `
+    const fs = require('node:fs');
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      const m = JSON.parse(line);
+      if (m.type === 'prompt') {
+        const ctxPath = process.env.CHATTERING_PI_CONTEXT_FILE || '';
+        const staged = ctxPath && fs.existsSync(ctxPath) ? fs.readFileSync(ctxPath, 'utf8') : null;
+        fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({
+          argv: process.argv.slice(2),
+          ctxPath,
+          staged,
+          promptMessage: m.message,
+        }));
+        console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } }));
+        console.log(JSON.stringify({ type: 'agent_settled' }));
+      }
+    });
+  `);
+  const env = { ...process.env, HOME: tmp, CHATTERING_V2_DATA_DIR: path.join(tmp, 'v2data'), CHATTERING_PI: fakePi };
+
+  // 1. Prompt with <project_memory> + <attached_file> containing @paths
+  const wrappedPrompt =
+    '<project_memory label="Project Memory · chattering">\n> @README.md @server.js\n</project_memory>\n\n' +
+    '<attached_file path="foo.py">\n@dataclass\nclass Foo: pass\n</attached_file>\n\n' +
+    'Please inspect @AGENTS.md';
+  await pi.runTurn({ cwd: tmp, env, accessMode: 'full', promptText: wrappedPrompt }, () => {}).done;
+  const cap1 = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+  assert.ok(cap1.argv.some(a => a.endsWith(path.join('extensions', 'v2-context.ts'))), 'passes -e extensions/v2-context.ts');
+  assert.equal(cap1.promptMessage, 'Please inspect @AGENTS.md', 'RPC prompt carries only human text');
+  assert.ok(cap1.staged.includes('@README.md @server.js'), 'staged context keeps @README.md @server.js intact without U+200B corruption');
+  assert.ok(cap1.staged.includes('@dataclass'), 'staged context keeps @dataclass intact');
+  assert.equal(fs.existsSync(cap1.ctxPath), false, 'staged context temp file is deleted on finish');
+
+  // 2. Plain prompt without injected wrappers -> no v2-context.ts loaded and empty CHATTERING_PI_CONTEXT_FILE
+  await pi.runTurn({ cwd: tmp, env, accessMode: 'full', promptText: 'Plain follow-up @foo.js' }, () => {}).done;
+  const cap2 = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+  assert.equal(cap2.argv.some(a => a.endsWith('v2-context.ts')), false, 'does not load v2-context.ts when no wrappers exist');
+  assert.equal(cap2.ctxPath, '', 'clears CHATTERING_PI_CONTEXT_FILE when unused');
+  assert.equal(cap2.promptMessage, 'Plain follow-up @foo.js');
+
+  // 3. Image-only turn with <project_memory> still separates <project_memory> cleanly
+  await pi.runTurn({
+    cwd: tmp,
+    env,
+    accessMode: 'full',
+    promptText: '<project_memory label="PM">\n@server.js\n</project_memory>',
+    images: [{ mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+  }, () => {}).done;
+  const cap3 = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
+  assert.equal(cap3.promptMessage, '', 'image-only turn keeps RPC text empty while staging project_memory');
+  assert.ok(cap3.staged.includes('@server.js'));
+});
+
+test('Antigravity stream merger: wire SSE thought tap, WAL deduplication, >6KB thinkFull, and step-end DB backfill', () => {
+  // 1. Wire SSE thought tap streams cleanly, separates back-to-back calls, and suppresses duplicate WAL thinking
+  const wireEvents = [];
+  const wireMerger = agy.createAgyStreamMerger(e => wireEvents.push(e));
+  wireMerger.feedWireEvent({ type: 'sse_start' });
+  wireMerger.feedWireEvent({ type: 'thought', text: '**Step 1**\nInspect files.' });
+  wireMerger.feedWireEvent({ type: 'thought', text: ' Check tests.' });
+  wireMerger.feedWireEvent({ type: 'sse_end' });
+  // Lagging WAL snapshot during/after wire tap must NOT duplicate thinking, while tool output still works
+  wireMerger.feedWalSnapshot({ step: { idx: 1, kind: 'model', thinkFull: '**Step 1**\nInspect files. Check tests.' } });
+  wireMerger.feedWireEvent({ type: 'sse_start' });
+  wireMerger.feedWireEvent({ type: 'thought', text: '**Step 2**\nVerify.' });
+  wireMerger.feedWireEvent({ type: 'sse_end' });
+  wireMerger.feedWalSnapshot({ step: { idx: 2, kind: 'tool', rawName: 'run_command', rawArgs: { CommandLine: 'ls' }, tool: { name: 'bash' }, out: 'ok' } });
+
+  assert.equal(
+    wireEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    '**Step 1**\nInspect files. Check tests.\n\n**Step 2**\nVerify.'
+  );
+  assert.equal(wireEvents.filter(e => e.kind === 'tool_update').length, 1);
+
+  // 2. Fallback WAL without wire tap handles >6KB thinkFull without truncation or duplication
+  const walEvents = [];
+  const walMerger = agy.createAgyStreamMerger(e => walEvents.push(e));
+  const chunkA = 'A'.repeat(5500);
+  const chunkB = 'B'.repeat(1800);
+  const chunkC = 'C'.repeat(900);
+  walMerger.feedWalSnapshot({ step: { idx: 1, kind: 'model', think: chunkA, thinkFull: chunkA } });
+  walMerger.feedWalSnapshot({ step: { idx: 1, kind: 'model', think: '\u2026' + (chunkA + chunkB).slice(-6000), thinkFull: chunkA + chunkB } });
+  walMerger.feedWalSnapshot({ step: { idx: 1, kind: 'model', think: '\u2026' + (chunkA + chunkB + chunkC).slice(-6000), thinkFull: chunkA + chunkB + chunkC } });
+  assert.equal(
+    walEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    chunkA + chunkB + chunkC
+  );
+
+  // 3. Legacy …-prefixed tail snapshot without thinkFull computes overlap cleanly without duplicating 6KB
+  const tailEvents = [];
+  const tailMerger = agy.createAgyStreamMerger(e => tailEvents.push(e));
+  const prefix = '0123456789'.repeat(600); // 6000 chars
+  tailMerger.feedWalSnapshot({ step: { idx: 1, kind: 'model', think: prefix } });
+  tailMerger.feedWalSnapshot({ step: { idx: 1, kind: 'model', think: '\u2026' + prefix.slice(25) + 'EXTRA_TAIL' } });
+  assert.equal(
+    tailEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    prefix + 'EXTRA_TAIL'
+  );
+
+  // 4. Fallback readStepThinking backfills fast planner steps BEFORE text_delta and on tool-only DONE
+  const dbEvents = [];
+  const dbMerger = agy.createAgyStreamMerger(e => dbEvents.push(e), {
+    readStepThinking: idx => (idx === 1 ? 'Fast step 1 thought.' : idx === 2 ? 'Tool planner thought.' : ''),
+  });
+  dbMerger.feedStreamLine(JSON.stringify({ event: 'step_update', step_index: 1, step_type: 'PLANNER_RESPONSE', delta: 'Hello!', status: 'RUNNING' }));
+  dbMerger.feedStreamLine(JSON.stringify({ event: 'step_update', step_index: 1, step_type: 'PLANNER_RESPONSE', delta: '\n', status: 'DONE' }));
+  dbMerger.feedStreamLine(JSON.stringify({ event: 'step_update', step_index: 2, step_type: 'PLANNER_RESPONSE', status: 'DONE' }));
+  assert.deepEqual(
+    dbEvents.map(e => `${e.kind}:${e.delta}`),
+    ['thinking_delta:Fast step 1 thought.', 'text_delta:Hello!', 'thinking_delta:Tool planner thought.']
+  );
+});
+
+test('Claude, Codex, Muse, and Pi adapters: thinking configuration, multi-part separators, and zero duplication', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ch2-think-adapters-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Claude Code: passes --settings enabling alwaysThinkingEnabled + showThinkingSummaries (or disables on off), separates consecutive thinking blocks
+  const claudeArgLog = [];
+  const fakeClaude = makeFakeBin(tmp, 'claude', `
+    const fs = require('node:fs');
+    const outPath = process.env.CAPTURE_ARGS;
+    if (outPath) fs.writeFileSync(outPath, JSON.stringify(process.argv.slice(2)));
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.type === 'control_request' && m.request.subtype === 'initialize') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: {} } }));
+        console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-think-1' }));
+      } else if (m.type === 'user') {
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 10, output_tokens: 1 } } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'First thought' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'thinking' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'thinking_delta', thinking: 'Second thought' } } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } }));
+        console.log(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'Done' } } }));
+        console.log(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'cl-think-1' }));
+        process.exit(0);
+      }
+    });
+  `);
+
+  const claudeCap1 = path.join(tmp, 'claude-args-on.json');
+  const claudeEvents = [];
+  await claude.runTurn({
+    cwd: tmp, promptText: 'hi', effort: 'deep', accessMode: 'full',
+    env: { ...process.env, CHATTERING_CLAUDE: fakeClaude, CAPTURE_ARGS: claudeCap1 },
+  }, ev => claudeEvents.push(ev)).done;
+  const cArgs1 = JSON.parse(fs.readFileSync(claudeCap1, 'utf8'));
+  const sIdx1 = cArgs1.indexOf('--settings');
+  assert.ok(sIdx1 >= 0, 'Claude passes --settings');
+  assert.deepEqual(JSON.parse(cArgs1[sIdx1 + 1]), { alwaysThinkingEnabled: true, showThinkingSummaries: true });
+  assert.equal(cArgs1[cArgs1.indexOf('--effort') + 1], 'high');
+  assert.equal(
+    claudeEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    'First thought\n\nSecond thought'
+  );
+
+  const claudeCap2 = path.join(tmp, 'claude-args-off.json');
+  await claude.runTurn({
+    cwd: tmp, promptText: 'hi', effort: 'off', accessMode: 'full',
+    env: { ...process.env, CHATTERING_CLAUDE: fakeClaude, CAPTURE_ARGS: claudeCap2 },
+  }, () => {}).done;
+  const cArgs2 = JSON.parse(fs.readFileSync(claudeCap2, 'utf8'));
+  assert.deepEqual(JSON.parse(cArgs2[cArgs2.indexOf('--settings') + 1]), { alwaysThinkingEnabled: false });
+  assert.equal(cArgs2.includes('--effort'), false, 'Claude omits --effort when effort=off');
+
+  // 2. Codex: passes -c model_reasoning_effort, -c model_reasoning_summary="auto", -c features.concurrent_reasoning_summaries=false, turn/start summary, and handles summaryPartAdded without duplication
+  const codexCap = path.join(tmp, 'codex-cap.json');
+  const fakeCodex = makeFakeBin(tmp, 'codex', `
+    const fs = require('node:fs');
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { server: 'fake' } }));
+      else if (m.method === 'thread/start') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { thread: { id: 'cx-thr-think' } } }));
+      else if (m.method === 'turn/start') {
+        fs.writeFileSync(process.env.CAPTURE_CODEX, JSON.stringify({ argv: process.argv.slice(2), turnParams: m.params }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { turn: { id: 'cx-turn-1' } } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/reasoning/summaryPartAdded', params: { itemId: 'r1', summaryIndex: 0 } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { itemId: 'r1', summaryIndex: 0, delta: '**Part A**' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/reasoning/summaryPartAdded', params: { itemId: 'r1', summaryIndex: 1 } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/reasoning/summaryTextDelta', params: { itemId: 'r1', summaryIndex: 1, delta: '**Part B**' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'r1', type: 'reasoning', summary: ['**Part A**', '**Part B**'], content: [] } } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: 'Codex answer' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'cx-turn-1', status: 'completed' } } }));
+      }
+    });
+  `);
+  const codexEvents = [];
+  await codex.runTurn({
+    cwd: tmp, promptText: 'solve', effort: 'deep', accessMode: 'full',
+    env: { ...process.env, CHATTERING_CODEX: fakeCodex, CAPTURE_CODEX: codexCap },
+  }, ev => codexEvents.push(ev)).done;
+  const cxInfo = JSON.parse(fs.readFileSync(codexCap, 'utf8'));
+  assert.ok(cxInfo.argv.includes('model_reasoning_effort="high"'), 'Codex CLI passes model_reasoning_effort');
+  assert.ok(cxInfo.argv.includes('model_reasoning_summary="auto"'), 'Codex CLI passes model_reasoning_summary="auto"');
+  assert.ok(cxInfo.argv.includes('features.concurrent_reasoning_summaries=false'), 'Codex CLI disables sequential_cutoff');
+  assert.ok(cxInfo.argv.includes('show_raw_agent_reasoning=true'), 'Codex CLI enables show_raw_agent_reasoning');
+  assert.equal(cxInfo.turnParams.effort, 'high');
+  assert.equal(cxInfo.turnParams.summary, 'auto');
+  assert.equal(
+    codexEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    '**Part A**\n\n**Part B**'
+  );
+
+  // 3. Muse: multi-part summary.0 + summary.1 inserts \n\n and item/completed NEVER duplicates!
+  const fakeMuse = makeFakeBin(tmp, 'muse', `
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      const m = JSON.parse(line);
+      if (m.method === 'initialize') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { grantedCapabilities: [] } }));
+      else if (m.method === 'session/start') console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { session: { sessionId: 'm-think-1', path: '' } } }));
+      else if (m.method === 'turn/start') {
+        console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { turnId: 'mt-1', status: 'accepted' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r1', field: 'summary.0', delta: 'First summary' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r1', field: 'summary.1', delta: 'Second summary' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'r1', kind: 'reasoning', summary: ['First summary', 'Second summary'] } } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'm1', field: 'text', delta: 'Muse answer' } }));
+        console.log(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 'mt-1', terminal: 'completed' } }));
+      }
+    });
+  `);
+  const museEvents = [];
+  await muse.runTurn({
+    cwd: tmp, promptText: 'think', accessMode: 'full',
+    env: { ...process.env, HOME: tmp, CHATTERING_MUSE: fakeMuse },
+  }, ev => museEvents.push(ev)).done;
+  assert.equal(
+    museEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    'First summary\n\nSecond summary',
+    'Muse inserts \\n\\n between summary.0 and summary.1 and never duplicates on item/completed'
+  );
+
+  // 4. Pi: consecutive thinking_delta blocks with distinct contentIndex get separated cleanly
+  const fakePi = makeFakeBin(tmp, 'pi', `
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.type === 'prompt') {
+        console.log(JSON.stringify({ type: 'message_start', message: { role: 'assistant' } }));
+        console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'Block 0' } }));
+        console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 1, delta: 'Block 1' } }));
+        console.log(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Pi answer' } }));
+        console.log(JSON.stringify({ type: 'agent_settled' }));
+      }
+    });
+  `);
+  const piEvents = [];
+  await pi.runTurn({
+    cwd: tmp, promptText: 'hi', accessMode: 'full',
+    env: { ...process.env, HOME: tmp, CHATTERING_V2_DATA_DIR: path.join(tmp, 'pi-v2'), CHATTERING_PI: fakePi },
+  }, ev => piEvents.push(ev)).done;
+  assert.equal(
+    piEvents.filter(e => e.kind === 'thinking_delta').map(e => e.delta).join(''),
+    'Block 0\n\nBlock 1'
+  );
+  void claudeArgLog;
 });

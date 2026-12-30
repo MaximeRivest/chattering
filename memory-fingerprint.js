@@ -29,4 +29,19 @@ function upgradeLeaf(leaf, entry, cached) {
   } };
 }
 
-module.exports = { fingerprint, upgradeLeaf };
+function toolsFingerprint(messages) {
+  if (!Array.isArray(messages) || !messages.length) return null;
+  const rows = [];
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.role === 'user' || m.role === 'assistant' || m.role === 'abort') {
+      rows.push([m.role, m.text || '', m.ts || null, !!m.off, m.origin || null]);
+    } else if (m.role === 'tool' || m.role === 'toolresult') {
+      rows.push([m.role, m.name || null, m.path || null, !!m.err, !!m.off, m.ts || null, String(m.text || '').length]);
+    }
+  }
+  if (!rows.length) return null;
+  return crypto.createHash('sha256').update('tools-v1\x00' + JSON.stringify(rows)).digest('hex').slice(0, 24);
+}
+
+module.exports = { fingerprint, toolsFingerprint, upgradeLeaf };

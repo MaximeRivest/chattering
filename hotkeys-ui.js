@@ -24,7 +24,63 @@
   let message = '';
   let timer = null;
   let rootEl = null;
-  let models = null;       // GET /api/models, once
+
+  const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const HOTKEY_HARNESSES = ['agy', 'claude', 'codex', 'pi'];
+
+  function hasModel(m) {
+    if (!m || typeof m !== 'object') return false;
+    const h = m.harness && m.harness !== 'pi' ? m.harness : 'pi';
+    return h !== 'pi' ? Boolean(m.model) : Boolean(m.provider && m.model);
+  }
+  function modelLabel(m) {
+    if (!hasModel(m)) return '';
+    if (typeof window.modelTargetLabel === 'function') return window.modelTargetLabel(m);
+    const h = m.harness && m.harness !== 'pi' ? m.harness : 'pi';
+    if (h !== 'pi') return (m.account && m.account !== 'default' ? `${h}(${m.account})` : h) + '/' + m.model;
+    return m.provider + '/' + m.model;
+  }
+  function modelTargetFromPick(picked, prevThinking) {
+    if (!picked || !picked.model) return null;
+    const thinking = prevThinking && THINKING_LEVELS.includes(prevThinking) ? prevThinking : '';
+    if (picked.harness && picked.harness !== 'pi') {
+      return {
+        harness: picked.harness,
+        ...(picked.account && picked.account !== 'default' ? { account: picked.account } : {}),
+        provider: '',
+        model: picked.model,
+        ...(thinking ? { thinking } : {}),
+      };
+    }
+    return { provider: picked.provider || '', model: picked.model, ...(thinking ? { thinking } : {}) };
+  }
+  function modelFieldHtml({ idPrefix, label, model, defaultLabel, help }) {
+    const own = hasModel(model);
+    const main = own ? modelLabel(model) : 'the settings model';
+    const meta = own
+      ? (model.thinking ? 'thinking: ' + model.thinking : 'fast (thinking off / lowest effort)')
+      : (defaultLabel || 'settings → model');
+    const thinkVal = (own && model.thinking) || '';
+    const thinkRow = own ? `<div class="hk-think-row">
+      <label for="${idPrefix}Thinking">thinking</label>
+      <select id="${idPrefix}Thinking">
+        <option value=""${!thinkVal ? ' selected' : ''}>fast (off / lowest)</option>
+        ${THINKING_LEVELS.map(l => `<option value="${l}"${l === thinkVal ? ' selected' : ''}>${l}</option>`).join('')}
+      </select>
+    </div>` : '';
+    return `<div class="set-field">
+      <label for="${idPrefix}Pick">${esc(label)}</label>
+      <div class="row hk-model-row">
+        <button type="button" class="set-picker" id="${idPrefix}Pick" title="Choose a harness and model (Antigravity, Claude Code, Codex, or Pi)">
+          <span class="set-picker-main"><b>${esc(main)}</b><span class="meta">${esc(meta)}</span></span>
+          <span class="set-picker-act">change ▾</span>
+        </button>
+        ${own ? `<button type="button" class="ghost" id="${idPrefix}Reset" title="Follow settings → model">use default</button>` : ''}
+      </div>
+      ${thinkRow}
+      ${help ? `<div class="set-help">${esc(help)}</div>` : ''}
+    </div>`;
+  }
 
   async function api(method, url, body) {
     const res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -35,8 +91,6 @@
 
   async function load() {
     state = await api('GET', '/api/hotkeys');
-    // The model list can take a while (Pi asks every provider): it comes when it comes.
-    if (!models) { models = []; api('GET', '/api/models').then(r => { models = r.models || []; if (editing) paint(); }).catch(() => {}); }
     if (code) codeInfo = await api('GET', '/api/hotkeys/code?code=' + encodeURIComponent(code)).catch(e => ({ error: e.message }));
   }
 
@@ -64,7 +118,7 @@
       ${b.keys ? `<kbd class="hk-keys">${esc(keyLabel(b.keys))}</kbd>` : '<span class="hk-keys hk-bookonly" title="No keys: cast from the frog\u2019s book">book only</span>'}
       <div class="hk-what">
         <b>${esc(b.label || human(b.program))}</b>
-        <span class="hint">${esc(state.inputs[b.input])} → ${esc(b.program)} → ${esc(state.outputs[b.output])}${b.model ? ' · ' + esc(b.model.provider + '/' + b.model.model) : ''}${b.book !== false && b.input === 'selection' ? ' · in the frog\u2019s book' : ''}</span>
+        <span class="hint">${esc(state.inputs[b.input])} → ${esc(b.program)} → ${esc(state.outputs[b.output])}${hasModel(b.model) ? ' · ' + esc(modelLabel(b.model)) + (b.model.thinking ? ' (' + esc(b.model.thinking) + ')' : '') : ''}${b.book !== false && b.input === 'selection' ? ' · in the frog\u2019s book' : ''}</span>
         ${problem ? `<span class="hk-bad">${esc(problem)}</span>` : b.on && b.keys && state.computers.length ? `<span class="hk-where">${statusOn(b)}</span>` : ''}
       </div>
       <label class="set-check" title="${b.on ? 'On' : 'Off'}"><input type="checkbox" data-on${b.on ? ' checked' : ''}> on</label>
@@ -78,8 +132,6 @@
     const e = editing;
     const opt = (map, cur, allowed = () => true) => Object.entries(map).map(([k, v]) => `<option value="${k}"${k === cur ? ' selected' : ''}${allowed(k) ? '' : ' disabled'}>${esc(v)}</option>`).join('');
     const progs = state.programs.map(p => `<option value="${esc(p.name)}"${p.name === e.program ? ' selected' : ''}${p.live && !p.problem ? '' : ' disabled'}>${esc(p.name)}${!p.live ? ' (not published)' : p.problem ? ' (' + esc(p.problem) + ')' : ''}</option>`).join('');
-    const list = models || [];
-    const curModel = e.model ? e.model.provider + '/' + e.model.model : '';
     return `<div class="set-group hk-edit">
       <h3>${e.isNew ? 'new hotkey' : 'edit hotkey'}</h3>
       <div class="set-field">
@@ -94,11 +146,13 @@
       </div>
       <div class="set-field"><label for="hkInput">reads</label><div class="row"><select id="hkInput">${opt(state.inputs, e.input)}</select></div></div>
       <div class="set-field"><label for="hkOutput">the answer</label><div class="row"><select id="hkOutput">${opt(state.outputs, e.output, k => k !== 'replace' || (e.input || 'selection') === 'selection')}</select></div></div>
-      <div class="set-field">
-        <label for="hkModel">model</label>
-        <div class="row"><select id="hkModel"><option value="">the settings model (${esc(state.settingsModel || 'settings → model')})</option>${list.map(m => `<option value="${esc(m.id)}"${m.id === curModel ? ' selected' : ''}>${esc(m.id)}</option>`).join('')}${curModel && !list.some(m => m.id === curModel) ? `<option value="${esc(curModel)}" selected>${esc(curModel)}</option>` : ''}</select></div>
-        <div class="set-help">A small fast model makes a hotkey feel quick (about 2 seconds). Thinking is off for hotkeys.</div>
-      </div>
+      ${modelFieldHtml({
+        idPrefix: 'hkModel',
+        label: 'harness & model',
+        model: e.model,
+        defaultLabel: state.settingsModel || 'settings → model',
+        help: 'Any harness (Antigravity, Claude Code, Codex, or Pi). A fast model makes a hotkey feel quick; thinking stays off (or lowest effort) unless you raise it.',
+      })}
       <label class="set-check"><input type="checkbox" id="hkBook"${e.book !== false ? ' checked' : ''}${(e.input || 'selection') !== 'selection' ? ' disabled' : ''}> in the frog’s book (it appears beside text you select)</label>
       <div class="set-field"><label for="hkLabel">name</label><div class="row"><input id="hkLabel" type="text" value="${esc(e.label || '')}" placeholder="${esc(human(e.program) || 'shown while it works')}" maxlength="60"></div></div>
       <div class="row"><button type="button" id="hkSave">save</button><button type="button" class="ghost" id="hkCancel">cancel</button></div>
@@ -108,8 +162,6 @@
 
   function frogHtml() {
     const f = state.frog || {};
-    const list = models || [];
-    const cur = f.model ? f.model.provider + '/' + f.model.model : '';
     const themes = (state.themes || []).map(t => `<option value="${esc(t.id)}"${t.id === f.theme ? ' selected' : ''}>${esc(t.name)}</option>`).join('');
     const where = state.computers.map(c => {
       const fs = c.status && c.status.frog;
@@ -132,8 +184,13 @@
       <div class="set-field"><label for="hkFrogSkip">stays away from</label><div class="row"><input id="hkFrogSkip" type="text" value="${esc((f.skip || []).join(', '))}" placeholder="terminal, keepassxc" spellcheck="false"></div>
         <div class="set-help">Apps by name, separated by commas; <code>terminal</code> means every terminal (you select there to copy).</div></div>
       <div class="set-field"><label for="hkFrogWords">wakes for</label><div class="row"><select id="hkFrogWords">${[1, 2, 3, 5, 8].map(n => `<option value="${n}"${n === (f.minWords || 2) ? ' selected' : ''}>${n} word${n === 1 ? '' : 's'} or more</option>`).join('')}</select></div></div>
-      <div class="set-field"><label for="hkFrogModel">questions you type</label><div class="row"><select id="hkFrogModel"><option value="">the settings model (${esc(state.settingsModel || '')})</option>${list.map(m => `<option value="${esc(m.id)}"${m.id === cur ? ' selected' : ''}>${esc(m.id)}</option>`).join('')}${cur && !list.some(m => m.id === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : ''}</select></div>
-        <div class="set-help">What answers when you type into the frog’s book instead of picking a spell.</div></div>
+      ${modelFieldHtml({
+        idPrefix: 'hkFrogModel',
+        label: 'questions you type',
+        model: f.model,
+        defaultLabel: state.settingsModel || 'settings → model',
+        help: 'What answers when you type into the frog’s book instead of picking a spell. Any harness (Antigravity, Claude Code, Codex, or Pi); thinking stays off (or lowest effort) unless you raise it.',
+      })}
     </div>`;
   }
 
@@ -220,23 +277,49 @@
         list[i].on = e.target.checked;
         await save(list);
       });
-      row.querySelector('[data-edit]').onclick = () => { editing = { ...state.bindings[i] }; paint(); };
+      row.querySelector('[data-edit]').onclick = () => {
+        const cur = state.bindings[i];
+        editing = { ...cur, model: cur.model ? { ...cur.model } : null };
+        paint();
+      };
       row.querySelector('[data-del]').onclick = act(async () => {
         if (!confirm(`Remove the hotkey ${keyLabel(state.bindings[i].keys)}? Its program stays.`)) return;
         await save(state.bindings.filter((_, j) => j !== i).map(plain));
       });
     });
     // The frog's settings: saved as they change.
+    const saveFrogModel = async model => {
+      try {
+        message = '';
+        state = { ...state, ...(await api('PUT', '/api/hotkeys/frog', { model })) };
+      } catch (e) { message = e.message; }
+      paint();
+    };
     const frogSave = act(async () => {
-      const m = $('#hkFrogModel').value;
       state = { ...state, ...(await api('PUT', '/api/hotkeys/frog', {
         mode: (rootEl.querySelector('input[name="hkFrogMode"]:checked') || {}).value || 'beside', size: $('#hkFrogSize').value, theme: $('#hkFrogTheme').value, minWords: Number($('#hkFrogWords').value), summonKeys: $('#hkFrogKeys').value.trim() || null,
         skip: $('#hkFrogSkip').value.split(',').map(x => x.trim()).filter(Boolean),
-        model: m ? { provider: m.slice(0, m.indexOf('/')), model: m.slice(m.indexOf('/') + 1) } : null,
       })) };
     });
-    ['#hkFrogSize', '#hkFrogTheme', '#hkFrogWords', '#hkFrogModel', '#hkFrogSkip', '#hkFrogKeys'].forEach(sel => { const el = $(sel); if (el) el.onchange = frogSave; });
+    ['#hkFrogSize', '#hkFrogTheme', '#hkFrogWords', '#hkFrogSkip', '#hkFrogKeys'].forEach(sel => { const el = $(sel); if (el) el.onchange = frogSave; });
     rootEl.querySelectorAll('input[name="hkFrogMode"]').forEach(r => r.onchange = frogSave);
+    if ($('#hkFrogModelPick')) $('#hkFrogModelPick').onclick = () => {
+      if (typeof window.openHarnessModelPicker !== 'function') return;
+      const cur = (state.frog && state.frog.model) || {};
+      window.openHarnessModelPicker($('#hkFrogModelPick'), { harnesses: HOTKEY_HARNESSES, selected: cur }, m => {
+        if (!m) return;
+        saveFrogModel(modelTargetFromPick(m, cur.thinking));
+      });
+    };
+    if ($('#hkFrogModelReset')) $('#hkFrogModelReset').onclick = () => saveFrogModel(null);
+    if ($('#hkFrogModelThinking')) $('#hkFrogModelThinking').onchange = () => {
+      const cur = state.frog && state.frog.model;
+      if (!hasModel(cur)) return;
+      const next = { ...cur };
+      const v = $('#hkFrogModelThinking').value;
+      if (v) next.thinking = v; else delete next.thinking;
+      saveFrogModel(next);
+    };
     // Recording the summon key, as the hotkey editor does.
     const fk = $('#hkFrogKeys');
     if (fk) fk.onkeydown = e => {
@@ -285,6 +368,26 @@
         if (editing.input !== 'selection' && $('#hkOutput').value === 'replace') editing.output = 'clipboard';
         collect(); paint();
       };
+      if ($('#hkModelPick')) $('#hkModelPick').onclick = () => {
+        if (typeof window.openHarnessModelPicker !== 'function') return;
+        collect();
+        const cur = editing.model || {};
+        window.openHarnessModelPicker($('#hkModelPick'), { harnesses: HOTKEY_HARNESSES, selected: cur }, m => {
+          if (!m) return;
+          editing.model = modelTargetFromPick(m, cur.thinking);
+          paint();
+        });
+      };
+      if ($('#hkModelReset')) $('#hkModelReset').onclick = () => { collect(); editing.model = null; paint(); };
+      if ($('#hkModelThinking')) $('#hkModelThinking').onchange = () => {
+        collect();
+        if (!hasModel(editing.model)) return;
+        const next = { ...editing.model };
+        const v = $('#hkModelThinking').value;
+        if (v) next.thinking = v; else delete next.thinking;
+        editing.model = next;
+        paint();
+      };
       $('#hkCancel').onclick = () => { editing = null; paint(); };
       $('#hkSave').onclick = act(async () => {
         collect();
@@ -307,8 +410,6 @@
     editing.output = $('#hkOutput').value;
     editing.label = $('#hkLabel').value.trim();
     editing.book = $('#hkBook').checked;
-    const m = $('#hkModel').value;
-    editing.model = m ? { provider: m.slice(0, m.indexOf('/')), model: m.slice(m.indexOf('/') + 1) } : null;
   }
 
   // While the pane is open, the computers' reports come in by themselves.
@@ -316,7 +417,7 @@
     clearInterval(timer);
     timer = setInterval(async () => {
       if (!rootEl || !rootEl.isConnected) { clearInterval(timer); timer = null; return; }
-      if (editing || document.activeElement && rootEl.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
+      if (editing || document.querySelector('.mpick') || document.activeElement && rootEl.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
       try { await load(); paint(); } catch {}
     }, 5000);
   }

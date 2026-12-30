@@ -6,6 +6,24 @@
 .lf-video-host { background:#000; }
 .lf-video-host video { flex:1; width:100%; height:100%; min-height:0; object-fit:contain; }
 .lf-video-host .lf-media-message { color:#fff; }
+.lf-audio-host { align-items:center; justify-content:center; padding:24px 16px; overflow:auto; }
+.lf-audio-card { display:flex; flex-direction:column; gap:14px; width:min(560px, 100%); max-width:100%; padding:18px 20px; border:1px solid var(--border); border-radius:var(--r, 8px); background:var(--surface-1); color:var(--text); outline:none; box-sizing:border-box; }
+.lf-audio-card:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.lf-audio-head { display:flex; align-items:center; flex-wrap:wrap; gap:8px; min-width:0; }
+.lf-audio-badge { flex:none; padding:2px 6px; border-radius:var(--r-sm, 4px); border:1px solid var(--border-strong); background:var(--surface-2); color:var(--accent); font-family:var(--font-mono); font-size:11px; font-weight:600; letter-spacing:.03em; }
+.lf-audio-title { flex:1 1 140px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:600; }
+.lf-audio-meta { flex:0 1 auto; font-family:var(--font-mono); font-size:11.5px; color:var(--text-dim); overflow-wrap:anywhere; }
+.lf-audio-wave-wrap { display:flex; flex-direction:column; gap:4px; }
+.lf-audio-wave-wrap[hidden] { display:none; }
+.lf-audio-wave { display:block; width:100%; height:76px; border-radius:var(--r-sm, 4px); background:var(--bg); border:1px solid var(--border); cursor:pointer; touch-action:none; }
+.lf-audio-times { display:flex; justify-content:space-between; align-items:center; font-family:var(--font-mono); font-size:11px; color:var(--text-dim); }
+.lf-audio-time-hover { color:var(--text-faint); }
+.lf-audio-el { width:100%; max-width:100%; min-height:40px; }
+.lf-audio-controls { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.lf-audio-speeds { display:inline-flex; flex-wrap:wrap; gap:4px; }
+.lf-audio-btn { padding:4px 8px; font-family:var(--font-mono); font-size:11.5px; border:1px solid var(--border); border-radius:var(--r-sm, 4px); background:var(--bg); color:var(--text-dim); cursor:pointer; }
+.lf-audio-btn:hover { color:var(--text); border-color:var(--border-strong); background:var(--surface-2); }
+.lf-audio-btn[aria-pressed="true"] { color:var(--text); border-color:var(--accent); background:var(--surface-2); font-weight:600; }
 .lf-html-switch { display:flex; gap:2px; }
 .lf-html-switch button[aria-pressed="true"] { color:var(--text); background:var(--surface-2); }
 .lf-html-note { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px; border-bottom:1px solid var(--border); font-size:12px; color:var(--text-dim); }
@@ -14,9 +32,13 @@
 @media (pointer:coarse), (max-width:700px) {
   .live-file-head button, .live-file-head summary, .live-file-head a,
   .lf-html-note button { min-height:44px; min-width:44px; display:inline-flex; align-items:center; justify-content:center; }
+  .lf-audio-btn { min-height:38px; min-width:44px; }
+  .lf-audio-card { padding:14px; }
   .lf-media-head .lf-name { min-width:0; }
   .lf-media-head #docStatus { order:5; flex-basis:100%; max-width:none; }
   .lf-html-note { font-size:11px; }
 }
 :root[data-theme-mode="binary"] .lf-media-head a { text-decoration:underline; }
 :root[data-theme-mode="binary"] .lf-html-switch button[aria-pressed="true"] { outline:1px solid var(--text); }
+:root[data-theme-mode="binary"] .lf-audio-card { background:var(--bg); border:1px solid var(--text); }
+:root[data-theme-mode="binary"] .lf-audio-btn[aria-pressed="true"] { outline:2px solid var(--text); }

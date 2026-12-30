@@ -129,31 +129,56 @@ async function menus(spec = {}) {
   const cwd = spec.cwd && path.isAbsolute(spec.cwd) && fs.existsSync(spec.cwd) ? spec.cwd : home(baseEnv);
   const now = Date.now();
 
+  const modelsOnly = spec.modelsOnly === true;
   let mHit = modelCache.get(cacheSlot);
   let modelsError = null;
-  if (!mHit || now - mHit.at > MODEL_CACHE_MS || spec.refresh) {
+  const needModels = !mHit || now - mHit.at > MODEL_CACHE_MS || spec.refresh;
+  const needConfig = !modelsOnly && (!mHit || !mHit.hasConfig || now - mHit.at > MODEL_CACHE_MS || spec.refresh);
+  if (needModels || needConfig) {
     try {
-      const wrappedModels = wrapCommand(bin, ['--output-format', 'json', 'models'], { cwd, account });
-      const wrappedCfg = wrapCommand(bin, ['-p', '/config', '--output-format', 'json'], { cwd, account });
-      const [mOut, cOut] = await Promise.all([
-        execJson(wrappedModels.file, wrappedModels.args, { cwd, env: baseEnv, timeout: 15000 }),
-        execJson(wrappedCfg.file, wrappedCfg.args, { cwd, env: baseEnv, timeout: 10000 }).catch(() => null),
-      ]);
-      let rawModels = mOut && mOut.command && mOut.command.data && Array.isArray(mOut.command.data.models)
-        ? mOut.command.data.models
-        : null;
-      if (!rawModels) {
-        // Fallback to plain `agy models` tab-separated output for older or stand-in binaries.
-        const plainWrap = wrapCommand(bin, ['models'], { cwd, account });
-        const text = await new Promise((res, rej) => execFile(plainWrap.file, plainWrap.args, { cwd, env: cleanEnv(baseEnv), timeout: 15000 }, (e, out, err) => e ? rej(new Error(err || e.message)) : res(String(out || ''))));
-        rawModels = guests.parseAgyModels(text).map(x => ({ id: x.id, label: x.name }));
+      const tasks = [];
+      if (needModels) {
+        const wrappedModels = wrapCommand(bin, ['--output-format', 'json', 'models'], { cwd, account });
+        tasks.push(execJson(wrappedModels.file, wrappedModels.args, { cwd, env: baseEnv, timeout: 15000 }));
+      } else {
+        tasks.push(Promise.resolve(null));
       }
-      const cfg = cOut && cOut.command && cOut.command.data && cOut.command.data.config ? cOut.command.data.config : {};
-      mHit = { at: now, rawModels, defaultModel: cfg.model || null, toolPermission: cfg.toolPermission || null };
+      if (needConfig) {
+        const wrappedCfg = wrapCommand(bin, ['-p', '/config', '--output-format', 'json'], { cwd, account });
+        tasks.push(execJson(wrappedCfg.file, wrappedCfg.args, { cwd, env: baseEnv, timeout: 10000 }).catch(() => null));
+      } else {
+        tasks.push(Promise.resolve(null));
+      }
+      const [mOut, cOut] = await Promise.all(tasks);
+      let rawModels = mHit ? mHit.rawModels : null;
+      if (needModels) {
+        rawModels = mOut && mOut.command && mOut.command.data && Array.isArray(mOut.command.data.models)
+          ? mOut.command.data.models
+          : null;
+        if (!rawModels) {
+          // Fallback to plain `agy models` tab-separated output for older or stand-in binaries.
+          const plainWrap = wrapCommand(bin, ['models'], { cwd, account });
+          const text = await new Promise((res, rej) => execFile(plainWrap.file, plainWrap.args, { cwd, env: cleanEnv(baseEnv), timeout: 15000 }, (e, out, err) => e ? rej(new Error(err || e.message)) : res(String(out || ''))));
+          rawModels = guests.parseAgyModels(text).map(x => ({ id: x.id, label: x.name }));
+        }
+      }
+      const cfg = cOut && cOut.command && cOut.command.data && cOut.command.data.config ? cOut.command.data.config : null;
+      mHit = {
+        at: needModels ? now : (mHit ? mHit.at : now),
+        rawModels: rawModels || [],
+        defaultModel: needConfig ? (cfg && cfg.model) || null : (mHit ? mHit.defaultModel : null),
+        toolPermission: needConfig ? (cfg && cfg.toolPermission) || null : (mHit ? mHit.toolPermission : null),
+        hasConfig: needConfig || Boolean(mHit && mHit.hasConfig),
+      };
       modelCache.set(cacheSlot, mHit);
     } catch (e) {
       modelsError = e.message;
     }
+  }
+
+  if (modelsOnly) {
+    const families = mHit ? modelsOfAgy(mHit.rawModels, { defaultModelLabel: mHit.defaultModel }) : [];
+    return { models: families, modelsError, usage: null, skills: [] };
   }
 
   let uHit = usageCache.get(cacheSlot);

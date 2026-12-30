@@ -28,12 +28,20 @@ function lineCounts(old, next) {
   const { added, removed } = LineDiff.scriptStats(LineDiff.diffLines(a, b));
   return { add: added, del: removed };
 }
+const WRITE_NAMES = new Set(['write', 'write_file', 'write_to_file', 'create_file']);
+const DIRECT_EDIT_NAMES = new Set(['write', 'write_file', 'write_to_file', 'create_file', 'edit', 'edit_file', 'replace', 'replace_file_content', 'multiedit', 'multi_replace_file_content']);
 function applyTool(text, tool) {
   if (!tool.success) return null;
   const input = tool.input || tool.arguments || {};
-  if (tool.name === 'write') return typeof input.content === 'string' ? input.content : null;
-  for (const e of input.edits || [input]) {
-    const old = e.oldText ?? e.old_string, next = e.newText ?? e.new_string;
+  const lower = String(tool.name || '').replace(/^mcp__chattering__/, '').toLowerCase();
+  if (WRITE_NAMES.has(lower)) {
+    const content = input.content ?? input.Content ?? input.CodeContent;
+    return typeof content === 'string' ? content : null;
+  }
+  const chunks = Array.isArray(input.edits) ? input.edits : Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks : [input];
+  for (const e of chunks) {
+    const old = e.oldText ?? e.old_string ?? e.Target ?? e.TargetContent;
+    const next = e.newText ?? e.new_string ?? e.Replacement ?? e.ReplacementContent;
     if (typeof old !== 'string' || !old || typeof next !== 'string') return null;
     const at = text.indexOf(old); if (at < 0 || text.indexOf(old, at + 1) >= 0) return null;
     text = text.slice(0, at) + next + text.slice(at + old.length);
@@ -43,14 +51,23 @@ function applyTool(text, tool) {
 function findPair(rows, call) {
   const before = rows.filter(r => r.call === call && r.phase === 'before').at(-1);
   const after = rows.filter(r => r.call === call && r.run === before?.run && r.id > before?.id && ['after', 'after-error'].includes(r.phase)).at(-1);
-  return { before, after };
+  return { before, after, turnLevel: false };
 }
-async function checkpointRef(cp, row, file) {
+function findPairForCall(rows, call, tool) {
+  const exact = findPair(rows, call);
+  if (exact.before || exact.after) return exact;
+  if (tool && tool.turnCall) {
+    const turn = findPair(rows, tool.turnCall);
+    if (turn.before || turn.after) return { ...turn, turnLevel: true };
+  }
+  return exact;
+}
+async function checkpointRef(cp, row, file, label = 'Workspace observation') {
   if (!row?.snapshot || !within(row.root, file)) return null;
   const rel = path.relative(row.root, file).split(path.sep).join('/');
   const item = (await cp.snapshot(row.snapshot)).manifest.find(f => f.path === rel);
   // Omission from a Git-filtered manifest is not proof of physical absence.
-  return item && !item.unavailable ? { kind: 'checkpoint', snapshot: row.snapshot, path: rel, label: 'Workspace observation', at: row.finished } : null;
+  return item && !item.unavailable ? { kind: 'checkpoint', snapshot: row.snapshot, path: rel, label, at: row.finished } : null;
 }
 function targetRef(cp, row, loc) {
   if (!row) return null;
@@ -82,17 +99,20 @@ async function fileDescriptor(service, loc, args, rows, tools, overrides) {
   f.liveStatus ||= loc.host === 'local' ? 'missing' : 'remote-unverified';
   if (loc.host !== 'local' || !loc.path) { f.unavailable = loc.host === 'local' ? loc.reason : 'Remote location · no remote history captured'; return f; }
   const related = tools.filter(t => loc.calls.includes(t.id));
-  const direct = related.filter(t => ['write', 'edit', 'multiedit'].includes(t.name));
-  const pairs = related.map(t => ({ tool: t, ...findPair(rows, t.id) }));
+  const direct = related.filter(t => DIRECT_EDIT_NAMES.has(String(t.name || '').replace(/^mcp__chattering__/, '').toLowerCase()));
+  const pairs = related.map(t => ({ tool: t, ...findPairForCall(rows, t.id, t) }));
   for (const pair of pairs) {
-    const before = targetRef(cp, pair.before, loc) || await checkpointRef(cp, pair.before, loc.path);
-    const after = targetRef(cp, pair.after, loc) || await checkpointRef(cp, pair.after, loc.path);
+    const lbl = pair.turnLevel ? 'Turn-level workspace observation' : 'Workspace observation';
+    const before = targetRef(cp, pair.before, loc) || await checkpointRef(cp, pair.before, loc.path, lbl);
+    const after = targetRef(cp, pair.after, loc) || await checkpointRef(cp, pair.after, loc.path, lbl);
     f.oldRef ||= before; if (after) f.nextRef = after;
   }
   // Never use a later before-snapshot to stand in for a missing initial state.
   const firstPair = pairs[0], lastPair = pairs.at(-1);
-  f.oldRef = firstPair ? targetRef(cp, firstPair.before, loc) || await checkpointRef(cp, firstPair.before, loc.path) : null;
-  f.nextRef = lastPair ? targetRef(cp, lastPair.after, loc) || await checkpointRef(cp, lastPair.after, loc.path) : null;
+  const firstLbl = firstPair?.turnLevel ? 'Turn-level workspace observation' : 'Workspace observation';
+  const lastLbl = lastPair?.turnLevel ? 'Turn-level workspace observation' : 'Workspace observation';
+  f.oldRef = firstPair ? targetRef(cp, firstPair.before, loc) || await checkpointRef(cp, firstPair.before, loc.path, firstLbl) : null;
+  f.nextRef = lastPair ? targetRef(cp, lastPair.after, loc) || await checkpointRef(cp, lastPair.after, loc.path, lastLbl) : null;
   const firstTime = Date.parse(related[0]?.ts || ''), lastTime = Math.max(...pairs.map(p => p.after?.finished || Date.parse(p.tool.endTs || p.tool.ts || '')));
   if (service.archive && Number.isFinite(firstTime)) {
     const versions = service.archive.around ? service.archive.around(loc.path, firstTime, lastTime + 3000) : service.archive.versions(loc.path);
@@ -108,7 +128,7 @@ async function fileDescriptor(service, loc, args, rows, tools, overrides) {
     let text = f.oldRef ? (await service.readRef(f.oldRef)).text : null;
     let reconstructed = false;
     for (const t of direct) {
-      if (t.name === 'write') text = applyTool('', t);
+      if (WRITE_NAMES.has(String(t.name || '').replace(/^mcp__chattering__/, '').toLowerCase())) text = applyTool('', t);
       else { reconstructed = true; text = text == null ? null : applyTool(text, t); }
       if (text == null) break;
     }
@@ -137,12 +157,14 @@ async function fileDescriptor(service, loc, args, rows, tools, overrides) {
 async function analyseTask(service, input, { steps: perStep = true, measure = false } = {}) {
   const cp = service.cp, root = await cp.root(input.cwd);
   const tools = input.tools.filter(t => input.calls.includes(t.id));
-  const rows = cp.boundaries(input.session, input.calls);
+  const boundaryCalls = [...new Set([...input.calls, ...tools.map(t => t.turnCall).filter(Boolean)])];
+  const rows = cp.boundaries(input.sessions || input.session, boundaryCalls);
   const steps = input.calls.map(call => {
-    const { before, after } = findPair(rows, call), t = tools.find(t => t.id === call);
+    const t = tools.find(t => t.id === call);
+    const { before, after } = findPairForCall(rows, call, t);
     return { call, tool: t?.name || before?.tool || 'tool', before: before?.snapshot || null, after: after?.snapshot || null,
       root: before?.root || root, start: before?.started || Date.parse(t?.ts), end: after?.finished || Date.parse(t?.ts),
-      failed: after?.phase === 'after-error' || t?.success === false, overlapping: rows.some(r => r.call === call && r.overlapping),
+      failed: after?.phase === 'after-error' || t?.success === false, overlapping: rows.some(r => (r.call === call || (t?.turnCall && r.call === t.turnCall)) && r.overlapping),
       gap: before?.error || after?.error || (!before?.snapshot || !after?.snapshot ? 'Incomplete workspace capture' : before.root !== after.root ? 'Workspace root changed' : '') };
   });
   const complete = steps.filter(s => !s.gap), oneRoot = new Set(complete.map(s => s.root)).size === 1;
@@ -202,7 +224,7 @@ async function buildTaskReview(service, input) {
   if (exists) return service.get(exists.id);
   const sourceGroup = digest({ key: input.key, calls: input.sourceCalls || input.calls });
   const previous = service.db.prepare("SELECT id FROM change_reviews WHERE json_extract(body,'$.sourceGroup')=? ORDER BY rowid DESC LIMIT 1").get(sourceGroup);
-  const parents = [...new Set(rows.map(r => service.db.prepare('SELECT review FROM checkpoint_runs WHERE run=? AND session=?').get(r.run, input.session)?.review).filter(Boolean))];
+  const parents = [...new Set(rows.map(r => service.db.prepare('SELECT review FROM checkpoint_runs WHERE run=? AND session=?').get(r.run, r.session || input.session)?.review).filter(Boolean))];
   const parentReview = parents.length === 1 && service.db.prepare('SELECT 1 FROM change_reviews WHERE id=?').get(parents[0]) ? parents[0] : null;
   const body = { id: randomUUID(), schema: 2, resolverVersion: VERSION, sourceGroup, key: input.key, project: input.project, title: input.title, root,
     calls: input.calls, sourceCalls: input.sourceCalls || input.calls, steps, base, head, coverage, workspaceCoverage, files, artifacts, otherFiles, exclusions, touched,

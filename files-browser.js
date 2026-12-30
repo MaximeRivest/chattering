@@ -474,6 +474,9 @@ function fbEntryMenu(s, e, anchor, x = 0, y = 0) {
       [beside ? 'Open in the middle' : 'Open beside', 'Shift', () => fbOpenFile(s, e.path, e.line, { other: true }), beside ? 'Full page, in the middle; this folder stays beside' : 'Next to your work, in Beside; this folder stays'],
       ['Open in a new tab beside', '', () => Beside.open({ kind: 'document', path: e.path, project: s.project }, { origin: 'middle', newTab: true })],
     ] : []),
+    ...(window.ArtifactGallery && !e.link ? [
+      ['Add to Artifacts gallery', '◧', () => ArtifactGallery.promoteFile(e.path, s.project, e.name), 'Pin this file into the project Artifacts gallery'],
+    ] : []),
     ['Rename', 'F2', () => fbStartRename(s, e)],
     ['Duplicate', '', () => fbDuplicate(s, e)],
     ['Delete', 'Del', () => fbDelete(s, e), 'Moves it to Recently deleted, where it stays 30 days'],

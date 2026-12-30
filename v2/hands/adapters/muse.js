@@ -34,6 +34,7 @@ const {
   chatteringMcpScript,
   chatteringMcpEnv,
   chatteringToolNote,
+  composeSystemPromptAddendum,
   listNamedAccountDirs,
   USE_PROCESS_GROUP,
   isProcessGroupAlive,
@@ -67,7 +68,15 @@ function accountEnv(account, env = process.env) {
   const data = path.join(root, 'data');
   const cache = path.join(root, 'cache');
   const state = path.join(root, 'state');
-  for (const d of [cfg, data, cache, state]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  for (const d of [
+    cfg, data, cache, state,
+    path.join(cfg, 'muse'),
+    path.join(data, 'muse'),
+    path.join(cache, 'muse'),
+    path.join(state, 'muse'),
+  ]) {
+    fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  }
   return {
     XDG_CONFIG_HOME: cfg,
     XDG_DATA_HOME: data,
@@ -76,16 +85,38 @@ function accountEnv(account, env = process.env) {
   };
 }
 
+// On Linux with bwrap, isolate an alternate Muse account by bind-mounting ONLY
+// the 4 `.../muse` subdirs over the user's real XDG `.../muse` paths. That way
+// `muse serve` gets isolated credentials/sessions while child shell tools (`git`,
+// `gh`, `nix`, `cargo`, `npm`) keep the user's real `~/.config` & `~/.local/share`!
+function accountBinds(account, env = process.env) {
+  if (!account || account === 'default') return [];
+  const xdgAlt = accountEnv(account, env); // validates account dir & creates subdirs
+  const h = homeDir(env);
+  const realXdg = (k, fallback) => (env && env[k] && path.isAbsolute(env[k]) ? env[k] : path.join(h, fallback));
+  const pairs = [
+    [path.join(xdgAlt.XDG_CONFIG_HOME, 'muse'), path.join(realXdg('XDG_CONFIG_HOME', '.config'), 'muse')],
+    [path.join(xdgAlt.XDG_DATA_HOME, 'muse'), path.join(realXdg('XDG_DATA_HOME', '.local/share'), 'muse')],
+    [path.join(xdgAlt.XDG_CACHE_HOME, 'muse'), path.join(realXdg('XDG_CACHE_HOME', '.cache'), 'muse')],
+    [path.join(xdgAlt.XDG_STATE_HOME, 'muse'), path.join(realXdg('XDG_STATE_HOME', '.local/state'), 'muse')],
+  ];
+  for (const [, to] of pairs) {
+    try { fs.mkdirSync(to, { recursive: true, mode: 0o700 }); } catch {}
+  }
+  return pairs;
+}
+
 function findMuseSessionFile(env, sessionId) {
   if (!sessionId) return null;
   const root = museTranscript.museSessionsDir(env, homeDir(env));
   const stack = [root];
   let guard = 0;
-  while (stack.length && guard < 400) {
+  while (stack.length && guard < 5000) {
     const dir = stack.pop();
     guard++;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    const subdirs = [];
     for (const e of entries) {
       if (e.name === 'subagent') continue;
       const full = path.join(dir, e.name);
@@ -94,9 +125,11 @@ function findMuseSessionFile(env, sessionId) {
           const cand = path.join(full, 'session.jsonl');
           if (fs.existsSync(cand)) return cand;
         }
-        stack.push(full);
+        subdirs.push(full);
       }
     }
+    subdirs.sort();
+    for (const d of subdirs) stack.push(d);
   }
   return null;
 }
@@ -328,6 +361,8 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
 
       let models = [];
       let quota = null;
+      let initError = null;
+      let rpcOk = false;
       const rpc = startMspClient(bin, ['serve', '--no-session-log'], mergedEnv, workDir);
       try {
         await rpc.request('initialize', {
@@ -335,23 +370,34 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
           capabilities: { userInputDialogs: true },
         }, 8000);
         rpc.notify('initialized');
+        rpcOk = true;
+        let modelErr = null;
         const [mRes, uRes] = await Promise.all([
-          rpc.request('model/list', {}, 8000).catch(() => null),
+          rpc.request('model/list', {}, 8000).catch(e => { modelErr = e; return null; }),
           rpc.request('usage/read', {}, 5000).catch(() => null),
         ]);
+        if (modelErr && /\b(401|403|unauth|not logged|not signed|login|credential|token|expired|forbidden)\b/i.test(String(modelErr.message || ''))) {
+          initError = String(modelErr.message || 'Muse account is not signed in.');
+        }
         models = normalizeMspModels(mRes);
         quota = parseMuseQuota(uRes);
-      } catch {
-        // Fallback cleanly to local disk catalog when `muse serve` discovery fails (e.g. minimal mock bin)
+      } catch (e) {
+        initError = String((e && e.message) || e || 'Muse serve initialization failed.');
       } finally {
         rpc.kill();
       }
 
       if (!models.length) models = readMuseCatalog(mergedEnv);
-      if (!models.length) {
+      // Report broken / unauthenticated binaries honestly instead of unconditionally returning available: true.
+      // Minimal test mocks (CHATTERING_MUSE) or successful RPC with empty catalog keep the default fallback.
+      const isMockBin = Boolean(env.CHATTERING_MUSE || process.env.CHATTERING_MUSE);
+      const available = !initError && (rpcOk || models.length > 0 || isMockBin)
+        ? true
+        : (isMockBin && !/\b(401|403|unauth|not logged|not signed|login|credential|token|expired|forbidden|broken|crash)\b/i.test(String(initError || '')));
+      if (!models.length && available) {
         models = [{ id: 'default', label: 'Muse Default', group: 'Muse Code', efforts: ['low', 'medium', 'high', 'xhigh'], supportsImages: true }];
       }
-      const entry = { at, version, models, quota };
+      const entry = { at, version, models, quota, available, error: available ? null : initError };
       catalogCache.set(slot, entry);
       return entry;
     })().finally(() => {
@@ -377,10 +423,11 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
       maker: 'Meta',
       account,
       accountLabel: account === 'default' ? 'Muse Code' : `Muse Code (${account})`,
-      available: true,
+      available: hit.available !== false,
+      unavailableReason: hit.available === false ? (hit.error || 'Muse Code is unavailable.') : null,
       version: hit.version,
       models: hit.models,
-      defaultModelId: hit.models[0].id,
+      defaultModelId: hit.models[0] ? hit.models[0].id : null,
       quota: hit.quota || null,
       capabilities: {
         streaming: capabilitySupported('muse-msp'),
@@ -439,8 +486,16 @@ function runTurn(req, emit) {
   } catch (e) {
     return { abort: () => {}, respondApproval: () => false, done: Promise.reject(e) };
   }
-  const mergedEnv = { ...env, ...extraEnv };
-  const hasBwrap = !!findBwrap(mergedEnv);
+  // Host-side session/catalog lookup always resolves inside the account's XDG tree.
+  const hostAccountEnv = { ...env, ...extraEnv };
+  const hasBwrap = !!findBwrap(env);
+  // On Linux with bwrap (in `full` or `look` where Muse's internal sandbox is disabled),
+  // bind-mount only `.../muse` subdirs so child shell tools (`git`, `gh`, `nix`, `cargo`, `npm`)
+  // keep the user's real XDG_* dirs without pollution. In `ask` mode or without bwrap, fall back
+  // to XDG_* env overrides.
+  const useBwrapAccountBinds = account !== 'default' && hasBwrap && req.accessMode !== 'ask';
+  const binds = useBwrapAccountBinds ? accountBinds(account, env) : [];
+  const mergedEnv = useBwrapAccountBinds ? { ...env } : hostAccountEnv;
 
   const serveArgs = ['serve'];
   let approvalMode = 'allowAll';
@@ -465,10 +520,30 @@ function runTurn(req, emit) {
 
   let launch = { file: bin, args: serveArgs };
   if (req.accessMode === 'look' && hasBwrap) {
+    // Ensure default Muse XDG subdirs exist so bwrap binds them writable even on first run.
+    const h = homeDir(mergedEnv);
+    const xdgDir = (k, fb) => (mergedEnv[k] && path.isAbsolute(mergedEnv[k]) ? mergedEnv[k] : path.join(h, fb));
+    for (const d of [
+      path.join(xdgDir('XDG_CONFIG_HOME', '.config'), 'muse'),
+      path.join(xdgDir('XDG_DATA_HOME', '.local/share'), 'muse'),
+      path.join(xdgDir('XDG_CACHE_HOME', '.cache'), 'muse'),
+      path.join(xdgDir('XDG_STATE_HOME', '.local/state'), 'muse'),
+    ]) {
+      try { fs.mkdirSync(d, { recursive: true, mode: 0o700 }); } catch {}
+    }
     launch = wrapCommand(bin, serveArgs, {
       agentId: 'muse',
       cwd,
       access: 'look',
+      binds,
+      env: mergedEnv,
+    });
+  } else if (binds.length) {
+    launch = wrapCommand(bin, serveArgs, {
+      agentId: 'muse',
+      cwd,
+      access: 'full',
+      binds,
       env: mergedEnv,
     });
   }
@@ -509,8 +584,10 @@ function runTurn(req, emit) {
     onForceSettle: () => { if (forceCancel) forceCancel(); },
   });
 
-  const itemById = new Map();       // itemId -> { kind, textLen, thinkSent, output, toolName, subagentId }
+  const itemById = new Map();       // itemId -> { kind, textLen, thinkSent, lastSummaryIdx, output, toolName, subagentId }
   const openToolIds = new Set();
+  let lastContentKind = null;
+  let lastReasoningItemId = null;
 
   const emitPendingApproval = params => {
     if (!params || !params.approvalId) return;
@@ -605,8 +682,22 @@ function runTurn(req, emit) {
       else resolve(outcome);
     };
 
+    const translateHostPath = rawPath => {
+      if (!rawPath || typeof rawPath !== 'string' || !binds.length) return rawPath || null;
+      const abs = path.resolve(rawPath);
+      for (const [from, to] of binds) {
+        const toAbs = path.resolve(to);
+        if (abs === toAbs || abs.startsWith(toAbs + path.sep)) {
+          return path.join(from, abs.slice(toAbs.length));
+        }
+      }
+      return rawPath;
+    };
+    const resolveMusePaths = (rawPath, sid) =>
+      resolveRealAndAlt(translateHostPath(rawPath) || findMuseSessionFile(hostAccountEnv, sid));
+
     forceCancel = () => {
-      const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+      const rp = resolveMusePaths(sessionPath, sessionId);
       finish({
         status: 'cancelled',
         nativeSessionId: sessionId,
@@ -621,7 +712,7 @@ function runTurn(req, emit) {
     rpc.setHandlers({
       onClose(why) {
         if (!settled) {
-          const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+          const rp = resolveMusePaths(sessionPath, sessionId);
           if (aborted) {
             finish({
               status: 'cancelled',
@@ -655,8 +746,8 @@ function runTurn(req, emit) {
           case 'session/started':
             if (p.session && p.session.sessionId) {
               sessionId = p.session.sessionId;
-              if (p.session.path) sessionPath = p.session.path;
-              const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+              if (p.session.path) sessionPath = translateHostPath(p.session.path);
+              const rp = resolveMusePaths(sessionPath, sessionId);
               if (rp.sessionPath) sessionPath = rp.sessionPath;
               emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
             }
@@ -675,7 +766,7 @@ function runTurn(req, emit) {
           case 'item/updated': {
             const it = p.item || {};
             if (!it.itemId) break;
-            const prev = itemById.get(it.itemId) || { kind: it.kind, textLen: 0, thinkSent: '', output: '' };
+            const prev = itemById.get(it.itemId) || { kind: it.kind, textLen: 0, thinkSent: '', lastSummaryIdx: null, output: '' };
             prev.kind = it.kind || prev.kind;
             itemById.set(it.itemId, prev);
 
@@ -687,6 +778,7 @@ function runTurn(req, emit) {
               prev.toolName = it.tool || 'tool';
               if (!openToolIds.has(callId)) {
                 openToolIds.add(callId);
+                lastContentKind = 'tool';
                 emit({
                   kind: 'tool_start',
                   callId,
@@ -704,6 +796,7 @@ function runTurn(req, emit) {
               const title = it.role ? `${it.role}${it.objective ? ': ' + String(it.objective).slice(0, 80) : ''}` : String(it.objective || it.fallbackText || 'Subagent').slice(0, 100);
               if (!openToolIds.has(callId)) {
                 openToolIds.add(callId);
+                lastContentKind = 'tool';
                 emit({
                   kind: 'tool_start',
                   callId,
@@ -728,12 +821,24 @@ function runTurn(req, emit) {
             const delta = typeof p.delta === 'string' ? p.delta : '';
             if (!delta || !p.itemId) break;
             const field = p.field || 'text';
-            const rec = itemById.get(p.itemId) || { kind: null, textLen: 0, thinkSent: '', output: '' };
+            const rec = itemById.get(p.itemId) || { kind: null, textLen: 0, thinkSent: '', lastSummaryIdx: null, output: '' };
             itemById.set(p.itemId, rec);
 
             if (rec.kind === 'reasoning' || String(field).startsWith('summary')) {
               rec.kind = rec.kind || 'reasoning';
+              const sumMatch = /^summary\.(\d+)$/.exec(String(field));
+              const partIdx = sumMatch ? Number(sumMatch[1]) : null;
+              if (!rec.thinkSent && lastContentKind === 'thinking' && lastReasoningItemId && lastReasoningItemId !== p.itemId) {
+                emit({ kind: 'thinking_delta', delta: '\n\n' });
+              } else if (rec.thinkSent && partIdx != null && rec.lastSummaryIdx != null && partIdx !== rec.lastSummaryIdx && !rec.thinkSent.endsWith('\n\n')) {
+                const sep = rec.thinkSent.endsWith('\n') ? '\n' : '\n\n';
+                rec.thinkSent += sep;
+                emit({ kind: 'thinking_delta', delta: sep });
+              }
+              if (partIdx != null) rec.lastSummaryIdx = partIdx;
               rec.thinkSent += delta;
+              lastContentKind = 'thinking';
+              lastReasoningItemId = p.itemId;
               emit({ kind: 'thinking_delta', delta });
             } else if (rec.kind === 'toolCall' || field === 'output') {
               rec.kind = rec.kind || 'toolCall';
@@ -743,6 +848,7 @@ function runTurn(req, emit) {
               rec.kind = rec.kind || 'agentMessage';
               rec.textLen += delta.length;
               finalText += delta;
+              lastContentKind = 'text';
               emit({ kind: 'text_delta', delta });
             }
             break;
@@ -750,22 +856,43 @@ function runTurn(req, emit) {
           case 'item/completed': {
             const it = p.item || {};
             if (!it.itemId) break;
-            const rec = itemById.get(it.itemId) || { kind: it.kind, textLen: 0, thinkSent: '', output: '' };
+            const rec = itemById.get(it.itemId) || { kind: it.kind, textLen: 0, thinkSent: '', lastSummaryIdx: null, output: '' };
             itemById.set(it.itemId, rec);
 
             if (it.kind === 'agentMessage' && typeof it.text === 'string' && it.text.length > rec.textLen) {
               const tail = it.text.slice(rec.textLen);
               rec.textLen = it.text.length;
               finalText += tail;
+              lastContentKind = 'text';
               emit({ kind: 'text_delta', delta: tail });
             } else if (it.kind === 'reasoning') {
               const fullThink = Array.isArray(it.summary) && it.summary.length
                 ? it.summary.filter(Boolean).join('\n\n')
                 : (typeof it.text === 'string' ? it.text : '');
-              if (fullThink && fullThink.length > rec.thinkSent.length) {
-                const slice = fullThink.startsWith(rec.thinkSent) ? fullThink.slice(rec.thinkSent.length) : fullThink;
-                rec.thinkSent = fullThink;
-                if (slice) emit({ kind: 'thinking_delta', delta: slice });
+              if (fullThink) {
+                if (!rec.thinkSent) {
+                  const sep = (lastContentKind === 'thinking' && lastReasoningItemId && lastReasoningItemId !== it.itemId) ? '\n\n' : '';
+                  rec.thinkSent = fullThink;
+                  lastContentKind = 'thinking';
+                  lastReasoningItemId = it.itemId;
+                  emit({ kind: 'thinking_delta', delta: sep + fullThink });
+                } else if (fullThink.startsWith(rec.thinkSent) && fullThink.length > rec.thinkSent.length) {
+                  const slice = fullThink.slice(rec.thinkSent.length);
+                  rec.thinkSent = fullThink;
+                  lastContentKind = 'thinking';
+                  lastReasoningItemId = it.itemId;
+                  emit({ kind: 'thinking_delta', delta: slice });
+                }
+              }
+            } else if (it.kind === 'compaction') {
+              if (!it.outcome || it.outcome === 'compacted') {
+                emit({
+                  kind: 'compaction',
+                  summary: String(it.summary || it.fallbackText || 'Compacted earlier conversation history.'),
+                  beforeTokens: Number(it.tokensBefore || 0),
+                  afterTokens: Number(it.tokensAfter || 0),
+                  source: 'muse-compact',
+                });
               }
             } else if (it.kind === 'toolCall') {
               const callId = rec.callId || it.callId || it.itemId;
@@ -824,7 +951,7 @@ function runTurn(req, emit) {
             break;
           }
           case 'turn/completed': {
-            const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+            const rp = resolveMusePaths(sessionPath, sessionId);
             if (p.turnId) turnId = p.turnId;
             if (p.usage && !usage) {
               usage = normalizeUsage(p.usage, { agentId: 'muse', modelId: req.modelId, source: 'muse-msp' });
@@ -900,9 +1027,19 @@ function runTurn(req, emit) {
             const fRes = await rpc.request('session/fork', forkParams, 20000);
             if (fRes && fRes.session && fRes.session.sessionId) {
               sessionId = fRes.session.sessionId;
-              sessionPath = fRes.session.path || sessionPath;
+              sessionPath = translateHostPath(fRes.session.path) || sessionPath;
               usedNativeHistory = true;
-              const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+              // MSP `session/fork` schema omits `config?: SessionConfig`; attach `chattering`
+              // MCP server immediately via `session/resume` so forked sessions keep delegation tools!
+              if (sessionConfig) {
+                await rpc.request('session/resume', {
+                  commandId: uuidv7(),
+                  sessionId,
+                  excludeItems: true,
+                  config: sessionConfig,
+                }, 10000).catch(() => {});
+              }
+              const rp = resolveMusePaths(sessionPath, sessionId);
               if (rp.sessionPath) sessionPath = rp.sessionPath;
               emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
             }
@@ -919,9 +1056,9 @@ function runTurn(req, emit) {
             }, 20000);
             if (rRes && rRes.session && rRes.session.sessionId) {
               sessionId = rRes.session.sessionId;
-              sessionPath = rRes.session.path || sessionPath;
+              sessionPath = translateHostPath(rRes.session.path) || sessionPath;
               usedNativeHistory = true;
-              const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+              const rp = resolveMusePaths(sessionPath, sessionId);
               if (rp.sessionPath) sessionPath = rp.sessionPath;
               emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
             }
@@ -954,8 +1091,8 @@ function runTurn(req, emit) {
           }, 20000);
           if (sRes && sRes.session && sRes.session.sessionId) {
             sessionId = sRes.session.sessionId;
-            sessionPath = sRes.session.path || sessionPath;
-            const rp = resolveRealAndAlt(sessionPath || findMuseSessionFile(mergedEnv, sessionId));
+            sessionPath = translateHostPath(sRes.session.path) || sessionPath;
+            const rp = resolveMusePaths(sessionPath, sessionId);
             if (rp.sessionPath) sessionPath = rp.sessionPath;
             emit({ kind: 'native_session', sessionId, sessionPath: rp.sessionPath, altPaths: rp.altPaths });
           }
@@ -965,8 +1102,13 @@ function runTurn(req, emit) {
         if (!usedNativeHistory && Array.isArray(req.handoffTurns) && req.handoffTurns.length > 0) {
           promptBody = renderPromptWithHistory(req.handoffTurns, promptBody, 'Muse Code');
         }
-        if (isFreshSession && canSessionMcp) {
-          promptBody = chatteringToolNote('chattering:') + '\n\n' + promptBody;
+        const museAddendum = composeSystemPromptAddendum({
+          prefix: 'chattering:',
+          modeStep: (isFreshSession || (req.modeStep && req.modeStep.changed)) ? req.modeStep : null,
+          includeChatteringNote: Boolean(isFreshSession && canSessionMcp),
+        });
+        if (museAddendum) {
+          promptBody = museAddendum + '\n\n' + promptBody;
         }
 
         const input = [];
@@ -981,7 +1123,10 @@ function runTurn(req, emit) {
         }
         input.push({ type: 'text', text: promptBody, ...(isFreshSession && canSessionMcp ? {} : {}) });
 
-        const nativeEffort = mapEffortToNative(req.effort, EFFORTS);
+        const supportedEfforts = (req.modelDescriptor && Array.isArray(req.modelDescriptor.efforts) && req.modelDescriptor.efforts.length)
+          ? req.modelDescriptor.efforts
+          : EFFORTS;
+        const nativeEffort = mapEffortToNative(req.effort, supportedEfforts);
         const turnRes = await rpc.request('turn/start', {
           commandId: uuidv7(),
           sessionId,

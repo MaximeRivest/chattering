@@ -131,8 +131,10 @@ test('the conversation read: the real context size, summaries on steps, the pict
   const media = path.join(root, 'brain', id, '.system_generated', 'logs', 'media');
   fs.mkdirSync(media, { recursive: true });
   const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const wav = Buffer.from('RIFF$\x00\x00\x00WAVEfmt ', 'latin1');
   fs.writeFileSync(path.join(media, 'step_3_media_0.png'), png);
   fs.writeFileSync(path.join(media, 'step_3_media_1.jpg'), 'jpg');
+  fs.writeFileSync(path.join(media, 'step_3_media_2.wav'), wav);
   fs.writeFileSync(path.join(media, 'notes.txt'), 'not a picture');
   // Through the operation the server uses (as the account that keeps it).
   const parsed = await personOps.call('agent.transcript', 'agy', file, {});
@@ -143,10 +145,17 @@ test('the conversation read: the real context size, summaries on steps, the pict
   assert.equal(tools[0].summary, 'List the folder');
   assert.equal(tools[1].summary, undefined);
   const seen = parsed.messages.find(m => m.role === 'toolresult' && m.eid === 's3');
-  assert.deepEqual(seen.images, [{ entry: 's3', path: 'media:0', mime: 'image/png' }, { entry: 's3', path: 'media:1', mime: 'image/jpeg' }]);
+  assert.deepEqual(seen.images, [
+    { entry: 's3', path: 'media:0', mime: 'image/png' },
+    { entry: 's3', path: 'media:1', mime: 'image/jpeg' },
+    { entry: 's3', path: 'media:2', mime: 'audio/wav' },
+  ]);
   const pic = await personOps.call('agent.image', 'agy', file, 's3', 'media:0');
   assert.equal(pic.mime, 'image/png');
   assert.ok(Buffer.from(pic.body).equals(png));
+  const clip = await personOps.call('agent.image', 'agy', file, 's3', 'media:2');
+  assert.equal(clip.mime, 'audio/wav');
+  assert.ok(Buffer.from(clip.body).equals(wav));
   assert.equal(await personOps.call('agent.image', 'agy', file, 's3', 'media:7'), null);
   assert.equal(await personOps.call('agent.image', 'agy', file, 's2', 'media:0'), null);
   // The reader alone (no pictures handed in) reads the same words.

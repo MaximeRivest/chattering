@@ -56,3 +56,31 @@
 
 .mmd-fig { background: var(--surface-1); border: 1px solid var(--border); padding: 10px; overflow-x: auto; text-align: center; }
 .mmd-fig svg { max-width: 100%; height: auto; }
+
+/* Inline audio/video/image players inside Markdown notebooks (embed lines,
+   ```output blocks, and ephemeral partial-run panels). Reuses Chattering's
+   .lf-audio-card in a compact reading-column proportion. */
+.doc-editor-host .cm-output-media-wrap .lf-audio-card,
+.doc-editor-host .cm-md-media-wrap .lf-audio-card,
+.doc-editor-host .mrmd-cell-run-media .lf-audio-card {
+  width: min(560px, 100%);
+  padding: 10px 12px;
+  gap: 8px;
+}
+.doc-editor-host .cm-output-media-wrap .lf-audio-wave,
+.doc-editor-host .cm-md-media-wrap .lf-audio-wave,
+.doc-editor-host .mrmd-cell-run-media .lf-audio-wave {
+  height: 54px;
+}
+.doc-editor-host .cm-output-media-wrap .lf-audio-title,
+.doc-editor-host .cm-md-media-wrap .lf-audio-title,
+.doc-editor-host .mrmd-cell-run-media .lf-audio-title {
+  font-size: 12.5px;
+}
+.doc-editor-host .cm-output-media-item img.cm-md-media-img,
+.doc-editor-host .cm-md-media-slot img.cm-md-media-img {
+  max-width: min(100%, 560px);
+  max-height: 360px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm, 4px);
+}

@@ -94,6 +94,7 @@ async function startApp(options = {}) {
     app,
     async stop() {
       await app.close();
+      try { notebook.persistLiveNodes(); } catch {}
       hands.close();
       notebook.close();
     },

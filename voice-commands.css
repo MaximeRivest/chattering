@@ -14,7 +14,25 @@
 #voiceListenPill[data-state="error"] { border-color: var(--warn); }
 #voiceListenPill[data-state="error"] .vl-dot { background: var(--warn); }
 @keyframes vl-breathe { from { opacity: 1; } to { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { #voiceListenPill .vl-dot { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { #voiceListenPill .vl-dot, #dictationPill .dp-dot { animation: none !important; } }
+
+/* Active composer dictation when the target conversation or box is off-screen. */
+#dictationPill { display: inline-flex; align-items: stretch; max-width: min(460px, calc(100vw - 24px)); pointer-events: auto; border: 1px solid var(--border-strong); border-radius: var(--r-pill); background: var(--surface-1); box-shadow: 0 2px 10px var(--shadow-soft); font-size: var(--fs-micro); overflow: hidden; }
+#dictationPill button { border: 0; background: transparent; height: 30px; min-height: 30px; padding: 0 10px; color: var(--text); font-size: var(--fs-micro); border-radius: 0; cursor: pointer; }
+#dictationPill button:hover:not(:disabled) { background: var(--surface-2); }
+#dictationPill button:disabled { opacity: 0.65; cursor: wait; }
+#dictationPill .dp-main { display: inline-flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; text-align: left; }
+#dictationPill .dp-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); }
+#dictationPill[data-state="recording"] .dp-dot { background: var(--danger); animation: vl-breathe 1.6s ease-in-out infinite alternate; }
+#dictationPill[data-state="transcribing"] .dp-dot { background: var(--accent); }
+#dictationPill .dp-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+#dictationPill .dp-preview { flex: 0 2 auto; min-width: 0; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+#dictationPill .dp-preview[hidden] { display: none; }
+#dictationPill .dp-stop { flex: none; border-left: 1px solid var(--border); padding: 0 11px; font-weight: 600; color: var(--danger); white-space: nowrap; }
+#dictationPill[data-state="transcribing"] .dp-stop { color: var(--text-dim); }
+#dictationPill.dp-nudge { border-color: var(--danger); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 28%, transparent); }
+@media (pointer: coarse) { #dictationPill button { height: 36px; min-height: 36px; padding: 0 12px; } }
+@media (max-width: 560px) { #dictationPill .dp-preview { display: none; } }
 
 #voiceOverlay { pointer-events: auto; width: min(420px, calc(100vw - 24px)); max-height: 55vh; display: flex; flex-direction: column; border: 1px solid var(--border-strong); border-radius: var(--r-dialog); background: var(--surface-1); box-shadow: 0 8px 28px var(--shadow-color); font-size: var(--fs-micro); overflow: hidden; }
 #voiceOverlay header { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
@@ -41,8 +59,10 @@
 #voiceOverlay .vo-ask button[data-vo="yes"] { border-color: var(--accent); color: var(--accent); }
 
 /* Binary e-ink: solid frames, no shadow, no tint, no breathing. */
-:root[data-theme-mode="binary"] #voiceListenPill, :root[data-theme-mode="binary"] #voiceOverlay { box-shadow: none; border: 2px solid var(--text); background: var(--bg); }
-:root[data-theme-mode="binary"] #voiceListenPill .vl-dot { background: var(--text); animation: none; }
+:root[data-theme-mode="binary"] #voiceListenPill, :root[data-theme-mode="binary"] #dictationPill, :root[data-theme-mode="binary"] #voiceOverlay { box-shadow: none; border: 2px solid var(--text); background: var(--bg); }
+:root[data-theme-mode="binary"] #voiceListenPill .vl-dot, :root[data-theme-mode="binary"] #dictationPill .dp-dot { background: var(--text); animation: none; }
+:root[data-theme-mode="binary"] #dictationPill .dp-stop { color: var(--text); }
+:root[data-theme-mode="binary"] #dictationPill.dp-nudge { box-shadow: none; outline: 2px solid var(--text); outline-offset: 2px; }
 :root[data-theme-mode="binary"] #voiceOverlay li[data-status="asked"] { background: transparent; outline: 1px solid var(--text); }
 
 /* Numbers beside what can be picked, while listening ("open seven"). */

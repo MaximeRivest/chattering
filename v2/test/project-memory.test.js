@@ -498,7 +498,7 @@ test('All 5 harness adapters deliver >100K-char <project_memory> untruncated, an
 
   const seen = {};
 
-  // 1. Mock Pi
+  // 1. Mock Pi (emulates `extensions/v2-context.ts` reading CHATTERING_PI_CONTEXT_FILE + clean RPC prompt)
   const piBin = writeExecutable(path.join(tmp, 'mock-pi'), `#!/usr/bin/env node
 const fs = require('node:fs');
 let buf = '';
@@ -511,7 +511,10 @@ process.stdin.on('data', chunk => {
     if (!line.trim()) continue;
     const msg = JSON.parse(line);
     if (msg.type === 'prompt') {
-      fs.writeFileSync(${JSON.stringify(path.join(tmp, 'pi-got.txt'))}, msg.message);
+      const ctxPath = process.env.CHATTERING_PI_CONTEXT_FILE || '';
+      const staged = ctxPath && fs.existsSync(ctxPath) ? fs.readFileSync(ctxPath, 'utf8') : '';
+      fs.writeFileSync(${JSON.stringify(path.join(tmp, 'pi-prompt-msg.txt'))}, msg.message);
+      fs.writeFileSync(${JSON.stringify(path.join(tmp, 'pi-got.txt'))}, staged ? (staged + '\\n\\n' + msg.message) : msg.message);
       process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok-pi' } }) + '\\n');
       process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\\n');
     }
@@ -645,6 +648,11 @@ process.stdin.on('data', chunk => {
     assert.ok(seen[name].includes('MEM_END_MARKER'), `${name} received end of >120K <project_memory> untruncated`);
     assert.ok(seen[name].includes('USER_ASK_TAIL'), `${name} received user question tail`);
   }
+  assert.equal(
+    fs.readFileSync(path.join(tmp, 'pi-prompt-msg.txt'), 'utf8'),
+    'USER_ASK_TAIL',
+    'Pi RPC prompt message receives only the human-authored tail while <project_memory> travels via v2-context extension',
+  );
   // Codex specifically fell back to renderPromptWithHistory when thread/inject_items failed!
   assert.ok(seen.codex.includes('EARLIER_HANDOFF_MEMORY_FACT'), 'Codex falls back to prompt history when thread/inject_items rejects');
 });

@@ -171,6 +171,15 @@ const ROUTES = {
   '/api/artifacts/blob': 'guest',
   '/api/artifacts/declare': 'guest',
   'POST /api/artifacts/browser-link': 'member',
+  // Artifact Gallery: fast project visual gallery, search, thumbnails, and curation.
+  // Every item and thumbnail is filtered per requester (keyVisible + assertPathAccess).
+  'GET /api/artifacts/gallery': 'guest',
+  'GET /api/artifacts/search': 'guest',
+  '/api/artifacts/thumb': 'guest',
+  'POST /api/artifacts/thumb/request': 'guest',
+  'POST /api/artifacts/thumb/custom': 'member',
+  'POST /api/artifacts/meta': 'member',
+  'POST /api/artifacts/promote': 'member',
   // Shared links (design/92): sharing outward is the household's, never a
   // guest's; the handler checks the file and who made each link.
   'GET /api/public-links': 'member',
@@ -205,6 +214,14 @@ const ROUTES = {
   // requester's library; linking a browser makes it the requester's.
   '/api/reading': 'member',
   '/api/reading/*': 'member',
+  // Meetings & voice clusters (design/117): each person's own private library.
+  '/api/meetings': 'member',
+  '/api/meetings/*': 'member',
+  // Signals & Autonomous Persistent Systems (design/118): each person's own private store.
+  '/api/signals': 'member',
+  '/api/signals/*': 'member',
+  '/api/systems': 'member',
+  '/api/systems/*': 'member',
   '/api/notes': 'member',
   '/api/notefile': 'member',
   '/api/evidence': 'member',
@@ -243,7 +260,15 @@ const ROUTES = {
   '/api/area': 'member',
   '/api/area/folders': 'member',
   '/api/area/create': 'member',
+  '/api/area/update': 'member',
   '/api/area/remove': 'member',
+  '/api/area/suggestions': 'member',
+  '/api/area/suggestions/dismiss': 'member',
+  '/api/repo/worktrees': 'member',
+  '/api/repo/worktrees/create': 'member',
+  '/api/repo/worktrees/remove': 'member',
+  '/api/repo/worktrees/prune': 'member',
+  '/api/repo/settings': 'member',
   '/api/epics': 'member',
   '/api/epic': 'member',
   '/api/epic/evidence': 'member',
@@ -303,6 +328,8 @@ const ROUTES = {
   '/api/git/file-history/interval': 'member',
   '/api/git/file-feedback': 'member',
   '/api/doc/create': 'member',
+  'POST /api/ink/drawing': 'member', // inkPeer checks project, account and actual file permissions
+  'POST /api/ink/read': 'member', // inkPeer checks project, account and actual file permissions
   '/api/ink/new': 'member', // design/98; the handler checks the project
   '/api/notes/new': 'member', // design/103; the handler checks the project
   '/api/notes/convert': 'member', // design/103; the handler checks the path
@@ -327,6 +354,8 @@ const ROUTES = {
   '/api/doc/setup-guide': 'member',
   '/api/doc/kernel': 'member',
   '/api/doc/variables': 'member',
+  '/api/doc/inspect': 'member',
+  '/api/doc/inspect/media': 'member',
   '/api/doc/ai': 'member',
   '/api/doc/ai-accept': 'member',
   '/api/doc/plot': 'member',
@@ -464,9 +493,14 @@ const BEFORE_SIGN_IN = ['/api/sync/join', '/api/file/preview-assets/*',
   // A computer's hotkey helper (design/93): asking for a code, then its own credential.
   '/api/hotkeys/pair', '/api/hotkeys/pair/poll', '/api/hotkeys/device', '/api/hotkeys/device/*', '/api/hotkeys/device/status', '/api/hotkeys/device/run',
   '/api/hotkeys/device/ask', '/api/hotkeys/device/rate', '/api/hotkeys/device/frog', '/api/hotkeys/device/notifications', '/api/hotkeys/device/open',
-  // The browser extension (design/111): asking for a code, then its own credential.
+  '/api/hotkeys/device/meetings/*',
+  '/api/hotkeys/device/signals/*',
+  // The browser extension (design/111, design/118): asking for a code, then its own credential.
   '/api/browser/pair', '/api/browser/pair/poll', '/api/browser/device', '/api/browser/device/*',
-  '/api/browser/device/save', '/api/browser/device/upload', '/api/browser/device/update'];
+  '/api/browser/device/save', '/api/browser/device/upload', '/api/browser/device/update',
+  '/api/browser/device/signals/*',
+  // Authenticated per-system incoming webhooks (design/118): each carries its own chwh_… bearer/path token.
+  '/api/webhooks/system/*'];
 
 function normalizeEntry(raw) {
   const e = typeof raw === 'string' ? { level: raw } : { ...raw };
@@ -520,6 +554,11 @@ const ACCOUNT_ROUTES = {
   '/api/records/*': 'index', 'GET /api/papers': 'index',
   // Their reading list is in their home, read and written by their host.
   '/api/reading': 'theirs', '/api/reading/*': 'theirs', '/api/access': 'index', 'GET /api/usage': 'index',
+  // Their meetings & voice clusters are in their home, read and written by their host.
+  '/api/meetings': 'theirs', '/api/meetings/*': 'theirs',
+  // Their Signals & Autonomous Persistent Systems live in their home, run strictly as them (design/118).
+  '/api/signals': 'theirs', '/api/signals/*': 'theirs',
+  '/api/systems': 'theirs', '/api/systems/*': 'theirs',
   '/api/project': 'index', '/api/project/people': 'index', '/api/project-folds': 'index', '/api/projects/stats': 'index',
   '/api/projects/memory-index': 'index', '/api/project/memory': 'index', '/api/epics': 'index', '/api/epic': 'index',
   'GET /api/hotkeys': 'index', 'PUT /api/hotkeys': 'index', 'POST /api/hotkeys/starter': 'index', 'GET /api/hotkeys/code': 'index',
@@ -557,7 +596,7 @@ const ACCOUNT_ROUTES = {
   // the index's.
   'GET /api/shares': 'theirs', 'POST /api/shares': 'theirs', 'POST /api/shares/change': 'theirs', 'POST /api/shares/revoke': 'theirs',
   '/api/shares/scan': 'index', 'POST /api/publications/preview': 'theirs', '/api/publications/price': 'index',
-  '/api/collab/*': 'theirs', '/api/ink/live': 'theirs',
+  '/api/collab/*': 'theirs', '/api/ink/live': 'theirs', 'POST /api/ink/drawing': 'theirs', 'POST /api/ink/read': 'theirs',
   // Delegated work: their workers' records are their own Pi's, read and
   // controlled by their process; a process is stopped only if it is theirs.
   '/api/delegations/detail': 'theirs', '/api/delegations/control': 'theirs', '/api/delegations/resume': 'theirs', '/api/agents/kill': 'theirs',
@@ -591,7 +630,10 @@ const ACCOUNT_ROUTES = {
   // address reads as the person its capability names. A widget is the
   // conversation's own text.
   '/api/artifacts/config': 'index', '/api/artifacts/widget': 'index',
-  '/api/artifacts/resolve': 'theirs', '/api/artifacts/blob': 'theirs', '/api/artifacts/declare': 'theirs', '/api/artifacts/browser-link': 'theirs',
+  '/api/artifacts/resolve': 'theirs', '/api/artifacts/blob': 'theirs', '/api/artifacts/declare': 'theirs', 'POST /api/artifacts/browser-link': 'theirs',
+  'GET /api/artifacts/gallery': 'theirs', 'GET /api/artifacts/search': 'theirs', '/api/artifacts/thumb': 'theirs',
+  'POST /api/artifacts/thumb/request': 'theirs', 'POST /api/artifacts/thumb/custom': 'theirs',
+  'POST /api/artifacts/meta': 'theirs', 'POST /api/artifacts/promote': 'theirs',
   // A conversation's pictures and recorded edits are read from the
   // conversation as kept (server.js readTranscriptText: a file of theirs,
   // never a link). What its steps changed, the file as it is now and the
@@ -610,12 +652,14 @@ const ACCOUNT_ROUTES = {
   // Notebooks (rat): their own rat runs their kernels, as them; plots,
   // displays and the files a run keeps are read and written by their host.
   '/api/doc/run-cell': 'theirs', '/api/doc/run-input': 'theirs', '/api/doc/cancel-run': 'theirs', '/api/doc/doctor': 'theirs',
-  '/api/doc/setup-guide': 'theirs', '/api/doc/kernel': 'theirs', '/api/doc/variables': 'theirs', '/api/doc/plot': 'theirs',
+  '/api/doc/setup-guide': 'theirs', '/api/doc/kernel': 'theirs', '/api/doc/variables': 'theirs', '/api/doc/inspect': 'theirs', '/api/doc/inspect/media': 'theirs', '/api/doc/plot': 'theirs',
   '/api/doc/display': 'theirs', '/api/doc/ensure': 'theirs', '/api/doc/notebooks': 'theirs', '/api/doc/play-prerequisites': 'theirs',
   '/api/doc/complete': 'theirs', '/api/doc/plots': 'theirs', '/api/doc/outputs': 'theirs', '/api/doc/follow': 'theirs',
   // Projects and their folders: made, listed and undone as the requester
   // (the folder's owner for undo), in their home; the pickers search it.
   '/api/project/create': 'theirs', '/api/project/undo-setup': 'theirs', '/api/area/folders': 'theirs', '/api/area/create': 'theirs',
+  '/api/area/update': 'index', '/api/area/suggestions': 'theirs', '/api/area/suggestions/dismiss': 'index',
+  '/api/repo/worktrees': 'theirs', '/api/repo/worktrees/create': 'theirs', '/api/repo/worktrees/remove': 'theirs', '/api/repo/worktrees/prune': 'theirs', '/api/repo/settings': 'index',
   '/api/fs/folders': 'theirs', '/api/files/readme': 'theirs',
   // The Files view's "ask about this file" and its event links: the run
   // starts as the requester (principalFor); the rest is the index and ledger.
@@ -790,6 +834,11 @@ const EVENTS = {
   // A reading list changed (design/111): sent to its person only
   // (broadcastToPerson), an item's id at most; the page refetches.
   'reading-list': () => () => true,
+  // Meetings & voice clusters changed (design/117): sent to its person only.
+  meetings: () => () => true,
+  // Signals & Autonomous Systems changed (design/118): sent to its person only.
+  signals: () => () => true,
+  systems: () => () => true,
   // A plan's numbers changed (design/109): a ping; /api/plan-limits filters.
   'plan-limits': () => () => true,
   // A plan's limit reached or over: sent to the people of that plan only.
@@ -814,6 +863,14 @@ const EVENTS = {
   // The frog's speech stops on every screen of a new turn (design/102): no content.
   'frog-cut': () => can => can.member,
   'frog-home': () => () => false, // the owner's frog moving to its new segment
+  // Artifact gallery live updates (thumbnail ready, metadata/index changed, background inspection).
+  'artifact-thumb': ev => can => (!ev.key || can.key(ev.key)) && (!ev.project || can.project(ev.project)) && (!ev.path || can.path(ev.path)),
+  'artifact-enriched': ev => can => {
+    if (ev.project && !can.project(ev.project)) return null;
+    const items = (ev.items || []).filter(it => it && (it.key || it.project || it.path) && (!it.key || can.key(it.key)) && (!it.project || can.project(it.project)) && (!it.path || can.path(it.path)));
+    return items.length ? { ...ev, items } : null;
+  },
+  'artifacts-changed': ev => can => !ev.project || can.project(ev.project),
   'voice-state': () => can => can.member,
 };
 function narrowKeyMaps(ev, can) {

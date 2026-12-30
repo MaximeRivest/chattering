@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 1000 1414" width="1000" height="1414" color="#1d1f21" data-ink-format="1" data-paper="grid" data-created="2026-12-27T19:21:31.670Z">
+<title>Note · Sun, Dec 27 03:21 PM</title>
+<desc>A handwritten note from Chattering. Each page is a group (data-ink-page); each pen stroke is a path: its centre line, data-p one pressure digit (0-9) per point, data-t its start (ms since 1970) and length (ms); typed text is a text element (data-ink-typed), one tspan per line, data-soft on a line that only wraps the one before. Page size 1000 x 1414.</desc>
+<defs data-ink-paper="1"><pattern id="ink-paper" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0V40M0 40H40" stroke="#e1e5eb" stroke-width="1" fill="none"/></pattern></defs>
+<g data-ink-page="1" transform="translate(0 0)">
+<rect data-ink-paper="1" width="1000" height="1414" fill="#ffffff" stroke="#d0d4da" stroke-width="1"/>
+<rect data-ink-paper="1" width="1000" height="1414" fill="url(#ink-paper)"/>
+<g data-ink-layer="pen" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+<path d="M61.2 24.7l.3-5.5-1-.2-.7.3-2.3 2.7-.3 1.7.3.7 1.9.4 1.3-1 .4-1.4-.7-1.4-2.2-.7" stroke-width="2.6" data-p="233333334443" data-t="1798399313347 342"/>
+<path d="M70.2 109.5l3.6-14.1 7.4-21.5-1.3 38.6-1.3 19.6.9 11.7 1 4.5.7.8-.1-3.3-3.8-23.6-1.8-6.8-1.5-2 5 3.3 3.5 1.3 3.1.2 2-1.2 2.2-3.1 1-2.7 4.1-15.3 1.5 3.2.9 5.5.3.8.8 0" stroke-width="2.6" data-p="23333335555444444323332" data-t="1798400611623 819"/>
+<path d="M95.9 85.3l-.6-.9.9 1" stroke-width="2.6" data-p="332" data-t="1798400612528 73"/>
+<path d="M106.9 113.7l.5 1.1.5 0 .7-1.2 3-11.9 3-6.7.7 2.2.4 9.8.8 4.8.5.6 1.3 0 4.4-3.9" stroke-width="2.6" data-p="223333333332" data-t="1798400612784 283"/>
+<path d="M131 99.2l-1.3-1.1-1 .5-1 5.2 1.6 7.7 1.5 3.1 1.3.2 1.3-2.9.5-4-.4-4.1 6.7 11.4 2 1.6 2.2 0 2-2.7 2.4-6.8 6.8-30.9 1-8.7-.2-3-.5-1.4-.9.7-1.2 4.3-1.5 16.1.4 18.8 1.4 11.9 1.4 3.6 1.3.6 1.2-.9 1.7-4.1 1.6-6.1 5.4-26.6 3.5-12.7-.1-.9-1.3 3.4-1.1 5.9-.9 14.6.3 9.4 1.3 12.5.7 2.8.9 1.4.7.4 1.5-.3 2.7-4 2.3-6.8 1.2-7.1-.2-.2-.9 1.6-.8 4.8 0 3.1 1 5.3 1.6 3.3 1.5.1 1.5-1.3 3-6.9 4-13.3 1.7 9.8.4 6.4-.1 8-1.1 9.4-2.1 5.5-2.4 4.2-3 2.6-3.1.6-2.2-1.3-1.2-1.5-1.5-3.6-.5-4.5 1.1-6.5 1.4-3.5 2.9-4.1 2.8-2.2 4.8-1.8" stroke-width="2.6" data-p="23333444433334443332233344444433333344444432333333444333333456665555543" data-t="1798400613185 1498"/>
+<path d="M237.8 96.6l-.8 19.6.3-.8" stroke-width="2.6" data-p="343" data-t="1798400615023 116"/>
+<path d="M235 83l-.2.9.7 1.6 1.6.7" stroke-width="2.6" data-p="3333" data-t="1798400615231 79"/>
+<path d="M245.2 65.4l.9 12.6 4.6 44.5-.3.1-.8-1.1-2.3-6.4" stroke-width="2.6" data-p="257653" data-t="1798400615435 155"/>
+<path d="M241.4 96.1l.5-1.5 1.6-.5 10.3-.1 6.8-1.1" stroke-width="2.6" data-p="35664" data-t="1798400615650 115"/>
+<path d="M289.1 96.1l-.3-1.3 0 5 .8 7.2 2.2 7.7 2.2 4.4 1.2.8.6-.6 1.3-3.3 1.1-7.6.3-10 .7 7.3 2.2 8 1.7 3.8 1.3 1.4.8.1 1.2-.9 1.8-2.9 7.3-18.8 2.3-3.9" stroke-width="2.6" data-p="34445556664444555553" data-t="1798400616129 444"/>
+<path d="M327.6 106.2l-.3-3-.9-2.4-1.3-1.4-1.5-.1-1.3 1.3-1.1 2.7-.6 3.4-.1 4.8.4 4.5.7 2.3 1.3 2.5 1.5.9 2.2 0 1.5-.9 2.9-2.9 1.7-2.6 2-4.7.8-4.1-.5-3.4-2-2.7.1-.8 8.9-16.5 2.4-3.4 1.4-1.4.6 0 .7 1 .1 1.7-1.4 23.1.1 19 1.1-3.1" stroke-width="2.6" data-p="2333333333334445555544444444553" data-t="1798400616744 628"/>
+<path d="M361.6 73l-3.3 33.6-1.4 10.9 2.1-9.1 10.3-25.8-2.1 6.6-1.7 7.2-.5 9.4.8 6.9 1.5 2.5 1.3.5 2.6-1.6 3.4-3.9" stroke-width="2.6" data-p="2664445556653" data-t="1798400617566 444"/>
+<path d="M388.3 93.4l-.9-.7-1.7-.1-2.4 1.3-2.1 3.7-.2 2.4.8 2.4 1.3 1.3 6.2 2.6 1.1 1.4.2 2.7-.7 1.9-2.1 2.6-2.3 1.9-2.5 1-.6-.8.9-2.3" stroke-width="2.6" data-p="33445555555678754" data-t="1798400618158 334"/>
+<path d="M418 61.1l-.8 3.5-.5 7.3.3 26-.9 16" stroke-width="2.6" data-p="34565" data-t="1798400618729 123"/>
+<path d="M416.7 136.3l.4-5.8-.8-4.1-.9 0-.4 2 .1 2.7.8 3.3 1 1.2 1.3-.3.9-1.5.8-4.4" stroke-width="2.6" data-p="35666666664" data-t="1798400619039 240"/>
+</g>
+</g>
+</svg>

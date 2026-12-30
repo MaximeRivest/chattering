@@ -77,7 +77,29 @@ function stageImages(images, prefix = 'chattering-v2-img') {
 
 function summarizeArgs(name, args) {
   if (!args || typeof args !== 'object') return '';
-  const val = args.command || args.CommandLine || args.cmd || args.path || args.Path || args.file_path || args.TargetFile || args.query || args.pattern || '';
+  if (Array.isArray(args.changes) && args.changes.length) {
+    const names = args.changes.map(c => c && c.path ? path.basename(String(c.path)) : '').filter(Boolean);
+    if (names.length) return (names.slice(0, 3).join(', ') + (names.length > 3 ? ` +${names.length - 3}` : '')).slice(0, 160);
+  }
+  const val = args.command
+    || args.CommandLine
+    || args.cmd
+    || args.path
+    || args.Path
+    || args.file_path
+    || args.notebook_path
+    || args.TargetFile
+    || args.AbsolutePath
+    || args.FilePath
+    || args.DirectoryPath
+    || args.SearchPath
+    || args.query
+    || args.Query
+    || args.pattern
+    || args.Pattern
+    || args.url
+    || args.Url
+    || '';
   const s = String(val).replace(/\s+/g, ' ').trim();
   return s.length > 160 ? s.slice(0, 159) + '…' : s;
 }
@@ -115,6 +137,7 @@ const CHATTERING_MCP_TOOLS = Object.freeze([
   'show',
   'records_search',
   'records_show',
+  'ink_view', 'ink_select', 'ink_draw', 'ink_preview', 'ink_apply',
   'delegate_agents',
   'delegate',
   'delegate_status',
@@ -123,6 +146,10 @@ const CHATTERING_MCP_TOOLS = Object.freeze([
   'delegate_read',
   'delegate_control',
   'delegate_review',
+  'goal_get',
+  'goal_progress',
+  'goal_complete',
+  'cg_submit_artifact',
 ]);
 
 function chatteringMcpAllowedTools(prefix = 'mcp__chattering__') {
@@ -135,7 +162,10 @@ function chatteringMcpEnv(req = {}, env = process.env, fallbackSession = '') {
     CHATTERING_DELEGATION: '1',
     ...(req && req.conversationId ? { CHATTERING_CONV_ID: String(req.conversationId) } : {}),
     ...(req && req.nodeId ? { CHATTERING_NODE_ID: String(req.nodeId) } : {}),
+    ...(req && req.cgRunId ? { CHATTERING_CG_RUN_ID: String(req.cgRunId) } : {}),
+    ...(req && req.cgNodeId ? { CHATTERING_CG_NODE_ID: String(req.cgNodeId) } : {}),
     ...(req && req.agentId ? { CHATTERING_AGENT_ID: String(req.agentId) } : {}),
+    ...(req && req.accountId ? { CHATTERING_ACCOUNT_ID: String(req.accountId) } : {}),
     ...(req && req.accessMode ? { CHATTERING_ACCESS_MODE: String(req.accessMode) } : {}),
     ...(env && env.CHATTERING_PORT ? { CHATTERING_PORT: String(env.CHATTERING_PORT) } : {}),
     ...(env && env.CHATTERING_TOKEN ? { CHATTERING_TOKEN: String(env.CHATTERING_TOKEN) } : {}),
@@ -143,14 +173,36 @@ function chatteringMcpEnv(req = {}, env = process.env, fallbackSession = '') {
   };
 }
 
-function chatteringToolNote(prefix = 'mcp__chattering__') {
-  return [
+function chatteringToolNote(prefix = 'mcp__chattering__', { preferDelegate = true } = {}) {
+  const lines = [
     'This session runs inside Chattering (read on laptop, phone or e-ink tablet).',
     `- To show a page, app, slides, PDF, image or document you wrote, save the files first and call \`${prefix}artifact\` with their path so it opens beside the conversation.`,
     `- For a small self-contained visual inline in your reply (chart, diagram, interactive), call \`${prefix}show\`.`,
     `- Before asking what was decided or tried earlier, search past conversations and project memory with \`${prefix}records_search\` and \`${prefix}records_show\`.`,
     `- To delegate subagent work to ANY available AI harness (Antigravity, Claude Code, Codex, Pi, or Muse) as a live, user-inspectable child conversation in Chattering's delegation graph, call \`${prefix}delegate_agents\`, \`${prefix}delegate\`, \`${prefix}delegate_wait\`, \`${prefix}delegate_status\`, \`${prefix}delegate_send\`, \`${prefix}delegate_read\`, \`${prefix}delegate_control\`, and \`${prefix}delegate_review\`.`,
-  ].join('\n');
+  ];
+  if (preferDelegate) {
+    lines.push(`- Always use Chattering's \`${prefix}delegate\` tools for background or parallel subagents rather than any built-in in-process subagent tool, so child work runs in its own independent conversation and never blocks or dies with the parent turn.`);
+  }
+  lines.push(`- When participating in a Chattering Goal or Autoresearch loop, call \`${prefix}goal_get\`, \`${prefix}goal_progress\`, and \`${prefix}goal_complete\` to record hypotheses, distilled key insights for peer cross-pollination, and verified outcomes.`);
+  return lines.join('\n');
+}
+
+function composeSystemPromptAddendum({
+  prefix = 'mcp__chattering__',
+  modeStep = null,
+  includeChatteringNote = true,
+  preferDelegate = true,
+} = {}) {
+  const sections = [];
+  if (includeChatteringNote) {
+    sections.push(chatteringToolNote(prefix, { preferDelegate }));
+  }
+  const modeText = modeStep && typeof modeStep.text === 'string' ? modeStep.text.trim() : '';
+  if (modeText) {
+    sections.push(modeText);
+  }
+  return sections.join('\n\n');
 }
 
 function chatteringPiExtensionArgs(env = process.env) {
@@ -168,7 +220,7 @@ function chatteringPiExtensionArgs(env = process.env) {
       break;
     }
   }
-  const names = ['v2-delegation.ts', 'records.ts', 'artifacts.ts', 'frog.ts', 'image-budget.ts', 'plan-limits.ts', 'prompt-capture.ts'];
+  const names = ['checkpoints.ts', 'v2-delegation.ts', 'records.ts', 'artifacts.ts', 'ink.ts', 'frog.ts', 'image-budget.ts', 'plan-limits.ts', 'prompt-capture.ts'];
   for (const name of names) {
     const extPath = path.join(root, 'extensions', name);
     if (fs.existsSync(extPath)) out.push('-e', extPath);
@@ -178,6 +230,11 @@ function chatteringPiExtensionArgs(env = process.env) {
 
 function chatteringAskPiExtensionPath() {
   const p = path.join(chatteringAppRoot(), 'extensions', 'ask-mode.ts');
+  return fs.existsSync(p) ? p : null;
+}
+
+function chatteringContextPiExtensionPath() {
+  const p = path.join(chatteringAppRoot(), 'extensions', 'v2-context.ts');
   return fs.existsSync(p) ? p : null;
 }
 
@@ -476,8 +533,10 @@ module.exports = {
   chatteringMcpAllowedTools,
   CHATTERING_MCP_TOOLS,
   chatteringToolNote,
+  composeSystemPromptAddendum,
   chatteringPiExtensionArgs,
   chatteringAskPiExtensionPath,
+  chatteringContextPiExtensionPath,
   listNamedAccountDirs,
   USE_PROCESS_GROUP,
   isProcessGroupAlive,

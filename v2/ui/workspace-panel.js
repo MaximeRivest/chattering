@@ -19,11 +19,22 @@ export class WorkspacePanel {
     this.onOpenSnippetForm = onOpenSnippetForm;
 
     this.curDir = '';
+    this._lastCwd = '';
+    this._dirInitialized = false;
     this.openFile = null; // { path, content, dirty }
+    this.diffMode = 'working'; // 'working' | 'branch'
+    this.diffFile = '';
+    this.showNoisyDiff = false;
   }
 
   _cwd() {
     return (this.store.conversation && this.store.conversation.cwd) || this.store.draftCwd || '';
+  }
+
+  _area() {
+    return (this.store.conversation && this.store.conversation.meta && this.store.conversation.meta.focusArea)
+      || this.store.draftArea
+      || '';
   }
 
   async renderFiles() {
@@ -33,6 +44,14 @@ export class WorkspacePanel {
       return;
     }
 
+    if (cwd !== this._lastCwd) {
+      this._lastCwd = cwd;
+      this._dirInitialized = false;
+      this.curDir = '';
+      this.openFile = null;
+      this.diffFile = '';
+    }
+
     if (this.openFile) {
       this._renderEditor();
       return;
@@ -40,18 +59,40 @@ export class WorkspacePanel {
 
     this.hostEl.innerHTML = `<p style="color:var(--text-muted);font-size:13px">Loading files…</p>`;
     try {
-      const res = await api(`/api/v2/files/list?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(this.curDir)}`);
+      const reqDir = this._dirInitialized ? this.curDir : '';
+      let res = await api(`/api/v2/files/list?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(reqDir)}&scope=repo&rich=1`);
+      if (this.openFile) { this._renderEditor(); return; }
+      if (!this._dirInitialized) {
+        this._dirInitialized = true;
+        if (res.cwdRel) {
+          this.curDir = res.cwdRel;
+          res = await api(`/api/v2/files/list?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(this.curDir)}&scope=repo&rich=1`);
+          if (this.openFile) { this._renderEditor(); return; }
+        }
+      }
       const entries = res.entries || [];
+      const rootName = res.root ? res.root.split('/').filter(Boolean).pop() : 'root';
+      const packages = Array.isArray(res.packages) ? res.packages : [];
       const parts = this.curDir ? this.curDir.split('/').filter(Boolean) : [];
-      const crumbs = [`<button type="button" class="text-btn" data-dir="">root</button>`];
+      const crumbs = [`<button type="button" class="text-btn" data-dir="" title="${esc(res.root || cwd)}">${esc(rootName)}</button>`];
       let acc = '';
       for (const p of parts) {
         acc = acc ? `${acc}/${p}` : p;
         crumbs.push(`<span>/</span><button type="button" class="text-btn" data-dir="${esc(acc)}">${esc(p)}</button>`);
       }
 
+      const pkgBar = packages.length > 1 ? `
+        <div class="wp-pkg-bar" aria-label="Packages">
+          ${packages.slice(0, 12).map(pk => {
+            const on = this.curDir === pk.rel || this.curDir.startsWith(pk.rel + '/');
+            return `<button type="button" class="wp-pkg-pill ${on ? 'active' : ''}" data-dir="${esc(pk.rel)}" title="${esc(pk.rel)} (${esc(pk.kind)})">${esc(pk.name)}</button>`;
+          }).join('')}
+        </div>
+      ` : '';
+
       this.hostEl.innerHTML = `
         <div class="file-crumbs">${crumbs.join('')}</div>
+        ${pkgBar}
         <div>
           ${entries.map(e => `
             <button type="button" class="file-row" data-ftype="${esc(e.type)}" data-fpath="${esc(e.path)}">
@@ -79,13 +120,24 @@ export class WorkspacePanel {
     }
   }
 
-  async openFilePath(relPath) {
+  async openFilePath(rawPath) {
     const cwd = this._cwd();
+    let relPath = String(rawPath || '').trim().replace(/:\d+(?::\d+)?$/, '');
+    if (!relPath) return;
+    if (cwd) {
+      const cleanCwd = cwd.replace(/\/+$/, '');
+      if (relPath.startsWith(cleanCwd + '/')) relPath = relPath.slice(cleanCwd.length + 1);
+    }
+    const token = { path: relPath, content: '', dirty: false, loading: true };
+    this.openFile = token;
+    this.hostEl.innerHTML = `<p style="color:var(--text-muted);font-size:13px">Loading ${esc(relPath)}…</p>`;
     try {
-      const res = await api(`/api/v2/files/read?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(relPath)}`);
-      this.openFile = { path: relPath, content: res.file.content || '', dirty: false };
+      const res = await api(`/api/v2/files/read?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(relPath)}&scope=repo`);
+      if (this.openFile !== token) return;
+      this.openFile = { path: res.file?.path || relPath, content: res.file.content || '', dirty: false };
       this._renderEditor();
     } catch (e) {
+      if (this.openFile === token) this.openFile = null;
       this.onToast(e.message);
     }
   }
@@ -205,7 +257,7 @@ export class WorkspacePanel {
     try {
       await api('/api/v2/files/write', {
         method: 'PUT',
-        body: { cwd, path: this.openFile.path, content: this.openFile.content },
+        body: { cwd, path: this.openFile.path, content: this.openFile.content, scope: 'repo' },
       });
       this.openFile.dirty = false;
       this.onToast(`Saved ${this.openFile.path}`);
@@ -221,21 +273,101 @@ export class WorkspacePanel {
       this.hostEl.innerHTML = `<p style="color:var(--text-muted);font-size:13px">Pick a project folder to inspect git changes.</p>`;
       return;
     }
+    if (cwd !== this._lastCwd) {
+      this._lastCwd = cwd;
+      this._dirInitialized = false;
+      this.curDir = '';
+      this.openFile = null;
+      this.diffFile = '';
+    }
     this.hostEl.innerHTML = `<p style="color:var(--text-muted);font-size:13px">Checking git status…</p>`;
     try {
-      const res = await api(`/api/v2/files/diff?cwd=${encodeURIComponent(cwd)}`);
+      const qs = new URLSearchParams({ cwd, mode: this.diffMode });
+      const area = this._area();
+      if (area) qs.set('area', area);
+      if (this.diffFile) qs.set('file', this.diffFile);
+      const res = await api(`/api/v2/files/diff?${qs.toString()}`);
       if (!res.isGit) {
         this.hostEl.innerHTML = `<p style="color:var(--text-muted);font-size:13px">This folder is not a git repository.</p>`;
         return;
       }
+      const allFiles = Array.isArray(res.files) ? res.files : [];
+      const noisyFiles = allFiles.filter(f => f.noisy);
+      const visibleFiles = this.showNoisyDiff ? allFiles : allFiles.filter(f => !f.noisy);
+      const groups = new Map();
+      for (const f of visibleFiles) {
+        const key = f.pkg || f.group || '(root)';
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(f);
+      }
+      const baseLabel = res.baseRef ? `vs ${res.baseRef}` : 'Branch diff';
+
       this.hostEl.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <strong>${esc(res.branch || 'git')}</strong>
-          <span style="font-size:12px;color:var(--text-muted)">${res.files.length} changed file${res.files.length === 1 ? '' : 's'}</span>
+        <div class="wp-diff-head">
+          <div class="wp-diff-title">
+            <strong>⎇ ${esc(res.branch || 'git')}</strong>
+            <span class="wp-diff-count">${allFiles.length} file${allFiles.length === 1 ? '' : 's'}</span>
+          </div>
+          <div class="wp-diff-modes" role="group" aria-label="Diff mode">
+            <button type="button" class="wp-mode-btn ${this.diffMode === 'working' ? 'active' : ''}" data-diff-mode="working">Working tree</button>
+            <button type="button" class="wp-mode-btn ${this.diffMode === 'branch' ? 'active' : ''}" data-diff-mode="branch">${esc(baseLabel)}</button>
+          </div>
         </div>
-        ${res.files.length ? `<div style="font-family:var(--font-mono);font-size:12px">${res.files.map(f => `<div>${esc(f.status)} ${esc(f.path)}</div>`).join('')}</div>` : ''}
-        ${res.diff ? `<div class="diff-view">${renderDiffHtml(res.diff)}</div>` : '<p style="color:var(--text-muted);font-size:13px">Working tree is clean.</p>'}
+        ${this.diffFile ? `
+          <div class="wp-diff-focusbar">
+            <button type="button" class="text-btn" data-diff-file="">← All files</button>
+            <code class="wp-diff-focuspath">${esc(this.diffFile)}</code>
+          </div>
+        ` : ''}
+        ${visibleFiles.length ? `
+          <div class="wp-diff-groups">
+            ${[...groups.entries()].map(([pkg, items]) => `
+              <details class="wp-diff-group" open>
+                <summary class="wp-diff-group-hdr"><span>${esc(pkg)}</span><span>${items.length}</span></summary>
+                <div class="wp-diff-list">
+                  ${items.map(f => `
+                    <button type="button" class="wp-diff-file ${this.diffFile === f.path ? 'active' : ''}" data-diff-file="${esc(f.path)}">
+                      <span class="wp-diff-st">${esc(f.status)}</span>
+                      <span class="wp-diff-path">${esc(f.path)}</span>
+                      ${f.additions != null ? `<span class="wp-diff-stat">+${f.additions}/−${f.deletions || 0}</span>` : ''}
+                    </button>
+                  `).join('')}
+                </div>
+              </details>
+            `).join('')}
+          </div>
+        ` : ''}
+        ${noisyFiles.length ? `
+          <div class="wp-diff-noisy-row">
+            <button type="button" class="text-btn" data-toggle-noisy>
+              ${this.showNoisyDiff ? 'Hide' : 'Show'} ${noisyFiles.length} generated / lock file${noisyFiles.length === 1 ? '' : 's'}
+            </button>
+          </div>
+        ` : ''}
+        ${res.diff ? `<div class="diff-view">${renderDiffHtml(res.diff)}</div>` : `<p style="color:var(--text-muted);font-size:13px">${this.diffMode === 'branch' ? 'No branch changes against base.' : 'Working tree is clean.'}</p>`}
+        ${res.truncated ? `<div class="wp-diff-trunc">Diff truncated for display — click a file above to inspect it individually.</div>` : ''}
       `;
+
+      this.hostEl.onclick = ev => {
+        const modeBtn = ev.target.closest('[data-diff-mode]');
+        if (modeBtn) {
+          this.diffMode = modeBtn.dataset.diffMode === 'branch' ? 'branch' : 'working';
+          this.diffFile = '';
+          this.renderDiff();
+          return;
+        }
+        const fileBtn = ev.target.closest('[data-diff-file]');
+        if (fileBtn) {
+          const next = fileBtn.dataset.diffFile || '';
+          this.diffFile = this.diffFile === next ? '' : next;
+          this.renderDiff();
+          return;
+        }
+        if (ev.target.closest('[data-toggle-noisy]')) {
+          this.showNoisyDiff = !this.showNoisyDiff;
+          this.renderDiff();
+        }
+      };
     } catch (e) {
       this.hostEl.innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
     }

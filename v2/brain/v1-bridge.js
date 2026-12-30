@@ -8,17 +8,23 @@
 //     account walls via `account-manager.js`'s `createHost`.
 //   - Every HTTP route and WebSocket event is authorized per `identity`.
 
+const crypto = require('node:crypto');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { MasterNotebook, extractNodeImage } = require('./notebook.js');
 const { EventBus } = require('./event-bus.js');
 const { AgentCoordinator } = require('./coordinator.js');
 const { DelegationManager } = require('./delegation-manager.js');
+const { GoalManager } = require('./goal-manager.js');
+const { ComputeGraphManager } = require('../../compute-graph/manager.js');
+const { createStepRibbonManager } = require('./step-ribbon.js');
 const { ACCESS_MODES, EFFORT_LEVELS } = require('../protocol/schema.js');
 const {
   DEFAULT_MEMORY_BUDGET_CHARS,
   clampBudget,
   assembleProjectMemory,
+  parseAssembledProjectMemory,
+  normalizeProjectMemoryMode,
 } = require('../protocol/project-memory.js');
 
 function requestAbortSignal(req, res) {
@@ -134,8 +140,12 @@ function createAccountHandsAdapter({ walls, appDir, nodePath, createHost, log })
   });
 
   return {
-    async call(op, args = []) {
-      return host.call(op, ...(Array.isArray(args) ? args : [args]));
+    async call(op, args = [], timeoutMs = null) {
+      const list = Array.isArray(args) ? args : [args];
+      if (timeoutMs != null && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 && typeof host.callWithTimeout === 'function') {
+        return host.callWithTimeout(Number(timeoutMs), op, ...list);
+      }
+      return host.call(op, ...list);
     },
     async startRun(spec, handlers) {
       runListeners.set(spec.runId, handlers);
@@ -181,10 +191,16 @@ function createV2Bridge({
   resolvePiSessionDir = null,
   listSharedProjects = null,
   loadSharedProjectMemory = null,
+  resolveWorkspaceContext = null,
+  createRepoWorktree = null,
   resolveProjectName = null,
   listPromptModes = () => [],
   getPlanLimits = null,
   observePlanUsage = null,
+  observePlanEvent = null,
+  runAiProgram = null,
+  getStepRibbonConfig = () => ({ on: false, model: null, modelLabel: '', thinking: 'low', health: null }),
+  getDelegationFavorites = () => [],
   resolveV1Session = null,
   parseV1CachedSession = null,
   startLiveTerminalForV2 = null,
@@ -201,10 +217,20 @@ function createV2Bridge({
 
   const pools = new Map(); // poolKey -> { walls, hands, coordinator, lastScanAt, scanning }
   const looseDirs = new Map(); // convId -> isolated loose directory path
+  const toolExplainCache = new Map(); // sha256(convId|callId|cmd) -> { summary, details, sideEffects }
+  const stepRibbon = createStepRibbonManager({
+    notebook,
+    runAiProgram,
+    getConfig: getStepRibbonConfig,
+    assertWithinBudget,
+    log,
+  });
   let ownedNativeCache = null;
+  let ownedNativeRevision = 0;
 
   function invalidateOwnedNativeCache() {
     ownedNativeCache = null;
+    ownedNativeRevision++;
   }
 
   function getOwnedNativeCache() {
@@ -245,10 +271,10 @@ function createV2Bridge({
     if (!conv || !identity) return false;
     if (isOwner(identity)) return true;
     const uid = ownerIdOf(identity);
-    if (conv.ownerId === uid) return true;
     if (typeof canAccessConversation === 'function') {
       try { return !!canAccessConversation(identity, conv, 'see'); } catch { return false; }
     }
+    if (conv.ownerId === uid) return true;
     return false;
   }
 
@@ -256,10 +282,10 @@ function createV2Bridge({
     if (!conv || !identity) return false;
     if (isOwner(identity)) return true;
     const uid = ownerIdOf(identity);
-    if (conv.ownerId === uid) return true;
     if (typeof canAccessConversation === 'function') {
       try { return !!canAccessConversation(identity, conv, 'act'); } catch { return false; }
     }
+    if (conv.ownerId === uid) return true;
     return false;
   }
 
@@ -398,6 +424,11 @@ function createV2Bridge({
           try { observePlanUsage(entry.latestIdentity || identity, info); } catch {}
         }
       },
+      onPlanEvent: info => {
+        if (typeof observePlanEvent === 'function') {
+          try { observePlanEvent(entry.latestIdentity || identity, info); } catch {}
+        }
+      },
       onConversationSynced: convId => notifySynced(convId),
       onRunStateChange: info => {
         if (typeof onRunStateChange === 'function') {
@@ -410,9 +441,13 @@ function createV2Bridge({
     return entry;
   }
 
-  async function ensureRunPrereqs(identity, pool, conv, targets = []) {
+  async function ensureRunPrereqs(identity, pool, conv, targets = [], { accessMode = 'full' } = {}) {
     if (typeof assertWithinBudget === 'function') {
       assertWithinBudget(identity);
+    }
+    if (conv && conv.cwd && path.isAbsolute(conv.cwd)) {
+      const right = String(accessMode || '').toLowerCase() === 'look' ? 'see' : 'act';
+      checkWorkspaceAccess(identity, conv.cwd, '', right);
     }
     for (const t of targets || []) {
       if (!t || !t.agentId) continue;
@@ -552,16 +587,283 @@ function createV2Bridge({
       if (!conversationId) return true;
       const conv = notebook.getConversation(conversationId);
       if (conv) return canSeeConversation(identity, conv);
-      // Deleted conversation event: allow if it carried no owner mismatch
-      if (evt && evt.type === 'conversation_deleted') return true;
+      // Deleted conversation event: check the deleted conversation's metadata so
+      // private conversation IDs never leak to unauthorized clients.
+      if (evt && evt.type === 'conversation_deleted') {
+        const p = evt.payload || {};
+        if (p.ownerId || p.ownerAccount || p.projectId || p.cwd) {
+          return canSeeConversation(identity, {
+            id: conversationId,
+            ownerId: p.ownerId || 'owner',
+            ownerAccount: p.ownerAccount || '',
+            projectId: p.projectId || '',
+            cwd: p.cwd || '',
+          });
+        }
+        return isOwner(identity);
+      }
+      if (evt && (evt.type === 'graph_run_updated' || evt.type === 'graph_node_updated')) {
+        const p = evt.payload || {};
+        return canSeeGraphRun(identity, {
+          id: p.runId || conversationId,
+          conversationId: p.conversationId || null,
+          ownerId: p.ownerId || 'owner',
+          ownerAccount: p.ownerAccount || '',
+          projectId: p.projectId || '',
+          cwd: p.cwd || '',
+        });
+      }
       return false;
     },
+  });
+
+  const pendingParentCallbacks = new Map(); // parentConversationId -> [{ text, delegations, batchId }]
+  const flushingParentCallbacks = new Set();
+
+  async function flushParentCallbacks(parentConversationId) {
+    if (!parentConversationId || flushingParentCallbacks.has(parentConversationId)) return;
+    const queued = pendingParentCallbacks.get(parentConversationId);
+    if (!queued || !queued.length) return;
+    const parentConv = notebook.getConversation(parentConversationId);
+    if (!parentConv) {
+      pendingParentCallbacks.delete(parentConversationId);
+      return;
+    }
+    const gate = notebook.isDelegationGateBlocked(parentConversationId);
+    if (gate && gate.blocked) {
+      pendingParentCallbacks.delete(parentConversationId);
+      return;
+    }
+    flushingParentCallbacks.add(parentConversationId);
+    try {
+      const ownerId = parentConv.ownerId || '';
+      const ownerAccount = parentConv.ownerAccount || '';
+      const syntheticIdentity = {
+        user: ownerId ? { id: ownerId, name: '' } : null,
+        account: ownerAccount || null,
+        owner: true,
+      };
+      const pool = await getPool(syntheticIdentity, { project: parentConv.projectId || null });
+      if (!pool || !pool.coordinator) return;
+      if (typeof pool.coordinator.getActiveNodeForConversation === 'function'
+        && pool.coordinator.getActiveNodeForConversation(parentConversationId)) {
+        return; // Still busy — will flush when active node settles.
+      }
+      const items = pendingParentCallbacks.get(parentConversationId) || [];
+      pendingParentCallbacks.delete(parentConversationId);
+      if (!items.length) return;
+
+      const combinedText = items.map(x => x.text).join('\n\n');
+      // Inherit the parent conversation's last-used harness/model/account/effort/accessMode
+      let lastNode = parentConv.headNodeId ? notebook.getNode(parentConv.headNodeId) : null;
+      if (lastNode && lastNode.kind !== 'assistant' && lastNode.kind !== 'merge') {
+        const allNodes = notebook.listNodes(parentConversationId);
+        for (let i = allNodes.length - 1; i >= 0; i--) {
+          if (allNodes[i].kind === 'assistant' || allNodes[i].kind === 'merge') {
+            lastNode = allNodes[i];
+            break;
+          }
+        }
+      }
+      const target = {
+        agentId: (lastNode && lastNode.agentId) || 'pi',
+        accountId: (lastNode && lastNode.accountId) || 'default',
+        modelId: (lastNode && lastNode.modelId) || null,
+        modelLabel: (lastNode && lastNode.modelLabel) || null,
+        effort: (lastNode && lastNode.effort) || 'normal',
+      };
+      const accessMode = (lastNode && lastNode.accessMode) || 'full';
+      await ensureRunPrereqs(syntheticIdentity, pool, parentConv, [target]);
+      await pool.coordinator.sendMessage(parentConversationId, {
+        text: combinedText,
+        targets: [target],
+        accessMode,
+      });
+      notifySynced(parentConversationId);
+    } catch {
+      // Best-effort wakeup; never crash the hub on a callback delivery error.
+    } finally {
+      flushingParentCallbacks.delete(parentConversationId);
+    }
+  }
+
+  notebook.onEvent(evt => {
+    if (!evt || evt.transient || evt.type !== 'node_status' || !evt.conversationId) return;
+    const p = evt.payload || {};
+    if (!p.node || (p.node.kind !== 'assistant' && p.node.kind !== 'merge')) return;
+    if (!['completed', 'failed', 'cancelled', 'incomplete'].includes(p.node.status)) return;
+    if (pendingParentCallbacks.has(evt.conversationId)) {
+      setTimeout(() => { flushParentCallbacks(evt.conversationId); }, 150);
+    }
   });
 
   const delegations = new DelegationManager({
     notebook,
     onConversationSynced: convId => notifySynced(convId),
+    getDelegationFavorites: () => {
+      try { return typeof getDelegationFavorites === 'function' ? getDelegationFavorites() : []; }
+      catch { return []; }
+    },
+    onDelegationCallback: async ({ parentConversationId, text, delegations: doneList, batchId }) => {
+      if (!parentConversationId || !text) return;
+      if (!pendingParentCallbacks.has(parentConversationId)) {
+        pendingParentCallbacks.set(parentConversationId, []);
+      }
+      pendingParentCallbacks.get(parentConversationId).push({ text, delegations: doneList, batchId });
+      await flushParentCallbacks(parentConversationId);
+    },
   });
+
+  const goals = new GoalManager({
+    notebook,
+    delegations,
+    onConversationSynced: convId => notifySynced(convId),
+  });
+
+  const graphs = new ComputeGraphManager({
+    notebook,
+    onConversationSynced: convId => notifySynced(convId),
+  });
+
+  // Single shared server-side project memory loader used by:
+  //   - GET /api/v2/projects/memory (browser draft composer)
+  //   - POST /api/v2/delegations (universal cross-harness subagents, core profile by default)
+  //   - GoalManager (Universal Goal / Autoresearch workers, crossovers, and independent judges)
+  //   - sendProgrammatic (Frog / Ask starting brand-new conversations)
+  async function loadProjectMemoryPart(identity, {
+    cwd = '',
+    memoryCwd = '',
+    projectId = '',
+    area = '',
+    budgetChars = DEFAULT_MEMORY_BUDGET_CHARS,
+    includeEvidence = true,
+    pool = null,
+  } = {}) {
+    const hubCwd = String(memoryCwd || cwd || '').trim();
+    const localCwd = String(cwd || memoryCwd || '').trim();
+    const safeBudget = clampBudget(budgetChars, DEFAULT_MEMORY_BUDGET_CHARS);
+    const project = await resolveProjectFor(identity, { cwd: hubCwd, projectId });
+    if (isGuest(identity) && !project) return null;
+    let activePool = pool;
+    if (!activePool) {
+      try { activePool = await getPool(identity, { project: project || null }); } catch {}
+    }
+    const hasSharedLoader = typeof loadSharedProjectMemory === 'function';
+    const resolvedProj = String(projectId || project || '').trim();
+    const [hubMem, localMem] = await Promise.all([
+      hasSharedLoader && (hubCwd || resolvedProj)
+        ? Promise.resolve(loadSharedProjectMemory(identity, { cwd: hubCwd, projectId: resolvedProj, area })).catch(() => null)
+        : null,
+      localCwd && activePool
+        ? activePool.hands.call('projectMemory', [localCwd, {
+            skipHubNotes: hasSharedLoader,
+            raw: true,
+            budgetChars: safeBudget,
+            includeEvidence,
+            ...(resolvedProj ? { projectName: resolvedProj } : {}),
+          }]).catch(() => null)
+        : null,
+    ]);
+
+    const areaDocs = [];
+    if (hubMem && Array.isArray(hubMem.areaDocs) && hubMem.areaDocs.length) {
+      for (const d of hubMem.areaDocs) {
+        if (d && d.text) areaDocs.push({ kind: d.kind || 'doc', text: d.text, path: d.path || null });
+      }
+    }
+    const hubDocs = [];
+    if (hubMem && Array.isArray(hubMem.docs) && hubMem.docs.length) {
+      for (const d of hubMem.docs) {
+        if (d && d.text) hubDocs.push({ kind: d.kind || 'doc', text: d.text, path: d.path || null });
+      }
+    } else if (hubMem && Array.isArray(hubMem.sections) && hubMem.sections.length) {
+      const srcs = Array.isArray(hubMem.sources) ? hubMem.sources : [];
+      for (let i = 0; i < hubMem.sections.length; i++) {
+        const rawSec = String(hubMem.sections[i] || '').trim();
+        const mSec = /^##\s+([^\n]+)\n([\s\S]*)$/.exec(rawSec);
+        if (mSec) hubDocs.push({ kind: mSec[1].trim(), text: mSec[2].trim(), path: srcs[i] || null });
+        else if (rawSec) hubDocs.push({ kind: `doc_${i + 1}`, text: rawSec, path: srcs[i] || null });
+      }
+    }
+
+    const localRules = [];
+    let readme = null;
+    if (localMem) {
+      if (Array.isArray(localMem.hubDocs) && localMem.hubDocs.length && !hubDocs.length) {
+        for (const d of localMem.hubDocs) {
+          if (d && d.text) hubDocs.push(d);
+        }
+      }
+      if (Array.isArray(localMem.localRules) && localMem.localRules.length) {
+        for (const r of localMem.localRules) {
+          if (r && r.text) localRules.push(r);
+        }
+      } else if (localMem.text) {
+        // Backwards compatibility with mock/legacy Hands responses returning pre-joined `{ text, sources }`.
+        const rawLocal = String(localMem.text).trim();
+        const parsedLocal = parseAssembledProjectMemory(rawLocal, localMem.sources || []);
+        if (parsedLocal) {
+          if (!areaDocs.length && parsedLocal.areaDocs.length) areaDocs.push(...parsedLocal.areaDocs);
+          if (!hubDocs.length && parsedLocal.hubDocs.length) hubDocs.push(...parsedLocal.hubDocs);
+          if (parsedLocal.localRules.length) localRules.push(...parsedLocal.localRules);
+          if (!readme && parsedLocal.readme) readme = parsedLocal.readme;
+        } else {
+          const mLocal = /^##\s+([^\n]+)\n([\s\S]*)$/.exec(rawLocal);
+          if (mLocal) {
+            localRules.push({ name: mLocal[1].trim(), text: mLocal[2].trim(), path: (localMem.sources && localMem.sources[0]) || null });
+          } else if (rawLocal) {
+            localRules.push({ name: 'Local', text: rawLocal, path: (localMem.sources && localMem.sources[0]) || null });
+          }
+        }
+      }
+      if (!readme && localMem.readme && localMem.readme.text) {
+        readme = localMem.readme;
+      }
+    }
+
+    const name = (hubMem && hubMem.projectName)
+      || (localMem && localMem.projectName)
+      || resolvedProj
+      || (hubCwd ? path.basename(hubCwd) : (localCwd ? path.basename(localCwd) : 'project'));
+    const areaName = (hubMem && hubMem.areaName) || area || '';
+    return assembleProjectMemory({
+      projectName: name,
+      areaName,
+      areaDocs,
+      hubDocs,
+      localRules,
+      readme,
+      budgetChars: safeBudget,
+      includeEvidence,
+    });
+  }
+
+  async function buildGoalRuntimeCtx(identity, conv) {
+    const convProj = await resolveProjectFor(identity, { cwd: conv.cwd, projectId: conv.projectId, conv });
+    const pool = await getPool(identity, { project: convProj || null });
+    const authorUser = identity && identity.user
+      ? { id: String(identity.user.id), name: String(identity.user.name || '') }
+      : null;
+    return {
+      pool,
+      runtimeCtx: {
+        coordinator: pool.coordinator,
+        hands: pool.hands,
+        ownerId: ownerIdOf(identity),
+        ownerAccount: pool.accountName,
+        authorUser,
+        allowNonPi: !pool.isGuest,
+        getPlanLimits: typeof getPlanLimits === 'function'
+          ? () => Promise.resolve(getPlanLimits(identity)).catch(() => null)
+          : null,
+        onBeforeLaunch: async ({ target }) => {
+          await ensureRunPrereqs(identity, pool, conv, [target]);
+        },
+        stopConversation: stopConversationAcrossPools,
+        loadProjectMemory: opts => loadProjectMemoryPart(identity, { ...opts, pool }),
+      },
+    };
+  }
 
   async function stopConversationAcrossPools(convId) {
     let stopped = 0;
@@ -587,6 +889,79 @@ function createV2Bridge({
       throw Object.assign(new Error('You can read this conversation, but not change it.'), { status: 403 });
     }
     return conv;
+  }
+
+  function graphRunAccessTarget(run) {
+    if (!run) return null;
+    if (run.conversationId) {
+      const conv = notebook.getConversation(run.conversationId);
+      if (conv) return conv;
+    }
+    return {
+      id: run.conversationId || `cg:${run.id}`,
+      ownerId: run.ownerId || 'owner',
+      ownerAccount: run.ownerAccount || '',
+      projectId: run.projectId || '',
+      cwd: run.cwd || '',
+    };
+  }
+
+  function canSeeGraphRun(identity, run) {
+    const target = graphRunAccessTarget(run);
+    return target ? canSeeConversation(identity, target) : false;
+  }
+
+  function canActOnGraphRun(identity, run) {
+    const target = graphRunAccessTarget(run);
+    return target ? canActOnConversation(identity, target) : false;
+  }
+
+  function assertCanSeeGraphRun(identity, runId) {
+    const run = graphs.getRun(runId);
+    if (!run) throw Object.assign(new Error('Compute graph run not found.'), { status: 404 });
+    if (!canSeeGraphRun(identity, run)) {
+      throw Object.assign(new Error('You do not have access to this compute graph run.'), { status: 403 });
+    }
+    return run;
+  }
+
+  function assertCanActOnGraphRun(identity, runId) {
+    const run = assertCanSeeGraphRun(identity, runId);
+    if (!canActOnGraphRun(identity, run)) {
+      throw Object.assign(new Error('You can view this compute graph run, but not modify it.'), { status: 403 });
+    }
+    return run;
+  }
+
+  async function buildGraphRuntimeCtx(identity, { cwd = '', projectId = '', conv = null } = {}) {
+    const convProj = await resolveProjectFor(identity, { cwd, projectId, conv });
+    const pool = await getPool(identity, { project: convProj || null });
+    const authorUser = identity && identity.user
+      ? { id: String(identity.user.id), name: String(identity.user.name || '') }
+      : null;
+    return {
+      pool,
+      project: convProj || projectId || '',
+      runtimeCtx: {
+        coordinator: pool.coordinator,
+        hands: pool.hands,
+        ownerId: ownerIdOf(identity),
+        ownerAccount: pool.accountName,
+        authorUser,
+        allowNonPi: !pool.isGuest,
+        getPlanLimits: typeof getPlanLimits === 'function'
+          ? () => Promise.resolve(getPlanLimits(identity)).catch(() => null)
+          : null,
+        onBeforeLaunch: async ({ target, conv: childConv }) => {
+          await ensureRunPrereqs(identity, pool, childConv || conv || { cwd, projectId: convProj || projectId || '' }, [target]);
+        },
+        stopConversation: stopConversationAcrossPools,
+        loadProjectMemory: opts => loadProjectMemoryPart(identity, { ...opts, pool }),
+        runAiProgram: typeof runAiProgram === 'function'
+          ? (name, inputs, opts) => runAiProgram(identity, name, inputs, opts)
+          : null,
+      },
+    };
   }
 
   async function forkConversationForUser(identity, convId, { nodeId = null, title = null } = {}) {
@@ -678,6 +1053,13 @@ function createV2Bridge({
         if (pool.isGuest) {
           connections = connections.filter(c => c.agentId === 'pi');
         }
+        if (pool.walls && typeof pool.walls.agentProblem === 'function') {
+          connections = connections.map(c => {
+            if (!c || c.agentId === 'pi') return c;
+            const prob = pool.walls.agentProblem(c.agentId);
+            return prob ? { ...c, agentProblem: prob } : c;
+          });
+        }
         return sendJson(res, 200, {
           connections,
           accessModes: ACCESS_MODES,
@@ -759,76 +1141,37 @@ function createV2Bridge({
         return sendJson(res, 200, { projects });
       }
 
+      if (method === 'GET' && pathname === '/api/v2/projects/resolve') {
+        const cwd = u.searchParams.get('cwd') || '';
+        if (cwd) checkWorkspaceAccess(identity, cwd, '', 'see');
+        if (typeof resolveWorkspaceContext === 'function') {
+          const resolved = await resolveWorkspaceContext(identity, cwd);
+          return sendJson(res, 200, resolved);
+        }
+        const project = syncProjectName(cwd, '');
+        return sendJson(res, 200, {
+          cwd, project, projectRoot: cwd, area: '', areas: [],
+          repoRoot: cwd, mainRoot: cwd, repoId: '', branch: null, worktrees: [], worktreeBaseDir: '',
+        });
+      }
+
       if (method === 'GET' && pathname === '/api/v2/projects/memory') {
         const cwd = u.searchParams.get('cwd') || '';
         const projectId = u.searchParams.get('projectId') || '';
+        const area = u.searchParams.get('area') || '';
         const rawBudget = u.searchParams.get('budgetChars');
         const budgetChars = rawBudget ? clampBudget(Number(rawBudget), DEFAULT_MEMORY_BUDGET_CHARS) : DEFAULT_MEMORY_BUDGET_CHARS;
-        const project = await resolveProjectFor(identity, { cwd, projectId });
-        if (isGuest(identity) && !project) {
-          return sendJson(res, 200, { memory: null });
-        }
-        let pool = null;
-        try { pool = await getPool(identity, { project: project || null }); } catch {}
-        const hasSharedLoader = typeof loadSharedProjectMemory === 'function';
-        const [hubMem, localMem] = await Promise.all([
-          hasSharedLoader && (cwd || projectId || project)
-            ? Promise.resolve(loadSharedProjectMemory(identity, { cwd, projectId: projectId || project })).catch(() => null)
-            : null,
-          cwd && pool
-            ? pool.hands.call('projectMemory', [cwd, { skipHubNotes: hasSharedLoader, raw: true, budgetChars }]).catch(() => null)
-            : null,
-        ]);
-
-        const hubDocs = [];
-        if (hubMem && Array.isArray(hubMem.docs) && hubMem.docs.length) {
-          for (const d of hubMem.docs) {
-            if (d && d.text) hubDocs.push({ kind: d.kind || 'doc', text: d.text, path: d.path || null });
-          }
-        } else if (hubMem && Array.isArray(hubMem.sections) && hubMem.sections.length) {
-          const srcs = Array.isArray(hubMem.sources) ? hubMem.sources : [];
-          for (let i = 0; i < hubMem.sections.length; i++) {
-            const rawSec = String(hubMem.sections[i] || '').trim();
-            const mSec = /^##\s+([^\n]+)\n([\s\S]*)$/.exec(rawSec);
-            if (mSec) hubDocs.push({ kind: mSec[1].trim(), text: mSec[2].trim(), path: srcs[i] || null });
-            else if (rawSec) hubDocs.push({ kind: `doc_${i + 1}`, text: rawSec, path: srcs[i] || null });
-          }
-        }
-
-        const localRules = [];
-        let readme = null;
-        if (localMem) {
-          if (Array.isArray(localMem.hubDocs) && localMem.hubDocs.length && !hubDocs.length) {
-            for (const d of localMem.hubDocs) {
-              if (d && d.text) hubDocs.push(d);
-            }
-          }
-          if (Array.isArray(localMem.localRules) && localMem.localRules.length) {
-            for (const r of localMem.localRules) {
-              if (r && r.text) localRules.push(r);
-            }
-          } else if (localMem.text) {
-            // Backwards compatibility with mock/legacy Hands responses returning pre-joined `{ text, sources }`.
-            const rawLocal = String(localMem.text).trim();
-            const mLocal = /^##\s+([^\n]+)\n([\s\S]*)$/.exec(rawLocal);
-            if (mLocal) {
-              localRules.push({ name: mLocal[1].trim(), text: mLocal[2].trim(), path: (localMem.sources && localMem.sources[0]) || null });
-            } else if (rawLocal) {
-              localRules.push({ name: 'Local', text: rawLocal, path: (localMem.sources && localMem.sources[0]) || null });
-            }
-          }
-          if (localMem.readme && localMem.readme.text) {
-            readme = localMem.readme;
-          }
-        }
-
-        const name = (hubMem && hubMem.projectName) || (localMem && localMem.projectName) || projectId || (cwd ? path.basename(cwd) : 'project');
-        const memory = assembleProjectMemory({
-          projectName: name,
-          hubDocs,
-          localRules,
-          readme,
+        const rawProfile = u.searchParams.get('profile') || '';
+        const rawIncludeEv = u.searchParams.get('includeEvidence');
+        const includeEvidence = rawIncludeEv === '0' || rawIncludeEv === 'false'
+          ? false
+          : (rawProfile ? normalizeProjectMemoryMode(rawProfile, 'full') !== 'core' : true);
+        const memory = await loadProjectMemoryPart(identity, {
+          cwd,
+          projectId,
+          area,
           budgetChars,
+          includeEvidence,
         });
         return sendJson(res, 200, { memory });
       }
@@ -836,48 +1179,116 @@ function createV2Bridge({
       if (method === 'GET' && pathname === '/api/v2/files/list') {
         const cwd = u.searchParams.get('cwd') || '';
         const relPath = u.searchParams.get('path') || '';
-        checkWorkspaceAccess(identity, cwd, relPath, 'see');
+        const scope = u.searchParams.get('scope') === 'repo' ? 'repo' : 'cwd';
+        const rich = u.searchParams.get('rich') === '1';
+        let accessBase = cwd;
+        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+          if (info && info.repoRoot) accessBase = info.repoRoot;
+        }
+        checkWorkspaceAccess(identity, accessBase, relPath, 'see');
         const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const entries = await pool.hands.call('filesList', [cwd, relPath]);
+        const result = await pool.hands.call('filesList', [cwd, relPath, { scope, rich }]);
+        if (rich && result && !Array.isArray(result)) return sendJson(res, 200, result);
+        const entries = Array.isArray(result) ? result : (result && result.entries) || [];
         return sendJson(res, 200, { entries });
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/search') {
         const cwd = u.searchParams.get('cwd') || '';
         const q = u.searchParams.get('q') || '';
-        checkWorkspaceAccess(identity, cwd, '', 'see');
+        const scope = u.searchParams.get('scope') === 'cwd' ? 'cwd' : 'repo';
+        const area = u.searchParams.get('area') || '';
+        const rich = u.searchParams.get('rich') === '1';
+        const dir = u.searchParams.has('dir') ? (u.searchParams.get('dir') || '') : undefined;
+        const filter = u.searchParams.get('filter') || '';
+        const rawLimit = Number(u.searchParams.get('limit') || 0);
+        const limit = rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : (rich ? 60 : 40);
+        let accessBase = cwd;
+        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+          if (info && info.repoRoot) accessBase = info.repoRoot;
+        }
+        checkWorkspaceAccess(identity, accessBase, dir || '', 'see');
         const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const files = await pool.hands.call('filesSearch', [cwd, q, { limit: 40 }]);
+        const result = await pool.hands.call('filesSearch', [cwd, q, { limit, scope, area, rich, dir, filter }]);
+        if (rich && result && !Array.isArray(result)) return sendJson(res, 200, result);
+        const files = Array.isArray(result) ? result : (result && result.files) || [];
         return sendJson(res, 200, { files });
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/read') {
         const cwd = u.searchParams.get('cwd') || '';
         const relPath = u.searchParams.get('path') || '';
-        checkWorkspaceAccess(identity, cwd, relPath, 'see');
+        const scope = u.searchParams.get('scope') === 'repo' ? 'repo' : 'cwd';
+        let accessBase = cwd;
+        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+          if (info && info.repoRoot) accessBase = info.repoRoot;
+        }
+        checkWorkspaceAccess(identity, accessBase, relPath, 'see');
         const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
         const startLine = u.searchParams.get('startLine');
         const endLine = u.searchParams.get('endLine');
         const file = await pool.hands.call('filesRead', [cwd, relPath, {
+          scope,
           startLine: startLine ? Number(startLine) : null,
           endLine: endLine ? Number(endLine) : null,
         }]);
         return sendJson(res, 200, { file });
       }
 
+      if (method === 'POST' && pathname === '/api/v2/files/read-batch') {
+        const body = await readJsonBody(req);
+        const cwd = String((body && body.cwd) || '');
+        const scope = body && body.scope === 'cwd' ? 'cwd' : 'repo';
+        let accessBase = cwd;
+        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+          const info = await resolveWorkspaceContext(identity, cwd).catch(() => null);
+          if (info && info.repoRoot) accessBase = info.repoRoot;
+        }
+        checkWorkspaceAccess(identity, accessBase, '', 'see');
+        if (body && typeof body.dir === 'string' && body.dir) {
+          checkWorkspaceAccess(identity, accessBase, body.dir, 'see');
+        }
+        if (body && Array.isArray(body.paths)) {
+          for (const p of body.paths.slice(0, 60)) {
+            if (typeof p === 'string' && p.trim()) checkWorkspaceAccess(identity, accessBase, p.trim(), 'see');
+          }
+        }
+        const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
+        const result = await pool.hands.call('filesReadBatch', [cwd, {
+          paths: Array.isArray(body && body.paths) ? body.paths : undefined,
+          dir: body && typeof body.dir === 'string' ? body.dir : undefined,
+          recursive: Boolean(body && body.recursive),
+          modified: Boolean(body && body.modified),
+          maxFiles: body && body.maxFiles ? Number(body.maxFiles) : undefined,
+        }, { scope }]);
+        return sendJson(res, 200, result);
+      }
+
       if (method === 'PUT' && pathname === '/api/v2/files/write') {
         const body = await readJsonBody(req);
-        checkWorkspaceAccess(identity, body.cwd || '', body.path || '', 'act', { requireEditable: true });
+        const scope = body.scope === 'repo' ? 'repo' : 'cwd';
+        let accessBase = body.cwd || '';
+        if (scope === 'repo' && typeof resolveWorkspaceContext === 'function') {
+          const info = await resolveWorkspaceContext(identity, body.cwd || '').catch(() => null);
+          if (info && info.repoRoot) accessBase = info.repoRoot;
+        }
+        checkWorkspaceAccess(identity, accessBase, body.path || '', 'act', { requireEditable: true });
         const pool = await getPool(identity, { project: syncProjectName(body.cwd || '') || null });
-        const result = await pool.hands.call('filesWrite', [body.cwd, body.path, body.content]);
+        const result = await pool.hands.call('filesWrite', [body.cwd, body.path, body.content, { scope }]);
         return sendJson(res, 200, result);
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/diff') {
         const cwd = u.searchParams.get('cwd') || '';
+        const mode = u.searchParams.get('mode') === 'branch' ? 'branch' : 'working';
+        const area = u.searchParams.get('area') || '';
+        const file = u.searchParams.get('file') || '';
         checkWorkspaceAccess(identity, cwd, '', 'see');
         const pool = await getPool(identity, { project: syncProjectName(cwd) || null });
-        const diff = await pool.hands.call('gitDiff', [cwd]);
+        const diff = await pool.hands.call('gitDiff', [cwd, { mode, area, file }]);
         return sendJson(res, 200, diff);
       }
 
@@ -897,6 +1308,9 @@ function createV2Bridge({
           return sendJson(res, 403, { error: 'Guests can only start conversations inside their shared project.' });
         }
         const pool = await getPool(identity, { project: projectId || null });
+        const initMeta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : {};
+        const focusArea = String(body.focusArea || body.area || initMeta.focusArea || '').trim();
+        if (focusArea) initMeta.focusArea = focusArea;
         const conv = notebook.createConversation({
           title: body.title || 'New conversation',
           cwd,
@@ -904,7 +1318,7 @@ function createV2Bridge({
           ownerId: uid,
           ownerAccount: pool.accountName,
           modeKey: body.modeKey || '',
-          meta: body.meta && typeof body.meta === 'object' ? body.meta : {},
+          meta: initMeta,
         });
         notifySynced(conv.id);
         return sendJson(res, 201, { conversation: conv });
@@ -1041,11 +1455,16 @@ function createV2Bridge({
       if (method === 'GET' && pathname === '/api/v2/delegations/agents') {
         const cwd = u.searchParams.get('cwd') || null;
         const refresh = u.searchParams.get('refresh') === '1';
+        const provider = u.searchParams.get('provider') || '';
+        const filter = u.searchParams.get('filter') || '';
         const proj = cwd ? syncProjectName(cwd, '') : null;
         const pool = await getPool(identity, { project: proj || null });
-        let agents = await delegations.listAvailableAgents(pool.coordinator, { cwd, refresh });
+        let agents = await delegations.listAvailableAgents(pool.coordinator, { cwd, refresh, provider, filter });
         if (pool.isGuest) agents = agents.filter(a => a.agentId === 'pi');
-        return sendJson(res, 200, { agents });
+        const favorites = pool.isGuest
+          ? delegations.getFavorites().filter(f => f.agent === 'pi')
+          : delegations.getFavorites();
+        return sendJson(res, 200, { agents, favorites });
       }
 
       if (method === 'POST' && pathname === '/api/v2/delegations') {
@@ -1059,16 +1478,38 @@ function createV2Bridge({
           return sendJson(res, 404, { error: 'Parent conversation not found. Pass parentConversationId or run inside a Chattering v2 conversation.' });
         }
         assertCanAct(identity, parentConv.id);
-        const childCwd = body.cwd ? String(body.cwd) : (parentConv.cwd || '');
-        if (body.cwd && String(body.cwd) !== String(parentConv.cwd || '')) {
+        const explicitCwd = body.cwd ? String(body.cwd).trim() : '';
+        const childCwd = explicitCwd || (parentConv.cwd || '');
+        const cwdChanged = Boolean(explicitCwd && explicitCwd !== String(parentConv.cwd || '').trim());
+        if (cwdChanged) {
           const right = String(body.accessMode || body.access_mode || '').toLowerCase() === 'look' ? 'see' : 'act';
-          checkWorkspaceAccess(identity, String(body.cwd), '', right);
+          checkWorkspaceAccess(identity, explicitCwd, '', right);
         }
-        const convProj = await resolveProjectFor(identity, { cwd: childCwd, projectId: parentConv.projectId, conv: parentConv });
+        let convProj = '';
+        let memoryCwd = childCwd;
+        if (body.projectId) {
+          convProj = String(body.projectId).trim();
+        } else if (cwdChanged) {
+          const namedFromCwd = typeof resolveProjectName === 'function' ? resolveProjectName(childCwd, '') : '';
+          if (namedFromCwd) {
+            convProj = namedFromCwd;
+          } else if (typeof resolveProjectName === 'function') {
+            // `childCwd` did not map to another known project (e.g. an isolated git worktree under ~/.cache or /tmp):
+            // inherit the parent's project identity for hub memory while keeping `cwd` at the worktree!
+            convProj = parentConv.projectId || (await resolveProjectFor(identity, { cwd: parentConv.cwd, conv: parentConv }));
+            if (parentConv.cwd) memoryCwd = parentConv.cwd;
+          } else {
+            convProj = path.basename(childCwd) || parentConv.projectId || '';
+          }
+        } else {
+          convProj = await resolveProjectFor(identity, { cwd: childCwd, projectId: parentConv.projectId, conv: parentConv });
+          memoryCwd = parentConv.cwd || childCwd;
+        }
         const pool = await getPool(identity, { project: convProj || null });
         const authorUser = identity && identity.user
           ? { id: String(identity.user.id), name: String(identity.user.name || '') }
           : null;
+        const reqProjectMemory = body.projectMemory !== undefined ? body.projectMemory : body.project_memory;
         const resDel = await delegations.spawnDelegation({
           parentConversationId: parentConv.id,
           parentNodeId: body.parentNodeId || null,
@@ -1079,13 +1520,20 @@ function createV2Bridge({
           role: body.role || '',
           prompt: body.prompt || '',
           agentId: body.agentId || body.agent || '',
-          accountId: body.accountId || body.account || 'default',
+          accountId: body.accountId || body.account || '',
           modelId: body.modelId || body.model || null,
           effort: body.effort || 'normal',
           accessMode: body.accessMode || body.access_mode || '',
           cwd: childCwd,
+          memoryCwd,
           projectId: convProj,
+          area: body.area || '',
+          ...(reqProjectMemory !== undefined ? { projectMemory: reqProjectMemory } : {}),
           modeKey: body.modeKey || '',
+          favorite: body.favorite != null ? body.favorite : null,
+          topN: body.topN != null ? body.topN : (body.top_n != null ? body.top_n : null),
+          notifyParent: body.notifyParent || body.notify_parent || body.notify || 'batch',
+          batchId: body.batchId || body.batch_id || null,
           wait: Boolean(body.wait),
           timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
           signal: requestAbortSignal(req, res),
@@ -1096,6 +1544,7 @@ function createV2Bridge({
           onBeforeLaunch: async ({ target }) => {
             await ensureRunPrereqs(identity, pool, parentConv, [target]);
           },
+          loadProjectMemory: opts => loadProjectMemoryPart(identity, { ...opts, pool }),
         });
         return sendJson(res, 201, resDel);
       }
@@ -1164,7 +1613,9 @@ function createV2Bridge({
         if (dsub === 'transcript' && method === 'GET') {
           const includeTools = u.searchParams.get('includeTools') !== '0';
           const tail = u.searchParams.get('tail') ? Number(u.searchParams.get('tail')) : 20;
-          const result = delegations.readDelegationTranscript(del.id, { includeTools, tail });
+          const offset = u.searchParams.get('offset') ? Number(u.searchParams.get('offset')) : 0;
+          const maxChars = u.searchParams.get('maxChars') ? Number(u.searchParams.get('maxChars')) : undefined;
+          const result = delegations.readDelegationTranscript(del.id, { includeTools, tail, offset, maxChars });
           return sendJson(res, 200, result);
         }
 
@@ -1214,6 +1665,263 @@ function createV2Bridge({
         }
       }
 
+      // Universal Goal & Cross-Pollinating Autoresearch routes (/api/v2/goals/*)
+      if (method === 'GET' && pathname === '/api/v2/goals/context') {
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: u.searchParams.get('conversationId') || u.searchParams.get('parentConversationId') || null,
+          session: u.searchParams.get('session') || null,
+          nativeSessionId: u.searchParams.get('nativeSessionId') || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+        assertCanSee(identity, conv.id);
+        const goal = notebook.getGoalByConversation(conv.id);
+        const attempts = goal ? notebook.listGoalAttempts(goal.id) : [];
+        return sendJson(res, 200, {
+          goal,
+          attempts,
+          text: goals.getGoalContextText(conv.id),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/goals/progress') {
+        const body = await readJsonBody(req);
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: body.conversationId || body.parentConversationId || null,
+          session: body.session || null,
+          nativeSessionId: body.nativeSessionId || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+        assertCanAct(identity, conv.id);
+        const out = goals.reportProgress({
+          conversationId: conv.id,
+          currentWork: body.currentWork ?? body.current_work ?? '',
+          nextWork: body.nextWork ?? body.next_work ?? '',
+          percentComplete: body.percentComplete ?? body.percent_complete ?? null,
+          hypothesis: body.hypothesis ?? '',
+          keyInsight: body.keyInsight ?? body.key_insight ?? '',
+          snoozeMinutes: body.snoozeMinutes ?? body.snooze_minutes ?? null,
+        });
+        return sendJson(res, 200, out);
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/goals/complete') {
+        const body = await readJsonBody(req);
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: body.conversationId || body.parentConversationId || null,
+          session: body.session || null,
+          nativeSessionId: body.nativeSessionId || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+        assertCanAct(identity, conv.id);
+        const out = goals.declareOutcome({
+          conversationId: conv.id,
+          status: body.status || 'complete',
+          summary: body.summary || '',
+          evidence: body.evidence || '',
+        });
+        return sendJson(res, 200, out);
+      }
+
+      const gm = /^\/api\/v2\/goals\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (gm) {
+        const goalId = decodeURIComponent(gm[1]);
+        const gsub = gm[2] || '';
+        const goal = notebook.getGoal(goalId);
+        if (!goal) return sendJson(res, 404, { error: 'Goal not found.' });
+        assertCanSee(identity, goal.conversationId);
+
+        if (!gsub && method === 'GET') {
+          const attempts = notebook.listGoalAttempts(goal.id);
+          return sendJson(res, 200, {
+            goal,
+            attempts,
+            text: goals.getGoalContextText(goal.conversationId),
+          });
+        }
+
+        const goalConv = assertCanAct(identity, goal.conversationId);
+
+        if (!gsub && method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const { pool } = await buildGoalRuntimeCtx(identity, goalConv);
+          const out = await goals.editGoal(goal.id, body, {
+            allowNonPi: !pool.isGuest,
+            coordinator: pool.coordinator,
+          });
+          return sendJson(res, 200, out);
+        }
+        if (gsub === 'pause' && method === 'POST') {
+          const out = await goals.pauseGoal(goal.id, { stopConversation: stopConversationAcrossPools });
+          return sendJson(res, 200, out);
+        }
+        if (gsub === 'resume' && method === 'POST') {
+          if (goalConv.cwd) checkWorkspaceAccess(identity, goalConv.cwd, '', 'act');
+          const { runtimeCtx } = await buildGoalRuntimeCtx(identity, goalConv);
+          const out = await goals.resumeGoal(goal.id, runtimeCtx);
+          return sendJson(res, 200, out);
+        }
+        if (gsub === 'crossover' && method === 'POST') {
+          if (goalConv.cwd) checkWorkspaceAccess(identity, goalConv.cwd, '', 'act');
+          const body = await readJsonBody(req);
+          const { runtimeCtx } = await buildGoalRuntimeCtx(identity, goalConv);
+          const out = await goals.triggerCrossover(goal.id, {
+            attemptIds: Array.isArray(body.attemptIds) ? body.attemptIds.map(String) : [],
+            target: body.target || null,
+            ...runtimeCtx,
+          });
+          return sendJson(res, 200, out);
+        }
+        if (gsub === 'apply' && method === 'POST') {
+          if (goalConv.cwd) checkWorkspaceAccess(identity, goalConv.cwd, '', 'act');
+          const body = await readJsonBody(req);
+          const { pool } = await buildGoalRuntimeCtx(identity, goalConv);
+          const out = await goals.applyChampion(goal.id, {
+            hands: pool.hands,
+            attemptId: body.attemptId || null,
+          });
+          return sendJson(res, 200, out);
+        }
+        if (!gsub && method === 'DELETE') {
+          const { pool } = await buildGoalRuntimeCtx(identity, goalConv);
+          const out = await goals.clearGoal(goal.id, {
+            hands: pool.hands,
+            stopConversation: stopConversationAcrossPools,
+          });
+          return sendJson(res, 200, out);
+        }
+      }
+
+      // Compute Graph Orchestration routes (/api/v2/graphs/*)
+      if (method === 'GET' && pathname === '/api/v2/graphs/seats') {
+        const cwd = String(u.searchParams.get('cwd') || '').trim();
+        const projectId = String(u.searchParams.get('projectId') || '').trim();
+        if (cwd) checkWorkspaceAccess(identity, cwd, '', 'see');
+        const { pool, project, runtimeCtx } = await buildGraphRuntimeCtx(identity, { cwd, projectId });
+        if (pool.isGuest && !project) {
+          return sendJson(res, 200, { recommended: [], other: [] });
+        }
+        const seats = await graphs.getRecommendedSeats(runtimeCtx, cwd);
+        return sendJson(res, 200, seats);
+      }
+
+      if (method === 'GET' && pathname === '/api/v2/graphs/runs') {
+        const conversationId = u.searchParams.get('conversationId') || null;
+        const projectId = u.searchParams.get('projectId') || null;
+        const limit = Number(u.searchParams.get('limit') || 30);
+        if (conversationId) assertCanSee(identity, conversationId);
+        const visible = graphs.listRuns({ conversationId, projectId, limit: Math.min(200, Math.max(1, limit) * 2) })
+          .filter(r => canSeeGraphRun(identity, r))
+          .slice(0, Math.max(1, Math.min(100, limit)));
+        return sendJson(res, 200, { runs: visible });
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/graphs/runs') {
+        const body = await readJsonBody(req);
+        if (typeof assertWithinBudget === 'function') assertWithinBudget(identity);
+        let parentConv = null;
+        if (body.conversationId) {
+          parentConv = assertCanAct(identity, String(body.conversationId));
+        }
+        const cwd = String(body.cwd || (parentConv && parentConv.cwd) || '').trim();
+        const projectId = String(body.projectId || (parentConv && parentConv.projectId) || '').trim();
+        if (cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
+        const { pool, project, runtimeCtx } = await buildGraphRuntimeCtx(identity, { cwd, projectId, conv: parentConv });
+        if (pool.isGuest && !project) {
+          return sendJson(res, 403, { error: 'Guests can only run Compute Graphs inside a shared workspace project.' });
+        }
+        const out = await graphs.startRun({
+          goal: body.goal,
+          cwd,
+          projectId: project,
+          conversationId: parentConv ? parentConv.id : null,
+          sizing: body.sizing || 'auto',
+          pauseAtGate: Boolean(body.pauseAtGate),
+          autoApply: Boolean(body.autoApply),
+          webSearch: body.webSearch,
+          offline: Boolean(body.offline),
+          maxBudgetUsd: body.maxBudgetUsd,
+          maxConcurrency: body.maxConcurrency,
+          freshHarvest: Boolean(body.freshHarvest),
+          planHarness: body.planHarness || null,
+          planModel: body.planModel || null,
+          planAccountId: body.planAccountId || null,
+          implementHarness: body.implementHarness || null,
+          implementModel: body.implementModel || null,
+          implementAccountId: body.implementAccountId || null,
+          simplifyHarness: body.simplifyHarness || null,
+          simplifyModel: body.simplifyModel || null,
+          presentModel: body.presentModel || null,
+          skipSimplify: Boolean(body.skipSimplify),
+          skipAudit: Boolean(body.skipAudit),
+          multiModelVision: body.multiModelVision === true || body.multiModelVision === false ? body.multiModelVision : 'auto',
+          maxRepairRounds: body.maxRepairRounds,
+          roster: Array.isArray(body.roster) ? body.roster : [],
+          ...runtimeCtx,
+        });
+        return sendJson(res, 201, out);
+      }
+
+      const cgm = /^\/api\/v2\/graphs\/runs\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (cgm) {
+        const runId = decodeURIComponent(cgm[1]);
+        const cgsub = cgm[2] || '';
+
+        if (!cgsub && method === 'GET') {
+          assertCanSeeGraphRun(identity, runId);
+          const includePayloads = u.searchParams.get('includePayloads') === '1';
+          const detail = graphs.getRunDetail(runId, { includeOutputs: true, includeArtifactPayloads: includePayloads });
+          return sendJson(res, 200, detail);
+        }
+
+        const run = assertCanActOnGraphRun(identity, runId);
+
+        if (cgsub === 'artifacts' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = graphs.submitArtifact({
+            runId: run.id,
+            nodeId: body.nodeId || body.node_id || '',
+            name: body.name,
+            payload: body.payload,
+            conversationId: body.conversationId || null,
+          });
+          return sendJson(res, 200, out);
+        }
+        if (cgsub === 'approve' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (run.cwd) checkWorkspaceAccess(identity, run.cwd, '', 'act');
+          const { runtimeCtx } = await buildGraphRuntimeCtx(identity, { cwd: run.cwd, projectId: run.projectId });
+          const out = await graphs.approveGate(run.id, { patch: body.patch || (body.visionPlan ? { visionPlan: body.visionPlan } : null) }, runtimeCtx);
+          return sendJson(res, 200, out);
+        }
+        if (cgsub === 'cancel' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await graphs.cancelRun(run.id, { reason: body.reason || 'Cancelled by user' });
+          return sendJson(res, 200, out);
+        }
+        if (cgsub === 'resume' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (run.cwd) checkWorkspaceAccess(identity, run.cwd, '', 'act');
+          if (typeof assertWithinBudget === 'function') assertWithinBudget(identity);
+          const { runtimeCtx } = await buildGraphRuntimeCtx(identity, { cwd: run.cwd, projectId: run.projectId });
+          const out = await graphs.resumeRun(run.id, runtimeCtx, {
+            retryFailed: body.retryFailed !== false,
+            ...('maxBudgetUsd' in body ? { maxBudgetUsd: body.maxBudgetUsd } : {}),
+            ...('roster' in body && Array.isArray(body.roster) ? { roster: body.roster } : {}),
+          });
+          return sendJson(res, 200, out);
+        }
+        if (cgsub === 'apply' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (run.cwd) checkWorkspaceAccess(identity, run.cwd, '', 'act');
+          const { pool } = await buildGraphRuntimeCtx(identity, { cwd: run.cwd, projectId: run.projectId });
+          const out = await graphs.applyRun(run.id, {
+            hands: pool.hands,
+            allowDirty: Boolean(body.allowDirty),
+          });
+          return sendJson(res, 200, out);
+        }
+      }
+
       // Approvals
       let m = /^\/api\/v2\/approvals\/([^/]+)\/respond$/.exec(pathname);
       if (m && method === 'POST') {
@@ -1245,7 +1953,16 @@ function createV2Bridge({
             triggerBackgroundNativeSync(identity, conv);
           }
           const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
-          return sendJson(res, 200, { ...snap, canAct: canActOnConversation(identity, conv) });
+          const srCfg = (typeof getStepRibbonConfig === 'function' ? getStepRibbonConfig() : null) || {};
+          return sendJson(res, 200, {
+            ...snap,
+            canAct: canActOnConversation(identity, conv),
+            stepRibbonConfig: {
+              enabled: Boolean(srCfg.on),
+              modelLabel: String(srCfg.modelLabel || ''),
+              available: typeof runAiProgram === 'function',
+            },
+          });
         }
         const imgMatch = method === 'GET' ? /^nodes\/([^/]+)\/images\/(\d+)$/.exec(sub) : null;
         if (imgMatch) {
@@ -1274,6 +1991,7 @@ function createV2Bridge({
             : null;
           const cmd = await pool.hands.call('rawTerminalCommand', [{
             agentId: rawAgentId,
+            accountId: rawAccountId,
             cwd: conv.cwd,
             nativeSessionId: binding ? binding.nativeSessionId : null,
           }]);
@@ -1373,6 +2091,16 @@ function createV2Bridge({
           return sendJson(res, 200, { graph });
         }
 
+        if (sub === 'goal' && method === 'GET') {
+          const goal = notebook.getGoalByConversation(convId);
+          const attempts = goal ? notebook.listGoalAttempts(goal.id) : [];
+          return sendJson(res, 200, {
+            goal,
+            attempts,
+            text: goals.getGoalContextText(convId),
+          });
+        }
+
         if (sub === 'fork' && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await forkConversationForUser(identity, convId, {
@@ -1395,7 +2123,16 @@ function createV2Bridge({
           if (body.cwd !== undefined && body.cwd) {
             checkWorkspaceAccess(identity, String(body.cwd), '', 'act');
           }
-          const updated = notebook.updateConversation(convId, body);
+          const patch = { ...body };
+          if ('focusArea' in body || 'area' in body) {
+            const nextArea = String(body.focusArea !== undefined ? body.focusArea : body.area || '').trim();
+            patch.meta = { ...(conv.meta || {}), ...(body.meta && typeof body.meta === 'object' ? body.meta : {}) };
+            if (nextArea) patch.meta.focusArea = nextArea;
+            else delete patch.meta.focusArea;
+            delete patch.focusArea;
+            delete patch.area;
+          }
+          const updated = notebook.updateConversation(convId, patch);
           if (body.title !== undefined && typeof onConversationRenamed === 'function') {
             try { onConversationRenamed(convId, updated.title); } catch {}
           }
@@ -1407,19 +2144,64 @@ function createV2Bridge({
         }
         if (!sub && method === 'DELETE') {
           const pool = await needPool();
+          const activeGoal = notebook.getDirectGoalForConversation(convId);
+          if (activeGoal) {
+            await goals.clearGoal(activeGoal.id, {
+              hands: pool.hands,
+              stopConversation: stopConversationAcrossPools,
+            }).catch(() => {});
+          }
+          await delegations.cancelChildrenOfConversation(convId, {
+            stopConversation: stopConversationAcrossPools,
+          }).catch(() => {});
           await pool.coordinator.stopConversation(convId);
           notebook.deleteConversation(convId);
           notifyDeleted(convId);
           return sendJson(res, 200, { ok: true });
         }
+        if (sub === 'goal' && method === 'POST') {
+          const body = await readJsonBody(req);
+          if (conv.cwd) {
+            const right = String(body.accessMode || body.access_mode || '').toLowerCase() === 'look' ? 'see' : 'act';
+            checkWorkspaceAccess(identity, conv.cwd, '', right);
+          }
+          const { runtimeCtx } = await buildGoalRuntimeCtx(identity, conv);
+          const out = await goals.startGoal({
+            conversationId: convId,
+            objective: body.objective || body.prompt || '',
+            mode: body.mode || 'goal',
+            strategy: body.strategy || '',
+            metricName: body.metricName || '',
+            metricDirection: body.metricDirection || 'maximize',
+            metricRegex: body.metricRegex || '',
+            metricTarget: body.metricTarget != null && body.metricTarget !== '' ? Number(body.metricTarget) : null,
+            verifyCmd: body.verifyCmd || '',
+            verifyTimeoutSec: body.verifyTimeoutSec != null ? Number(body.verifyTimeoutSec) : 120,
+            roster: Array.isArray(body.roster) ? body.roster : (Array.isArray(body.targets) ? body.targets : []),
+            judge: body.judge || null,
+            accessMode: body.accessMode || body.access_mode || 'full',
+            maxRounds: body.maxRounds != null ? Number(body.maxRounds) : 12,
+            maxTokens: body.maxTokens != null && body.maxTokens !== '' ? Number(body.maxTokens) : null,
+            maxMinutes: body.maxMinutes != null && body.maxMinutes !== '' ? Number(body.maxMinutes) : null,
+            plateauRounds: body.plateauRounds != null ? Number(body.plateauRounds) : 0,
+            autoApply: Boolean(body.autoApply),
+            ...runtimeCtx,
+          });
+          return sendJson(res, 201, out);
+        }
         if (sub === 'send' && method === 'POST') {
           const pool = await needPool();
           const body = await readJsonBody(req);
-          await ensureRunPrereqs(identity, pool, conv, body.targets || [{ agentId: body.agentId || 'agy' }]);
+          await ensureRunPrereqs(identity, pool, conv, body.targets || [{ agentId: body.agentId || 'agy' }], { accessMode: body.accessMode || 'full' });
+          const explicitContextItems = Array.isArray(body.contextItems) ? body.contextItems : null;
           let mergedParts = Array.isArray(body.parts) ? [...body.parts] : [];
           if (typeof getAttachedContextParts === 'function') {
+            // Context Finder placeholder chips (`kind: 'context-ref'`) are materialized server-side
+            // into a real `context-bundle` via `getAttachedContextParts`; strip empty placeholders
+            // so we never forward blank `<context>` blocks to models.
+            mergedParts = mergedParts.filter(p => !(p && p.kind === 'context-ref'));
             try {
-              const ctxParts = await Promise.resolve(getAttachedContextParts('v2:' + convId, identity));
+              const ctxParts = await Promise.resolve(getAttachedContextParts('v2:' + convId, identity, explicitContextItems));
               if (Array.isArray(ctxParts) && ctxParts.length) {
                 const seenIds = new Set(mergedParts.map(p => p && p.id).filter(Boolean));
                 // Avoid re-injecting an identical context-bundle already sent on an earlier user turn of this branch.
@@ -1476,7 +2258,14 @@ function createV2Bridge({
               notifySynced(convId);
             }
           }
-          return sendJson(res, 200, { stopped });
+          const childCancel = await delegations.cancelChildrenOfConversation(convId, {
+            stopConversation: stopConversationAcrossPools,
+            parentNodeId: targetNodeId,
+          }).catch(() => ({ cancelledIds: [] }));
+          return sendJson(res, 200, {
+            stopped,
+            cancelledDelegations: (childCancel && childCancel.cancelledIds) || [],
+          });
         }
         if (sub === 'head' && method === 'POST') {
           const pool = await needPool();
@@ -1505,6 +2294,104 @@ function createV2Bridge({
           await ensureRunPrereqs(identity, pool, conv, []);
           const result = await pool.coordinator.askAgain(convId, body.nodeId);
           return sendJson(res, 200, result);
+        }
+        if (sub === 'explain-tool' && method === 'POST') {
+          if (typeof runAiProgram !== 'function') {
+            return sendJson(res, 501, { error: 'Command explanation is not available on this server.' });
+          }
+          const body = await readJsonBody(req);
+          const nodeId = String(body.nodeId || '').trim();
+          const callId = String(body.callId || '').trim();
+          let command = '';
+          let cwd = conv.cwd || '';
+          let context = '';
+          let request = '';
+          if (nodeId) {
+            const node = notebook.getNode(nodeId);
+            if (node && node.conversationId === convId) {
+              const blocks = Array.isArray(node.blocks) ? node.blocks : [];
+              const idx = callId
+                ? blocks.findIndex(b => b && b.kind === 'tool' && b.callId === callId)
+                : -1;
+              const blk = idx >= 0 ? blocks[idx] : null;
+              if (blk && blk.args && typeof blk.args === 'object') {
+                command = String(blk.args.command || blk.args.CommandLine || blk.args.cmd || '').trim();
+                if (blk.args.Cwd || blk.args.cwd) cwd = String(blk.args.Cwd || blk.args.cwd);
+              }
+              if (!command && blk && blk.summary) command = String(blk.summary).trim();
+              for (let i = (idx >= 0 ? idx - 1 : blocks.length - 1); i >= 0; i--) {
+                const prev = blocks[i];
+                if (prev && prev.kind === 'thinking' && prev.text) {
+                  context = String(prev.text).slice(-1200);
+                  break;
+                }
+              }
+              if (node.parentId) {
+                const parent = notebook.getNode(node.parentId);
+                if (parent && parent.kind === 'user' && parent.text) {
+                  request = String(parent.text).slice(0, 700);
+                }
+              }
+            }
+          }
+          if (!command && typeof body.command === 'string') {
+            command = body.command.trim();
+          }
+          if (!command) {
+            return sendJson(res, 400, { error: 'No command found to explain.' });
+          }
+          const clippedCmd = command.slice(0, 8000);
+          const cacheKey = crypto.createHash('sha256')
+            .update(`${convId}|${callId}|${clippedCmd}`)
+            .digest('hex');
+          const cached = toolExplainCache.get(cacheKey);
+          if (cached && !body.refresh) {
+            toolExplainCache.delete(cacheKey);
+            toolExplainCache.set(cacheKey, cached);
+            return sendJson(res, 200, { ...cached, cached: true });
+          }
+          if (typeof assertWithinBudget === 'function') assertWithinBudget(identity);
+          const progRes = await runAiProgram(identity, 'explain_command', {
+            command: clippedCmd,
+            cwd: String(cwd || ''),
+            context,
+            request,
+          }, { thinking: 'off', timeoutMs: 45000 });
+          const out = (progRes && progRes.outputs) ? progRes.outputs : (progRes || {});
+          const explanation = {
+            summary: String(out.summary || '').trim(),
+            details: Array.isArray(out.details) ? out.details.map(x => String(x || '').trim()).filter(Boolean).slice(0, 8) : [],
+            sideEffects: String(out.sideEffects || '').trim(),
+          };
+          toolExplainCache.set(cacheKey, explanation);
+          while (toolExplainCache.size > 200) {
+            toolExplainCache.delete(toolExplainCache.keys().next().value);
+          }
+          return sendJson(res, 200, { ...explanation, cached: false });
+        }
+        if (sub === 'step-ribbon' && method === 'GET') {
+          const srCfg = (typeof getStepRibbonConfig === 'function' ? getStepRibbonConfig() : null) || {};
+          return sendJson(res, 200, {
+            narrations: notebook.getStepNarrationsForConversation(convId),
+            config: {
+              enabled: Boolean(srCfg.on),
+              modelLabel: String(srCfg.modelLabel || ''),
+              available: typeof runAiProgram === 'function',
+            },
+          });
+        }
+        if (sub === 'step-ribbon' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const nodeId = String(body.nodeId || '').trim();
+          if (!nodeId) {
+            return sendJson(res, 400, { error: 'nodeId is required.' });
+          }
+          const result = await stepRibbon.generateForNode(identity, convId, nodeId, {
+            force: Boolean(body.force),
+            pass: body.pass === 'pass1' || body.pass === 'pass2' ? body.pass : 'auto',
+            automatic: false,
+          });
+          return sendJson(res, 200, result || { narration: null });
         }
         if (sub === 'compact' && method === 'POST') {
           const pool = await needPool();
@@ -1593,7 +2480,7 @@ function createV2Bridge({
 
   function syncAllToV1() {
     if (typeof onConversationSynced !== 'function') return 0;
-    const all = notebook.listConversations({ ownerId: null, limit: 1000 });
+    const all = notebook.listConversations({ ownerId: null, limit: 100000 });
     let count = 0;
     for (const c of all) {
       const snap = notebook.getConversationSnapshot(c.id);
@@ -1604,6 +2491,41 @@ function createV2Bridge({
       }
     }
     return count;
+  }
+
+  // Incremental, event-loop-friendly v2 -> v1 index reconciliation for boot and
+  // rescan. Only conversations whose lightweight sync summary disagrees with
+  // the cached v1 index are loaded and parsed, yielding between conversations
+  // so HTTP/SSE requests never stall behind multi-hundred-MB snapshot parses.
+  async function syncToV1Async({ shouldSync = null, onActiveIds = null, broadcastThreshold = 10 } = {}) {
+    if (typeof onConversationSynced !== 'function') return { total: 0, synced: 0, skipped: 0, bulk: false };
+    const summaries = notebook.listConversationSyncSummaries();
+    const active = [];
+    const activeIds = new Set();
+    for (const s of summaries) {
+      if (!s.archived) {
+        active.push(s);
+        activeIds.add(s.id);
+      }
+    }
+    if (typeof onActiveIds === 'function') onActiveIds(activeIds);
+
+    const toSync = [];
+    for (const s of active) {
+      if (!shouldSync || (await shouldSync(s))) toSync.push(s);
+    }
+    const bulk = toSync.length > broadcastThreshold;
+    let synced = 0;
+    for (const s of toSync) {
+      await new Promise(r => setImmediate(r));
+      const snap = notebook.getConversationSnapshot(s.id);
+      if (snap) {
+        snap.nativePaths = notebook.listNativePathsForConversation(s.id);
+        onConversationSynced(s.id, snap, { silent: bulk });
+        synced++;
+      }
+    }
+    return { total: active.length, synced, skipped: active.length - synced, bulk };
   }
 
   function isNativePathOwnedByV2(absPath) {
@@ -1634,21 +2556,54 @@ function createV2Bridge({
     convId = null,
     cwd = '',
     projectId = '',
+    area = '',
+    projectMemory = 'full',
     title = '',
     text = '',
     parts = [],
     images = [],
     targets = null,
+    targetSpec = null,
     accessMode = 'full',
     modeKey = '',
     meta = {},
   } = {}) {
     const uid = ownerIdOf(identity);
     let conv = convId ? assertCanAct(identity, convId) : null;
+    const isNewConv = !conv;
     const proj = projectId || (conv && conv.projectId) || (cwd ? path.basename(cwd) : '');
     const pool = await getPool(identity, { project: proj || null });
+    let effectiveTargets = Array.isArray(targets) && targets.length ? targets : null;
+    if (!effectiveTargets && targetSpec && (targetSpec.agentId || targetSpec.accountId || targetSpec.modelId)) {
+      const existingInfo = conv ? getRecoveryInfo(conv.id) : null;
+      const parentNode = existingInfo && existingInfo.target ? existingInfo.target : null;
+      const resolved = await delegations.resolveTarget(pool.coordinator, {
+        cwd: (conv && conv.cwd) || cwd || '',
+        agentId: targetSpec.agentId || '',
+        accountId: targetSpec.accountId || '',
+        modelId: targetSpec.modelId || null,
+        effort: targetSpec.effort || 'normal',
+        accessMode: accessMode || 'full',
+        parentNode,
+      });
+      effectiveTargets = [resolved];
+    }
+    if (!effectiveTargets && conv) {
+      // Preserve an existing conversation's active harness, subscription account, and model
+      // instead of silently switching Claude/Codex/Agy/Muse conversations back to Pi!
+      const existingInfo = getRecoveryInfo(conv.id);
+      if (existingInfo && existingInfo.target) {
+        effectiveTargets = [existingInfo.target];
+      }
+    }
+    if (!effectiveTargets) {
+      effectiveTargets = [{ agentId: 'pi', accountId: 'default', modelId: null, effort: 'normal' }];
+    }
     if (!conv) {
       if (cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
+      const initMeta = meta && typeof meta === 'object' ? { ...meta } : {};
+      const cleanArea = String(area || initMeta.focusArea || '').trim();
+      if (cleanArea) initMeta.focusArea = cleanArea;
       conv = notebook.createConversation({
         title: title || (text ? String(text).replace(/\s+/g, ' ').trim().slice(0, 64) : 'New conversation'),
         cwd: cwd || '',
@@ -1656,20 +2611,32 @@ function createV2Bridge({
         ownerId: uid,
         ownerAccount: pool.accountName,
         modeKey: modeKey || '',
-        meta: meta || {},
+        meta: initMeta,
       });
       notifySynced(conv.id);
     }
-    const effectiveTargets = Array.isArray(targets) && targets.length
-      ? targets
-      : [{ agentId: 'pi', accountId: 'default', modelId: null, effort: 'normal' }];
     await ensureRunPrereqs(identity, pool, conv, effectiveTargets);
+    let effectiveParts = Array.isArray(parts) ? [...parts] : [];
+    const memMode = normalizeProjectMemoryMode(projectMemory, 'full') || 'full';
+    const hasMemoryPart = effectiveParts.some(p => p && p.kind === 'project-memory' && p.text);
+    if (isNewConv && memMode !== 'none' && !hasMemoryPart && (conv.cwd || conv.projectId)) {
+      try {
+        const memPart = await loadProjectMemoryPart(identity, {
+          cwd: conv.cwd,
+          projectId: conv.projectId,
+          area: String(area || (conv.meta && conv.meta.focusArea) || '').trim(),
+          includeEvidence: memMode === 'full',
+          pool,
+        });
+        if (memPart && memPart.text) effectiveParts.unshift(memPart);
+      } catch {}
+    }
     const authorUser = identity && identity.user
       ? { id: String(identity.user.id), name: String(identity.user.name || '') }
       : null;
     const res = await pool.coordinator.sendMessage(conv.id, {
       text,
-      parts,
+      parts: effectiveParts,
       images,
       targets: effectiveTargets,
       accessMode,
@@ -1686,7 +2653,19 @@ function createV2Bridge({
       const r = await p.coordinator.stopConversation(conv.id);
       stopped += Number((r && r.stopped) || 0);
     }
-    return { ok: true, stopped };
+    const childCancel = await delegations.cancelChildrenOfConversation(conv.id, {
+      stopConversation: stopConversationAcrossPools,
+    }).catch(() => ({ cancelledIds: [] }));
+    const cancelledDelegations = (childCancel && childCancel.cancelledIds) || [];
+    return { ok: true, stopped, cancelledDelegations };
+  }
+
+  async function selectHeadProgrammatic(identity, convId, nodeId) {
+    const conv = assertCanAct(identity, convId);
+    const pool = await getPool(identity, { project: conv.projectId || null });
+    const updated = pool.coordinator.selectHead(conv.id, nodeId);
+    notifySynced(conv.id);
+    return { conversation: updated };
   }
 
   function getRecoveryInfo(convId) {
@@ -1752,19 +2731,97 @@ function createV2Bridge({
   }
 
   async function shutdown() {
-    delegations.close();
+    await graphs.shutdown().catch(() => {});
+    goals.close();
+    // Unblock in-flight wait calls immediately, but keep `delegations` subscribed
+    // while active runs settle so child nodes & delegations are both recorded as
+    // `incomplete` (not `cancelled` or out of sync).
+    delegations.abortWaiters('Server shutting down.');
     eventBus.close();
+    const stopPromises = [];
     for (const p of pools.values()) {
       for (const convId of [...p.coordinator.activeByConv.keys()]) {
-        try { await p.coordinator.stopConversation(convId); } catch {}
+        stopPromises.push(p.coordinator.stopConversation(convId, null, { reason: 'shutdown' }).catch(() => {}));
       }
+    }
+    if (stopPromises.length) {
+      await Promise.allSettled(stopPromises);
+      // Give fast-settling adapters (e.g. Pi) a brief window to flush partial text
+      // and native bindings as `incomplete` before tearing down workers and SQLite.
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        let anyActive = false;
+        for (const p of pools.values()) {
+          if (p.coordinator.activeRuns.size > 0) { anyActive = true; break; }
+        }
+        if (!anyActive) break;
+        await new Promise(r => setTimeout(r, 40));
+      }
+    }
+    // Runs that did not settle in time keep streaming state only in memory.
+    try { notebook.persistLiveNodes(); } catch {}
+    for (const p of pools.values()) {
       p.hands.close();
     }
     pools.clear();
+    delegations.close();
     notebook.close();
   }
 
+  async function stopUser(userId, accountName = null) {
+    if (!userId && !accountName) return 0;
+    const uid = userId ? String(userId) : '';
+    const acct = accountName ? String(accountName) : '';
+    let stopped = 0;
+    if (uid) {
+      stopped += graphs.stopUser(uid);
+      stopped += goals.stopUser(uid);
+      stopped += eventBus.closeUser(uid);
+    }
+    for (const [poolKey, p] of [...pools.entries()]) {
+      const matchesUser = uid && (poolKey.startsWith(`guest:${uid}:`) || poolKey === `local:${uid}`);
+      const matchesAcct = acct && poolKey === `account:${acct}`;
+      if (!matchesUser && !matchesAcct) continue;
+      for (const convId of [...p.coordinator.activeByConv.keys()]) {
+        try {
+          const r = await p.coordinator.stopConversation(convId);
+          stopped += Number((r && r.stopped) || 0);
+        } catch {}
+        await delegations.cancelChildrenOfConversation(convId, {
+          stopConversation: stopConversationAcrossPools,
+        }).catch(() => {});
+      }
+      try { p.hands.close(); } catch {}
+      pools.delete(poolKey);
+      stopped++;
+    }
+    return stopped;
+  }
+
+  function invalidateDiscovery(accountName = null) {
+    const acct = accountName ? String(accountName) : '';
+    for (const p of pools.values()) {
+      if (acct && p.accountName !== acct) continue;
+      if (p.coordinator) p.coordinator.catalogCache = null;
+      try { p.hands.call('discover', [{ refresh: true }], 15000).catch(() => {}); } catch {}
+    }
+  }
+
+  function hasActiveClaudeAccountRun(accountId) {
+    const target = String(accountId || 'default');
+    for (const p of pools.values()) {
+      if (!p.coordinator || !p.coordinator.activeRuns) continue;
+      for (const r of p.coordinator.activeRuns.values()) {
+        if (r && r.agentId === 'claude' && String(r.accountId || 'default') === target) return true;
+      }
+    }
+    return false;
+  }
+
   function close() {
+    stepRibbon.close();
+    graphs.close();
+    goals.close();
     delegations.close();
     eventBus.close();
     for (const p of pools.values()) p.hands.close();
@@ -1776,22 +2833,32 @@ function createV2Bridge({
     notebook,
     eventBus,
     delegations,
+    goals,
+    graphs,
+    stepRibbon,
     canSeeConversation,
     canActOnConversation,
     canAccessKey,
     syncAllToV1,
+    syncToV1Async,
     syncNativeForConversation,
     sendProgrammatic,
     stopProgrammatic,
+    selectHeadProgrammatic,
     forkConversation: forkConversationForUser,
     getRecoveryInfo,
     getWidgetHtml,
     isNativePathOwnedByV2,
     v2IdForV1Key,
+    getOwnedNativePathMap: () => getOwnedNativeCache(),
+    getOwnedNativeRevision: () => ownedNativeRevision,
     handleRequest,
     handleUpgrade,
     searchForUser,
     notifyExternalChange,
+    stopUser,
+    invalidateDiscovery,
+    hasActiveClaudeAccountRun,
     shutdown,
     close,
   };

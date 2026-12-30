@@ -47,6 +47,8 @@ const ENTRY = 'server.js';
 // runs): the sanctioned path, not counted.
 // reading-store.js is the files of a person's reading list: reached only
 // through person-ops.js 'reading' (design/111), never required by the hub.
+// meetings-store.js is the files of a person's meetings & voice clusters:
+// reached only through person-ops.js 'meetings' (design/117), never by the hub.
 // harness/guest-host.js starts and reads a person's Antigravity or Muse
 // Code on their own sign-in: reached only through person-ops.js 'guest.*'
 // (design/114), never required by the hub. google-cloud-host.js: their own
@@ -58,8 +60,10 @@ const ENTRY = 'server.js';
 // Antigravity turns and menus through person-ops.js ('agy.*'), never required
 // by the hub; harness/single-turn.js and harness/agy-single-turn-hook.js run
 // single-turn harness calls through person-ops.js ('model.turn.*'), never
-// required by the hub.
-const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js', 'harness/guest-host.js', 'google-cloud-host.js', 'harness/agy-media.js', 'harness/agy-live-hook.js', 'harness/agy-host.js', 'harness/single-turn.js', 'harness/agy-single-turn-hook.js']);
+// required by the hub. signals-store.js, systems-store.js, signal-connectors.js,
+// and web-watcher.js run strictly as the person via person-ops.js ('signals',
+// 'systems', 'connector') (design/118), never required by the hub.
+const AS_THE_PERSON = new Set(['person-ops.js', 'account-host.js', 'reading-store.js', 'meetings-store.js', 'signals-store.js', 'systems-store.js', 'signal-connectors.js', 'web-watcher.js', 'harness/guest-host.js', 'google-cloud-host.js', 'harness/agy-media.js', 'harness/agy-live-hook.js', 'harness/agy-host.js', 'harness/single-turn.js', 'harness/agy-single-turn-hook.js']);
 const FS_MODULES = new Set(['fs', 'node:fs']);
 const FSP_MODULES = new Set(['fs/promises', 'node:fs/promises']);
 const CP_MODULES = new Set(['child_process', 'node:child_process']);

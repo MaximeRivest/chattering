@@ -46,6 +46,19 @@ test('a hotkey as saved: checked, canonical, with sentences for mistakes', () =>
   assert.throws(() => hotkeys.normalizeBinding({ keys: 'g', program: 'x' }), /type with/);
   const m = hotkeys.normalizeBinding({ keys: 'super+g', program: 'x', model: { provider: 'openrouter', model: 'google/gemini-3.8-flash' } });
   assert.deepEqual(m.model, { provider: 'openrouter', model: 'google/gemini-3.8-flash' });
+  const mTilde = hotkeys.normalizeBinding({ keys: 'super+g', program: 'x', model: { harness: 'pi', provider: 'openrouter', model: '~google/gemini-neon-latest' } });
+  assert.deepEqual(mTilde.model, { provider: 'openrouter', model: '~google/gemini-neon-latest' });
+  const mAgy = hotkeys.normalizeBinding({ keys: 'super+g', program: 'x', model: { harness: 'agy', model: 'gemini-4-neon' } });
+  assert.deepEqual(mAgy.model, { harness: 'agy', provider: '', model: 'gemini-4-neon' });
+  const mAgyAcct = hotkeys.normalizeBinding({ keys: 'super+g', program: 'x', model: { harness: 'agy', account: 'work', model: 'gemini-4-neon', thinking: 'medium' } });
+  assert.deepEqual(mAgyAcct.model, { harness: 'agy', account: 'work', provider: '', model: 'gemini-4-neon', thinking: 'medium' });
+  const mClaude = hotkeys.normalizeFrog({ model: { harness: 'claude', model: 'claude-haiku-4-5', thinking: 'low' } });
+  assert.deepEqual(mClaude.model, { harness: 'claude', provider: '', model: 'claude-haiku-4-5', thinking: 'low' });
+  const mCodex = hotkeys.normalizeFrog({ model: { harness: 'codex', account: 'team', model: 'gpt-5.4' } });
+  assert.deepEqual(mCodex.model, { harness: 'codex', account: 'team', provider: '', model: 'gpt-5.4' });
+  assert.equal(hotkeys.normalizeModel({ harness: 'muse', model: 'm1' }), null, 'unsupported single-turn harness rejected');
+  assert.equal(hotkeys.normalizeModel({ harness: 'agy', model: 'bad spaces' }), null);
+  assert.equal(hotkeys.normalizeFrog({ model: null }).model, null);
 });
 
 test('which input of a program a hotkey fills', () => {

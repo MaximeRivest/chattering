@@ -31,7 +31,10 @@ class ChangeReviews {
   // finished sub-agent's does not change: its session file and its saved
   // checkpoints are the same, so its last review is reused (design/79).
   agentSignature(session, stat) {
-    const b = this.db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS last FROM checkpoint_boundaries WHERE session=?').get(session);
+    const sessions = Array.isArray(session) ? [...new Set(session.filter(Boolean))] : (session ? [session] : []);
+    const b = sessions.length
+      ? this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS last FROM checkpoint_boundaries WHERE session IN (${sessions.map(() => '?').join(',')})`).get(...sessions)
+      : { n: 0, last: 0 };
     return digest(JSON.stringify({ resolver: require('./task-locations').VERSION, size: stat.size, mtime: stat.mtimeMs, boundaries: [b.n, b.last] }));
   }
   cachedAgent(session, signature) {

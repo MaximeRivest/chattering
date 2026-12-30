@@ -6,9 +6,10 @@
   --ink-paper: var(--surface-1);
   --ink-rule: color-mix(in oklab, var(--text) 13%, transparent);
   --ink-desk: var(--bg);
+  --ink-cursor: var(--accent-strong, #d94e2a);
   display: flex; flex-direction: column; min-height: 0;
 }
-:root[data-theme-mode="binary"] .ink-view { --ink-pen: #000; --ink-paper: #fff; --ink-rule: #9a9a9a; --ink-desk: #fff; }
+:root[data-theme-mode="binary"] .ink-view { --ink-pen: #000; --ink-paper: #fff; --ink-rule: #9a9a9a; --ink-desk: #fff; --ink-cursor: #000; }
 
 /* above the page: live-file.css .live-file-head. Never a fixed height: a
    narrow header puts the tools on a row of their own, under the title, and
@@ -35,6 +36,75 @@
 .ink-tools .ink-slot[aria-pressed="true"] { background: var(--surface-2); color: var(--ink-pen); border: 2px solid var(--text); }
 .ink-sample { display: block; width: 100%; height: 100%; overflow: visible; }
 .ink-slot .ink-sample { height: 28px; }
+.ink-palette #inkLabOpen { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; font-size: 14px; border-radius: var(--r-sm); }
+.ink-palette #inkLabOpen small { color: var(--text-dim); }
+.ink-lab { width: min(960px, 96vw); max-width: 96vw; max-height: 94dvh; padding: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-md); font: 14px/1.4 var(--font); }
+.ink-lab[open] { display: flex; flex-direction: column; }
+.ink-lab::backdrop { background: color-mix(in srgb, var(--bg) 65%, transparent); }
+.ink-lab header, .ink-lab footer, .ink-lab .lab-choices, .ink-lab .lab-transport, .ink-lab .lab-save, .ink-lab .lab-size { display: flex; gap: 7px; align-items: center; }
+.ink-lab header, .ink-lab footer { padding: 12px 16px; flex-wrap: wrap; }
+.ink-lab header { position: static; height: auto; background: var(--bg); border-bottom: 1px solid var(--border); }
+.ink-lab header, .ink-lab footer { flex-shrink: 0; }
+.ink-lab header strong { font-size: 18px; margin-right: 10px; }
+.ink-lab [data-close] { margin-left: auto; font-size: 22px; }
+.ink-lab footer { border-top: 1px solid var(--border); justify-content: end; }
+.ink-lab footer span { margin-right: auto; }
+.ink-lab button, .ink-lab select, .ink-lab input:not([type=range]) { min-height: 38px; min-width: 0; padding: 4px 10px; border: 1px solid var(--border); color: var(--text); background: var(--bg); font: inherit; border-radius: var(--r-sm); }
+.ink-lab button { min-width: 38px; cursor: pointer; }
+.ink-lab button:disabled { opacity: .5; cursor: default; }
+.ink-lab button:hover:not(:disabled) { border-color: currentColor; }
+.ink-lab button[aria-pressed=true], .ink-lab [data-use] { background: var(--accent-strong); color: var(--accent-ink); }
+.ink-lab .lab-body { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 35%); overflow: auto; }
+.ink-lab .lab-paper, .ink-lab .lab-tuning { padding: 16px; min-width: 0; }
+.ink-lab .lab-paper { align-self: start; position: sticky; top: 0; }
+.ink-lab .lab-choices { flex-wrap: wrap; }
+.ink-lab .lab-tuning { border-left: 1px solid var(--border); display: grid; gap: 10px; align-content: start; }
+.ink-lab .lab-tuning label { display: grid; grid-template-columns: 90px 1fr; gap: 5px; align-items: center; min-height: 37px; }
+.ink-lab .lab-tuning [data-sliders] label { grid-template-columns: 88px 1fr 46px; }
+.ink-lab input[type=range] { width: 100%; min-width: 0; margin: 0; accent-color: var(--accent-strong); }
+.ink-lab input[type=color] { vertical-align: middle; margin-right: 6px; }
+.ink-lab .lab-size button, .ink-lab .lab-save input { flex: 1; }
+.ink-lab output { font-variant-numeric: tabular-nums; text-align: right; }
+.ink-lab figure { margin: 12px 0; }
+.ink-lab figcaption { display: flex; justify-content: space-between; margin-bottom: 4px; font-weight: 600; }
+.ink-lab figcaption span, .ink-lab small, .ink-lab header span { color: var(--text-dim); font-weight: 400; }
+.ink-lab canvas { display: block; background: var(--ink-paper); color: var(--ink-pen); width: 100%; height: clamp(85px, 19dvh, 195px); outline: 1px solid var(--border); border-radius: var(--r-sm); }
+.ink-lab canvas[data-after] { touch-action: none; cursor: crosshair; }
+.ink-lab [data-sensors] { margin: 10px 0 3px; display: block; text-align: left; font-size: 13px; }
+.ink-lab [hidden] { display: none !important; }
+.ink-lab .force-panel { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.ink-lab .force-title, .ink-lab .force-report, .ink-lab .force-steps { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ink-lab .force-report { justify-content: flex-start; gap: 14px; margin-top: 5px; }
+.ink-lab .force-report svg { display: block; width: min(48%,216px); flex: none; overflow: visible; }
+.ink-lab .force-grid, .ink-lab .force-reference { fill: none; stroke: var(--border); }
+.ink-lab .force-reference { stroke: var(--text-dim); stroke-dasharray: 3 5; }
+.ink-lab [data-curve] { stroke: var(--accent-strong); stroke-width: 2.5; fill: none; }
+.ink-lab [data-anchors] { fill: var(--text); }
+.ink-lab [data-dot] { fill: var(--bg); stroke: var(--text); stroke-width: 2; }
+.ink-lab [data-force-live] { display: block; text-align: left; font-size: 15px; font-weight: 600; }
+.ink-lab .force-guide { overflow: auto; padding: 18px; }
+.ink-lab [data-pad] { height: clamp(100px,26dvh,245px); cursor: crosshair; touch-action: none; }
+.ink-lab .force-steps span { flex: 1; padding: 8px 4px; text-align: center; border: 1px solid var(--border); border-radius: var(--r-sm); }
+.ink-lab .force-steps [aria-current=true], .ink-lab [data-confirm]:enabled { background: var(--accent-strong); color: var(--accent-ink); }
+.ink-lab .force-guide .lab-choices { margin: 14px 0 8px; }
+.ink-lab .force-guide [data-confirm] { margin-left: auto; }
+.ink-lab:has(.force-panel:not([hidden])) .lab-paper canvas { height: clamp(68px,14dvh,152px); }
+@media (max-height: 780px) { .ink-lab .lab-paper { position: static; } }
+:root[data-theme-mode="binary"] .ink-lab { border: 2px solid var(--text); border-radius: 0; }
+@media (max-width: 730px), (max-height: 540px) {
+  .ink-lab .lab-body { display: block; }
+  .ink-lab .lab-paper { position: static; padding: 10px; }
+  .ink-lab .lab-tuning { border-left: 0; border-top: 1px solid var(--border); padding: 10px; }
+  .ink-lab header, .ink-lab footer { padding: 7px; }
+  .ink-lab button { padding: 4px 7px; }
+  .ink-lab .lab-choices { gap: 4px; }
+  .ink-lab canvas { height: 13dvh; min-height: 72px; }
+  .ink-lab .lab-size { gap: 4px; }
+}
+.ink-tools .ink-slot:has(small:not([hidden])) { display: inline-flex; flex-direction: column; gap: 0; justify-content: center; align-items: center; }
+.ink-slot:has(small:not([hidden])) .ink-sample { height: 18px; }
+.ink-slot small { font: 10px/1.1 var(--font); white-space: nowrap; }
+.ink-slot small[hidden] { display: none; }
 
 /* Pop-ups under the toolbar: the palette, the eraser, the page. Large
    targets for a pen; on e-ink, black lines on white, no shadow. */
@@ -46,7 +116,22 @@
 .ink-pop-label { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--text-dim); }
 .ink-pop-row { display: flex; align-items: center; gap: 10px; }
 .ink-pop-row .ink-pop-label { width: 52px; flex-shrink: 0; }
-.ink-pens { display: grid; grid-template-columns: repeat(auto-fill, minmax(82px, 1fr)); gap: 6px; }
+.ink-pop.ink-palette { width: min(458px, calc(100vw - 16px)); max-width: calc(100% - 16px); box-sizing: border-box; overscroll-behavior: contain; }
+.ink-palette > * { flex-shrink: 0; }
+.ink-family { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 3px; }
+.ink-family button { padding: 3px; text-align: center; font-size: 13px; border-radius: var(--r-sm); }
+.ink-family button[aria-pressed=true] { background: var(--accent-strong); color: var(--accent-ink); font-weight: 600; }
+.ink-pens { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 5px; }
+.ink-pop .ink-pen[hidden], .ink-adjust label[hidden] { display: none; }
+.ink-palette input { min-width: 0; max-width: 100%; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); padding: 4px; border-radius: var(--r-sm); }
+.ink-palette input[type=color] { height: 36px; width: 42px; padding: 2px; }
+.ink-palette input[type=range] { width: 100%; padding: 0; accent-color: var(--accent-strong); }
+.ink-adjust summary { cursor: pointer; font-size: 14px; padding: 9px 0; }
+.ink-adjust label { display: grid; grid-template-columns: 85px 1fr 48px; align-items: center; gap: 8px; font-size: 13px; min-height: 38px; }
+.ink-adjust output { text-align: right; font-variant-numeric: tabular-nums; }
+#inkPresets { display: flex; flex-wrap: wrap; gap: 6px; }
+#inkPresets button { max-width: 200px; overflow-wrap: anywhere; }
+#inkSensors { padding: 6px 0; }
 .ink-pop .ink-pen { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 4px 4px; color: var(--ink-pen); text-align: center; }
 .ink-pen .ink-sample { height: 40px; }
 .ink-pen span { font-size: 12px; color: var(--text); }
@@ -54,13 +139,19 @@
 .ink-sizes, .ink-colours { display: flex; gap: 6px; flex-wrap: wrap; }
 .ink-pop .ink-size { width: 44px; min-width: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 .ink-size svg { width: 24px; height: 24px; fill: var(--ink-pen); }
-.ink-pop .ink-colour { width: 44px; min-width: 44px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 50%; }
+.ink-pop .ink-colours { display: grid; grid-template-columns: repeat(auto-fit,minmax(53px,1fr)); gap: 3px; }
+.ink-colours strong { grid-column: 1/-1; font-size: 12px; padding-top: 5px; }
+.ink-pop .ink-colour { padding: 3px 0; display: inline-flex; flex-direction: column; gap: 3px; align-items: center; justify-content: center; border-radius: var(--r-sm); border: 2px solid transparent; }
+.ink-colour small { font: 11px/1.2 var(--font); }
+.ink-pop .ink-colour:hover { background: var(--surface-2); }
+.ink-palette .ink-sizes { flex: 1; display: grid; grid-template-columns: repeat(5,1fr); }
+.ink-palette .ink-sizes .ink-size { width: auto; min-width: 0; }
 .ink-colour span { width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--border-strong, var(--border)); }
 .ink-pop .ink-colour[aria-pressed="true"] { border: 2px solid var(--text); }
 .ink-preview { width: 100%; height: 64px; color: var(--ink-pen); background: var(--ink-paper); border: 1px solid var(--border); }
-.ink-papers { display: flex; gap: 4px; flex-wrap: wrap; }
-.ink-pop .ink-papers button { flex: 1 1 auto; text-align: center; }
-.ink-papers button[aria-pressed="true"], .ink-pop #inkFinger[aria-pressed="true"] { background: var(--accent-strong); color: var(--accent-ink); border-color: var(--accent-strong); }
+.ink-papers, .ink-layouts { display: flex; gap: 4px; flex-wrap: wrap; }
+.ink-pop .ink-papers button, .ink-pop .ink-layouts button { flex: 1 1 auto; text-align: center; }
+.ink-papers button[aria-pressed="true"], .ink-layouts button[aria-pressed="true"], .ink-pop #inkFinger[aria-pressed="true"], .ink-pop #inkHoverCursor[aria-pressed="true"] { background: var(--accent-strong); color: var(--accent-ink); border-color: var(--accent-strong); }
 .ink-menu-hint { font-size: 11px; color: var(--text-dim); }
 
 /* The desk: a scroller that owns every touch (the page decides what a
@@ -69,7 +160,65 @@
 .ink-scroll { position: absolute; inset: 0; overflow: auto; touch-action: none; overscroll-behavior: contain; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; outline: none; }
 .ink-view[data-tool="pen"] .ink-scroll { cursor: crosshair; }
 .ink-view[data-tool="eraser"] .ink-scroll { cursor: cell; }
-.ink-live { position: absolute; left: 0; top: 0; pointer-events: none; }
+.ink-view[data-tool="pan"] .ink-scroll { cursor: grab; }
+.ink-view[data-layout="canvas"] { --ink-rule: color-mix(in oklab, var(--text) 11%, transparent); }
+.ink-view[data-layout="canvas"] .ink-scroll { overflow: hidden; background: var(--ink-paper); }
+.ink-view[data-layout="canvas"] .ink-pages { padding: 0; gap: 0; width: 100%; height: 100%; min-width: 0; }
+.ink-view[data-space-pan="1"] .ink-scroll { cursor: grab; }
+.ink-view[data-panning="1"] .ink-scroll { cursor: grabbing; }
+.ink-live { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 4; }
+/* Local pen-tip hover indicator: GPU-composited transform-only layer so
+   moving a hovering pen never repaints the full-screen note canvases. */
+.ink-local-cursor { position: absolute; left: 0; top: 0; z-index: 5; pointer-events: none;
+  width: var(--lc-size, 14px); height: var(--lc-size, 14px);
+  margin-left: calc(var(--lc-size, 14px) / -2); margin-top: calc(var(--lc-size, 14px) / -2);
+  border-radius: 50%; box-sizing: border-box;
+  border: 1.8px solid var(--lc-color, var(--ink-cursor));
+  box-shadow: 0 0 0 1.5px var(--bg);
+  will-change: transform; }
+.ink-local-cursor[hidden] { display: none; }
+.ink-local-cursor::after { content: ''; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px;
+  margin: -2px 0 0 -2px; border-radius: 50%; background: var(--lc-color, var(--ink-cursor)); }
+.ink-local-cursor[data-tool="eraser"] { border-style: dashed; }
+.ink-local-cursor[data-tool="lasso"] { border-style: dotted; }
+.ink-local-cursor[data-tool="pan"] { border-width: 2px; }
+.ink-local-cursor[data-tool="text"] { width: 2px; height: 16px; margin-left: -1px; margin-top: -8px;
+  border: 0; border-radius: 0; background: var(--lc-color, var(--ink-cursor)); }
+.ink-local-cursor[data-tool="text"]::after { display: none; }
+:root[data-theme-mode="binary"] .ink-local-cursor { border: 1.5px solid #000; box-shadow: 0 0 0 1.5px #fff; }
+:root[data-theme-mode="binary"] .ink-local-cursor::after { width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px; background: #000; }
+:root[data-theme-mode="binary"] .ink-local-cursor[data-tool="text"] { background: #000; }
+.ink-canvas-wrap { position: absolute; inset: 0; overflow: hidden; }
+.ink-cam-layer { position: absolute; inset: 0; transform-origin: 0 0; will-change: transform; pointer-events: none; }
+.ink-board, .ink-canvas-svg, .ink-remote-board { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.ink-canvas-svg { z-index: 1; overflow: visible; }
+.ink-canvas-svg .ink-typed text { pointer-events: auto; }
+.ink-remote-board { z-index: 2; }
+.ink-canvas-wrap:has(.ink-remote-board[data-wet="1"]) .ink-empty { visibility: hidden; }
+/* Calm bottom-right canvas controls (zoom, Fit, Follow): kept clear of the
+   pen via watchHoles; solid lines and no shadow on e-ink. */
+.ink-hud { position: absolute; right: 12px; bottom: 12px; z-index: 10; display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-md, 8px); box-shadow: 0 4px 14px #0002; }
+.ink-hud[hidden], .ink-drawing-bar[hidden] { display: none; }
+.ink-drawing-preview { pointer-events: none; }
+svg.ink-drawing-preview { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ink-page:has(.ink-drawing-preview) .ink-empty, .ink-canvas-wrap:has(.ink-drawing-preview) .ink-empty { visibility: hidden; }
+.ink-drawing-bar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 11;
+  display: flex; gap: 3px; border: 1px solid var(--border); background: var(--bg); padding: 3px; border-radius: var(--r-md); }
+.ink-drawing-bar button { font: 13px var(--font); color: var(--text); background: transparent; border: 1px solid transparent;
+  border-radius: var(--r-sm); padding: 0 8px; min-height: 38px; }
+.ink-drawing-bar button:is(:hover,[aria-pressed="true"]) { border-color: currentColor; }
+.ink-drawing-bar button[data-drawing=apply] { background: var(--accent-strong); color: var(--accent-ink); }
+.ink-drawing-bar button:disabled { opacity: .55; }
+.ink-hud button { min-height: 34px; min-width: 34px; padding: 0 8px; border: 0; border-radius: var(--r-sm, 5px); background: transparent; color: var(--text); font: 12px/1 var(--font); font-variant-numeric: tabular-nums; }
+.ink-hud button:hover { background: var(--surface-2); }
+.ink-hud button#inkFollow, .ink-hud button#inkBackToInk { border: 1px solid var(--border); margin-right: 4px; padding: 0 10px; }
+.ink-hud button#inkFollow[aria-pressed="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--accent-ink); }
+.ink-hud button#inkZoomPct { min-width: 48px; }
+:root[data-theme-mode="binary"] .ink-hud { border: 2px solid #000; border-radius: 0; box-shadow: none; }
+:root[data-theme-mode="binary"] .ink-hud button { border-radius: 0; }
+:root[data-theme-mode="binary"] .ink-hud button#inkFollow[aria-pressed="true"] { background: #000; color: #fff; border-color: #000; }
+:root[data-theme-mode="binary"] .ink-hud button#inkBackToInk { border-color: #000; font-weight: 600; }
 .ink-pages { display: flex; flex-direction: column; align-items: center; gap: 18px; padding: 18px 0 40vh; min-width: max-content; margin: 0 auto; }
 .ink-page { position: relative; width: var(--ink-page-w, 800px); height: var(--ink-page-h, 1131px); flex: 0 0 auto;
   content-visibility: auto; contain-intrinsic-size: var(--ink-page-w, 800px) var(--ink-page-h, 1131px);
@@ -77,8 +226,9 @@
 :root[data-theme-mode="binary"] .ink-page { box-shadow: 0 0 0 1px #000; }
 .ink-sheet { display: block; width: 100%; height: 100%; overflow: hidden; }
 /* The ink: a canvas over the paper, the size of the page. */
-.ink-layer, .ink-remote { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ink-layer, .ink-remote, .ink-cursor-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .ink-remote { z-index: 1; }
+.ink-cursor-layer { z-index: 2; }
 .ink-page:has(.ink-remote:not([hidden])) .ink-empty { visibility: hidden; }
 .ink-paper-bg { fill: var(--ink-paper); }
 .ink-rule { stroke: var(--ink-rule); stroke-width: 1.2; fill: none; vector-effect: non-scaling-stroke; }
@@ -96,7 +246,8 @@
 .ink-sel canvas { display: block; width: 100%; height: 100%; }
 .ink-sel-bar { position: absolute; z-index: 3; display: flex; gap: 6px; padding: 4px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-md, 8px); box-shadow: 0 4px 14px #0002; }
 :root[data-theme-mode="binary"] .ink-sel-bar { border: 2px solid #000; border-radius: 0; box-shadow: none; }
-.ink-sel-bar button { min-height: 38px; padding: 0 12px; border: 1px solid var(--border); background: transparent; color: var(--text); font: inherit; }
+.ink-sel-bar { box-sizing: border-box; overflow-x: auto; white-space: nowrap; width: max-content; }
+.ink-sel-bar button { min-width: 36px; flex: none; min-height: 38px; padding: 0 8px; border: 1px solid var(--border); background: transparent; color: var(--text); font: inherit; }
 .ink-sel-bar button[data-sel="ask"] { font-weight: 600; border-color: var(--text); }
 .ink-sel-bar[hidden] { display: none; }
 /* Delete stands apart, at the end: a tap meant for Done never removes a page. */
@@ -132,3 +283,60 @@
 .note-kind-hint:empty { display: none; }
 :root[data-theme-mode="binary"] .note-kind-bar { color: #000; border-bottom: 2px solid #000; }
 :root[data-theme-mode="binary"] .note-kind-bar button { border: 2px solid #000; }
+
+/* Handwriting Tidy compare bar (Step 3a): mirrors .ink-drawing-bar's calm strip. */
+.ink-tidy-bar { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 12;
+  display: flex; align-items: center; gap: 3px; max-width: calc(100% - 16px); overflow-x: auto; white-space: nowrap;
+  border: 1px solid var(--border); background: var(--bg); padding: 3px; border-radius: var(--r-md, 8px); box-shadow: 0 4px 14px #0002; }
+.ink-tidy-bar[hidden] { display: none; }
+.ink-tidy-bar button { font: 13px var(--font); color: var(--text); background: transparent; border: 1px solid transparent;
+  border-radius: var(--r-sm, 5px); padding: 0 9px; min-height: 36px; flex: none; cursor: pointer; }
+.ink-tidy-bar button:hover, .ink-tidy-bar button[aria-pressed="true"] { border-color: currentColor; background: var(--surface-2); }
+.ink-tidy-bar button[data-tidy="keep"] { background: var(--accent-strong); color: var(--accent-ink); border-color: var(--accent-strong); }
+.ink-tidy-bar .ink-tidy-sep { width: 1px; height: 22px; background: var(--border); margin: 0 2px; flex: none; }
+:root[data-theme-mode="binary"] .ink-tidy-bar { border: 2px solid #000; border-radius: 0; box-shadow: none; }
+:root[data-theme-mode="binary"] .ink-tidy-bar button { border-radius: 0; }
+:root[data-theme-mode="binary"] .ink-tidy-bar button[aria-pressed="true"],
+:root[data-theme-mode="binary"] .ink-tidy-bar button[data-tidy="keep"] { background: #000; color: #fff; border-color: #000; }
+
+/* Semantic Handwriting Transcript panel (Step 2): quiet right drawer on desktop,
+   compact bottom sheet on narrow screens; strictly monochrome on binary e-ink. */
+.ink-sem-panel { position: absolute; top: 10px; right: 10px; bottom: 58px; z-index: 14;
+  width: min(360px, calc(100% - 20px)); display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--r-md, 8px);
+  box-shadow: 0 8px 26px #0003; font: 13px/1.45 var(--font); }
+.ink-sem-panel[hidden] { display: none; }
+.ink-sem-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.ink-sem-head strong { font-size: 13px; margin-right: auto; }
+.ink-sem-badge { font-size: 11px; padding: 2px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-dim); white-space: nowrap; }
+.ink-sem-badge[data-state="stale"] { color: var(--text); border-color: var(--text); }
+.ink-sem-head button, .ink-sem-foot button { min-height: 32px; padding: 0 9px; border: 1px solid var(--border); border-radius: var(--r-sm, 5px); background: transparent; color: var(--text); font: inherit; cursor: pointer; }
+.ink-sem-head button:hover, .ink-sem-foot button:hover { border-color: currentColor; background: var(--surface-2); }
+.ink-sem-head button[data-sem="read"] { background: var(--accent-strong); color: var(--accent-ink); border-color: var(--accent-strong); }
+.ink-sem-head button:disabled, .ink-sem-foot button:disabled { opacity: .45; cursor: default; }
+.ink-sem-body { flex: 1; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; overscroll-behavior: contain; }
+.ink-sem-summary { margin: 0; color: var(--text-dim); font-size: 12px; }
+.ink-sem-meta { font-size: 11px; color: var(--text-dim); }
+.ink-sem-lines { display: flex; flex-direction: column; gap: 4px; }
+.ink-sem-line { display: flex; align-items: flex-start; gap: 6px; width: 100%; text-align: left; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: var(--r-sm, 5px); background: var(--surface-1); color: var(--text); font: inherit; cursor: pointer; }
+.ink-sem-line:hover { border-color: var(--text); }
+.ink-sem-line .ink-sem-lid { font: 600 10px/1.4 var(--mono, monospace); color: var(--text-dim); padding-top: 2px; flex: none; }
+.ink-sem-line .ink-sem-ltext { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ink-sem-line .ink-sem-lkind { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-dim); flex: none; }
+.ink-sem-todos { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.ink-sem-edit { width: 100%; min-height: 96px; resize: vertical; box-sizing: border-box; padding: 8px;
+  border: 1px solid var(--border); border-radius: var(--r-sm, 5px); background: var(--surface-1); color: var(--text); font: 13px/1.5 var(--font); user-select: text; -webkit-user-select: text; }
+.ink-sem-foot { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); flex-shrink: 0; }
+.ink-hud button#inkTextPill { border: 1px solid var(--border); margin-right: 4px; padding: 0 9px; }
+.ink-hud button#inkTextPill[data-stale="1"] { font-weight: 600; }
+.ink-hud button#inkTextPill[hidden] { display: none; }
+:root[data-theme-mode="binary"] .ink-sem-panel { border: 2px solid #000; border-radius: 0; box-shadow: none; }
+:root[data-theme-mode="binary"] .ink-sem-head button,
+:root[data-theme-mode="binary"] .ink-sem-foot button,
+:root[data-theme-mode="binary"] .ink-sem-line,
+:root[data-theme-mode="binary"] .ink-sem-edit { border-color: #000; border-radius: 0; }
+:root[data-theme-mode="binary"] .ink-sem-head button[data-sem="read"] { background: #000; color: #fff; }
+@media (max-width: 680px) {
+  .ink-sem-panel { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; height: min(48dvh, 360px); }
+}

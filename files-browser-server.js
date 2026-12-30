@@ -2,7 +2,10 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-const SKIP = new Set(['.git', 'node_modules', '.direnv', 'target', '__pycache__', '.venv']);
+const SKIP = new Set([
+  '.git', 'node_modules', '.direnv', 'target', '__pycache__', '.venv', 'venv',
+  '.next', 'dist', 'build', '.cache', '.turbo', 'coverage', '.mypy_cache', '.pytest_cache',
+]);
 const inside = (root, file) => file === root || file.startsWith(root + path.sep);
 
 // `io` is how the disk is reached: this process's own file system, or a
@@ -29,6 +32,53 @@ async function browse(root, { dir = '', q = '', contents = false } = {}, io = NO
   const query = String(q).trim().toLowerCase();
   let visited = 0, bytes = 0, truncated = false;
   const deadline = Date.now() + 3000;
+  // Fast .gitignore-aware path search via actor's git.listFiles when available
+  // (avoids hitting the 12k raw-walk ceiling on 8k+ file monorepos).
+  if (query && typeof io.gitFiles === 'function') {
+    const subRel = path.relative(root, base).split(path.sep).join('/');
+    const listed = await io.gitFiles(root, subRel).catch(() => null);
+    if (Array.isArray(listed)) {
+      const seenDirs = new Set();
+      for (const rel of listed) {
+        if (entries.length >= 300 || Date.now() > deadline || bytes > 16 * 1024 * 1024) { truncated = true; break; }
+        visited++;
+        const parts = rel.split('/');
+        if (parts.some(p => SKIP.has(p))) continue;
+        // Also match directory names along the path when not doing content-only search.
+        if (!contents) {
+          for (let i = 1; i < parts.length; i++) {
+            const dRel = parts.slice(0, i).join('/');
+            if (seenDirs.has(dRel)) continue;
+            seenDirs.add(dRel);
+            if (dRel.toLowerCase().includes(query)) {
+              entries.push({ name: parts[i - 1], rel: dRel, path: path.join(root, dRel), directory: true, link: false, line: null, snippet: null });
+              if (entries.length >= 300) { truncated = true; break; }
+            }
+          }
+          if (truncated) break;
+        }
+        const full = path.join(root, rel);
+        let match = rel.toLowerCase().includes(query), line = null, snippet = null;
+        if (contents && !match) {
+          const stat = await io.stat(full).catch(() => null);
+          if (stat && stat.isFile() && stat.size <= 512 * 1024) {
+            bytes += stat.size;
+            const data = await io.readFile(full).catch(() => null);
+            if (data && !data.includes(0)) {
+              const lines = data.toString('utf8').split('\n');
+              const at = lines.findIndex(s => s.toLowerCase().includes(query));
+              if (at >= 0) { match = true; line = at + 1; snippet = lines[at].slice(0, 240); }
+            }
+          }
+        }
+        if (match) {
+          entries.push({ name: parts[parts.length - 1], rel, path: full, directory: false, link: false, line, snippet });
+        }
+      }
+      entries.sort((a, b) => Number(b.directory) - Number(a.directory) || a.rel.localeCompare(b.rel));
+      return { root, dir: subRel, entries, readme: null, truncated, searched: visited };
+    }
+  }
   async function walk(folder) {
     const names = await io.readdir(folder);
     names.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));

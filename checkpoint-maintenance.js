@@ -28,6 +28,7 @@ const KEEP_MS = () => Math.max(1, Number(process.env.CHATTERING_CHECKPOINT_KEEP_
 const SHARE_PER_ROUND = 0.25;
 const needsCompaction = r => r.pending_objects + r.pending_snapshots >= 1000 || r.pending_bytes >= 32 * MB
   || (r.packed_at === 0 && r.pending_objects + r.pending_snapshots > 0);
+const hasPendingWork = r => r.pending_objects > 0 || r.pending_snapshots > 0 || r.pending_bytes > 0 || r.packed_at === 0;
 const HEX40 = /^[0-9a-f]{40}$/, HEX64 = /^[0-9a-f]{64}$/;
 const tick = () => new Promise(r => setImmediate(r));
 
@@ -337,7 +338,10 @@ async function maintain(store, { now = Date.now(), keepMs = KEEP_MS(), force = f
     report.beforeMB = +(start.total / MB).toFixed(1);
     await migrateManifests(store, hold, report);
     for (const r of store.db.prepare('SELECT * FROM checkpoint_roots ORDER BY root').all()) {
-      if (!force && !needsCompaction(r) && start.total < start.high) continue;
+      // Over budget: compact any repo that actually accumulated loose/pending work
+      // since its last pack, but never re-pack already-packed repos with zero
+      // pending objects (doing so burned ~9 s every cycle when protectedOverBudget).
+      if (!force && !needsCompaction(r) && !(start.total >= start.high && hasPendingWork(r))) continue;
       try { await compactRoot(store, r.root, hold, report); }
       catch (e) { report.errors.push(`${r.root}: ${e.message}`); if (!hold.held()) throw e; }
     }

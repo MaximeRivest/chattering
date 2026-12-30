@@ -68,7 +68,7 @@ const hashOf = lines => crypto.createHash('sha256').update(lines.join('\n')).dig
 function appFilter(rel) {
   const top = rel.split('/')[0];
   if (rel === top) return APP_FILE.test(rel);
-  if (top === 'vendor') return /\.(?:js|mjs)$/.test(rel);
+  if (top === 'vendor') return /\.(?:js|mjs)$/.test(rel) || rel === 'vendor/pdfjs/6.3.289/web/standard_fonts/LiberationSans-Regular.ttf';
   return APP_DIRS.includes(top) && !/(^|\/)(test|node_modules)(\/|$)/.test(rel);
 }
 

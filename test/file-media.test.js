@@ -15,7 +15,13 @@ async function fixture(t) {
   return { dir, abs, stat: await fs.stat(abs) };
 }
 test('media types are explicit, case-insensitive and never expose arbitrary active files', () => {
-  for (const [ext, kind] of [['JPEG', 'image'], ['avif', 'image'], ['ico', 'image'], ['MP4', 'video'], ['mov', 'video'], ['webm', 'video'], ['PDF', 'pdf']]) assert.equal(mediaKind('/tmp/x.' + ext), kind);
+  for (const [ext, kind] of [
+    ['JPEG', 'image'], ['avif', 'image'], ['ico', 'image'],
+    ['MP4', 'video'], ['mov', 'video'], ['webm', 'video'],
+    ['WAV', 'audio'], ['mp3', 'audio'], ['ogg', 'audio'], ['oga', 'audio'], ['opus', 'audio'], ['m4a', 'audio'], ['aac', 'audio'], ['flac', 'audio'], ['weba', 'audio'],
+    ['PDF', 'pdf'],
+  ]) assert.equal(mediaKind('/tmp/x.' + ext), kind);
+  assert.equal(mediaType('/tmp/x.WAV'), 'audio/wav');
   for (const ext of ['html', 'svg', 'js', 'exe', 'txt']) assert.equal(mediaType('/tmp/x.' + ext), null);
 });
 test('single byte ranges: open, closed, suffix, clipped, empty and invalid', () => {
@@ -70,6 +76,7 @@ test('preview grants constrain type, traversal, symlinks, expiry, capacity and r
   const root = path.join(dir, 'site'); await fs.mkdir(root);
   await fs.writeFile(path.join(root, 'index.html'), '<h1>Hello</h1>');
   await fs.writeFile(path.join(root, 'site.css'), 'body{color:red}');
+  await fs.writeFile(path.join(root, 'tone.wav'), 'RIFF....WAVE');
   await fs.writeFile(path.join(root, 'secret.js'), 'secret');
   await fs.writeFile(path.join(dir, 'outside.css'), 'outside');
   await fs.symlink(path.join(dir, 'outside.css'), path.join(root, 'escape.css'));
@@ -77,6 +84,7 @@ test('preview grants constrain type, traversal, symlinks, expiry, capacity and r
   const grant = grants.create({ abs: path.join(root, 'index.html') });
   assert.match(grant.token, /^[a-f0-9]{64}$/);
   assert.equal((await grants.resolve(grant.token, 'site.css')).mime, 'text/css; charset=utf-8');
+  assert.equal((await grants.resolve(grant.token, 'tone.wav')).mime, 'audio/wav');
   for (const file of ['../outside.css', 'escape.css', 'secret.js', 'index.html', '/etc/passwd', 'a\\b.css', '\0.css']) await assert.rejects(grants.resolve(grant.token, file));
   assert.throws(() => grants.create({ abs: path.join(root, 'second.html') }), /Too many/);
   now = 101; await assert.rejects(grants.resolve(grant.token, 'site.css'), /expired/);

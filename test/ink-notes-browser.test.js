@@ -21,7 +21,7 @@ test('handwritten notes: make, write, erase, undo, save, merge, reopen', { timeo
   // One tap: a file, open, kept in the side list. (The test's folder is not a
   // project, so the note goes to the notes folder; a project's go to its
   // documents/notes/, see ink-notes.test.js.)
-  const file = await run(`InkNotes.create('')`);
+  const file = await run(`InkNotes.create('', { layout: 'pages' })`);
   await until(`!!document.querySelector('.ink-view .ink-page') && $('docStatus').textContent==='Saved'`, 'the note opens');
   assert.ok(file && fs.existsSync(file), 'the note is a file');
   assert.equal(path.basename(path.dirname(file)), 'notes');

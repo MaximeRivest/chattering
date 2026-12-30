@@ -115,6 +115,14 @@ const DEFAULT_SETTINGS = {
   // looks at is one call. provider/model: the model that writes them, best a
   // small fast one; empty: the model above (notes and titles).
   plainSteps: { on: false, provider: '', model: '' },
+  // Step Ribbon (v2/brain/step-ribbon.js): minimalist 1-to-1 colored step
+  // ribbon with two-pass plain-English story, AI checkup tag, and annotated
+  // diffs. Off until the owner turns it on (individuals can still toggle it
+  // in any v2 conversation). Empty model follows the model above.
+  stepRibbon: { on: false, provider: '', model: '', thinking: 'low' },
+  // Ranked favorite targets for cross-harness delegation ("best model",
+  // "best 3 models", etc.). Each entry: { agent, account, model, effort, label }.
+  delegationFavorites: [],
   // Summaries of conversations attached to another one (design/110,
   // context-finder.js). provider/model (or harness/model): the model that
   // writes them, best a small fast one; empty: the model above.
@@ -196,6 +204,9 @@ const DEFAULT_SETTINGS = {
   // when asked to share), 'agent' (its own claude.ai pages only). Pages it
   // publishes to claude.ai are shown here too in every case.
   liveTerminal: { agents: { claude: 'always', pi: 'choose', codex: 'choose', agy: 'choose', muse: 'always' }, agyBoxV1: true, idleMinutes: 30, record: true, args: { claude: [], pi: [], codex: [], agy: [], muse: [] }, artifacts: 'chattering' },
+  // Meetings & voice clusters (design/117): dual-track local capture, Parakeet
+  // transcription, Sortformer + TitaNet clustering, Granola-style enhancement.
+  meetings: { autoRecord: true, keepAudio: true, autoEnhance: true, refineTranscript: true, defaultRecipe: 'general', preBufferSec: 60 },
 };
 
 // What an install from before version 2 ran on without having saved it:
@@ -272,7 +283,7 @@ function normalizeServiceUrl(raw, { keepPath = true } = {}) {
   return keepPath ? s : s.replace(/\/+$/, '');
 }
 const VOICE_NAME = /^[\w.:-]{1,64}$/;
-const MODEL_NAME = /^[\w./:@-]{1,200}$/;
+const MODEL_NAME = /^[\w./:@~-]{1,200}$/;
 
 // A reason to refuse a settings change, or null. Only the fields a person
 // types by hand are checked; everything else is normalized as before.
@@ -489,6 +500,13 @@ function normalizePlainSteps(raw) {
   return { on: src.on === true, ...normalizeModelChoice(src) };
 }
 
+function normalizeStepRibbon(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const choice = normalizeModelChoice(src, { allowThinking: true });
+  const thinking = THINKING_LEVELS.includes(src.thinking) ? src.thinking : (choice.thinking || 'low');
+  return { on: src.on === true, ...choice, thinking };
+}
+
 function normalizeAiCommands(raw) {
   return normalizeModelChoice(raw, { allowThinking: true });
 }
@@ -547,6 +565,7 @@ function normalizeSettings(input) {
   const simplifyAnswers = src.simplifyAnswers !== false;
   const simplifyPrompt = typeof src.simplifyPrompt === 'string' && src.simplifyPrompt.trim() ? src.simplifyPrompt : DEFAULT_SIMPLIFY_PROMPT;
   const plainSteps = normalizePlainSteps(src.plainSteps);
+  const stepRibbon = normalizeStepRibbon(src.stepRibbon);
   const contextSummary = normalizeModelChoice(src.contextSummary);
   const aiCommands = normalizeAiCommands(src.aiCommands);
   const autoResumeNetwork = src.autoResumeNetwork === true;
@@ -569,6 +588,8 @@ function normalizeSettings(input) {
   const anywhere = normalizeAnywhere(src.anywhere);
   const publicLinks = normalizePublicLinks(src.publicLinks);
   const liveTerminal = normalizeLiveTerminal(src.liveTerminal);
+  const meetings = normalizeMeetings(src.meetings);
+  const delegationFavorites = normalizeDelegationFavorites(src.delegationFavorites);
   // A non-Pi harness needs a valid model id; Pi needs both provider & model.
   const nonPi = rawHarness !== 'pi' && src.usePiDefault !== true && MODEL_NAME.test(model);
   const harness = nonPi ? rawHarness : 'pi';
@@ -606,6 +627,7 @@ function normalizeSettings(input) {
     simplifyAnswers,
     simplifyPrompt,
     plainSteps,
+    stepRibbon,
     contextSummary,
     aiCommands,
     planReserve,
@@ -628,6 +650,51 @@ function normalizeSettings(input) {
     anywhere,
     publicLinks,
     liveTerminal,
+    meetings,
+    delegationFavorites,
+  };
+}
+
+const DELEGATION_HARNESSES = new Set(['pi', 'agy', 'claude', 'codex', 'muse']);
+const DELEGATION_EFFORTS = new Set(['quick', 'normal', 'deep', 'max']);
+function normalizeDelegationFavorites(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rawAgent = String(item.agent || item.harness || '').trim().toLowerCase();
+    const agent = rawAgent === 'antigravity' ? 'agy'
+      : rawAgent === 'claude-code' ? 'claude'
+      : rawAgent === 'openai-codex' ? 'codex'
+      : rawAgent === 'muse-code' ? 'muse'
+      : rawAgent;
+    if (!DELEGATION_HARNESSES.has(agent)) continue;
+    const account = normalizeAccount(item.account);
+    const model = String(item.model || item.modelId || '').trim().slice(0, 200);
+    if (!model) continue;
+    const effortRaw = String(item.effort || 'normal').trim().toLowerCase();
+    const effort = DELEGATION_EFFORTS.has(effortRaw) ? effortRaw : 'normal';
+    const label = String(item.label || '').trim().slice(0, 120);
+    const key = `${agent}|${account}|${model}|${effort}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ agent, account, model, effort, ...(label ? { label } : {}) });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+const MEETING_RECIPES = ['general', 'engineering', 'one_on_one', 'discovery', 'standup'];
+function normalizeMeetings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const pre = Math.round(Number(src.preBufferSec));
+  return {
+    autoRecord: src.autoRecord !== false,
+    keepAudio: src.keepAudio !== false,
+    autoEnhance: src.autoEnhance !== false,
+    defaultRecipe: MEETING_RECIPES.includes(src.defaultRecipe) ? src.defaultRecipe : DEFAULT_SETTINGS.meetings.defaultRecipe,
+    preBufferSec: Number.isFinite(pre) && pre >= 10 && pre <= 180 ? pre : DEFAULT_SETTINGS.meetings.preBufferSec,
   };
 }
 
@@ -810,6 +877,7 @@ module.exports = {
   normalizeUsageBilling,
   normalizeMachines,
   normalizeSettings,
+  normalizeDelegationFavorites,
   normalizeGuestLimits,
   buildPiArgs,
   modelLabel,

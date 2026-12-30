@@ -44,7 +44,11 @@ function stateDirsForAgent(agentId, env = process.env) {
   const h = homeDir(env);
   const xdg = (k, fallback) => (env && env[k] && path.isAbsolute(env[k]) ? env[k] : path.join(h, fallback));
   if (agentId === 'agy') return [path.join(h, '.gemini')];
-  if (agentId === 'claude') return [path.join(h, '.claude'), path.join(h, '.claude.json')];
+  if (agentId === 'claude') {
+    const dirs = [path.join(h, '.claude'), path.join(h, '.claude.json')];
+    if (env && env.CLAUDE_CONFIG_DIR) dirs.push(env.CLAUDE_CONFIG_DIR);
+    return dirs;
+  }
   if (agentId === 'codex') return [env.CODEX_HOME || path.join(h, '.codex')];
   if (agentId === 'pi') return [env.PI_CODING_AGENT_DIR || path.join(h, '.pi')];
   if (agentId === 'muse') {
@@ -169,10 +173,14 @@ function wrapCommand(bin, args, {
     if (runtimeDir) bwrapArgs.push('--tmpfs', runtimeDir);
 
     const hidden = p => p === '/tmp' || p.startsWith('/tmp/') || (runtimeDir && (p === runtimeDir || p.startsWith(runtimeDir + '/')));
-    for (const dir of [...new Set([cwd, path.dirname(bin), ...extraReadable].filter(Boolean))]) {
-      if (hidden(dir) && exists(dir)) bwrapArgs.push('--ro-bind', dir, dir);
+    const caFiles = env
+      ? [env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE, env.REQUESTS_CA_BUNDLE, env.CURL_CA_BUNDLE].filter(Boolean)
+      : [];
+    for (const p of [...new Set([cwd, path.dirname(bin), ...extraReadable, ...caFiles].filter(Boolean))]) {
+      if (hidden(p) && exists(p)) bwrapArgs.push('--ro-bind', p, p);
     }
-    const writable = expandWritablePaths([...stateDirsForAgent(agentId, env), ...extraWritable], { agentId, env });
+    const bindSources = (binds || []).map(pair => pair && pair[0]).filter(Boolean);
+    const writable = expandWritablePaths([...stateDirsForAgent(agentId, env), ...extraWritable, ...bindSources], { agentId, env });
     for (const dir of writable) {
       if (exists(dir)) bwrapArgs.push('--bind', dir, dir);
     }

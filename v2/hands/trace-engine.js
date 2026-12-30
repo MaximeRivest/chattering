@@ -26,6 +26,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { normalizeUsage, inferModelContextWindow } = require('../protocol/schema.js');
 const agyTranscript = require('./adapters/agy-transcript.js');
+const agyWireFilter = require('./adapters/agy-wire-filter.js');
+const { homeDir } = require('./sandbox.js');
 
 const MAX_INLINE_CONTENT_CHARS = 24000;
 const MAX_CACHE_ENTRIES = 6;
@@ -1335,17 +1337,161 @@ function buildClaudeCallView(parsed, entryIdx, format = 'native') {
 }
 
 // ============================================================================
-// 2. ANTIGRAVITY — Full Verbatim gen_metadata Prompt + Google Token Tree!
+// 2. ANTIGRAVITY — Verbatim Post-Proxy Wire Capture + gen_metadata Fallback!
 // ============================================================================
-function loadAgySessionTrace(nativePath, { modelId = '' } = {}) {
-  if (!nativePath || !fs.existsSync(nativePath)) return null;
-  const walPath = nativePath + '-wal';
-  const sig = fileSig(nativePath, [walPath]);
-  const cached = cacheGet('agy:' + nativePath, sig);
+function parseXmlTopSections(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return [];
+  const out = [];
+  const re = /<([a-z][a-z0-9_-]{1,40})(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi;
+  let cursor = 0;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const pre = raw.slice(cursor, m.index).trim();
+    if (pre) out.push({ name: 'text', label: 'System text', text: pre });
+    const tag = String(m[1] || 'section');
+    out.push({ name: tag, label: `<${tag}>`, text: m[0] });
+    cursor = m.index + m[0].length;
+  }
+  const tail = raw.slice(cursor).trim();
+  if (tail) out.push({ name: 'text', label: 'System text', text: tail });
+  return out;
+}
+
+function loadAgyWireTraceFile(wireTracePath, { defaultModel = '', contextWindow = 0 } = {}) {
+  if (!wireTracePath || !fs.existsSync(wireTracePath)) return [];
+  const shapes = new Map();
+  const blobs = new Map();
+  const calls = [];
+  const responses = new Map();
+  try {
+    const raw = fs.readFileSync(wireTracePath, 'utf8');
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      let rec;
+      try { rec = JSON.parse(line); } catch { continue; }
+      if (!rec || typeof rec !== 'object') continue;
+      if (rec.type === 'wire-shape' && rec.hash) shapes.set(rec.hash, rec);
+      else if (rec.type === 'wire-blob' && rec.hash) blobs.set(rec.hash, rec.item);
+      else if (rec.type === 'wire-call') calls.push(rec);
+      else if (rec.type === 'wire-response' && rec.seq != null) responses.set(rec.seq, rec);
+    }
+  } catch {
+    return [];
+  }
+
+  let prevCtx = 0;
+  return calls.map(wc => {
+    const shape = shapes.get(wc.shapeHash) || {};
+    const systemKey = shape.systemKey || 'systemInstruction';
+    const contents = (wc.contentHashes || []).map(h =>
+      blobs.has(h) ? cloneJson(blobs.get(h)) : { role: 'user', parts: [{ text: `[unresolved wire blob ${String(h).slice(0, 12)}]` }] }
+    );
+    const reqMap = { ...(wc.reqExtra ? cloneJson(wc.reqExtra) : {}) };
+    if (shape.system !== undefined) reqMap[systemKey] = cloneJson(shape.system);
+    if (shape.tools !== undefined) reqMap.tools = cloneJson(shape.tools);
+    reqMap.contents = contents;
+
+    const reqPayload = {};
+    for (const k of Array.isArray(wc.reqKeyOrder) ? wc.reqKeyOrder : Object.keys(reqMap)) {
+      if (Object.prototype.hasOwnProperty.call(reqMap, k)) reqPayload[k] = reqMap[k];
+    }
+    for (const k of Object.keys(reqMap)) {
+      if (!Object.prototype.hasOwnProperty.call(reqPayload, k)) reqPayload[k] = reqMap[k];
+    }
+
+    let payload;
+    if (wc.hasRequestEnvelope) {
+      const topMap = { ...(wc.topExtra ? cloneJson(wc.topExtra) : {}), request: reqPayload };
+      payload = {};
+      for (const k of Array.isArray(wc.topKeyOrder) ? wc.topKeyOrder : Object.keys(topMap)) {
+        if (Object.prototype.hasOwnProperty.call(topMap, k)) payload[k] = topMap[k];
+      }
+      for (const k of Object.keys(topMap)) {
+        if (!Object.prototype.hasOwnProperty.call(payload, k)) payload[k] = topMap[k];
+      }
+    } else {
+      payload = reqPayload;
+    }
+
+    const digestVerified = Boolean(wc.requestDigest && sha256Canon(payload) === wc.requestDigest);
+    const wr = responses.get(wc.seq) || null;
+    const effModel = wc.model || (wr && wr.modelVersion) || defaultModel || 'Antigravity';
+    const effWin = contextWindow || inferModelContextWindow(effModel, 'agy');
+    let usage = null;
+    if (wr && wr.usageMetadata && typeof wr.usageMetadata === 'object') {
+      const um = wr.usageMetadata;
+      const promptTok = Number(um.promptTokenCount || 0);
+      const cachedTok = Number(um.cachedContentTokenCount || 0);
+      const outTok = Number(um.candidatesTokenCount || 0);
+      const thinkTok = Number(um.thoughtsTokenCount || 0);
+      if (promptTok > 0 || outTok > 0) {
+        usage = normalizeUsage({
+          contextTokens: promptTok,
+          contextWindow: effWin,
+          inputNew: Math.max(0, promptTok - cachedTok),
+          cacheRead: cachedTok,
+          cacheWrite: 0,
+          output: outTok,
+          thinking: thinkTok,
+        }, { agentId: 'agy', modelId: effModel, contextWindow: effWin, prevContextTokens: prevCtx || null, source: 'agy-wire' });
+        if (usage && usage.contextTokens > 0) prevCtx = usage.contextTokens;
+      }
+    }
+
+    return {
+      seq: wc.seq,
+      at: wc.at || null,
+      method: wc.method || 'POST',
+      url: wc.url || 'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
+      headers: wc.headers || {},
+      model: effModel,
+      requestId: wc.requestId || '',
+      stepIdx: Number.isInteger(wc.stepIdx) ? wc.stepIdx : null,
+      hasRequestEnvelope: Boolean(wc.hasRequestEnvelope),
+      systemKey,
+      shapeHash: wc.shapeHash || null,
+      contentHashes: Array.isArray(wc.contentHashes) ? wc.contentHashes : [],
+      requestDigest: wc.requestDigest || null,
+      digestVerified,
+      bodyBytes: Number(wc.bodyBytes || 0),
+      payload,
+      reqPayload,
+      usage,
+      response: wr
+        ? {
+            status: wr.status != null ? wr.status : null,
+            headers: wr.headers ? redactHeaders(wr.headers) : null,
+            modelVersion: wr.modelVersion || null,
+            stopReason: wr.finishReason || null,
+            usage: usage ? {
+              input_tokens: usage.inputNew,
+              cache_read_tokens: usage.cacheRead,
+              output_tokens: usage.output,
+              thinking_tokens: usage.thinking || 0,
+            } : null,
+          }
+        : null,
+    };
+  });
+}
+
+function loadAgySessionTrace(nativePath, { modelId = '', nativeSessionId = '', env = process.env } = {}) {
+  const hasDb = Boolean(nativePath && fs.existsSync(nativePath));
+  const sessionId = String(nativeSessionId || (nativePath ? path.basename(nativePath, '.db') : '')).trim();
+  const cacheRoot = (env && env.XDG_CACHE_HOME) || path.join(homeDir(env), '.cache');
+  const wireTracePath = sessionId ? agyWireFilter.wireTracePathFor(cacheRoot, sessionId) : null;
+  const hasWire = Boolean(wireTracePath && fs.existsSync(wireTracePath));
+  if (!hasDb && !hasWire) return null;
+
+  const walPath = hasDb ? (nativePath + '-wal') : null;
+  const cacheKey = 'agy:' + (nativePath || wireTracePath);
+  const sig = fileSig(hasDb ? nativePath : wireTracePath, [walPath, hasDb ? wireTracePath : null].filter(Boolean));
+  const cached = cacheGet(cacheKey, sig);
   if (cached) return cached;
 
-  const parsed = agyTranscript.parseAgyConversation(nativePath, { includeAllSystem: true });
-  const fullGm = agyTranscript.readFullGenMetadata(nativePath);
+  const parsed = hasDb ? agyTranscript.parseAgyConversation(nativePath, { includeAllSystem: true }) : { messages: [], meta: {} };
+  const fullGm = hasDb ? agyTranscript.readFullGenMetadata(nativePath) : null;
   const agyMeta = (parsed.meta && parsed.meta.agy) || {};
   const model = (fullGm && fullGm.model) || agyMeta.model || modelId || 'Antigravity';
   const concreteModel = (fullGm && fullGm.concreteModel) || agyMeta.concreteModel || null;
@@ -1403,6 +1549,79 @@ function loadAgySessionTrace(nativePath, { modelId = '' } = {}) {
     }
   }
 
+  // Load verbatim post-proxy wire captures written by agy-wire-filter.js
+  const wireCalls = hasWire ? loadAgyWireTraceFile(wireTracePath, { defaultModel: concreteModel || model, contextWindow }) : [];
+  if (wireCalls.length) {
+    const dbCallEntries = entries.filter(e => e.kind === 'call');
+    const matchedDb = new Set();
+    const unmatchedWire = [];
+
+    // 1. Exact stepIdx pairing when agy's requestId includes the step index
+    for (const wc of wireCalls) {
+      let hit = null;
+      if (wc.stepIdx != null) {
+        hit = dbCallEntries.find(e => !matchedDb.has(e) && e.stepIdx === wc.stepIdx)
+          || dbCallEntries.find(e => !matchedDb.has(e) && e.stepIdx != null && Math.abs(e.stepIdx - wc.stepIdx) <= 1);
+      }
+      if (hit) {
+        matchedDb.add(hit);
+        hit.wireCall = wc;
+        hit.digestVerified = wc.digestVerified;
+        hit.requestDigest = wc.requestDigest;
+        if (!hit.usage && wc.usage) hit.usage = wc.usage;
+        if (wc.model) hit.model = wc.model;
+      } else {
+        unmatchedWire.push(wc);
+      }
+    }
+
+    // 2. Tail-pair remaining wire calls with unmatched DB calls, or append as standalone wire calls
+    const remainingDb = dbCallEntries.filter(e => !matchedDb.has(e));
+    if (unmatchedWire.length && remainingDb.length) {
+      const pairCount = Math.min(unmatchedWire.length, remainingDb.length);
+      const dbStart = remainingDb.length - pairCount;
+      for (let i = 0; i < pairCount; i++) {
+        const hit = remainingDb[dbStart + i];
+        const wc = unmatchedWire[i];
+        hit.wireCall = wc;
+        hit.digestVerified = wc.digestVerified;
+        hit.requestDigest = wc.requestDigest;
+        if (!hit.usage && wc.usage) hit.usage = wc.usage;
+        if (wc.model) hit.model = wc.model;
+      }
+      for (let i = pairCount; i < unmatchedWire.length; i++) {
+        const wc = unmatchedWire[i];
+        entries.push({
+          kind: 'call',
+          id: `agy-wire-${wc.seq}`,
+          stepIdx: wc.stepIdx,
+          model: wc.model || concreteModel || model,
+          ts: wc.at,
+          label: `Wire call #${wc.seq}`,
+          usage: wc.usage,
+          wireCall: wc,
+          digestVerified: wc.digestVerified,
+          requestDigest: wc.requestDigest,
+        });
+      }
+    } else {
+      for (const wc of unmatchedWire) {
+        entries.push({
+          kind: 'call',
+          id: `agy-wire-${wc.seq}`,
+          stepIdx: wc.stepIdx,
+          model: wc.model || concreteModel || model,
+          ts: wc.at,
+          label: `Wire call #${wc.seq}`,
+          usage: wc.usage,
+          wireCall: wc,
+          digestVerified: wc.digestVerified,
+          requestDigest: wc.requestDigest,
+        });
+      }
+    }
+  }
+
   // If DB has gen_metadata with full prompt but steps had no usage rows yet, add synthetic call
   if (!entries.some(e => e.kind === 'call') && fullGm && fullGm.hasFullPrompt) {
     entries.push({
@@ -1416,31 +1635,43 @@ function loadAgySessionTrace(nativePath, { modelId = '' } = {}) {
     });
   }
 
+  const lastWireCall = [...entries].reverse().find(e => e.kind === 'call' && e.wireCall)?.wireCall || null;
+  const effModel = (lastWireCall && lastWireCall.model) || model;
+  const effConcrete = (lastWireCall && lastWireCall.model) || concreteModel;
+  const effWin = contextWindow || inferModelContextWindow(effConcrete || effModel, 'agy');
+  const wireToolNames = lastWireCall && lastWireCall.reqPayload && Array.isArray(lastWireCall.reqPayload.tools)
+    ? lastWireCall.reqPayload.tools.flatMap(t => (t && Array.isArray(t.functionDeclarations) ? t.functionDeclarations.map(f => f && f.name).filter(Boolean) : []))
+    : null;
+
   const result = {
     harness: 'agy',
-    model,
-    concreteModel,
-    contextWindow,
+    model: effModel,
+    concreteModel: effConcrete,
+    contextWindow: effWin,
     maxOutput,
     costUsd: 0,
     parsed,
     fullGm,
     entries,
     compactions,
+    hasWireTrace: wireCalls.length > 0,
     manifest: (() => {
       const base = agyMeta.manifest || (fullGm && fullGm.manifest) || null;
-      if (!base && !(fullGm && fullGm.tools && fullGm.tools.length)) return null;
+      const toolList = (wireToolNames && wireToolNames.length)
+        ? wireToolNames
+        : (fullGm && fullGm.tools && fullGm.tools.length ? fullGm.tools.map(t => t.name) : null);
+      if (!base && !toolList) return null;
       return {
         ...(base || {}),
-        ...(fullGm && fullGm.tools && fullGm.tools.length ? { tools: fullGm.tools.map(t => t.name) } : {}),
+        ...(toolList ? { tools: toolList } : {}),
       };
     })(),
   };
-  cacheSet('agy:' + nativePath, sig, result);
+  cacheSet(cacheKey, sig, result);
   return result;
 }
 
-function buildAgyGeminiRestPayload(fullGm, wireMsgs, { model, maxOutput }) {
+function buildAgyGeminiRestPayload(fullGm, wireMsgs, { model, maxOutput, ctxDir = null }) {
   const toolNameByCallId = new Map();
   for (const m of wireMsgs) {
     for (const tc of m.toolCalls || []) {
@@ -1450,11 +1681,61 @@ function buildAgyGeminiRestPayload(fullGm, wireMsgs, { model, maxOutput }) {
 
   const contents = [];
   const wireMsgToContentIdx = new Map();
+  const hydratedByMsgIdx = new Map();
+  const hydrationPlan = ctxDir
+    ? agyWireFilter.planAgyHydration(
+        wireMsgs.map(m => ({
+          isUser: m.roleCode === 1,
+          parts: m.roleCode === 1 ? [{ text: m.text || '' }] : null,
+        })),
+        id => agyWireFilter.loadHydrationPayload(ctxDir, id),
+      )
+    : { byEntry: new Map(), hydratedIds: [], missingIds: [] };
+  const hydratedIds = hydrationPlan.hydratedIds;
+  const missingHydrationIds = hydrationPlan.missingIds;
+
   for (let i = 0; i < wireMsgs.length; i++) {
     const m = wireMsgs[i];
     if (m.roleCode === 1) {
-      wireMsgToContentIdx.set(i, { contentIdx: contents.length, partIdx: 0 });
-      contents.push({ role: 'user', parts: [{ text: m.text || '' }] });
+      const rawText = m.text || '';
+      const plan = hydrationPlan.byEntry.get(i);
+
+      if (plan) {
+        const prefixStartIdx = contents.length;
+        for (const pre of plan.prefixItems) contents.push(pre);
+        const prefixEndIdx = contents.length;
+        const userParts = [];
+        for (const cp of plan.contextPartItems) userParts.push({ text: cp.text });
+        for (const img of plan.inlineImageItems) {
+          userParts.push({
+            inlineData: {
+              mimeType: img.mimeType || 'image/png',
+              data: String(img.data),
+            },
+          });
+        }
+        const cleanedText = agyWireFilter.stripContextSentinelsFromText(rawText, plan.loadedIdSet);
+        const cleanedPartIdx = userParts.length;
+        userParts.push({ text: cleanedText });
+
+        const userContentIdx = contents.length;
+        contents.push({ role: 'user', parts: userParts });
+        wireMsgToContentIdx.set(i, { contentIdx: userContentIdx, partIdx: null });
+        hydratedByMsgIdx.set(i, {
+          ctxIds: [...plan.loadedIdSet],
+          prefixStartIdx,
+          prefixEndIdx,
+          prefixItems: plan.prefixItems,
+          contextPartItems: plan.contextPartItems,
+          inlineImageItems: plan.inlineImageItems,
+          userContentIdx,
+          cleanedPartIdx,
+          cleanedText,
+        });
+      } else {
+        wireMsgToContentIdx.set(i, { contentIdx: contents.length, partIdx: 0 });
+        contents.push({ role: 'user', parts: [{ text: rawText }] });
+      }
     } else if (m.roleCode === 2) {
       const parts = [];
       if (m.thinking) {
@@ -1517,7 +1798,7 @@ function buildAgyGeminiRestPayload(fullGm, wireMsgs, { model, maxOutput }) {
       thinkingConfig: { includeThoughts: true },
     },
   };
-  return { body, wireMsgToContentIdx };
+  return { body, wireMsgToContentIdx, hydratedByMsgIdx, hydratedIds, missingHydrationIds };
 }
 
 function buildAgyNativePromptPayload(fullGm, wireMsgs, { model, concreteModel, maxOutput, contextWindow }) {
@@ -1561,12 +1842,472 @@ function buildAgyNativePromptPayload(fullGm, wireMsgs, { model, concreteModel, m
   };
 }
 
-function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
+function buildAgyVerbatimWireCallView(parsed, call, prevCall, safeIdx, format) {
+  const wc = call.wireCall;
+  const fullGm = parsed.fullGm;
+  const hasSnapshot = Boolean(fullGm && fullGm.hasFullPrompt);
+  const useEnvelope = format !== 'gemini-rest';
+  const payload = useEnvelope ? wc.payload : wc.reqPayload;
+  const reqBody = wc.reqPayload || {};
+  const reqPrefix = useEnvelope && wc.hasRequestEnvelope ? ['request'] : [];
+  const siKey = wc.systemKey || 'systemInstruction';
+
+  const http = {
+    method: wc.method || 'POST',
+    url: wc.url || 'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
+    apiFormat: useEnvelope ? 'google-cloudcode-v1internal' : 'google-generative-ai',
+    headers: redactHeaders(wc.headers || {}),
+  };
+
+  const sections = [];
+
+  // 1. Exact post-proxy System Prompt (parsed directly from verbatim wire bytes!)
+  const si = reqBody[siKey];
+  const siParts = si && Array.isArray(si.parts) ? si.parts : [];
+  if (siParts.length) {
+    const sysChildren = [];
+    const sysTextPieces = [];
+    for (let pi = 0; pi < siParts.length; pi++) {
+      const part = siParts[pi];
+      const txt = part && typeof part.text === 'string' ? part.text : '';
+      if (!txt) continue;
+      sysTextPieces.push(txt);
+      const xmlSecs = parseXmlTopSections(txt);
+      const partPath = [...reqPrefix, siKey, 'parts', pi];
+      if (xmlSecs.length) {
+        for (let xi = 0; xi < xmlSecs.length; xi++) {
+          const xs = xmlSecs[xi];
+          const clipX = clipInline(xs.text);
+          sysChildren.push({
+            id: `sys:p${pi}:${xi}:${xs.name}`,
+            kind: xs.name === 'user_rules' || xs.name === 'chattering' ? 'context' : 'system',
+            role: 'system',
+            label: xs.label,
+            sublabel: brief(xs.text, 80),
+            wirePath: partPath,
+            tokens: estTokens(xs.text),
+            tokensExact: false,
+            chars: xs.text.length,
+            bytes: byteLen(xs.text),
+            cacheState: 'cached',
+            addedInCall: false,
+            preview: brief(xs.text, 140),
+            content: clipX.content,
+            truncated: clipX.truncated,
+            _fullText: xs.text,
+            _wireSlice: { section: xs.name, text: xs.text },
+            children: [],
+          });
+        }
+      } else {
+        const clipP = clipInline(txt);
+        sysChildren.push({
+          id: `sys:p${pi}`,
+          kind: 'system',
+          role: 'system',
+          label: `System part #${pi + 1}`,
+          sublabel: brief(txt, 80),
+          wirePath: partPath,
+          tokens: estTokens(txt),
+          tokensExact: false,
+          chars: txt.length,
+          bytes: byteLen(txt),
+          cacheState: 'cached',
+          addedInCall: false,
+          preview: brief(txt, 140),
+          content: clipP.content,
+          truncated: clipP.truncated,
+          _fullText: txt,
+          _wireSlice: part,
+          children: [],
+        });
+      }
+    }
+    const sysFullText = sysTextPieces.join('\n\n');
+    const clipSys = clipInline(sysFullText);
+    sections.push({
+      id: 'group:system',
+      kind: 'system',
+      role: 'system',
+      label: `System Prompt (${sysChildren.length} section${sysChildren.length === 1 ? '' : 's'})`,
+      sublabel: sysChildren.map(c => c.label).slice(0, 6).join(' · '),
+      wirePath: [...reqPrefix, siKey],
+      tokens: sysChildren.reduce((s, c) => s + c.tokens, 0),
+      tokensExact: false,
+      chars: sysFullText.length,
+      bytes: byteLen(sysFullText),
+      cacheState: 'cached',
+      addedInCall: false,
+      preview: brief(sysFullText, 160),
+      content: clipSys.content,
+      truncated: clipSys.truncated,
+      _fullText: sysFullText,
+      _wireSlice: si,
+      _groupOnly: true,
+      children: sysChildren,
+    });
+  }
+
+  // 2. Exact post-proxy Tool Declarations (only tools actually transmitted to Google!)
+  const rawTools = Array.isArray(reqBody.tools) ? reqBody.tools : [];
+  const toolChildren = [];
+  for (let ti = 0; ti < rawTools.length; ti++) {
+    const t = rawTools[ti];
+    const decls = t && Array.isArray(t.functionDeclarations) ? t.functionDeclarations : [];
+    for (let di = 0; di < decls.length; di++) {
+      const fd = decls[di];
+      if (!fd || typeof fd !== 'object') continue;
+      const json = JSON.stringify(fd, null, 2);
+      const clipT = clipInline(json);
+      toolChildren.push({
+        id: `tool:${ti}:${di}:${fd.name || 'tool'}`,
+        kind: 'tool_def',
+        role: 'tools',
+        label: String(fd.name || 'tool'),
+        sublabel: brief(fd.description || '', 80),
+        wirePath: [...reqPrefix, 'tools', ti, 'functionDeclarations', di],
+        tokens: estTokens(json),
+        tokensExact: false,
+        chars: json.length,
+        bytes: byteLen(json),
+        cacheState: 'cached',
+        addedInCall: false,
+        preview: brief(fd.description || json, 140),
+        content: clipT.content,
+        truncated: clipT.truncated,
+        _fullText: json,
+        _wireSlice: fd,
+        children: [],
+      });
+    }
+  }
+  if (toolChildren.length) {
+    const allToolsJson = JSON.stringify(rawTools, null, 2);
+    const clipAllT = clipInline(allToolsJson);
+    sections.push({
+      id: 'group:tools',
+      kind: 'tool_def',
+      role: 'tools',
+      label: `Tool Declarations (${toolChildren.length})`,
+      sublabel: toolChildren.map(t => t.label).slice(0, 8).join(', '),
+      wirePath: [...reqPrefix, 'tools'],
+      tokens: toolChildren.reduce((s, c) => s + c.tokens, 0),
+      tokensExact: false,
+      chars: allToolsJson.length,
+      bytes: byteLen(allToolsJson),
+      cacheState: 'cached',
+      addedInCall: false,
+      preview: toolChildren.map(t => t.label).join(', '),
+      content: clipAllT.content,
+      truncated: clipAllT.truncated,
+      _fullText: allToolsJson,
+      _wireSlice: rawTools,
+      _groupOnly: true,
+      children: toolChildren,
+    });
+  }
+
+  // 3. Exact post-proxy Chat Messages (`contents[]`)
+  const contents = Array.isArray(reqBody.contents) ? reqBody.contents : [];
+  const prevHashes = prevCall && prevCall.wireCall && Array.isArray(prevCall.wireCall.contentHashes)
+    ? prevCall.wireCall.contentHashes
+    : [];
+  const msgSections = [];
+
+  for (let i = 0; i < contents.length; i++) {
+    const c = contents[i];
+    if (!c || typeof c !== 'object') continue;
+    const role = String(c.role || 'user');
+    const parts = Array.isArray(c.parts) ? c.parts : [];
+    const curHash = wc.contentHashes && wc.contentHashes[i];
+    const inPrevPrefix = Boolean(prevCall && prevCall.wireCall && i < prevHashes.length && curHash && prevHashes[i] === curHash);
+    const addedInCall = prevCall && prevCall.wireCall ? !inPrevPrefix : true;
+    const wPath = [...reqPrefix, 'contents', i];
+
+    const children = [];
+    const textBits = [];
+    let toolCalls = 0;
+    let toolResps = 0;
+    let thoughts = 0;
+    let images = 0;
+
+    for (let pi = 0; pi < parts.length; pi++) {
+      const p = parts[pi];
+      if (!p || typeof p !== 'object') continue;
+      const pPath = [...wPath, 'parts', pi];
+      if (p.thought === true && typeof p.text === 'string') {
+        thoughts++;
+        const tc = clipInline(p.text);
+        textBits.push(`[thinking]\n${p.text}`);
+        children.push({
+          id: `msg:${i}:p${pi}:think`,
+          kind: 'thinking',
+          role,
+          label: 'Thinking',
+          sublabel: `${p.text.length.toLocaleString()} chars${p.thoughtSignature ? ' · signed' : ''}`,
+          wirePath: pPath,
+          tokens: estTokens(p.text),
+          tokensExact: false,
+          chars: p.text.length,
+          bytes: byteLen(p.text),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          preview: brief(p.text, 140),
+          content: tc.content,
+          truncated: tc.truncated,
+          _fullText: p.text,
+          _wireSlice: p,
+          children: [],
+        });
+      } else if (p.functionCall) {
+        toolCalls++;
+        const fc = p.functionCall;
+        const argStr = JSON.stringify(fc.args || {}, null, 2);
+        const clipA = clipInline(argStr);
+        textBits.push(`[tool_call ${fc.name || 'tool'}]\n${argStr}`);
+        children.push({
+          id: `msg:${i}:p${pi}:fc`,
+          kind: 'tool_call',
+          role,
+          label: `Call: ${fc.name || 'tool'}`,
+          sublabel: brief(argStr, 80),
+          wirePath: pPath,
+          tokens: estTokens(argStr),
+          tokensExact: false,
+          chars: argStr.length,
+          bytes: byteLen(argStr),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          preview: brief(argStr, 140),
+          content: clipA.content,
+          truncated: clipA.truncated,
+          _fullText: argStr,
+          _wireSlice: p,
+          children: [],
+        });
+      } else if (p.functionResponse) {
+        toolResps++;
+        const fr = p.functionResponse;
+        const respStr = typeof fr.response === 'string'
+          ? fr.response
+          : (fr.response && typeof fr.response.output === 'string' ? fr.response.output : JSON.stringify(fr.response || {}, null, 2));
+        const clipR = clipInline(respStr);
+        textBits.push(`[tool_result ${fr.name || 'tool'}]\n${respStr}`);
+        children.push({
+          id: `msg:${i}:p${pi}:fr`,
+          kind: 'tool_result',
+          role,
+          label: `Result: ${fr.name || 'tool'}`,
+          sublabel: brief(respStr, 80),
+          wirePath: pPath,
+          tokens: estTokens(respStr),
+          tokensExact: false,
+          chars: respStr.length,
+          bytes: byteLen(respStr),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          preview: brief(respStr, 140),
+          content: clipR.content,
+          truncated: clipR.truncated,
+          _fullText: respStr,
+          _wireSlice: p,
+          children: [],
+        });
+      } else if (p.inlineData && p.inlineData.data) {
+        images++;
+        const mime = p.inlineData.mimeType || 'image/png';
+        const approxKb = Math.max(1, Math.round(String(p.inlineData.data).length * 0.75 / 1024));
+        const desc = `Inline image (${mime}, ~${approxKb} KB)`;
+        textBits.push(`[${desc}]`);
+        children.push({
+          id: `msg:${i}:p${pi}:img`,
+          kind: 'context',
+          role,
+          label: `Image (${mime})`,
+          sublabel: desc,
+          wirePath: pPath,
+          tokens: 258,
+          tokensExact: false,
+          chars: desc.length,
+          bytes: Math.round(String(p.inlineData.data).length * 0.75),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          preview: desc,
+          content: desc,
+          truncated: false,
+          _fullText: desc,
+          _wireSlice: { inlineData: { mimeType: mime, data: `[base64 ${String(p.inlineData.data).length} chars]` } },
+          children: [],
+        });
+      } else if (typeof p.text === 'string') {
+        const txt = p.text;
+        textBits.push(txt);
+        const clipP = clipInline(txt);
+        let pKind = role === 'model' ? 'assistant' : 'user';
+        let pLabel = role === 'model' ? 'Model text' : 'User text';
+        const tagMatch = /^<(project_memory|attached_file|attached_note|attached_context|earlier_user_messages|parallel_answers_context|pasted_text|SYSTEM_MESSAGE|USER_REQUEST)\b([^>]*)>/i.exec(txt.trim());
+        if (tagMatch) {
+          const tName = tagMatch[1].toLowerCase();
+          const attrs = tagMatch[2] || '';
+          const pathM = /\b(?:path|label)="([^"]+)"/i.exec(attrs);
+          if (tName === 'project_memory') { pKind = 'context'; pLabel = `Project memory${pathM ? `: ${pathM[1]}` : ''}`; }
+          else if (tName === 'attached_file') { pKind = 'context'; pLabel = `Attached file${pathM ? `: ${pathM[1]}` : ''}`; }
+          else if (tName === 'earlier_user_messages') { pKind = 'context'; pLabel = 'Earlier user messages'; }
+          else if (tName === 'system_message') { pKind = 'injection'; pLabel = '<SYSTEM_MESSAGE>'; }
+          else if (tName === 'user_request') { pKind = 'user'; pLabel = 'User request'; }
+          else { pKind = 'context'; pLabel = pathM ? `${tName}: ${pathM[1]}` : `<${tagMatch[1]}>`; }
+        }
+        children.push({
+          id: `msg:${i}:p${pi}:text`,
+          kind: pKind,
+          role,
+          label: pLabel,
+          sublabel: brief(txt, 80),
+          wirePath: pPath,
+          tokens: estTokens(txt),
+          tokensExact: false,
+          chars: txt.length,
+          bytes: byteLen(txt),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          preview: brief(txt, 140),
+          content: clipP.content,
+          truncated: clipP.truncated,
+          _fullText: txt,
+          _wireSlice: p,
+          children: [],
+        });
+      }
+    }
+
+    const fullText = textBits.join('\n\n') || '(empty)';
+    const clipM = clipInline(fullText);
+    let kind = role === 'model' ? 'assistant' : 'user';
+    let label = role === 'model' ? 'Model' : 'User';
+    if (role === 'user' && toolResps > 0 && children.length === toolResps) {
+      kind = 'tool_result';
+      label = toolResps === 1 ? children[0].label : `Tool results (${toolResps})`;
+    } else if (role === 'user' && parts.length === 1 && typeof parts[0].text === 'string' && parts[0].text.includes('<SYSTEM_MESSAGE>')) {
+      kind = 'injection';
+      label = '<SYSTEM_MESSAGE>';
+    } else if (role === 'model') {
+      const bits = [];
+      if (thoughts) bits.push('thinking');
+      if (children.some(x => x.kind === 'assistant')) bits.push('text');
+      if (toolCalls) bits.push(`${toolCalls} tool call${toolCalls > 1 ? 's' : ''}`);
+      if (bits.length) label = `Model (${bits.join(' + ')})`;
+    } else if (role === 'user' && (images > 0 || parts.length > 1)) {
+      const bits = [];
+      if (parts.length > 1) bits.push(`${parts.length} parts`);
+      if (images) bits.push(`${images} image${images > 1 ? 's' : ''}`);
+      label = `User (${bits.join(', ')})`;
+    }
+
+    msgSections.push({
+      id: `msg:${i}`,
+      kind,
+      role,
+      label: `#${i + 1} · ${label}`,
+      sublabel: brief(fullText, 84),
+      wirePath: wPath,
+      tokens: children.reduce((s, ch) => s + ch.tokens, 0) || estTokens(fullText),
+      tokensExact: false,
+      chars: fullText.length,
+      bytes: byteLen(fullText),
+      cacheState: addedInCall ? 'uncached' : 'cached',
+      addedInCall,
+      preview: brief(fullText, 160),
+      content: clipM.content,
+      truncated: clipM.truncated,
+      _fullText: fullText,
+      _wireSlice: c,
+      _groupOnly: false,
+      children: children.length > 1 || (role === 'model' && children.length >= 1) ? children : [],
+    });
+  }
+
+  const agyMsgGroup = makeTurnGroupedMessages(
+    msgSections,
+    useEnvelope && wc.hasRequestEnvelope ? 'request.contents' : 'contents',
+    contents,
+    'Chat Messages'
+  );
+  if (agyMsgGroup) sections.push(agyMsgGroup);
+
+  const u = call.usage || wc.usage || null;
+  const ctxTokens = (u && u.contextTokens) || sections.reduce((s, x) => s + x.tokens, 0);
+  calibrateEstimatedTokens(sections, ctxTokens);
+  const bd = buildBreakdown(u);
+
+  const diffFromPrev = prevCall ? {
+    prevIdx: safeIdx - 1,
+    deltaTokens: u && prevCall.usage ? (u.contextTokens - prevCall.usage.contextTokens) : null,
+    addedCount: msgSections.filter(m => m.addedInCall).length,
+    removedCount: 0,
+    changedSystem: Boolean(prevCall.wireCall && prevCall.wireCall.shapeHash !== wc.shapeHash),
+    changedTools: Boolean(prevCall.wireCall && prevCall.wireCall.shapeHash !== wc.shapeHash),
+    compacted: Boolean(u && prevCall.usage && u.contextTokens < prevCall.usage.contextTokens * 0.6),
+    cacheStatus: bd.cacheHitPct >= 75 ? 'hit' : bd.cacheRead > 0 ? 'partial' : 'cold',
+    addedItems: msgSections.filter(m => m.addedInCall).map(m => ({ id: m.id, kind: m.kind, label: m.label, tokens: m.tokens })),
+  } : null;
+
+  const fidelity = {
+    level: 'verified_wire',
+    badge: wc.digestVerified ? '✓ Verbatim wire capture' : '✓ Wire captured',
+    title: 'Exact post-proxy HTTPS request body transmitted to Google',
+    explanation: `Captured verbatim by Chattering’s Antigravity wire proxy after all system-prompt, tool, and context transforms (${wc.digestVerified ? `SHA-256 ${wc.requestDigest.slice(0, 12)}…, ` : ''}${(wc.bodyBytes || 0).toLocaleString()} bytes, ${toolChildren.length} tool declarations, ${contents.length} contents[] turns).`,
+    requestDigest: wc.requestDigest || null,
+    digestVerified: Boolean(wc.digestVerified),
+    omissions: [],
+  };
+
+  return {
+    callIdx: safeIdx,
+    seq: safeIdx + 1,
+    id: call.id,
+    querySource: 'agy',
+    model: wc.model || call.model || parsed.concreteModel || parsed.model || 'gemini',
+    ts: call.ts || wc.at,
+    contextTokens: ctxTokens,
+    contextWindow: parsed.contextWindow,
+    pctUsed: parsed.contextWindow > 0 && ctxTokens > 0 ? Math.min(100, Math.round((ctxTokens / parsed.contextWindow) * 100)) : null,
+    breakdown: bd,
+    wireFidelity: fidelity.level,
+    fidelity,
+    requestDigest: wc.requestDigest || null,
+    digestVerified: Boolean(wc.digestVerified),
+    cacheBoundary: {
+      cachedTokens: bd.cacheRead,
+      cacheWriteTokens: 0,
+      uncachedTokens: bd.inputNew,
+      breakpoints: [],
+    },
+    diffFromPrev,
+    sections,
+    categoryTotals: computeCategoryTotals(sections),
+    http,
+    payload,
+    response: wc.response || (u ? { usage: { input_tokens: u.inputNew, cache_read_tokens: u.cacheRead, output_tokens: u.output, thinking_tokens: u.thinking || 0 } } : null),
+    availableFormats: [
+      { id: 'v1internal-wire', label: 'Exact Wire Request (CloudCode v1internal)', description: 'Byte-exact post-proxy HTTP JSON body delivered to Google (SHA-256 verified)' },
+      { id: 'gemini-rest', label: 'Gemini Request Body (unwrapped)', description: 'Verbatim post-proxy systemInstruction, tools, contents & generationConfig from the wire' },
+      ...(hasSnapshot ? [{ id: 'native', label: 'Antigravity Local DB (pre-proxy gen_metadata)', description: 'Raw pre-proxy Cortex snapshot saved locally by agy before wire filtering' }] : []),
+    ],
+  };
+}
+
+function buildAgyCallView(parsed, entryIdx, format = null, { env = process.env } = {}) {
   const callEntries = parsed.entries.filter(e => e.kind === 'call');
   const safeIdx = Math.max(0, Math.min(callEntries.length - 1, entryIdx));
   const call = callEntries[safeIdx];
   const prevCall = safeIdx > 0 ? callEntries[safeIdx - 1] : null;
   if (!call) return null;
+
+  // Prefer byte-exact post-proxy wire capture whenever available (unless user explicitly asks for raw pre-proxy DB view)
+  if (call.wireCall && format !== 'native') {
+    return buildAgyVerbatimWireCallView(parsed, call, prevCall, safeIdx, format || 'v1internal-wire');
+  }
+  const effFormat = format || 'gemini-rest';
 
   const fullGm = parsed.fullGm;
   const isLatestCall = safeIdx === callEntries.length - 1;
@@ -1594,7 +2335,13 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
   }
 
   const effModel = parsed.concreteModel || parsed.model || 'gemini';
-  const restBuilt = buildAgyGeminiRestPayload(fullGm, wireMsgs, { model: effModel, maxOutput: parsed.maxOutput });
+  const cacheRoot = (env && env.XDG_CACHE_HOME) || path.join(homeDir(env), '.cache');
+  const ctxDir = agyWireFilter.hydrationDirFor(cacheRoot);
+  const restBuilt = buildAgyGeminiRestPayload(fullGm, wireMsgs, {
+    model: effModel,
+    maxOutput: parsed.maxOutput,
+    ctxDir,
+  });
   const nativeBuilt = buildAgyNativePromptPayload(fullGm, wireMsgs, {
     model: parsed.model,
     concreteModel: parsed.concreteModel,
@@ -1602,7 +2349,7 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
     contextWindow: parsed.contextWindow,
   });
 
-  const useNative = format === 'native';
+  const useNative = effFormat === 'native';
   const payload = useNative ? nativeBuilt : restBuilt.body;
   const http = useNative
     ? {
@@ -1746,12 +2493,75 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
     const m = wireMsgs[i];
     const addedInCall = prevCall ? i >= prevWireCount : true;
     const mapping = restBuilt.wireMsgToContentIdx.get(i);
+    const hydrated = !useNative ? restBuilt.hydratedByMsgIdx.get(i) : null;
     const wPath = useNative
       ? ['messages', i]
       : mapping
         ? (mapping.partIdx != null ? ['contents', mapping.contentIdx, 'parts', mapping.partIdx] : ['contents', mapping.contentIdx])
         : ['contents'];
     const wireSlice = getAtPath(payload, wPath);
+
+    // Emit hydrated prior handoff turns (spliced before this user message on the wire)
+    if (hydrated && hydrated.prefixItems.length) {
+      for (let pi = 0; pi < hydrated.prefixItems.length; pi++) {
+        const pre = hydrated.prefixItems[pi];
+        const preContentIdx = hydrated.prefixStartIdx + pi;
+        const preParts = Array.isArray(pre.parts) ? pre.parts : [];
+        const preTextBits = [];
+        let preToolCalls = 0;
+        let preToolResps = 0;
+        let preImages = 0;
+        for (const pp of preParts) {
+          if (!pp || typeof pp !== 'object') continue;
+          if (typeof pp.text === 'string' && pp.text) preTextBits.push(pp.text);
+          else if (pp.functionCall) {
+            preToolCalls++;
+            preTextBits.push(`[tool_call ${pp.functionCall.name || 'tool'}]\n${JSON.stringify(pp.functionCall.args || {}, null, 2)}`);
+          } else if (pp.functionResponse) {
+            preToolResps++;
+            const out = pp.functionResponse.response && typeof pp.functionResponse.response === 'object'
+              ? (pp.functionResponse.response.output || pp.functionResponse.response.error || JSON.stringify(pp.functionResponse.response))
+              : '';
+            preTextBits.push(`[tool_result ${pp.functionResponse.name || 'tool'}]\n${out}`);
+          } else if (pp.inlineData && pp.inlineData.data) {
+            preImages++;
+            preTextBits.push(`[inline image ${pp.inlineData.mimeType || 'image/png'} · ${Math.round(String(pp.inlineData.data).length * 0.75 / 1024)} KB]`);
+          }
+        }
+        const preFullText = preTextBits.join('\n\n') || '(empty turn)';
+        const clipPre = clipInline(preFullText);
+        const preKind = preToolResps > 0 && pre.role === 'user'
+          ? 'tool_result'
+          : (pre.role === 'model' ? 'assistant' : 'user');
+        const preRoleLabel = preToolResps > 0
+          ? `Hydrated tool result${preToolResps > 1 ? `s (${preToolResps})` : ''}`
+          : pre.role === 'model'
+            ? (preToolCalls > 0 ? `Hydrated prior model (+ ${preToolCalls} tool call${preToolCalls > 1 ? 's' : ''})` : 'Hydrated prior model')
+            : (preImages > 0 ? `Hydrated prior user (+ ${preImages} image${preImages > 1 ? 's' : ''})` : 'Hydrated prior user');
+        msgSections.push({
+          id: `msg:${i}:hyd-pre:${pi}`,
+          kind: preKind,
+          role: pre.role || 'user',
+          label: preRoleLabel,
+          sublabel: brief(preFullText, 84),
+          wirePath: ['contents', preContentIdx],
+          tokens: estTokens(preFullText) + preImages * 258,
+          tokensExact: false,
+          chars: preFullText.length,
+          bytes: byteLen(preFullText),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          stepIdx: m.stepIdx,
+          preview: brief(preFullText, 160),
+          content: clipPre.content,
+          truncated: clipPre.truncated,
+          _fullText: preFullText,
+          _wireSlice: pre,
+          _groupOnly: false,
+          children: [],
+        });
+      }
+    }
 
     let kind = m.roleCode === 1 ? 'user' : m.roleCode === 2 ? 'assistant' : 'tool_result';
     let label = m.roleCode === 1 ? 'User prompt' : m.roleCode === 2 ? 'Model response' : `Tool result: ${toolNameMap.get(m.toolCallId) || 'tool'}`;
@@ -1761,7 +2571,92 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
     }
 
     const children = [];
-    if (m.roleCode === 1 && m.text.length >= 600) {
+    if (hydrated) {
+      let partCursor = 0;
+      for (let ci = 0; ci < hydrated.contextPartItems.length; ci++) {
+        const cp = hydrated.contextPartItems[ci];
+        const cpText = String(cp.text || '');
+        const cpClip = clipInline(cpText);
+        const cpLabel = cp.kind === 'project-memory'
+          ? `Project memory: ${cp.label || 'Project'}`
+          : cp.kind === 'file'
+            ? `Attached file: ${cp.path || cp.label || 'file'}`
+            : cp.kind === 'earlier-user-messages'
+              ? 'Earlier user messages'
+              : (cp.label || cp.kind || 'Hydrated context');
+        children.push({
+          id: `msg:${i}:hyd-ctx:${ci}`,
+          kind: 'context',
+          role: 'user',
+          label: cpLabel,
+          sublabel: brief(cpText, 84),
+          wirePath: ['contents', hydrated.userContentIdx, 'parts', partCursor],
+          tokens: estTokens(cpText),
+          tokensExact: false,
+          chars: cpText.length,
+          bytes: byteLen(cpText),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          stepIdx: m.stepIdx,
+          preview: brief(cpText, 140),
+          content: cpClip.content,
+          truncated: cpClip.truncated,
+          _fullText: cpText,
+          _wireSlice: { text: cpText },
+          children: [],
+        });
+        partCursor++;
+      }
+      for (let ii = 0; ii < hydrated.inlineImageItems.length; ii++) {
+        const img = hydrated.inlineImageItems[ii];
+        const approxKb = Math.max(1, Math.round(String(img.data || '').length * 0.75 / 1024));
+        const imgDesc = `Inline image (${img.mimeType || 'image/png'}, ~${approxKb} KB)`;
+        children.push({
+          id: `msg:${i}:hyd-img:${ii}`,
+          kind: 'context',
+          role: 'user',
+          label: `Image: ${img.label || `Image ${ii + 1}`}`,
+          sublabel: imgDesc,
+          wirePath: ['contents', hydrated.userContentIdx, 'parts', partCursor],
+          tokens: 258,
+          tokensExact: false,
+          chars: imgDesc.length,
+          bytes: Math.round(String(img.data || '').length * 0.75),
+          cacheState: addedInCall ? 'uncached' : 'cached',
+          addedInCall,
+          stepIdx: m.stepIdx,
+          preview: imgDesc,
+          content: imgDesc,
+          truncated: false,
+          _fullText: imgDesc,
+          _wireSlice: { inlineData: { mimeType: img.mimeType || 'image/png', data: `[base64 ${String(img.data || '').length} chars]` } },
+          children: [],
+        });
+        partCursor++;
+      }
+      const cleanClip = clipInline(hydrated.cleanedText);
+      children.push({
+        id: `msg:${i}:user-text`,
+        kind: 'user',
+        role: 'user',
+        label: 'User request',
+        sublabel: brief(hydrated.cleanedText, 84),
+        wirePath: ['contents', hydrated.userContentIdx, 'parts', hydrated.cleanedPartIdx],
+        tokens: estTokens(hydrated.cleanedText),
+        tokensExact: false,
+        chars: hydrated.cleanedText.length,
+        bytes: byteLen(hydrated.cleanedText),
+        cacheState: addedInCall ? 'uncached' : 'cached',
+        addedInCall,
+        stepIdx: m.stepIdx,
+        preview: brief(hydrated.cleanedText, 140),
+        content: cleanClip.content,
+        truncated: cleanClip.truncated,
+        _fullText: hydrated.cleanedText,
+        _wireSlice: { text: hydrated.cleanedText },
+        children: [],
+      });
+    } else if (m.roleCode === 1 && m.text.length >= 600) {
       const xmlKids = splitPromptSubsections(m.text, `msg:${i}`, wPath);
       for (const xk of xmlKids) {
         xk.role = 'user';
@@ -1850,22 +2745,31 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
       if (bits.length) label = `Model (${bits.join(' + ')})`;
     }
 
-    const fullText = [
-      m.thinking ? `[thinking]\n${m.thinking}` : '',
-      m.text || '',
-      ...(m.toolCalls || []).map(tc => `[tool_call ${tc.name}]\n${typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}, null, 2)}`),
-    ].filter(Boolean).join('\n\n');
+    const fullText = hydrated
+      ? [
+          ...hydrated.contextPartItems.map(cp => String(cp.text || '')),
+          ...hydrated.inlineImageItems.map(img => `[Image: ${img.label || 'image'} (${img.mimeType || 'image/png'})]`),
+          hydrated.cleanedText,
+        ].filter(Boolean).join('\n\n')
+      : [
+          m.thinking ? `[thinking]\n${m.thinking}` : '',
+          m.text || '',
+          ...(m.toolCalls || []).map(tc => `[tool_call ${tc.name}]\n${typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}, null, 2)}`),
+        ].filter(Boolean).join('\n\n');
     const clipM = clipInline(fullText);
-    const hasExactTok = m.tokens > 0;
+    const hasExactTok = !hydrated && m.tokens > 0;
+    const msgTokens = hydrated
+      ? children.reduce((s, c) => s + c.tokens, 0)
+      : (hasExactTok ? m.tokens : estTokens(fullText));
 
     msgSections.push({
       id: `msg:${i}`,
       kind,
       role: m.role,
       label: m.stepIdx != null ? `Step #${m.stepIdx} · ${label}` : label,
-      sublabel: brief(m.text || m.thinking || (m.toolCalls || []).map(t => t.name).join(', '), 84),
+      sublabel: brief((hydrated ? hydrated.cleanedText : m.text) || m.thinking || (m.toolCalls || []).map(t => t.name).join(', '), 84),
       wirePath: wPath,
-      tokens: hasExactTok ? m.tokens : estTokens(fullText),
+      tokens: msgTokens,
       tokensExact: hasExactTok,
       chars: fullText.length,
       bytes: byteLen(fullText),
@@ -1942,7 +2846,9 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
   );
   if (agyMsgGroup) {
     const msgTreeCat = fullGm && fullGm.tokenTree && fullGm.tokenTree.categories.find(c => /chat|message/i.test(c.name));
-    if (isLatestCall && msgTreeCat && msgTreeCat.tokens) agyMsgGroup.tokens = msgTreeCat.tokens;
+    if (isLatestCall && msgTreeCat && msgTreeCat.tokens && (useNative || !restBuilt.hydratedIds.length)) {
+      agyMsgGroup.tokens = msgTreeCat.tokens;
+    }
     sections.push(agyMsgGroup);
   }
 
@@ -1962,16 +2868,26 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
     addedItems: msgSections.filter(m => m.addedInCall).map(m => ({ id: m.id, kind: m.kind, label: m.label, tokens: m.tokens })),
   } : null;
 
+  const hydrationNote = !useNative && restBuilt.hydratedIds.length
+    ? ` Expanded ${restBuilt.hydratedIds.length} Chattering wire-hydration context bundle${restBuilt.hydratedIds.length === 1 ? '' : 's'} into multi-turn / multi-part contents[] as delivered to Google.`
+    : '';
+  const missingHydrationOmissions = !useNative && restBuilt.missingHydrationIds.length
+    ? [`${restBuilt.missingHydrationIds.length} wire-hydration context bundle${restBuilt.missingHydrationIds.length === 1 ? '' : 's'} (${restBuilt.missingHydrationIds.join(', ')}) expired from local cache; only the compact manifest remains.`]
+    : [];
+
   const fidelity = hasSnapshot
     ? (isLatestCall
         ? {
             level: 'verbatim_snapshot',
-            badge: '◐ Verbatim prompt snapshot',
+            badge: restBuilt.hydratedIds.length && !useNative ? '◐ Verbatim + wire-hydrated' : '◐ Verbatim prompt snapshot',
             title: 'Full verbatim prompt, tool schemas, messages & Google tokenizer counts decoded from gen_metadata',
-            explanation: `Antigravity persists the complete prompt snapshot on the latest gen_metadata row (${(fullGm.systemSections || []).length} named system sections, ${(fullGm.tools || []).length} tool JSON schemas, ${wireMsgs.length} wire messages with exact Google token counts & thought signatures). Rendered as Gemini REST API JSON or Native Cortex Prompt JSON.`,
+            explanation: `Antigravity persists the complete prompt snapshot on the latest gen_metadata row (${(fullGm.systemSections || []).length} named system sections, ${(fullGm.tools || []).length} tool JSON schemas, ${wireMsgs.length} wire messages with exact Google token counts & thought signatures).${hydrationNote} Rendered as Gemini REST API JSON or Native Cortex Prompt JSON.`,
             requestDigest: null,
             digestVerified: false,
-            omissions: ['Antigravity speaks Google’s internal Cortex gRPC/protobuf envelope on the wire; REST URL/headers are the standard Gemini generateContent equivalent.'],
+            omissions: [
+              'Antigravity speaks Google’s internal Cortex gRPC/protobuf envelope on the wire; REST URL/headers are the standard Gemini generateContent equivalent.',
+              ...missingHydrationOmissions,
+            ],
           }
         : {
             level: 'reconstructed',
@@ -1980,13 +2896,16 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
               ? 'Message prefix sliced from latest gen_metadata snapshot up to this step'
               : 'Earlier pre-compaction call (Antigravity only retains full gen_metadata on the latest call)',
             explanation: callAfterLastCompact
-              ? 'Antigravity compacts older gen_metadata rows to usage-only summaries. This view slices the latest verbatim snapshot back to this call’s step index, paired with this call’s exact step usage.'
+              ? `Antigravity compacts older gen_metadata rows to usage-only summaries. This view slices the latest verbatim snapshot back to this call’s step index, paired with this call’s exact step usage.${hydrationNote}`
               : 'Antigravity dropped pre-compaction messages from gen_metadata after checkpoint compaction; exact per-step token telemetry is preserved.',
             requestDigest: null,
             digestVerified: false,
-            omissions: callAfterLastCompact
-              ? ['Mid-conversation mutations to earlier messages (if any) reflect the latest snapshot state.']
-              : ['Pre-compaction wire messages are no longer stored in gen_metadata (select the latest post-compaction call for the full verbatim snapshot).'],
+            omissions: [
+              ...(callAfterLastCompact
+                ? ['Mid-conversation mutations to earlier messages (if any) reflect the latest snapshot state.']
+                : ['Pre-compaction wire messages are no longer stored in gen_metadata (select the latest post-compaction call for the full verbatim snapshot).']),
+              ...missingHydrationOmissions,
+            ],
           })
     : {
         level: 'reconstructed',
@@ -2026,8 +2945,9 @@ function buildAgyCallView(parsed, entryIdx, format = 'gemini-rest') {
     payload,
     response: u ? { usage: { input_tokens: u.inputNew, cache_read_tokens: u.cacheRead, output_tokens: u.output, thinking_tokens: u.thinking || 0 } } : null,
     availableFormats: [
-      { id: 'gemini-rest', label: 'Gemini REST API (generateContent)', description: 'Standard Google Generative Language JSON ready for :streamGenerateContent' },
-      { id: 'native', label: 'Antigravity Native Prompt (gen_metadata)', description: 'Exact decoded Cortex ChatMessagePrompt with 12 named system sections, step indices & exact Google token counts' },
+      ...(call.wireCall ? [{ id: 'v1internal-wire', label: 'Exact Wire Request (CloudCode v1internal)', description: 'Byte-exact post-proxy HTTP JSON body delivered to Google (SHA-256 verified)' }] : []),
+      { id: 'gemini-rest', label: call.wireCall ? 'Gemini Request Body (unwrapped)' : 'Gemini REST API (generateContent)', description: call.wireCall ? 'Verbatim post-proxy systemInstruction, tools, contents & generationConfig from the wire' : 'Standard Google Generative Language JSON ready for :streamGenerateContent' },
+      { id: 'native', label: call.wireCall ? 'Antigravity Local DB (pre-proxy gen_metadata)' : 'Antigravity Native Prompt (gen_metadata)', description: call.wireCall ? 'Raw pre-proxy Cortex snapshot saved locally by agy before wire filtering' : 'Exact decoded Cortex ChatMessagePrompt with 12 named system sections, step indices & exact Google token counts' },
     ],
   };
 }
@@ -2120,6 +3040,13 @@ async function loadPiSessionTrace(nativePath, { nativeSessionId = '', modelId = 
       activeMsgs.length = 0;
       if (summary) activeMsgs.push({ role: 'user', content: [{ type: 'text', text: `<compaction_summary>\n${summary}\n</compaction_summary>` }] });
       lastTriggerLabel = 'Post-compaction';
+      continue;
+    }
+    if (rec.type === 'custom_message' && rec.content != null) {
+      const content = typeof rec.content === 'string'
+        ? [{ type: 'text', text: rec.content }]
+        : (Array.isArray(rec.content) ? rec.content : [{ type: 'text', text: String(rec.content) }]);
+      activeMsgs.push({ role: 'user', content });
       continue;
     }
     if (rec.type !== 'message' || !rec.message) continue;
@@ -3501,7 +4428,7 @@ async function resolveTraceBundle({
   let parsed = null;
   try {
     if (h === 'claude') parsed = await loadClaudeSessionTrace(nativeSessionPath, { modelId });
-    else if (h === 'agy') parsed = loadAgySessionTrace(nativeSessionPath, { modelId });
+    else if (h === 'agy') parsed = loadAgySessionTrace(nativeSessionPath, { modelId, nativeSessionId, env });
     else if (h === 'pi') parsed = await loadPiSessionTrace(nativeSessionPath, { nativeSessionId, modelId, env });
     else if (h === 'codex') parsed = await loadCodexSessionTrace(nativeSessionPath, { modelId });
     else if (h === 'muse') parsed = await loadMuseSessionTrace(nativeSessionPath, { modelId });
@@ -3520,7 +4447,7 @@ async function resolveTraceBundle({
 
   let view = null;
   if (h === 'claude') view = buildClaudeCallView(parsed, targetIdx, format || 'native');
-  else if (h === 'agy') view = buildAgyCallView(parsed, targetIdx, format || 'gemini-rest');
+  else if (h === 'agy') view = buildAgyCallView(parsed, targetIdx, format || null, { env });
   else if (h === 'pi') view = buildPiCallView(parsed, targetIdx);
   else if (h === 'codex') view = buildCodexCallView(parsed, targetIdx);
   else if (h === 'muse') view = buildMuseCallView(parsed, targetIdx);
@@ -3529,8 +4456,9 @@ async function resolveTraceBundle({
     return buildNotebookFallbackTrace(notebookNodes, { harness: h, modelId, modeKey, modeLabel, modeInstructions });
   }
 
-  // Always surface active Chattering prompt mode instructions if not already shown
-  if (modeKey && modeInstructions && !findSectionById(view.sections, 'chattering:mode')) {
+  // Surface active Chattering prompt mode instructions only for reconstructed views;
+  // verified_wire traces already show the exact verbatim bytes transmitted to the provider.
+  if (view.wireFidelity !== 'verified_wire' && modeKey && modeInstructions && !findSectionById(view.sections, 'chattering:mode')) {
     const clipM = clipInline(modeInstructions);
     view.sections.unshift({
       id: 'chattering:mode',
@@ -3684,6 +4612,8 @@ async function inspectConversationTraceWire(spec = {}) {
 module.exports = {
   inspectConversationTrace,
   inspectConversationTraceWire,
+  buildAgyGeminiRestPayload,
+  buildAgyCallView,
   canonJson,
   sha256Canon,
   redactHeaders,

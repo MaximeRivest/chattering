@@ -12,7 +12,13 @@
 
 const crypto = require('node:crypto');
 const { ACCESS_IDS, normalizeTextForDisplay, normalizeUsage, inferModelContextWindow, providerErrorText } = require('../protocol/schema.js');
-const { buildHandoffContext, handoffBudgetForContextWindow, renderUserPartsIntoPrompt } = require('../protocol/handoff.js');
+const {
+  buildHandoffContext,
+  handoffBudgetForContextWindow,
+  renderUserPartsIntoPrompt,
+  findPendingNativeCompaction,
+  buildCompactionCarryOver,
+} = require('../protocol/handoff.js');
 const {
   MIN_MEMORY_BUDGET_CHARS,
   memoryBudgetForContextWindow,
@@ -21,8 +27,50 @@ const {
   fitProjectMemoryPart,
 } = require('../protocol/project-memory.js');
 const { makeId } = require('./notebook.js');
+const { mirrorLive, diffLive } = require('./live-patch.js');
 
 const FLUSH_INTERVAL_MS = 35;
+// Durable snapshots of a running answer (SQLite + the numbered node event used
+// for catch-up) follow the live patches at a calmer pace: at least every
+// second, and for big turns about one per 100 KB of answer so their cost stays
+// near 100 KB/s whatever the size. Screens get every change within
+// FLUSH_INTERVAL_MS through `node_stream` patches meanwhile.
+const DURABLE_MIN_MS = 1000;
+const DURABLE_MAX_MS = 5000;
+// Live tool-argument text kept while a model writes a call (a file's content,
+// a command). Past this, screens show the first part and say it was cut.
+const RAW_ARGS_MAX = 262144;
+// Silence allowed while the provider's stream stays open and keeps sending
+// keep-alive frames: a model writing a very large call through Antigravity
+// sends nothing else for minutes (one captured call: 3 min 11 s). Bounded,
+// because a server that only ever sends keep-alives is stuck all the same.
+const PROVIDER_ALIVE_STALL_MS = 15 * 60 * 1000;
+const KEEPALIVE_FRESH_MS = 2 * 60 * 1000;
+
+// Arguments a model is still writing arrive either as the whole text so far
+// (`rawArgs`) or as the next piece (`argsDelta` at `argsOffset`); pieces keep
+// harness-to-hub traffic proportional to what the model writes.
+function applyStreamedArgs(blk, ev) {
+  if (typeof ev.argsDelta === 'string') {
+    const cur = typeof blk.rawArgs === 'string' ? blk.rawArgs : '';
+    const off = Number.isInteger(ev.argsOffset) ? ev.argsOffset : cur.length;
+    if (off <= cur.length) {
+      const fresh = ev.argsDelta.slice(cur.length - off);
+      if (fresh) {
+        const next = cur + fresh;
+        if (next.length > RAW_ARGS_MAX) blk.argsTruncated = true;
+        blk.rawArgs = next.slice(0, RAW_ARGS_MAX);
+      } else if (typeof blk.rawArgs !== 'string') {
+        blk.rawArgs = cur;
+      }
+    }
+    // off > cur.length: a piece was lost in transit; keep what we have, the
+    // complete arguments arrive with the tool's start.
+  } else if (typeof ev.rawArgs === 'string') {
+    blk.rawArgs = ev.rawArgs.slice(0, RAW_ARGS_MAX);
+  }
+  if (ev.argsTruncated) blk.argsTruncated = true;
+}
 
 function digestEnvelope(env) {
   return crypto.createHash('sha256').update(JSON.stringify(env)).digest('hex');
@@ -49,6 +97,31 @@ function buildStoredParts(parts, images) {
   return stored;
 }
 
+function extractStoredImages(parts) {
+  const out = [];
+  for (let i = 0; i < (parts || []).length; i++) {
+    const p = parts[i];
+    if (!p || p.kind !== 'image') continue;
+    let data = typeof p.data === 'string' && p.data ? p.data : null;
+    let mimeType = p.mimeType || 'image/png';
+    if (!data && typeof p.preview === 'string') {
+      const m = /^data:([^;,]+);base64,(.+)$/s.exec(p.preview);
+      if (m) {
+        mimeType = m[1] || mimeType;
+        data = m[2];
+      }
+    }
+    if (!data) continue;
+    out.push({
+      label: p.label || `Image ${out.length + 1}`,
+      mimeType,
+      data,
+      preview: p.preview || `data:${mimeType};base64,${data}`,
+    });
+  }
+  return out;
+}
+
 class AgentCoordinator {
   constructor({
     notebook,
@@ -58,8 +131,10 @@ class AgentCoordinator {
     resolvePiSessionDir = null,
     resolveDefaultCwd = null,
     onUsage = null,
+    onPlanEvent = null,
     onConversationSynced = null,
     onRunStateChange = null,
+    onRunTextDelta = null,
     chatteringPort = null,
     chatteringToken = null,
   }) {
@@ -70,8 +145,10 @@ class AgentCoordinator {
     this.resolvePiSessionDir = resolvePiSessionDir;
     this.resolveDefaultCwd = resolveDefaultCwd;
     this.onUsage = onUsage;
+    this.onPlanEvent = onPlanEvent;
     this.onConversationSynced = onConversationSynced;
     this.onRunStateChange = onRunStateChange;
+    this.onRunTextDelta = onRunTextDelta;
     this.chatteringPort = chatteringPort ? Number(chatteringPort) : null;
     this.chatteringToken = chatteringToken ? String(chatteringToken) : null;
     this.activeRuns = new Map();       // runId -> runState
@@ -118,6 +195,20 @@ class AgentCoordinator {
     return this.catalogCache.find(c => c.agentId === agentId && (c.account || 'default') === (accountId || 'default')) || null;
   }
 
+  _modelDescriptorFor(agentId, accountId = 'default', modelId = null) {
+    const conn = this._connectionFor(agentId, accountId);
+    if (!conn || !Array.isArray(conn.models)) return null;
+    const want = modelId || conn.defaultModelId || null;
+    if (!want) return null;
+    return conn.models.find(m =>
+      m && (
+        m.id === want
+        || m.modelId === want
+        || (m.variantByEffort && Object.values(m.variantByEffort).includes(want))
+      )
+    ) || null;
+  }
+
   _resolveTargetContextWindow(target, conn) {
     const modelId = (target && target.modelId) || (conn && conn.defaultModelId) || '';
     const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
@@ -128,12 +219,19 @@ class AgentCoordinator {
     return inferModelContextWindow(modelId, agentId);
   }
 
+  _maxPromptBytesForTarget(target, conn) {
+    if (conn && conn.capabilities && conn.capabilities.wireHydration && conn.capabilities.wireHydration.state === 'supported') {
+      return null;
+    }
+    const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
+    return maxPromptBytesForAgent(agentId);
+  }
+
   _fitPartsForTarget(parts, target, conn, { promptText = '', modePrefix = '' } = {}) {
     if (!Array.isArray(parts) || !parts.length) return [];
     const targetWin = this._resolveTargetContextWindow(target, conn);
     const memBudget = memoryBudgetForContextWindow(targetWin);
-    const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
-    const maxPromptBytes = maxPromptBytesForAgent(agentId);
+    const maxPromptBytes = this._maxPromptBytesForTarget(target, conn);
 
     let maxMemBytes = null;
     if (maxPromptBytes != null && parts.some(p => p && p.kind === 'project-memory' && p.text)) {
@@ -242,6 +340,11 @@ class AgentCoordinator {
       ...callerEnvelope,
       parentId,
       authorUser: rawEnvelope.authorUser || null,
+      ...(rawEnvelope.flushIntervalMs !== undefined ? { flushIntervalMs: rawEnvelope.flushIntervalMs } : {}),
+      ...(rawEnvelope.stallTimeoutMs !== undefined ? { stallTimeoutMs: rawEnvelope.stallTimeoutMs } : {}),
+      ...(rawEnvelope.autoApproveReadTools ? { autoApproveReadTools: true } : {}),
+      ...(rawEnvelope.cgRunId ? { cgRunId: String(rawEnvelope.cgRunId) } : {}),
+      ...(rawEnvelope.cgNodeId ? { cgNodeId: String(rawEnvelope.cgNodeId) } : {}),
     };
 
     // Idempotency check (hashed on caller's requested fields, never mutable server headNodeId)
@@ -335,8 +438,10 @@ class AgentCoordinator {
       this.notebook.updateConversation(conv.id, convPatch);
     }
 
-    // Inject prompt mode instructions when starting a fresh session or switching mode.
-    let modePrefix = '';
+    // Resolve active prompt mode instructions for system-prompt delivery by every harness.
+    // Never prepend `<!-- chattering-mode -->` into the user message: each adapter places
+    // `modeStep` in its real system prompt (or system-message hook / Muse session opener).
+    const modePrefix = '';
     let modeStep = null;
     if (nextModeKey && typeof this.resolveMode === 'function') {
       const modeObj = this.resolveMode(nextModeKey);
@@ -346,11 +451,8 @@ class AgentCoordinator {
           key: modeObj.key,
           label: modeObj.label || modeObj.key,
           text: `# Current prompt mode: ${modeObj.label || modeObj.key}\n${String(modeObj.instructions).trim()}`,
+          changed: pathBeforeUser.length === 0 || nextModeKey !== prevModeKey,
         };
-        if (pathBeforeUser.length === 0 || nextModeKey !== prevModeKey) {
-          const hdr = `<!-- chattering-mode ${JSON.stringify({ key: modeObj.key, label: modeObj.label || modeObj.key })} -->`;
-          modePrefix = `${hdr}\n${modeStep.text}\n<!-- /chattering-mode -->\n\n`;
-        }
       }
     }
 
@@ -398,13 +500,13 @@ class AgentCoordinator {
         promptText: envelope.text,
         modePrefix,
       });
-      const promptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, targetParts);
+      const basePromptText = modePrefix + renderUserPartsIntoPrompt(envelope.text, targetParts);
       const {
         canNativeContinue,
         binding,
         forkFrom,
         handoffTurns,
-        handoffReceipt,
+        handoffReceipt: baseHandoffReceipt,
       } = this._resolveTurnContinuity({
         conv,
         parentId,
@@ -414,7 +516,22 @@ class AgentCoordinator {
         conn,
         agentLabel,
         wasTip: wasTipAtDispatch.has(`${target.agentId}:${accountId}`),
-        currentPromptBytes: utf8ByteLength(promptText),
+        currentPromptBytes: utf8ByteLength(basePromptText),
+      });
+      const {
+        effectiveParts: effectiveTargetParts,
+        effectivePromptText: promptText,
+        effectiveReceipt: handoffReceipt,
+      } = this._applyPendingCompactionCarryOver({
+        pathBeforeUser,
+        target,
+        accountId,
+        conn,
+        targetParts,
+        promptText: basePromptText,
+        binding,
+        forkFrom,
+        handoffReceipt: baseHandoffReceipt,
       });
 
       const assistantNode = this.notebook.createNode({
@@ -442,6 +559,8 @@ class AgentCoordinator {
         target,
         accountId,
         promptText,
+        rawUserText: envelope.text,
+        userParts: effectiveTargetParts,
         images: envelope.images || [],
         accessMode: envelope.accessMode,
         binding,
@@ -450,6 +569,11 @@ class AgentCoordinator {
         handoffTurns,
         authorUser: envelope.authorUser || null,
         modeStep,
+        flushIntervalMs: envelope.flushIntervalMs,
+        stallTimeoutMs: envelope.stallTimeoutMs,
+        autoApproveReadTools: Boolean(envelope.autoApproveReadTools),
+        cgRunId: envelope.cgRunId || null,
+        cgNodeId: envelope.cgNodeId || null,
       });
     }
 
@@ -478,6 +602,7 @@ class AgentCoordinator {
       const sourceBind = this.notebook.getNativeBinding(conv.id, target.agentId, accountId, parentId, {
         osAccount: this.osAccount,
         onlyIfTip: false,
+        excludeFailed: true,
       });
       if (sourceBind && sourceBind.nativeSessionId) {
         const m = sourceBind.meta || {};
@@ -501,8 +626,7 @@ class AgentCoordinator {
       const targetWin = this._resolveTargetContextWindow(target, conn);
       let budgetChars = handoffBudgetForContextWindow(targetWin);
       let projectMemoryBudgetChars = memoryBudgetForContextWindow(targetWin);
-      const agentId = (target && target.agentId) || (conn && conn.agentId) || '';
-      const maxPromptBytes = maxPromptBytesForAgent(agentId);
+      const maxPromptBytes = this._maxPromptBytesForTarget(target, conn);
       if (maxPromptBytes != null) {
         // Harnesses like Antigravity flatten `handoffTurns` + `promptText` into a single
         // USER_INPUT step capped at 192,000 UTF-8 bytes; size handoff history to stay
@@ -533,13 +657,80 @@ class AgentCoordinator {
     return { canNativeContinue, binding, forkFrom, handoffTurns, handoffReceipt };
   }
 
-  async _launchRun({ conv, node, target, accountId, promptText, images, accessMode, binding, forkFrom = null, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null }) {
+  _applyPendingCompactionCarryOver({
+    pathBeforeUser,
+    target,
+    accountId,
+    conn,
+    targetParts,
+    promptText,
+    binding,
+    forkFrom,
+    handoffReceipt,
+  }) {
+    if ((!binding && !forkFrom) || !Array.isArray(pathBeforeUser) || !pathBeforeUser.length) {
+      return {
+        effectiveParts: targetParts,
+        effectivePromptText: promptText,
+        effectiveReceipt: handoffReceipt,
+      };
+    }
+    const pending = findPendingNativeCompaction(pathBeforeUser, {
+      agentId: target && target.agentId,
+      accountId,
+    });
+    if (!pending) {
+      return {
+        effectiveParts: targetParts,
+        effectivePromptText: promptText,
+        effectiveReceipt: handoffReceipt,
+      };
+    }
+    const carryOver = buildCompactionCarryOver(pathBeforeUser, {
+      targetAgentId: (target && target.agentId) || '',
+      targetContextWindow: this._resolveTargetContextWindow(target, conn),
+      currentPromptBytes: utf8ByteLength(promptText),
+      hasExplicitProjectMemory: (targetParts || []).some(p => p && p.kind === 'project-memory' && p.text),
+      maxPromptBytes: this._maxPromptBytesForTarget(target, conn),
+    });
+    if (!carryOver) {
+      return {
+        effectiveParts: targetParts,
+        effectivePromptText: promptText,
+        effectiveReceipt: handoffReceipt,
+      };
+    }
+    const carriedParts = [];
+    if (carryOver.carriedMemory && carryOver.carriedMemory.text) {
+      carriedParts.push(carryOver.carriedMemory);
+    }
+    if (carryOver.carriedUserMessages && carryOver.carriedUserMessages.text) {
+      carriedParts.push({
+        kind: 'earlier-user-messages',
+        label: 'Earlier User Messages',
+        text: carryOver.carriedUserMessages.text,
+      });
+    }
+    const effectiveParts = carriedParts.length ? [...carriedParts, ...(targetParts || [])] : (targetParts || []);
+    const effectivePromptText = carryOver.prefixText + promptText;
+    const effectiveReceipt = handoffReceipt
+      ? {
+          ...handoffReceipt,
+          ...carryOver.receipt,
+          summary: handoffReceipt.summary
+            ? `${handoffReceipt.summary} · ${carryOver.receipt.summary}`
+            : carryOver.receipt.summary,
+        }
+      : carryOver.receipt;
+    return { effectiveParts, effectivePromptText, effectiveReceipt };
+  }
+
+  async _launchRun({ conv, node, target, accountId, promptText, rawUserText = null, userParts = null, images, accessMode, binding, forkFrom = null, canNativeContinue = true, handoffTurns, authorUser = null, modeStep = null, flushIntervalMs = undefined, stallTimeoutMs: overrideStallMs = undefined, autoApproveReadTools = false, cgRunId = null, cgNodeId = null }) {
     const runId = makeId('run');
     const blocks = [];
     const toolIndexById = new Map();
     let fullText = '';
     let dirty = false;
-    let flushTimer = null;
     let nativeSessionId = binding ? binding.nativeSessionId : null;
     let nativeSessionPath = binding ? binding.nativeSessionPath : null;
     let nativeTurnId = null;
@@ -564,22 +755,27 @@ class AgentCoordinator {
       return null;
     })();
 
-    const buildBindingMeta = () => ({
+    const buildBindingMeta = (extraMeta = null) => ({
       ...(nativeAltPaths.length ? { altPaths: nativeAltPaths } : {}),
       ...(nativeTurnId ? { nativeTurnId } : {}),
       ...(Number.isInteger(nativeLineCount) ? { nativeLineCount } : {}),
       ...(nativeEntryId ? { nativeEntryId } : {}),
+      ...(extraMeta && typeof extraMeta === 'object' ? extraMeta : {}),
     });
 
-    const buildBookmark = () => (nativeSessionId ? {
-      sessionId: nativeSessionId,
-      sessionPath: nativeSessionPath,
-      ...(nativeTurnId ? { turnId: nativeTurnId } : {}),
-      ...(Number.isInteger(nativeLineCount) ? { lineCount: nativeLineCount } : {}),
-      ...(nativeEntryId ? { entryId: nativeEntryId } : {}),
+    let turnCheckpoint = null;
+    const buildBookmark = () => ((nativeSessionId || turnCheckpoint) ? {
+      ...(nativeSessionId ? {
+        sessionId: nativeSessionId,
+        sessionPath: nativeSessionPath,
+        ...(nativeTurnId ? { turnId: nativeTurnId } : {}),
+        ...(Number.isInteger(nativeLineCount) ? { lineCount: nativeLineCount } : {}),
+        ...(nativeEntryId ? { entryId: nativeEntryId } : {}),
+      } : {}),
+      ...(turnCheckpoint ? { checkpoint: turnCheckpoint } : {}),
     } : null);
 
-    const persistBindingNow = () => {
+    const persistBindingNow = (extraMeta = null) => {
       if (!canNativeContinue || node.kind === 'compact' || !nativeSessionId) return;
       this.notebook.setNativeBinding({
         conversationId: conv.id,
@@ -589,30 +785,180 @@ class AgentCoordinator {
         syncedNodeId: node.id,
         nativeSessionId,
         nativeSessionPath,
-        meta: buildBindingMeta(),
+        meta: buildBindingMeta(extraMeta),
       });
     };
 
     persistBindingNow();
 
     let retryStatus = '';
-    const flush = (forceType = 'node_updated') => {
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-      if (!dirty && forceType === 'node_updated') return;
+    const effectiveFlushMs = Number.isFinite(Number(flushIntervalMs)) && Number(flushIntervalMs) >= 10
+      ? Math.min(5000, Math.floor(Number(flushIntervalMs)))
+      : FLUSH_INTERVAL_MS;
+
+    // Two halves of streaming (design: v2/brain/live-patch.js):
+    //  - live patches: every FLUSH_INTERVAL_MS, only what changed, to screens;
+    //  - durable snapshots: the whole node to SQLite and the numbered event log,
+    //    at the DURABLE_* pace, and at once when state must be exact (approval
+    //    waits, retries, the end of the run).
+    // `liveSeq` numbers the patches; every snapshot of this node carries the
+    // `liveSeq` it includes, so a screen can tell which patches it still needs.
+    let liveSeq = 0;
+    let runFinished = false; // set by onDone/onError: late events must not rewrite the final answer
+    let streamTimer = null;
+    let durableTimer = null;
+    let durableBytes = 0;
+    const liveBlocks = () => (retryStatus ? [...blocks, { kind: 'retry', text: retryStatus }] : blocks);
+    let liveMirror = mirrorLive({ text: fullText, blocks: liveBlocks(), usage: latestUsage });
+    const streamNow = () => {
+      if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+      if (runFinished) return;
+      let diff;
+      try {
+        diff = diffLive(liveMirror, { text: fullText, blocks: liveBlocks(), usage: latestUsage });
+      } catch {
+        // Never let the live view break a run: send the whole state instead.
+        dirty = true;
+        flush('node_updated', { reset: true });
+        return;
+      }
+      liveMirror = diff.mirror;
+      if (!diff.ops.length) return;
+      liveSeq++;
+      this.notebook.emitTransient(conv.id, 'node_stream', { nodeId: node.id, liveSeq, ops: diff.ops });
+    };
+    const scheduleStream = () => {
+      if (!streamTimer && !runFinished) streamTimer = setTimeout(streamNow, effectiveFlushMs);
+    };
+    const stopStreamTimers = () => {
+      if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+      if (durableTimer) { clearTimeout(durableTimer); durableTimer = null; }
+    };
+    // Durable snapshot now. `reset` is for changes patches cannot express
+    // (blocks removed by a retry): it starts a new patch numbering instead.
+    const flush = (forceType = 'node_updated', { reset = false } = {}) => {
+      if (durableTimer) { clearTimeout(durableTimer); durableTimer = null; }
+      if (runFinished) return;
+      if (reset) {
+        if (streamTimer) { clearTimeout(streamTimer); streamTimer = null; }
+        liveSeq++;
+        liveMirror = mirrorLive({ text: fullText, blocks: liveBlocks(), usage: latestUsage });
+      } else {
+        streamNow();
+        if (!dirty && forceType === 'node_updated') return;
+      }
       dirty = false;
+      const snapBlocks = [...liveBlocks()];
+      const blocksJson = JSON.stringify(snapBlocks);
+      durableBytes = blocksJson.length + fullText.length;
       this.notebook.updateNode(node.id, {
         text: fullText,
-        blocks: retryStatus ? [...blocks, { kind: 'retry', text: retryStatus }] : [...blocks],
+        blocks: snapBlocks,
         usage: latestUsage,
         nativeBookmark: buildBookmark(),
-      }, { eventType: forceType });
+      }, { eventType: forceType, liveSeq, blocksJson });
     };
-
+    const scheduleDurable = () => {
+      if (durableTimer || runFinished) return;
+      const delay = Math.min(DURABLE_MAX_MS, Math.max(DURABLE_MIN_MS, Math.round(durableBytes / 100)));
+      durableTimer = setTimeout(() => { durableTimer = null; flush('node_updated'); }, delay);
+      if (durableTimer.unref) durableTimer.unref();
+    };
+    // A token-level change (text, thinking, arguments, live output).
     const scheduleFlush = () => {
       dirty = true;
-      if (!flushTimer) {
-        flushTimer = setTimeout(() => flush('node_updated'), FLUSH_INTERVAL_MS);
+      scheduleStream();
+      scheduleDurable();
+    };
+    // A structural change (a tool starts or ends, a steer message lands):
+    // screens see it at once; the durable snapshot follows on its pace.
+    const flushStructural = () => {
+      dirty = true;
+      streamNow();
+      scheduleDurable();
+    };
+    this.notebook.registerLiveNode(node.id, conv.id, {
+      snapshot: () => {
+        streamNow();
+        return { text: fullText, blocks: [...liveBlocks()], usage: latestUsage, liveSeq };
+      },
+    });
+    // The empty starting state, numbered 0, so screens can apply patch 1.
+    dirty = true;
+    flush('node_updated');
+
+    const runStartedAt = Date.now();
+    let firstEventAt = null;
+    let firstTextAt = null;
+    let lastTextAt = null;
+    let textChars = 0;
+    let textTimedChars = 0;
+    let textChunks = 0;
+    let firstThinkAt = null;
+    let lastThinkAt = null;
+    let thinkChars = 0;
+    let thinkTimedChars = 0;
+    let thinkChunks = 0;
+    let openToolCount = 0;
+    let lastActivityAt = runStartedAt;
+    const liveAct = {
+      phase: 'waiting',
+      phaseSince: runStartedAt,
+      keepaliveCount: 0,
+      lastDeltaAt: runStartedAt,
+      updatedAt: runStartedAt,
+      model: node.modelId || node.modelLabel || '',
+    };
+    let lastLiveActEmitAt = 0;
+    let lastKeepaliveAt = 0;
+    let lastLiveActPhase = '';
+    const emitLiveActivity = (patch = null, force = false) => {
+      if (patch && typeof patch === 'object') Object.assign(liveAct, patch);
+      const nowMs = Date.now();
+      const phaseChanged = liveAct.phase !== lastLiveActPhase;
+      if (!force && !phaseChanged && (nowMs - lastLiveActEmitAt) < 500) return;
+      lastLiveActEmitAt = nowMs;
+      lastLiveActPhase = liveAct.phase;
+      if (typeof this.notebook.setLiveActivity === 'function') {
+        this.notebook.setLiveActivity(conv.id, node.id, { ...liveAct });
       }
+    };
+    const stallTimeoutMs = (() => {
+      if (overrideStallMs !== undefined && overrideStallMs !== null && Number.isFinite(Number(overrideStallMs))) {
+        const n = Math.floor(Number(overrideStallMs));
+        if (n === 0) return 0;
+        if (n >= 5000) return n;
+      }
+      const raw = Number(process.env.CHATTERING_STALL_TIMEOUT_MS || process.env.AICONVO_MODEL_ACTIVITY_TIMEOUT_MS || 0);
+      if (Number.isFinite(raw) && raw === 0 && (process.env.CHATTERING_STALL_TIMEOUT_MS === '0' || process.env.AICONVO_MODEL_ACTIVITY_TIMEOUT_MS === '0')) return 0;
+      if (Number.isFinite(raw) && raw >= 5000) return raw;
+      return 4 * 60 * 1000;
+    })();
+    let stallTimer = null;
+    const clearStallTimer = () => {
+      if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+    };
+    const buildTimingMeta = (finishedAtMs, usageObj) => {
+      const durMs = Math.max(1, finishedAtMs - runStartedAt);
+      const waitMs = firstTextAt != null ? Math.max(0, firstTextAt - runStartedAt) : null;
+      const startMs = firstEventAt != null ? Math.max(0, firstEventAt - runStartedAt) : null;
+      const textMs = (firstTextAt != null && lastTextAt != null && lastTextAt > firstTextAt) ? (lastTextAt - firstTextAt) : 0;
+      const thinkMs = (firstThinkAt != null && lastThinkAt != null && lastThinkAt > firstThinkAt) ? (lastThinkAt - firstThinkAt) : 0;
+      const outTok = Number((usageObj && (usageObj.turnOutputTotal || usageObj.output)) || 0);
+      const tokPerSec = (textMs >= 250 && textTimedChars >= 12)
+        ? Math.round(((textTimedChars / 4) / (textMs / 1000)) * 10) / 10
+        : (outTok > 0 && durMs >= 500 ? Math.round((outTok / (durMs / 1000)) * 10) / 10 : null);
+      return {
+        startedAt: runStartedAt,
+        finishedAt: finishedAtMs,
+        durationMs: durMs,
+        ...(waitMs != null ? { waitMs } : {}),
+        ...(startMs != null ? { startMs } : {}),
+        text: { chars: textChars, timedChars: textTimedChars, ms: textMs, chunks: textChunks },
+        thinking: { chars: thinkChars, timedChars: thinkTimedChars, ms: thinkMs, chunks: thinkChunks },
+        tool: { chars: 0, timedChars: 0, ms: 0, chunks: 0 },
+        ...(tokPerSec != null ? { tokPerSec } : {}),
+      };
     };
 
     const runState = {
@@ -629,11 +975,29 @@ class AgentCoordinator {
           parts: Array.isArray(parts) ? parts : [],
           ts: new Date().toISOString(),
         });
-        dirty = true;
-        flush('node_updated');
+        flushStructural();
       },
     };
     this._trackRun(conv.id, runState);
+    if (stallTimeoutMs > 0) {
+      stallTimer = setInterval(() => {
+        if (runState.aborted || openToolCount > 0) return;
+        try {
+          const pending = this.notebook.listPendingApprovals(conv.id);
+          if (Array.isArray(pending) && pending.some(a => a && a.runId === runId)) return;
+        } catch {}
+        const nowMs = Date.now();
+        const idleMs = nowMs - lastActivityAt;
+        const providerAlive = liveAct.keepaliveCount > 0 && nowMs - lastKeepaliveAt < KEEPALIVE_FRESH_MS;
+        const limitMs = providerAlive ? Math.max(stallTimeoutMs, PROVIDER_ALIVE_STALL_MS) : stallTimeoutMs;
+        if (idleMs >= limitMs) {
+          clearStallTimer();
+          runState.abortReason = 'stall';
+          this.abortRunById(runId).catch(() => {});
+        }
+      }, Math.min(15000, Math.max(1000, Math.floor(stallTimeoutMs / 4))));
+      if (stallTimer.unref) stallTimer.unref();
+    }
     this._notifySynced(conv.id);
     this._notifyRunState({
       runId,
@@ -649,6 +1013,45 @@ class AgentCoordinator {
 
     const onEvent = ev => {
       if (!ev || typeof ev !== 'object') return;
+      const evNow = Date.now();
+      // Ephemeral wire/provider activity hints MUST be handled before touching
+      // `lastActivityAt` so keepalives from a wedged upstream never defeat the
+      // stall timer, and they never write to SQLite.
+      if (ev.kind === 'activity_hint') {
+        const prevPhase = liveAct.phase;
+        if (typeof ev.phase === 'string' && ev.phase) liveAct.phase = ev.phase;
+        if (liveAct.phase !== prevPhase) {
+          liveAct.phaseSince = evNow;
+          if (liveAct.phase === 'request' || (liveAct.phase === 'buffering' && !ev.keepalive)) {
+            liveAct.keepaliveCount = 0;
+          }
+        }
+        if (ev.keepalive) {
+          liveAct.keepaliveCount = (liveAct.keepaliveCount || 0) + 1;
+          lastKeepaliveAt = evNow;
+        }
+        if (typeof ev.model === 'string' && ev.model) liveAct.model = ev.model;
+        liveAct.updatedAt = evNow;
+        emitLiveActivity(null, liveAct.phase !== prevPhase);
+        return;
+      }
+      lastActivityAt = evNow;
+      if (['thinking_delta', 'text_delta', 'tool_args_delta', 'tool_start', 'tool_update', 'tool_end', 'subagent_event'].includes(ev.kind)) {
+        const phaseChanged = liveAct.phase !== 'streaming';
+        liveAct.lastDeltaAt = evNow;
+        liveAct.updatedAt = evNow;
+        if (phaseChanged || liveAct.keepaliveCount > 0) {
+          liveAct.phase = 'streaming';
+          liveAct.phaseSince = evNow;
+          liveAct.keepaliveCount = 0;
+          emitLiveActivity(null, true);
+        } else if (evNow - lastLiveActEmitAt >= 2500) {
+          emitLiveActivity(null, true);
+        }
+      }
+      if (firstEventAt == null && ['thinking_delta', 'text_delta', 'tool_args_delta', 'tool_start'].includes(ev.kind)) {
+        firstEventAt = evNow;
+      }
       if (ev.kind === 'native_session') {
         const discovered = [];
         if (ev.sessionId) nativeSessionId = ev.sessionId;
@@ -687,15 +1090,20 @@ class AgentCoordinator {
         }
         retryStatus = `Retrying ${ev.attempt} of ${ev.maxAttempts}${ev.reason ? ' · ' + ev.reason : ''}`;
         dirty = true;
-        flush();
+        flush('node_updated', { reset: true });
         this._notifyRunState({ runId, conversationId: conv.id, status: 'running', statusText: retryStatus });
         return;
       }
-      if (retryStatus && ['thinking_delta', 'text_delta', 'tool_start'].includes(ev.kind)) {
+      if (retryStatus && ['thinking_delta', 'text_delta', 'tool_args_delta', 'tool_start'].includes(ev.kind)) {
         retryStatus = '';
         this._notifyRunState({ runId, conversationId: conv.id, status: 'running', statusText: 'working' });
       }
       if (ev.kind === 'thinking_delta' && ev.delta) {
+        if (firstThinkAt == null) firstThinkAt = evNow;
+        else thinkTimedChars += ev.delta.length;
+        lastThinkAt = evNow;
+        thinkChars += ev.delta.length;
+        thinkChunks++;
         const last = blocks[blocks.length - 1];
         if (last && last.kind === 'thinking') last.text += ev.delta;
         else blocks.push({ kind: 'thinking', text: ev.delta });
@@ -703,30 +1111,116 @@ class AgentCoordinator {
         return;
       }
       if (ev.kind === 'text_delta' && ev.delta) {
+        if (firstTextAt == null) firstTextAt = evNow;
+        else textTimedChars += ev.delta.length;
+        lastTextAt = evNow;
+        textChars += ev.delta.length;
+        textChunks++;
         fullText += ev.delta;
         const last = blocks[blocks.length - 1];
         if (last && last.kind === 'text') last.text += ev.delta;
         else blocks.push({ kind: 'text', text: ev.delta });
         scheduleFlush();
+        if (typeof this.onRunTextDelta === 'function') {
+          try {
+            this.onRunTextDelta({
+              runId,
+              conversationId: conv.id,
+              nodeId: node.id,
+              delta: ev.delta,
+              fullText,
+              done: false,
+            });
+          } catch {}
+        }
+        return;
+      }
+      if (ev.kind === 'tool_args_delta') {
+        const callId = ev.callId || makeId('tc');
+        let idx = toolIndexById.get(callId);
+        if (idx == null && ev.tempCallId && toolIndexById.has(ev.tempCallId)) {
+          idx = toolIndexById.get(ev.tempCallId);
+          toolIndexById.delete(ev.tempCallId);
+          toolIndexById.set(callId, idx);
+        }
+        if (idx != null && blocks[idx]) {
+          const blk = blocks[idx];
+          blk.callId = callId;
+          if (ev.name && ev.name !== '?') blk.name = ev.name;
+          if (ev.args && typeof ev.args === 'object' && Object.keys(ev.args).length > 0) {
+            blk.args = ev.args;
+          }
+          if (ev.summary) blk.summary = ev.summary;
+          if (ev.diff) blk.diff = ev.diff;
+          if (ev.diffStats) blk.diffStats = ev.diffStats;
+          applyStreamedArgs(blk, ev);
+          if (!blk.done && blk.phase !== 'running') blk.phase = ev.phase || 'args';
+          scheduleFlush();
+        } else {
+          const block = {
+            kind: 'tool',
+            callId,
+            name: ev.name || 'tool',
+            args: (ev.args && typeof ev.args === 'object') ? ev.args : {},
+            summary: ev.summary || '',
+            rawArgs: '',
+            phase: ev.phase || 'args',
+            argsStartedAt: evNow,
+            output: '',
+            isError: false,
+            diff: ev.diff || null,
+            ...(ev.diffStats ? { diffStats: ev.diffStats } : {}),
+            done: false,
+          };
+          applyStreamedArgs(block, ev);
+          toolIndexById.set(callId, blocks.length);
+          blocks.push(block);
+          // A new step appears on screens at once, like a tool start.
+          flushStructural();
+        }
         return;
       }
       if (ev.kind === 'tool_start') {
-        const block = {
-          kind: 'tool',
-          callId: ev.callId || makeId('tc'),
-          name: ev.name || 'tool',
-          args: ev.args || {},
-          summary: ev.summary || '',
-          output: '',
-          isError: false,
-          diff: ev.diff || null,
-          ...(ev.diffStats ? { diffStats: ev.diffStats } : {}),
-          done: false,
-        };
-        toolIndexById.set(block.callId, blocks.length);
-        blocks.push(block);
-        dirty = true;
-        flush('node_updated');
+        openToolCount++;
+        const callId = ev.callId || makeId('tc');
+        let idx = toolIndexById.get(callId);
+        if (idx == null && ev.tempCallId && toolIndexById.has(ev.tempCallId)) {
+          idx = toolIndexById.get(ev.tempCallId);
+          toolIndexById.delete(ev.tempCallId);
+          toolIndexById.set(callId, idx);
+        }
+        if (idx != null && blocks[idx]) {
+          const blk = blocks[idx];
+          blk.callId = callId;
+          if (ev.name) blk.name = ev.name;
+          if (ev.args && typeof ev.args === 'object' && Object.keys(ev.args).length > 0) {
+            blk.args = ev.args;
+          }
+          if (ev.summary) blk.summary = ev.summary;
+          if (ev.diff) blk.diff = ev.diff;
+          if (ev.diffStats) blk.diffStats = ev.diffStats;
+          blk.phase = 'running';
+          blk.startedAt = evNow;
+          blk.done = false;
+        } else {
+          const block = {
+            kind: 'tool',
+            callId,
+            name: ev.name || 'tool',
+            args: ev.args || {},
+            summary: ev.summary || '',
+            phase: 'running',
+            startedAt: evNow,
+            output: '',
+            isError: false,
+            diff: ev.diff || null,
+            ...(ev.diffStats ? { diffStats: ev.diffStats } : {}),
+            done: false,
+          };
+          toolIndexById.set(block.callId, blocks.length);
+          blocks.push(block);
+        }
+        flushStructural();
         this._notifyRunState({
           runId,
           conversationId: conv.id,
@@ -738,14 +1232,35 @@ class AgentCoordinator {
       if (ev.kind === 'tool_update') {
         const idx = toolIndexById.get(ev.callId);
         if (idx != null && blocks[idx]) {
-          blocks[idx].output = String(ev.output || '').slice(-12000);
+          if (ev.args && typeof ev.args === 'object' && Object.keys(ev.args).length > 0) {
+            blocks[idx].args = { ...(blocks[idx].args || {}), ...ev.args };
+          }
+          if (ev.summary) blocks[idx].summary = ev.summary;
+          if (ev.diff) blocks[idx].diff = ev.diff;
+          if (ev.diffStats) blocks[idx].diffStats = ev.diffStats;
+          if (typeof ev.phase === 'string' && ev.phase && !blocks[idx].done && blocks[idx].phase !== ev.phase) {
+            blocks[idx].phase = ev.phase;
+            if (ev.phase === 'background' && !blocks[idx].backgroundedAt) {
+              blocks[idx].backgroundedAt = evNow;
+            }
+          }
+          if (ev.output !== undefined) {
+            blocks[idx].output = String(ev.output || '').slice(-12000);
+          }
           scheduleFlush();
         }
         return;
       }
       if (ev.kind === 'tool_end') {
-        const idx = toolIndexById.get(ev.callId);
+        let idx = toolIndexById.get(ev.callId);
+        if (idx == null && ev.tempCallId && toolIndexById.has(ev.tempCallId)) {
+          idx = toolIndexById.get(ev.tempCallId);
+          toolIndexById.delete(ev.tempCallId);
+          toolIndexById.set(ev.callId, idx);
+        }
         if (idx != null && blocks[idx]) {
+          if (!blocks[idx].done) openToolCount = Math.max(0, openToolCount - 1);
+          if (ev.callId) blocks[idx].callId = ev.callId;
           if (ev.args && typeof ev.args === 'object' && Object.keys(ev.args).length > 0) {
             blocks[idx].args = ev.args;
           }
@@ -753,14 +1268,21 @@ class AgentCoordinator {
           blocks[idx].isError = !!ev.isError;
           if (ev.diff) blocks[idx].diff = ev.diff;
           if (ev.diffStats) blocks[idx].diffStats = ev.diffStats;
+          blocks[idx].phase = 'done';
+          blocks[idx].finishedAt = evNow;
           blocks[idx].done = true;
+          delete blocks[idx].rawArgs;
+          delete blocks[idx].argsTruncated;
         } else {
+          openToolCount = Math.max(0, openToolCount - 1);
           blocks.push({
             kind: 'tool',
             callId: ev.callId || makeId('tc'),
             name: ev.name || 'tool',
             args: (ev.args && typeof ev.args === 'object') ? ev.args : {},
             summary: '',
+            phase: 'done',
+            finishedAt: evNow,
             output: String(ev.output || '').slice(-16000),
             isError: !!ev.isError,
             diff: ev.diff || null,
@@ -768,8 +1290,25 @@ class AgentCoordinator {
             done: true,
           });
         }
-        dirty = true;
-        flush('node_updated');
+        flushStructural();
+        let nextFg = null;
+        let nextBg = null;
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i];
+          if (!b || b.kind !== 'tool' || b.done) continue;
+          if (b.phase === 'background') { if (!nextBg) nextBg = b; }
+          else { nextFg = b; break; }
+        }
+        this._notifyRunState({
+          runId,
+          conversationId: conv.id,
+          status: 'running',
+          statusText: nextFg && nextFg.name
+            ? 'running ' + nextFg.name
+            : nextBg && nextBg.name
+              ? 'running ' + nextBg.name + ' (background)'
+              : 'working',
+        });
         return;
       }
       if (ev.kind === 'subagent_event') {
@@ -868,8 +1407,21 @@ class AgentCoordinator {
           ...(ev.fileDiffsCount ? { fileDiffsCount: Number(ev.fileDiffsCount) } : {}),
           source: ev.source || `${target.agentId}-compact`,
         });
-        dirty = true;
-        flush('node_updated');
+        flushStructural();
+        return;
+      }
+      if (ev.kind === 'rate_limit' && typeof this.onPlanEvent === 'function') {
+        try {
+          this.onPlanEvent({
+            conversationId: conv.id,
+            nodeId: node.id,
+            agentId: target.agentId,
+            accountId,
+            modelId: node.modelId,
+            ...(ev.claudeEvent ? { claudeEvent: ev.claudeEvent } : {}),
+            ...(ev.codexLimits ? { codexLimits: ev.codexLimits } : {}),
+          });
+        } catch {}
         return;
       }
       if (ev.kind === 'usage' && ev.usage) {
@@ -893,8 +1445,13 @@ class AgentCoordinator {
     };
 
     const onDone = outcome => {
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      clearStallTimer();
+      if (runFinished) return; // the first final report of a run wins
+      runFinished = true;
+      stopStreamTimers();
+      this.notebook.unregisterLiveNode(node.id);
       this._untrackRun(runState);
+      if (typeof this.notebook.clearLiveActivity === 'function') this.notebook.clearLiveActivity(node.id);
       this.notebook.cancelPendingApprovalsForRun(runId);
 
       if (outcome && outcome.nativeSessionId) nativeSessionId = outcome.nativeSessionId;
@@ -902,6 +1459,7 @@ class AgentCoordinator {
       if (outcome && outcome.nativeTurnId) nativeTurnId = outcome.nativeTurnId;
       if (outcome && Number.isInteger(outcome.nativeLineCount)) nativeLineCount = outcome.nativeLineCount;
       if (outcome && outcome.nativeEntryId) nativeEntryId = outcome.nativeEntryId;
+      if (outcome && (outcome.checkpoint || outcome.checkpoints)) turnCheckpoint = outcome.checkpoint || outcome.checkpoints;
       if (outcome && Array.isArray(outcome.altPaths)) {
         for (const p of outcome.altPaths) if (p && !nativeAltPaths.includes(p)) nativeAltPaths.push(p);
       }
@@ -914,12 +1472,40 @@ class AgentCoordinator {
         latestUsage = norm ? { ...norm, ...(sawCompaction ? { compacted: true } : {}) } : outcome.usage;
       }
 
-      const finalStatus = (outcome && outcome.status) || (runState.aborted ? 'cancelled' : 'completed');
+      const rawFinalStatus = (outcome && outcome.status) || (runState.aborted ? 'cancelled' : 'completed');
+      const isShutdownAbort = runState.abortReason === 'shutdown' && rawFinalStatus !== 'completed';
+      const isStallAbort = runState.abortReason === 'stall' && rawFinalStatus !== 'completed';
+      const finalStatus = isShutdownAbort ? 'incomplete' : (isStallAbort ? 'failed' : rawFinalStatus);
+      const finalErrorText = isShutdownAbort
+        ? 'Server restarted while this reply was in progress.'
+        : isStallAbort
+          ? 'Model stream stalled with no activity; run was stopped automatically.'
+          : (outcome && outcome.errorText ? providerErrorText(outcome.errorText) : null);
       const finalCleanText = (fullText || (outcome && outcome.text) || '').replace(/\n+$/, '');
+      if (latestUsage || textChars > 0) {
+        const timing = buildTimingMeta(Date.now(), latestUsage);
+        latestUsage = { ...(latestUsage || {}), timing, ...(timing.tokPerSec != null ? { tokPerSec: timing.tokPerSec } : {}) };
+      }
+      if (typeof this.onRunTextDelta === 'function' && finalCleanText) {
+        try {
+          this.onRunTextDelta({
+            runId,
+            conversationId: conv.id,
+            nodeId: node.id,
+            delta: '',
+            fullText: finalCleanText,
+            done: true,
+          });
+        } catch {}
+      }
       if (!blocks.some(b => b.kind === 'text') && finalCleanText) {
         blocks.push({ kind: 'text', text: finalCleanText });
       }
       for (const b of blocks) {
+        if (b && b.kind === 'tool') {
+          if (b.rawArgs !== undefined) delete b.rawArgs;
+          if (b.argsTruncated !== undefined) delete b.argsTruncated;
+        }
         if (b && Array.isArray(b.subagents)) {
           for (const s of b.subagents) {
             if (s && s.status === 'running') {
@@ -935,7 +1521,7 @@ class AgentCoordinator {
         blocks,
         usage: latestUsage,
         nativeBookmark: buildBookmark(),
-        ...(outcome && outcome.errorText ? { errorText: providerErrorText(outcome.errorText) } : {}),
+        ...(finalErrorText ? { errorText: finalErrorText } : {}),
       }, { eventType: 'node_status' });
 
       if ((finalStatus === 'completed' || finalStatus === 'cancelled' || finalStatus === 'incomplete') && nativeSessionId) {
@@ -950,6 +1536,17 @@ class AgentCoordinator {
             })
             .catch(() => {});
         }
+      } else if (finalStatus === 'failed' && nativeSessionId) {
+        // Keep the binding row stamped `failed: true` rather than deleting it:
+        // (1) `getNativeBinding(..., { onlyIfTip: true })` will never resume a
+        //     failed/poisoned native session when continuing from this node;
+        // (2) earlier nodes on the same `native_session_id` still see that the
+        //     native session advanced on disk so retrying them starts clean;
+        // (3) external session sync & Trace Studio still recognize ownership.
+        persistBindingNow({
+          failed: true,
+          ...(finalErrorText ? { errorText: String(finalErrorText).slice(0, 240) } : {}),
+        });
       }
 
       if (finalStatus === 'completed' && latestUsage && typeof this.onUsage === 'function') {
@@ -964,13 +1561,25 @@ class AgentCoordinator {
           });
         } catch {}
       }
+      if (finalStatus === 'failed' && outcome && outcome.errorText && typeof this.onPlanEvent === 'function') {
+        try {
+          this.onPlanEvent({
+            conversationId: conv.id,
+            nodeId: node.id,
+            agentId: target.agentId,
+            accountId,
+            modelId: node.modelId,
+            error: providerErrorText(outcome.errorText),
+          });
+        } catch {}
+      }
 
       this._notifySynced(conv.id);
       this._notifyRunState({
         runId,
         conversationId: conv.id,
         status: finalStatus,
-        errorText: outcome?.errorText ? providerErrorText(outcome.errorText) : undefined,
+        errorText: finalErrorText || undefined,
         lastAssistantText: finalCleanText,
         final: true,
       });
@@ -983,12 +1592,28 @@ class AgentCoordinator {
     };
 
     const onError = err => {
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      clearStallTimer();
+      if (runFinished) return; // the first final report of a run wins
+      runFinished = true;
+      stopStreamTimers();
+      this.notebook.unregisterLiveNode(node.id);
       this._untrackRun(runState);
+      if (typeof this.notebook.clearLiveActivity === 'function') this.notebook.clearLiveActivity(node.id);
       this.notebook.cancelPendingApprovalsForRun(runId);
 
-      const errMsg = runState.aborted ? 'Stopped by you.' : providerErrorText((err && err.message) || err || 'Run failed');
+      const isShutdownAbort = runState.abortReason === 'shutdown';
+      const isStallAbort = runState.abortReason === 'stall';
+      const errStatus = isShutdownAbort ? 'incomplete' : (isStallAbort ? 'failed' : (runState.aborted ? 'cancelled' : 'failed'));
+      const errMsg = isShutdownAbort
+        ? 'Server restarted while this reply was in progress.'
+        : isStallAbort
+          ? 'Model stream stalled with no activity; run was stopped automatically.'
+          : (runState.aborted ? 'Stopped by you.' : providerErrorText((err && err.message) || err || 'Run failed'));
       for (const b of blocks) {
+        if (b && b.kind === 'tool') {
+          if (b.rawArgs !== undefined) delete b.rawArgs;
+          if (b.argsTruncated !== undefined) delete b.argsTruncated;
+        }
         if (b && Array.isArray(b.subagents)) {
           for (const s of b.subagents) {
             if (s && s.status === 'running') s.status = 'failed';
@@ -996,18 +1621,39 @@ class AgentCoordinator {
         }
       }
       this.notebook.updateNode(node.id, {
-        status: runState.aborted ? 'cancelled' : 'failed',
+        status: errStatus,
         text: fullText.replace(/\n+$/, ''),
         blocks,
         ...(latestUsage ? { usage: latestUsage } : {}),
+        nativeBookmark: buildBookmark(),
         errorText: errMsg,
       }, { eventType: 'node_status' });
+
+      if (errStatus === 'failed' && nativeSessionId) {
+        persistBindingNow({
+          failed: true,
+          ...(errMsg ? { errorText: String(errMsg).slice(0, 240) } : {}),
+        });
+      }
+
+      if (!runState.aborted && errMsg && typeof this.onPlanEvent === 'function') {
+        try {
+          this.onPlanEvent({
+            conversationId: conv.id,
+            nodeId: node.id,
+            agentId: target.agentId,
+            accountId,
+            modelId: node.modelId,
+            error: errMsg,
+          });
+        } catch {}
+      }
 
       this._notifySynced(conv.id);
       this._notifyRunState({
         runId,
         conversationId: conv.id,
-        status: runState.aborted ? 'cancelled' : 'failed',
+        status: errStatus,
         errorText: errMsg,
         final: true,
       });
@@ -1023,6 +1669,7 @@ class AgentCoordinator {
       const piSessionDir = target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
         ? this.resolvePiSessionDir(effectiveCwd)
         : null;
+      const modelDescriptor = this._modelDescriptorFor(target.agentId, accountId, node.modelId);
       await this.hands.startRun({
         runId,
         chatteringKey: 'v2:' + conv.id,
@@ -1033,10 +1680,16 @@ class AgentCoordinator {
         agentId: target.agentId,
         accountId,
         modelId: node.modelId,
+        ...(modelDescriptor ? { modelDescriptor } : {}),
         effort: node.effort,
         accessMode,
+        ...(autoApproveReadTools ? { autoApproveReadTools: true } : {}),
+        ...(cgRunId ? { cgRunId } : {}),
+        ...(cgNodeId ? { cgNodeId } : {}),
         cwd: effectiveCwd,
         promptText,
+        ...(rawUserText != null ? { rawUserText } : {}),
+        ...(Array.isArray(userParts) && userParts.length ? { userParts } : {}),
         images,
         nativeSessionId,
         nativeSessionPath,
@@ -1112,7 +1765,7 @@ class AgentCoordinator {
     return true;
   }
 
-  async stopConversation(conversationId, nodeId = null) {
+  async stopConversation(conversationId, nodeId = null, { reason = 'user' } = {}) {
     const set = this.activeByConv.get(conversationId);
     if (!set || !set.size) return { stopped: 0 };
     let stopped = 0;
@@ -1121,6 +1774,7 @@ class AgentCoordinator {
       if (!r) continue;
       if (nodeId && r.nodeId !== nodeId) continue;
       r.aborted = true;
+      r.abortReason = reason || 'user';
       stopped++;
       await this.hands.abortRun(runId);
     }
@@ -1155,7 +1809,7 @@ class AgentCoordinator {
       `### Answer ${idx + 1}: ${s.modelLabel || s.agentId}\n${s.text.trim()}`
     ).join('\n\n---\n\n');
 
-    const promptText = `The user asked:\n${userNode.text}\n\nMultiple AI models answered side by side:\n\n${bundle}\n\nSynthesize one clear, accurate, best-of-all combined answer. Highlight any real disagreement briefly instead of glossing over it.`;
+    const mergePromptBody = `The user asked:\n${userNode.text}\n\nMultiple AI models answered side by side:\n\n${bundle}\n\nSynthesize one clear, accurate, best-of-all combined answer. Highlight any real disagreement briefly instead of glossing over it.`;
 
     const chosen = target || {
       agentId: siblings[0].agentId,
@@ -1164,6 +1818,51 @@ class AgentCoordinator {
       modelLabel: siblings[0].modelLabel,
       effort: 'deep',
     };
+    const accountId = chosen.accountId || 'default';
+    if (!this.catalogCache) await this.discover({ cwd: conv.cwd }).catch(() => {});
+    const conn = this._connectionFor(chosen.agentId, accountId);
+    const agentLabel = (conn && conn.accountLabel) || chosen.agentId;
+    const canNativeContinue = !conn || !conn.capabilities || !conn.capabilities.nativeContinue
+      ? true
+      : conn.capabilities.nativeContinue.state === 'supported';
+
+    const mergeImages = extractStoredImages(userNode.parts);
+    const mergeParts = this._fitPartsForTarget(
+      (userNode.parts || []).filter(p => p.kind !== 'image'),
+      chosen,
+      conn,
+      { promptText: mergePromptBody },
+    );
+    const promptText = renderUserPartsIntoPrompt(mergePromptBody, mergeParts);
+
+    // Carry prior conversation history into the merge session so BOTH the merge
+    // itself and any subsequent warm continuation on `mergeNode`'s native binding
+    // retain full conversation memory instead of becoming an amnesiac session.
+    const pathBeforeUser = userNode.parentId ? this.notebook.getPathToNode(conv.id, userNode.parentId) : [];
+    let handoffTurns = null;
+    let handoffReceipt = null;
+    if (pathBeforeUser.length > 0) {
+      const targetWin = this._resolveTargetContextWindow(chosen, conn);
+      let budgetChars = handoffBudgetForContextWindow(targetWin);
+      let projectMemoryBudgetChars = memoryBudgetForContextWindow(targetWin);
+      const maxPromptBytes = this._maxPromptBytesForTarget(chosen, conn);
+      if (maxPromptBytes != null) {
+        const availForHistory = Math.max(8000, Math.floor((maxPromptBytes - utf8ByteLength(promptText) - 2048) * 0.92));
+        budgetChars = Math.min(budgetChars, availForHistory);
+        projectMemoryBudgetChars = Math.min(
+          projectMemoryBudgetChars,
+          Math.max(MIN_MEMORY_BUDGET_CHARS, Math.floor(budgetChars * 0.72)),
+        );
+      }
+      const h = buildHandoffContext(pathBeforeUser, {
+        targetAgentName: agentLabel,
+        budgetChars,
+        projectMemoryBudgetChars,
+        targetSupportsImages: !!(conn && conn.capabilities && conn.capabilities.images && conn.capabilities.images.state === 'supported'),
+      });
+      handoffTurns = h.turns;
+      handoffReceipt = h.receipt;
+    }
 
     const mergeNode = this.notebook.createNode({
       conversationId: conv.id,
@@ -1172,13 +1871,14 @@ class AgentCoordinator {
       status: 'running',
       author: chosen.agentId,
       agentId: chosen.agentId,
-      accountId: chosen.accountId || 'default',
+      accountId,
       modelId: chosen.modelId,
       modelLabel: `Merged by ${chosen.modelLabel || chosen.agentId}`,
       effort: chosen.effort || 'deep',
       accessMode,
       text: '',
       blocks: [],
+      handoffReceipt,
       setHead: true,
     });
 
@@ -1186,12 +1886,15 @@ class AgentCoordinator {
       conv,
       node: mergeNode,
       target: chosen,
-      accountId: chosen.accountId || 'default',
+      accountId,
       promptText,
-      images: [],
+      rawUserText: mergePromptBody,
+      userParts: mergeParts,
+      images: mergeImages,
       accessMode,
       binding: null,
-      handoffTurns: null,
+      canNativeContinue,
+      handoffTurns,
     });
 
     return { mergeNode };
@@ -1239,19 +1942,34 @@ class AgentCoordinator {
         onlyIfTip: true,
       })
     );
+    const modePrefix = '';
+    let modeStep = null;
+    if (conv.modeKey && typeof this.resolveMode === 'function') {
+      const modeObj = this.resolveMode(conv.modeKey);
+      if (modeObj && modeObj.instructions) {
+        modeStep = {
+          id: `${modeObj.key}:${crypto.createHash('sha256').update(String(modeObj.instructions)).digest('hex').slice(0, 12)}`,
+          key: modeObj.key,
+          label: modeObj.label || modeObj.key,
+          text: `# Current prompt mode: ${modeObj.label || modeObj.key}\n${String(modeObj.instructions).trim()}`,
+          changed: pathBeforeUser.length === 0,
+        };
+      }
+    }
+    const regenImages = extractStoredImages(userNode.parts);
     const regenParts = this._fitPartsForTarget(
       (userNode.parts || []).filter(p => p.kind !== 'image'),
       chosen,
       conn,
-      { promptText: userNode.text },
+      { promptText: userNode.text, modePrefix },
     );
-    const promptText = renderUserPartsIntoPrompt(userNode.text, regenParts);
+    const basePromptText = modePrefix + renderUserPartsIntoPrompt(userNode.text, regenParts);
     const {
       canNativeContinue,
       binding,
       forkFrom,
       handoffTurns,
-      handoffReceipt,
+      handoffReceipt: baseHandoffReceipt,
     } = this._resolveTurnContinuity({
       conv,
       parentId: userNode.parentId,
@@ -1261,7 +1979,22 @@ class AgentCoordinator {
       conn,
       agentLabel,
       wasTip,
-      currentPromptBytes: utf8ByteLength(promptText),
+      currentPromptBytes: utf8ByteLength(basePromptText),
+    });
+    const {
+      effectiveParts: effectiveRegenParts,
+      effectivePromptText: promptText,
+      effectiveReceipt: handoffReceipt,
+    } = this._applyPendingCompactionCarryOver({
+      pathBeforeUser,
+      target: chosen,
+      accountId,
+      conn,
+      targetParts: regenParts,
+      promptText: basePromptText,
+      binding,
+      forkFrom,
+      handoffReceipt: baseHandoffReceipt,
     });
 
     const assistantNode = this.notebook.createNode({
@@ -1288,18 +2021,21 @@ class AgentCoordinator {
       target: chosen,
       accountId,
       promptText,
-      images: [],
+      rawUserText: userNode.text,
+      userParts: effectiveRegenParts,
+      images: regenImages,
       accessMode: effectiveAccess,
       binding,
       forkFrom,
       canNativeContinue,
       handoffTurns,
+      modeStep,
     });
 
     return { assistantNode };
   }
 
-  // "Ask again": aborts a stuck run (0 output) and retries cleanly on the same user turn.
+  // "Ask again": aborts a stuck run (0 output) or retries a failed reply on the same user turn.
   async askAgain(conversationId, nodeId) {
     const conv = this.notebook.getConversation(conversationId);
     if (!conv) throw Object.assign(new Error('Conversation not found.'), { status: 404 });
@@ -1307,11 +2043,13 @@ class AgentCoordinator {
     if (!stuck || stuck.conversationId !== conversationId || !stuck.parentId) {
       throw Object.assign(new Error('Running reply not found.'), { status: 404 });
     }
-    await this.stopConversation(conversationId, nodeId);
-    this.notebook.updateNode(nodeId, {
-      status: 'cancelled',
-      errorText: 'Timed out waiting for first word — asked again.',
-    }, { eventType: 'node_status' });
+    if (stuck.status === 'running' || stuck.status === 'waiting_approval') {
+      await this.stopConversation(conversationId, nodeId);
+      this.notebook.updateNode(nodeId, {
+        status: 'cancelled',
+        errorText: 'Timed out waiting for first word — asked again.',
+      }, { eventType: 'node_status' });
+    }
     return this.regenerateAnswer(conversationId, stuck.parentId, {
       target: {
         agentId: stuck.agentId || 'agy',
@@ -1343,7 +2081,7 @@ class AgentCoordinator {
 
     const chosenConn = this._connectionFor(chosen.agentId, chosen.accountId || 'default');
     const chosenWin = this._resolveTargetContextWindow(chosen, chosenConn);
-    const chosenMaxBytes = maxPromptBytesForAgent(chosen.agentId);
+    const chosenMaxBytes = this._maxPromptBytesForTarget(chosen, chosenConn);
     const compactBudget = chosenMaxBytes != null
       ? Math.min(handoffBudgetForContextWindow(chosenWin), Math.max(12000, Math.floor((chosenMaxBytes - 2048) * 0.92)))
       : handoffBudgetForContextWindow(chosenWin);

@@ -595,6 +595,180 @@ test('Coordinator: continuing a forked conversation natively forks without mutat
   assert.equal(specs[4].forkFrom, null);
   assert.ok(Array.isArray(specs[4].handoffTurns) && specs[4].handoffTurns.length >= 2, 'carries copied history via handoff');
   assert.equal(nb.getNode(rfAgy.assistantNodes[0].id).handoffReceipt.nativeFork, undefined);
+  assert.deepEqual(specs[4].modelDescriptor, { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['medium'] }, 'forwards modelDescriptor from catalogCache to hands worker');
+
+  nb.close();
+});
+
+test('Coordinator: askAgain on a failed node preserves original error & regenerateAnswer preserves attached images and Turn 1 mode', async () => {
+  const nb = new MasterNotebook(':memory:');
+  const specs = [];
+  let attempt = 0;
+  const hands = createMockHands(ctrl => {
+    specs.push(ctrl.spec);
+    attempt++;
+    if (attempt === 1) {
+      setTimeout(() => ctrl.handlers.onError(new Error('prompt is too long: 1031190 tokens > 1000000 maximum')), 10);
+    } else {
+      setTimeout(() => ctrl.handlers.onDone({ status: 'completed', text: 'Recovered with image!' }), 10);
+    }
+  });
+
+  const coord = new AgentCoordinator({
+    notebook: nb,
+    hands,
+    resolveMode: key => key === 'coding' ? { key: 'coding', label: 'Coding', instructions: 'Be thorough.' } : null,
+  });
+  const conv = nb.createConversation({ title: 'Retry test', cwd: '/tmp' });
+  const imgB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+  const r1 = await coord.sendMessage(conv.id, {
+    text: 'Look at this screenshot',
+    modeKey: 'coding',
+    images: [{ label: 'screen.png', mimeType: 'image/png', data: imgB64 }],
+    targets: [{ agentId: 'pi', modelId: 'claude-code/claude-opus-5-6', modelLabel: 'claude-opus-5-6' }],
+  });
+  await wait(40);
+
+  const firstNode = nb.getNode(r1.assistantNodes[0].id);
+  assert.equal(firstNode.status, 'failed');
+  assert.match(firstNode.errorText, /prompt is too long/);
+
+  // Clicking Retry on an already-failed node must NOT overwrite its status/errorText with a timeout message
+  const r2 = await coord.askAgain(conv.id, firstNode.id);
+  await wait(40);
+
+  const afterRetryFirst = nb.getNode(firstNode.id);
+  assert.equal(afterRetryFirst.status, 'failed', 'failed node keeps failed status on Retry');
+  assert.match(afterRetryFirst.errorText, /prompt is too long/, 'failed node preserves real error text');
+
+  const secondNode = nb.getNode(r2.assistantNode.id);
+  assert.equal(secondNode.status, 'completed');
+  assert.equal(specs.length, 2);
+  assert.equal(specs[1].images.length, 1, 'Retry preserves attached user images');
+  assert.equal(specs[1].images[0].data, imgB64);
+  assert.equal(specs[1].images[0].mimeType, 'image/png');
+  assert.ok(specs[1].modeStep, 'Turn 1 Retry preserves active prompt mode in modeStep');
+  assert.match(specs[1].modeStep.text, /Current prompt mode: Coding/, 'Turn 1 Retry preserves active prompt mode');
+  assert.equal(specs[1].promptText, 'Look at this screenshot', 'user prompt stays clean without mode wrapper');
+
+  nb.close();
+});
+
+test('Coordinator + Notebook: failed runs stamp failed bindings so continuing or retrying never resumes a poisoned native session', async () => {
+  const nb = new MasterNotebook(':memory:');
+  const specs = [];
+  let seq = 0;
+
+  const hands = createMockHands(ctrl => {
+    specs.push(ctrl.spec);
+    const n = ++seq;
+    const sid = ctrl.spec.nativeSessionId || `agy-sess-${n}`;
+    setTimeout(() => {
+      ctrl.handlers.onEvent({ kind: 'native_session', sessionId: sid, sessionPath: `/tmp/${sid}.db` });
+      if (n === 1) {
+        ctrl.handlers.onEvent({ kind: 'text_delta', delta: 'Turn 1 succeeded.' });
+        ctrl.handlers.onDone({ status: 'completed', nativeSessionId: sid, nativeSessionPath: `/tmp/${sid}.db`, text: 'Turn 1 succeeded.' });
+      } else if (n === 2) {
+        // Turn 2 runs a tool then fails via onDone({ status: 'failed' }) (like Gemini 400 corrupt media)
+        ctrl.handlers.onEvent({ kind: 'tool_start', callId: 't1', name: 'read_file', args: { Path: 'fold.png' } });
+        ctrl.handlers.onEvent({ kind: 'tool_end', callId: 't1', output: '' });
+        ctrl.handlers.onDone({
+          status: 'failed',
+          nativeSessionId: sid,
+          nativeSessionPath: `/tmp/${sid}.db`,
+          errorText: 'INVALID_ARGUMENT (code 400): Unable to process input: media data is corrupted.',
+        });
+      } else if (n === 3) {
+        // Turn 3 continues from failed Turn 2 -> must NOT reuse poisoned agy-sess-1!
+        ctrl.handlers.onEvent({ kind: 'text_delta', delta: 'Fresh session recovered!' });
+        ctrl.handlers.onDone({ status: 'completed', nativeSessionId: sid, nativeSessionPath: `/tmp/${sid}.db`, text: 'Fresh session recovered!' });
+      } else if (n === 4) {
+        // Turn 4 fails via onError path -> also must stamp failed binding
+        ctrl.handlers.onError(new Error('INVALID_ARGUMENT (code 400): stream rejected'));
+      } else {
+        ctrl.handlers.onEvent({ kind: 'text_delta', delta: 'Turn 5 recovered cleanly!' });
+        ctrl.handlers.onDone({ status: 'completed', nativeSessionId: sid, nativeSessionPath: `/tmp/${sid}.db`, text: 'Turn 5 recovered cleanly!' });
+      }
+    }, 5);
+  });
+
+  const coord = new AgentCoordinator({ notebook: nb, hands });
+  const conv = nb.createConversation({ title: 'Poisoned session guard', cwd: '/tmp' });
+  const target = { agentId: 'agy', modelId: 'gemini-4-neon', modelLabel: 'Gemini Neon' };
+
+  // Turn 1: succeeds on agy-sess-1
+  const t1 = await coord.sendMessage(conv.id, { text: 'First turn', targets: [target] });
+  await wait(30);
+  const n1 = t1.assistantNodes[0].id;
+  assert.equal(nb.getNode(n1).status, 'completed');
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n1, { onlyIfTip: true }).nativeSessionId, 'agy-sess-1');
+
+  // Turn 2: continues warmly on agy-sess-1, then fails with 400
+  const t2 = await coord.sendMessage(conv.id, { text: 'Inspect screenshot', parentId: n1, targets: [target] });
+  await wait(30);
+  const n2 = t2.assistantNodes[0].id;
+  assert.equal(specs[1].nativeSessionId, 'agy-sess-1', 'Turn 2 resumed clean Turn 1 session');
+  assert.equal(nb.getNode(n2).status, 'failed');
+
+  // Critical invariants after Turn 2 fails:
+  // 1. Failed node n2 is NOT resumable for warm continuation or native fork
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n2, { onlyIfTip: true }), null, 'failed node binding excluded from warm continuation');
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n2, { onlyIfTip: false, excludeFailed: true }), null, 'failed node binding excluded from native fork');
+  // 2. Earlier node n1 is ALSO fenced from onlyIfTip because agy-sess-1 already mutated on disk during Turn 2!
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n1, { onlyIfTip: true }), null, 'Turn 1 is fenced once agy-sess-1 advanced into failed Turn 2');
+  // 3. Raw/live terminal debugging (excludeFailed=false) and session ownership STILL find the binding with meta.failed=true
+  const rawBind = nb.getNativeBinding(conv.id, 'agy', 'default', n2, { onlyIfTip: false });
+  assert.ok(rawBind && rawBind.nativeSessionId === 'agy-sess-1' && rawBind.meta.failed === true, 'binding preserved with meta.failed=true for inspection/ownership');
+
+  // Turn 3: user sends follow-up continuing directly from failed n2 -> starts fresh session with handoff including failure note!
+  const t3 = await coord.sendMessage(conv.id, { text: 'Try again without stderr', parentId: n2, targets: [target] });
+  await wait(30);
+  const n3 = t3.assistantNodes[0].id;
+  assert.equal(specs[2].nativeSessionId, null, 'Turn 3 does NOT resume poisoned agy-sess-1');
+  assert.ok(Array.isArray(specs[2].handoffTurns) && specs[2].handoffTurns.length >= 2, 'Turn 3 receives clean handoffTurns');
+  assert.ok(
+    specs[2].handoffTurns.some(t => t.role === 'assistant' && t.text.includes('INVALID_ARGUMENT (code 400)')),
+    'handoff informs fresh session why previous attempt failed'
+  );
+  assert.equal(nb.getNode(n3).status, 'completed');
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n3, { onlyIfTip: true }).nativeSessionId, 'agy-sess-3');
+
+  // Turn 4: fails via onError path -> also must stamp meta.failed and never be resumed on Turn 5
+  const t4 = await coord.sendMessage(conv.id, { text: 'Trigger onError', parentId: n3, targets: [target] });
+  await wait(30);
+  const n4 = t4.assistantNodes[0].id;
+  assert.equal(nb.getNode(n4).status, 'failed');
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n4, { onlyIfTip: true }), null, 'onError failed node is not resumable');
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', n4, { onlyIfTip: false }).meta.failed, true);
+
+  const t5 = await coord.sendMessage(conv.id, { text: 'Continue after onError', parentId: n4, targets: [target] });
+  await wait(30);
+  assert.equal(specs[4].nativeSessionId, null, 'Turn 5 starts fresh instead of resuming onError-failed session');
+  assert.equal(nb.getNode(t5.assistantNodes[0].id).status, 'completed');
+
+  // Legacy pre-existing failed node (without meta.failed in native_bindings, or only via nativeBookmark) is ALSO blocked!
+  const legacyFailed = nb.createNode({
+    conversationId: conv.id,
+    parentId: t5.assistantNodes[0].id,
+    kind: 'assistant',
+    status: 'failed',
+    author: 'agy',
+    agentId: 'agy',
+    accountId: 'default',
+    nativeBookmark: { sessionId: 'legacy-poisoned-sess', sessionPath: '/tmp/legacy.db' },
+    errorText: '400 corrupt',
+  });
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', legacyFailed.id, { onlyIfTip: true }), null, 'legacy failed node bookmark fallback blocked');
+  nb.setNativeBinding({
+    conversationId: conv.id,
+    agentId: 'agy',
+    accountId: 'default',
+    syncedNodeId: legacyFailed.id,
+    nativeSessionId: 'legacy-poisoned-sess',
+    meta: {}, // no meta.failed flag (simulates pre-fix DB row!)
+  });
+  assert.equal(nb.getNativeBinding(conv.id, 'agy', 'default', legacyFailed.id, { onlyIfTip: true }), null, 'legacy failed binding row without meta.failed also blocked');
 
   nb.close();
 });

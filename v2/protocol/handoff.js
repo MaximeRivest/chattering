@@ -30,8 +30,14 @@ const DEFAULT_BUDGET_CHARS = 600000; // ~150K tokens — carries ~100K-token pro
 const DEFAULT_USER_MESSAGES_BUDGET_CHARS = 80000; // ~20K tokens — carries hundreds of typical user prompts verbatim
 const MIN_USER_MESSAGES_BUDGET_CHARS = 6000;
 const MAX_USER_MESSAGES_BUDGET_CHARS = 120000;
-const STEP_RESULT_CAP = 360;
-const MAX_STEPS_PER_TURN = 35;
+const STEP_RESULT_CAP = 480;
+const STEP_RESULT_RECENT_CAP = 1600;
+const STEP_ERROR_RECENT_CAP = 3200;
+const STEP_DIFF_RECENT_CAP = 2000;
+const RECENT_DETAILED_TURNS = 4;
+const MAX_STEPS_PER_TURN = 60;
+const MAX_HANDOFF_IMAGES = 6;
+const MAX_HANDOFF_IMAGE_BYTES = 8 * 1024 * 1024;
 const PREVIEW_MAX_CHARS = 48000;
 
 function handoffBudgetForContextWindow(contextWindowTokens, { maxChars = DEFAULT_BUDGET_CHARS } = {}) {
@@ -54,12 +60,39 @@ function userMessagesBudgetForContextWindow(contextWindowTokens, { maxChars = DE
 
 // Strip Chattering-injected context wrappers so extracted human user messages
 // never recursively nest `<project_memory>`, earlier carry-overs, or history headers.
+const LEADING_INJECTED_WRAPPER_RE =
+  /^(?:<!--\s*chattering-mode\b[\s\S]*?<!--\s*\/chattering-mode\s*-->|<!--\s*chattering-v2-history\s*-->[\s\S]*?<!--\s*\/chattering-v2-history\s*-->|<(project_memory|earlier_user_messages|attached_context|attached_file|attached_note|parallel_answers_context|pasted_text)\b[^>]*>[\s\S]*?<\/\1>)/;
+
 function stripInjectedContextWrappers(text) {
   let s = String(text || '');
   s = s.replace(/<!--\s*chattering-mode\b[\s\S]*?<!--\s*\/chattering-mode\s*-->/g, '');
   s = s.replace(/<!--\s*chattering-v2-history\s*-->[\s\S]*?<!--\s*\/chattering-v2-history\s*-->/g, '');
   s = s.replace(/<(project_memory|earlier_user_messages|attached_context|attached_file|attached_note|parallel_answers_context|pasted_text)\b[^>]*>[\s\S]*?<\/\1>/g, '');
   return s.trim();
+}
+
+// Split leading Chattering-injected context wrappers (`<!-- chattering-mode -->`,
+// `<project_memory>`, `<attached_*>`, `<pasted_text>`, etc.) from the human-authored
+// prompt tail so harnesses like Pi can deliver injected context outside human `input`
+// hooks without mutating or corrupting the context text.
+function splitLeadingInjectedContext(text) {
+  const raw = String(text || '');
+  let rest = raw;
+  const blocks = [];
+  for (;;) {
+    const trimmedStart = rest.replace(/^\s+/, '');
+    const m = LEADING_INJECTED_WRAPPER_RE.exec(trimmedStart);
+    if (!m) break;
+    blocks.push(m[0]);
+    rest = trimmedStart.slice(m[0].length);
+  }
+  if (!blocks.length) {
+    return { injectedContext: '', userText: raw };
+  }
+  return {
+    injectedContext: blocks.join('\n\n'),
+    userText: rest.replace(/^\s+/, ''),
+  };
 }
 
 function extractInlineProjectMemory(text) {
@@ -348,7 +381,7 @@ function buildCompactionCarryOver(pathBeforeUser, {
   targetContextWindow = 0,
   currentPromptBytes = 0,
   hasExplicitProjectMemory = false,
-  maxPromptBytes = null,
+  maxPromptBytes = undefined,
 } = {}) {
   const nodes = Array.isArray(pathBeforeUser) ? pathBeforeUser : [];
   if (!nodes.length) return null;
@@ -360,7 +393,7 @@ function buildCompactionCarryOver(pathBeforeUser, {
 
   const memCharBudget = memoryBudgetForContextWindow(targetContextWindow, { postCompaction: true });
   const userCharBudget = userMessagesBudgetForContextWindow(targetContextWindow);
-  const effectiveMaxBytes = maxPromptBytes != null ? maxPromptBytes : maxPromptBytesForAgent(targetAgentId);
+  const effectiveMaxBytes = maxPromptBytes !== undefined ? maxPromptBytes : maxPromptBytesForAgent(targetAgentId);
 
   let availBytes = null;
   if (effectiveMaxBytes != null) {
@@ -459,21 +492,59 @@ function oneLine(v, max = 280) {
   return s.length > max ? s.slice(0, max - 1) + '…' : s;
 }
 
-function summarizeToolBlock(block) {
+function clipHeadTail(raw, max) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s || s.length <= max) return s;
+  const headLen = Math.floor(max * 0.58);
+  const tailLen = Math.max(80, max - headLen - 40);
+  const omitted = s.length - headLen - tailLen;
+  return `${s.slice(0, headLen).trimEnd()}\n… (${omitted.toLocaleString()} chars omitted) …\n${s.slice(-tailLen).trimStart()}`;
+}
+
+function extractImagePartData(part) {
+  if (!part || typeof part !== 'object' || part.kind !== 'image') return null;
+  let data = typeof part.data === 'string' && part.data ? part.data : null;
+  let mimeType = typeof part.mimeType === 'string' && part.mimeType.startsWith('image/') ? part.mimeType : 'image/png';
+  if (!data && typeof part.preview === 'string' && part.preview.startsWith('data:')) {
+    const m = /^data:([^;,]+);base64,(.+)$/s.exec(part.preview);
+    if (m) {
+      mimeType = m[1] || mimeType;
+      data = m[2];
+    }
+  }
+  if (!data) return null;
+  return { mimeType, data, label: part.label || 'image' };
+}
+
+function summarizeToolBlock(block, { detailed = false } = {}) {
   const name = String(block.name || 'tool');
   const args = block.args && typeof block.args === 'object' ? block.args : {};
   const cmd = args.command || args.CommandLine || args.cmd || '';
   const filePath = args.path || args.Path || args.file_path || args.TargetFile || '';
-  const detail = oneLine(cmd || filePath || block.summary || '', 240);
+  const detail = oneLine(cmd || filePath || block.summary || '', detailed ? 400 : 240);
   let verb;
   if (/^(bash|shell|exec_command|run_command|local_shell|shell_command)$/i.test(name)) verb = detail ? `ran \`${detail}\`` : 'ran command';
   else if (/^(read|read_file|view_file)$/i.test(name)) verb = detail ? `read ${detail}` : 'read file';
   else if (/^(write|write_file|write_to_file|create_file)$/i.test(name)) verb = detail ? `wrote ${detail}` : 'wrote file';
   else if (/^(edit|edit_file|multiedit|apply_patch|replace_file_content|multi_replace_file_content)$/i.test(name)) verb = detail ? `edited ${detail}` : 'edited file';
   else verb = detail ? `used ${name} (${detail})` : `used ${name}`;
-  const out = oneLine(block.output || '', STEP_RESULT_CAP);
   const failed = block.isError ? ' [failed]' : '';
-  return out ? `${verb}${failed}: ${out}` : `${verb}${failed}`;
+  const outCap = detailed
+    ? (block.isError ? STEP_ERROR_RECENT_CAP : STEP_RESULT_RECENT_CAP)
+    : (block.isError ? STEP_RESULT_CAP * 2 : STEP_RESULT_CAP);
+  const rawOut = String(block.output || '').trim();
+  const out = detailed && rawOut.includes('\n')
+    ? clipHeadTail(rawOut, outCap)
+    : oneLine(rawOut, outCap);
+  const diffRaw = typeof block.diff === 'string' && block.diff.trim() ? block.diff.trim() : '';
+  const diffSnippet = detailed && diffRaw
+    ? `\n  diff:\n${clipHeadTail(diffRaw, STEP_DIFF_RECENT_CAP).split('\n').map(l => '    ' + l).join('\n')}`
+    : '';
+  if (detailed && out && out.includes('\n')) {
+    return `${verb}${failed}:\n${out.split('\n').map(l => '  ' + l).join('\n')}${diffSnippet}`;
+  }
+  const base = out ? `${verb}${failed}: ${out}` : `${verb}${failed}`;
+  return diffSnippet ? base + diffSnippet : base;
 }
 
 function labelForNode(node) {
@@ -496,6 +567,7 @@ function buildHandoffContext(pathNodes, {
   const rawTurns = [];
   let omittedThinkingCount = 0;
   let omittedImageCount = 0;
+  let carriedImageCount = 0;
   let carriedToolSteps = 0;
   let trimmedProjectMemory = false;
   let carriedProjectMemoryAcrossCompact = false;
@@ -521,12 +593,23 @@ function buildHandoffContext(pathNodes, {
     }
   }
 
-  const formatUserPieces = (node, memLimit) => {
+  // Identify the last RECENT_DETAILED_TURNS assistant nodes so recent tool diffs/errors stay rich
+  // while distant turns stay compact.
+  const assistantIndices = [];
+  for (let idx = startIdx; idx < nodes.length; idx++) {
+    const n = nodes[idx];
+    if (n && (n.kind === 'assistant' || n.kind === 'merge')) assistantIndices.push(idx);
+  }
+  const detailedAssistantSet = new Set(assistantIndices.slice(-RECENT_DETAILED_TURNS));
+
+  const formatUserPieces = (node, memLimit, { carriedImageRefs = null } = {}) => {
     const parts = Array.isArray(node.parts) ? node.parts : [];
     const pieces = [];
+    const imageCandidates = [];
     let hasMem = false;
     let didTrimMem = false;
-    for (const p of parts) {
+    for (let pi = 0; pi < parts.length; pi++) {
+      const p = parts[pi];
       if (!p || typeof p !== 'object') continue;
       if (p.kind === 'project-memory' && p.text) {
         if (!includeProjectMemory) {
@@ -537,6 +620,9 @@ function buildHandoffContext(pathNodes, {
         const fitted = (memLimit != null && p.text.length > memLimit) ? fitProjectMemoryPart(p, memLimit) : p;
         if (fitted !== p && fitted.text.length < p.text.length) didTrimMem = true;
         pieces.push(`[Attached Project Memory: ${fitted.label || 'Project'}]\n${fitted.text}`);
+      } else if (p.kind === 'file' && p.mode === 'link' && (p.path || p.absPath || p.label)) {
+        const range = p.startLine ? `:${p.startLine}${p.endLine ? '-' + p.endLine : ''}` : '';
+        pieces.push(`[Linked File: ${p.absPath || p.path || p.label}${range} — open with your tools if needed]`);
       } else if (p.kind === 'file' && p.text) {
         const range = p.startLine ? `:${p.startLine}${p.endLine ? '-' + p.endLine : ''}` : '';
         pieces.push(`[Attached File: ${p.path || p.label || 'file'}${range}]\n${p.text}`);
@@ -549,12 +635,18 @@ function buildHandoffContext(pathNodes, {
       } else if (p.kind === 'pasted' && p.text) {
         pieces.push(`[Pasted text: ${p.label || 'Pasted text'}]\n${p.text}`);
       } else if (p.kind === 'image') {
-        omittedImageCount++;
-        pieces.push(`[Image attached earlier: ${p.label || 'picture'}; not re-sent in text history]`);
+        const imgPayload = extractImagePartData(p);
+        const refKey = `${node.id || 'u'}:${pi}`;
+        imageCandidates.push({ refKey, label: p.label || 'picture', payload: imgPayload });
+        if (carriedImageRefs && carriedImageRefs.has(refKey)) {
+          pieces.push(`[Image attached: ${p.label || 'picture'}]`);
+        } else {
+          pieces.push(`[Image attached earlier: ${p.label || 'picture'}; not re-sent in text history]`);
+        }
       }
     }
     if (node.text && node.text.trim()) pieces.push(node.text.trim());
-    return { body: pieces.join('\n\n').trim(), hasMem, didTrimMem };
+    return { body: pieces.join('\n\n').trim(), hasMem, didTrimMem, imageCandidates };
   };
 
   for (let idx = startIdx; idx < nodes.length; idx++) {
@@ -625,37 +717,69 @@ function buildHandoffContext(pathNodes, {
     }
 
     if (node.kind === 'user') {
-      const { body, hasMem, didTrimMem } = formatUserPieces(node, effectiveMemCap);
+      const { body, hasMem, didTrimMem, imageCandidates } = formatUserPieces(node, effectiveMemCap);
       if (didTrimMem) trimmedProjectMemory = true;
-      if (body) rawTurns.push({ role: 'user', text: body, nodeId: node.id, _nodeIndex: idx, _userNodes: [node], _hasMem: hasMem });
+      if (body) rawTurns.push({ role: 'user', text: body, nodeId: node.id, _nodeIndex: idx, _userNodes: [node], _hasMem: hasMem, _imageCandidates: imageCandidates });
     } else if (node.kind === 'assistant' || node.kind === 'merge') {
       const who = labelForNode(node);
       const agId = node.agent_id || node.agentId;
       if (agId) sourceAgents.add(agId);
+      const detailed = detailedAssistantSet.has(idx);
       const stepLines = [];
+      const toolBlocks = [];
       const texts = [];
       for (const b of blocks) {
+        if (!b || typeof b !== 'object') continue;
         if (b.kind === 'thinking' && (b.text || '').trim()) {
           omittedThinkingCount++;
         } else if (b.kind === 'tool') {
-          stepLines.push(summarizeToolBlock(b));
+          stepLines.push(summarizeToolBlock(b, { detailed }));
+          if (toolBlocks.length < MAX_STEPS_PER_TURN) {
+            toolBlocks.push({
+              callId: b.callId || null,
+              name: String(b.name || 'tool'),
+              args: (b.args && typeof b.args === 'object') ? b.args : {},
+              output: String(b.output || ''),
+              isError: Boolean(b.isError),
+              diff: typeof b.diff === 'string' && b.diff ? b.diff : null,
+              summary: b.summary || '',
+              detailed,
+            });
+          }
           carriedToolSteps++;
+        } else if (b.kind === 'steer') {
+          const steerTxt = extractHumanMessageText(b.text, b.parts);
+          if (steerTxt) texts.push(`[Mid-turn user steer]: ${steerTxt}`);
         } else if (b.kind === 'text' && (b.text || '').trim()) {
           texts.push(b.text.trim());
         }
       }
       if (!texts.length && node.text && node.text.trim()) texts.push(node.text.trim());
+      const answerParts = [];
+      if (texts.length) answerParts.push(texts.join('\n\n'));
+      const errTxt = node.errorText || node.error_text || '';
+      if (node.status === 'cancelled') answerParts.push('(Stopped early by the user.)');
+      else if (node.status === 'failed' && errTxt) answerParts.push(`(Failed: ${oneLine(errTxt, 200)})`);
+      const answerText = answerParts.join('\n\n').trim();
       const bodyParts = [];
       if (stepLines.length) {
         const shown = stepLines.slice(0, MAX_STEPS_PER_TURN);
         const extra = stepLines.length > shown.length ? `\n- … and ${stepLines.length - shown.length} more steps` : '';
         bodyParts.push(`(Work already performed earlier by ${who} — historical record only, do not re-run:\n${shown.map(s => '- ' + s).join('\n')}${extra})`);
       }
-      if (texts.length) bodyParts.push(texts.join('\n\n'));
-      if (node.status === 'cancelled') bodyParts.push('(Stopped early by the user.)');
-      else if (node.status === 'failed' && node.error_text) bodyParts.push(`(Failed: ${oneLine(node.error_text, 200)})`);
+      if (answerText) bodyParts.push(answerText);
       const body = bodyParts.join('\n\n').trim();
-      if (body) rawTurns.push({ role: 'assistant', text: `[Answer by ${who}]\n${body}`, who, nodeId: node.id, _nodeIndex: idx });
+      if (body) {
+        rawTurns.push({
+          role: 'assistant',
+          text: `[Answer by ${who}]\n${body}`,
+          ...(answerText ? { answerText } : {}),
+          ...(toolBlocks.length ? { toolBlocks } : {}),
+          who,
+          nodeId: node.id,
+          _nodeIndex: idx,
+        });
+      }
     }
   }
 
@@ -666,7 +790,10 @@ function buildHandoffContext(pathNodes, {
     const prev = merged[merged.length - 1];
     if (prev && prev.role === t.role) {
       prev.text += '\n\n' + t.text;
+      if (t.answerText) prev.answerText = prev.answerText ? `${prev.answerText}\n\n${t.answerText}` : t.answerText;
+      if (t.toolBlocks && t.toolBlocks.length) prev.toolBlocks = [...(prev.toolBlocks || []), ...t.toolBlocks];
       if (t._userNodes) prev._userNodes = [...(prev._userNodes || []), ...t._userNodes];
+      if (t._imageCandidates && t._imageCandidates.length) prev._imageCandidates = [...(prev._imageCandidates || []), ...t._imageCandidates];
       if (t._hasMem) prev._hasMem = true;
       if (t._carriedMemPart && !prev._carriedMemPart) {
         prev._carriedMemPart = t._carriedMemPart;
@@ -745,7 +872,54 @@ function buildHandoffContext(pathNodes, {
   }
   while (start < merged.length && merged[start].role !== 'user') start++;
   const keptMeta = merged.slice(start);
-  const kept = keptMeta.map(({ _userNodes, _hasMem, _carriedMemPart, _compactTailText, _nodeIndex, ...rest }) => rest);
+
+  // Select historical images across kept turns newest-first within budget,
+  // and track omitted images honestly (never silently dropping images).
+  const carriedImageRefs = new Set();
+  const carriedImagesByTurnIdx = new Map();
+  let imageBytesUsed = 0;
+  for (let ti = keptMeta.length - 1; ti >= 0; ti--) {
+    const cands = keptMeta[ti] && Array.isArray(keptMeta[ti]._imageCandidates) ? keptMeta[ti]._imageCandidates : [];
+    for (let ci = cands.length - 1; ci >= 0; ci--) {
+      const cand = cands[ci];
+      const payload = cand && cand.payload;
+      const bytes = payload && payload.data ? payload.data.length : 0;
+      if (
+        targetSupportsImages
+        && payload
+        && bytes > 0
+        && carriedImageCount < MAX_HANDOFF_IMAGES
+        && (imageBytesUsed + bytes <= MAX_HANDOFF_IMAGE_BYTES)
+      ) {
+        carriedImageRefs.add(cand.refKey);
+        carriedImageCount++;
+        imageBytesUsed += bytes;
+        const arr = carriedImagesByTurnIdx.get(ti) || [];
+        arr.unshift(payload);
+        carriedImagesByTurnIdx.set(ti, arr);
+      } else {
+        omittedImageCount++;
+      }
+    }
+  }
+  if (carriedImageRefs.size > 0) {
+    for (let ti = 0; ti < keptMeta.length; ti++) {
+      const imgs = carriedImagesByTurnIdx.get(ti);
+      if (!imgs || !imgs.length) continue;
+      // Replace the "not re-sent in text history" placeholder for carried images
+      let updatedText = keptMeta[ti].text;
+      for (const img of imgs) {
+        const lbl = img.label || 'picture';
+        updatedText = updatedText.replace(
+          `[Image attached earlier: ${lbl}; not re-sent in text history]`,
+          `[Image attached: ${lbl}]`
+        );
+      }
+      keptMeta[ti] = { ...keptMeta[ti], text: updatedText, images: imgs };
+    }
+  }
+
+  const kept = keptMeta.map(({ _userNodes, _hasMem, _carriedMemPart, _compactTailText, _nodeIndex, _imageCandidates, ...rest }) => rest);
   const droppedTurns = merged.slice(0, start).filter(t => t.role === 'user').length;
   if (droppedTurns > 0 && kept.length) {
     const firstKeptNodeIdx = keptMeta[0] && Number.isInteger(keptMeta[0]._nodeIndex) ? keptMeta[0]._nodeIndex : 0;
@@ -807,12 +981,40 @@ function buildHandoffContext(pathNodes, {
 
   const keptUserTurns = kept.filter(t => t.role === 'user').length;
   const omissions = [];
-  if (omittedThinkingCount > 0) omissions.push(`${omittedThinkingCount} private reasoning block${omittedThinkingCount === 1 ? '' : 's'}`);
-  if (omittedImageCount > 0 && !targetSupportsImages) omissions.push(`${omittedImageCount} earlier image${omittedImageCount === 1 ? '' : 's'}`);
-  if (trimmedProjectMemory) omissions.push('project memory trimmed to fit handoff budget');
-  if (omittedEarlierUserMessagesCount > 0) omissions.push(`${omittedEarlierUserMessagesCount} earlier user message${omittedEarlierUserMessagesCount === 1 ? '' : 's'} (budget)`);
-  else if (trimmedEarlierUserMessages) omissions.push('long user message excerpted (budget)');
-  if (droppedTurns > 0) omissions.push(`${droppedTurns} oldest turn${droppedTurns === 1 ? '' : 's'} (history budget)`);
+  const omittedItems = [];
+  const trimmedNotes = [];
+  if (omittedThinkingCount > 0) {
+    const s = `${omittedThinkingCount} private reasoning block${omittedThinkingCount === 1 ? '' : 's'}`;
+    omissions.push(s);
+    omittedItems.push(s);
+  }
+  if (omittedImageCount > 0) {
+    const s = `${omittedImageCount} earlier image${omittedImageCount === 1 ? '' : 's'}`;
+    omissions.push(s);
+    omittedItems.push(s);
+  }
+  if (trimmedProjectMemory) {
+    const s = 'project memory trimmed to fit handoff budget';
+    omissions.push(s);
+    trimmedNotes.push(s);
+  }
+  if (omittedEarlierUserMessagesCount > 0) {
+    const s = `${omittedEarlierUserMessagesCount} earlier user message${omittedEarlierUserMessagesCount === 1 ? '' : 's'} (budget)`;
+    omissions.push(s);
+    omittedItems.push(s);
+  } else if (trimmedEarlierUserMessages) {
+    const s = 'long user message excerpted (budget)';
+    omissions.push(s);
+    trimmedNotes.push(s);
+  }
+  if (droppedTurns > 0) {
+    const s = `${droppedTurns} oldest turn${droppedTurns === 1 ? '' : 's'} (history budget)`;
+    omissions.push(s);
+    omittedItems.push(s);
+  }
+  const summaryNotes = [];
+  if (omittedItems.length) summaryNotes.push(`${omittedItems.join(', ')} omitted`);
+  if (trimmedNotes.length) summaryNotes.push(...trimmedNotes);
 
   const rawPreview = kept.length
     ? kept.map(t => `${t.role === 'user' ? '### User' : '### Earlier Answer'}\n${t.text}`).join('\n\n')
@@ -824,18 +1026,20 @@ function buildHandoffContext(pathNodes, {
   const carriedExtras = [];
   if (carriedProjectMemoryAcrossCompact) carriedExtras.push('project memory');
   if (carriedUserMessagesCount > 0) carriedExtras.push(`${carriedUserMessagesCount} earlier user message${carriedUserMessagesCount === 1 ? '' : 's'}`);
+  if (carriedImageCount > 0) carriedExtras.push(`${carriedImageCount} image${carriedImageCount === 1 ? '' : 's'}`);
   const extrasText = carriedExtras.length ? ` with ${carriedExtras.join(' & ')}` : '';
 
   const receipt = {
     carriedTurns: keptUserTurns,
     carriedToolSteps,
     carriedChars: used,
+    ...(carriedImageCount > 0 ? { carriedImages: carriedImageCount } : {}),
     sourceAgents: [...sourceAgents],
     omissions,
     ...(carriedProjectMemoryAcrossCompact ? { carriedProjectMemory: true } : {}),
     ...(carriedUserMessagesCount > 0 ? { carriedUserMessages: carriedUserMessagesCount, totalUserMessages: totalEarlierUserMessagesCount } : {}),
     summary: keptUserTurns > 0
-      ? `Caught up ${targetAgentName} on ${keptUserTurns} earlier turn${keptUserTurns === 1 ? '' : 's'}${extrasText}${omissions.length ? ` (${omissions.join(', ')} omitted)` : ''}.`
+      ? `Caught up ${targetAgentName} on ${keptUserTurns} earlier turn${keptUserTurns === 1 ? '' : 's'}${extrasText}${summaryNotes.length ? ` (${summaryNotes.join('; ')})` : ''}.`
       : null,
     ...(previewText ? { preview: previewText } : {}),
   };
@@ -878,9 +1082,18 @@ function buildPiImportLines({ sessionId, cwd, turns, targetAgentName = 'Pi', now
   };
   const zeroUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   for (const t of turns) {
-    const message = t.role === 'user'
-      ? { role: 'user', content: [{ type: 'text', text: t.text }], timestamp: now.getTime() }
-      : { role: 'assistant', content: [{ type: 'text', text: t.text }], api: 'chattering-v2-handoff', provider: 'chattering', model: 'carried-over', usage: zeroUsage, stopReason: 'stop', timestamp: now.getTime() };
+    let message;
+    if (t.role === 'user') {
+      const content = [{ type: 'text', text: t.text }];
+      for (const img of Array.isArray(t.images) ? t.images : []) {
+        if (img && img.data) {
+          content.push({ type: 'image', data: String(img.data), mimeType: img.mimeType || 'image/png' });
+        }
+      }
+      message = { role: 'user', content, timestamp: now.getTime() };
+    } else {
+      message = { role: 'assistant', content: [{ type: 'text', text: t.text }], api: 'chattering-v2-handoff', provider: 'chattering', model: 'carried-over', usage: zeroUsage, stopReason: 'stop', timestamp: now.getTime() };
+    }
     add({ type: 'message', message, chatteringCarried: true });
   }
   if (turns.length) {
@@ -895,8 +1108,9 @@ function buildPiImportLines({ sessionId, cwd, turns, targetAgentName = 'Pi', now
   return out;
 }
 
-// Format a user message with attached context parts (project memory, files, notes, pasted text, include-all).
-function renderUserPartsIntoPrompt(text, parts = []) {
+// Render attached user context parts into discrete labelled XML blocks + user body.
+// Shared single source of truth used by both flat prompt rendering and multi-part wire hydration.
+function renderUserPartsAsBlocks(text, parts = []) {
   const trimmedText = String(text || '').trim();
   const pastedParts = (parts || []).filter(p => p && p.kind === 'pasted' && p.text);
   // If the user pasted a single large prompt and sent it with no extra text,
@@ -906,23 +1120,77 @@ function renderUserPartsIntoPrompt(text, parts = []) {
   for (const p of parts || []) {
     if (!p || typeof p !== 'object') continue;
     if (p.kind === 'project-memory' && p.text) {
-      blocks.push(`<project_memory label="${String(p.label || 'Project Memory').replace(/"/g, '')}">\n${p.text}\n</project_memory>`);
+      const label = String(p.label || 'Project Memory').replace(/"/g, '');
+      blocks.push({
+        kind: 'project-memory',
+        label,
+        text: `<project_memory label="${label}">\n${p.text}\n</project_memory>`,
+      });
+    } else if (p.kind === 'earlier-user-messages' && p.text) {
+      blocks.push({
+        kind: 'earlier-user-messages',
+        label: p.label || 'Earlier user messages',
+        text: String(p.text),
+      });
+    } else if (p.kind === 'file' && p.mode === 'link' && (p.path || p.absPath || p.label)) {
+      const range = p.startLine ? ` lines="${p.startLine}-${p.endLine || p.startLine}"` : '';
+      const target = String(p.absPath || p.path || p.label || 'file').replace(/"/g, '');
+      const reason = p.linkReason ? String(p.linkReason) : 'Linked file (not inlined).';
+      blocks.push({
+        kind: 'file',
+        label: p.path || p.label || target,
+        path: target,
+        mode: 'link',
+        text: `<attached_file path="${target}"${range} mode="link">\n${reason} Read ${target} with your file tools if you need its contents.\n</attached_file>`,
+      });
     } else if (p.kind === 'file' && p.text) {
       const range = p.startLine ? ` lines="${p.startLine}-${p.endLine || p.startLine}"` : '';
-      blocks.push(`<attached_file path="${String(p.path || p.label || 'file').replace(/"/g, '')}"${range}>\n${p.text}\n</attached_file>`);
+      const target = String(p.path || p.label || 'file').replace(/"/g, '');
+      blocks.push({
+        kind: 'file',
+        label: target,
+        path: target,
+        text: `<attached_file path="${target}"${range}>\n${p.text}\n</attached_file>`,
+      });
     } else if (p.kind === 'note' && p.text) {
-      blocks.push(`<attached_note label="${String(p.label || 'Note').replace(/"/g, '')}">\n${p.text}\n</attached_note>`);
+      const label = String(p.label || 'Note').replace(/"/g, '');
+      blocks.push({
+        kind: 'note',
+        label,
+        text: `<attached_note label="${label}">\n${p.text}\n</attached_note>`,
+      });
     } else if (p.kind === 'context-bundle' && p.text) {
-      blocks.push(`<attached_context label="${String(p.label || 'Context').replace(/"/g, '')}">\n${p.text}\n</attached_context>`);
+      const label = String(p.label || 'Context').replace(/"/g, '');
+      blocks.push({
+        kind: 'context-bundle',
+        label,
+        text: `<attached_context label="${label}">\n${p.text}\n</attached_context>`,
+      });
     } else if (p.kind === 'include-all' && p.text) {
-      blocks.push(`<parallel_answers_context>\n${p.text}\n</parallel_answers_context>`);
+      blocks.push({
+        kind: 'include-all',
+        label: 'Parallel answers',
+        text: `<parallel_answers_context>\n${p.text}\n</parallel_answers_context>`,
+      });
     } else if (p.kind === 'pasted' && p.text && !unwrapSinglePaste) {
-      blocks.push(`<pasted_text label="${String(p.label || 'Pasted text').replace(/"/g, '')}">\n${p.text}\n</pasted_text>`);
+      const label = String(p.label || 'Pasted text').replace(/"/g, '');
+      blocks.push({
+        kind: 'pasted',
+        label,
+        text: `<pasted_text label="${label}">\n${p.text}\n</pasted_text>`,
+      });
     }
   }
   const body = unwrapSinglePaste ? String(pastedParts[0].text) : String(text || '');
+  return { blocks, body };
+}
+
+// Format a user message with attached context parts (project memory, files, notes, pasted text, include-all).
+function renderUserPartsIntoPrompt(text, parts = []) {
+  const { blocks, body } = renderUserPartsAsBlocks(text, parts);
   if (!blocks.length) return body;
-  return body ? (blocks.join('\n\n') + '\n\n' + body) : blocks.join('\n\n');
+  const joined = blocks.map(b => b.text).join('\n\n');
+  return body ? (joined + '\n\n' + body) : joined;
 }
 
 module.exports = {
@@ -933,6 +1201,7 @@ module.exports = {
   handoffBudgetForContextWindow,
   userMessagesBudgetForContextWindow,
   stripInjectedContextWrappers,
+  splitLeadingInjectedContext,
   extractLatestProjectMemory,
   collectUserMessages,
   formatEarlierUserMessages,
@@ -942,5 +1211,8 @@ module.exports = {
   buildHandoffContext,
   renderPromptWithHistory,
   buildPiImportLines,
+  renderUserPartsAsBlocks,
   renderUserPartsIntoPrompt,
+  summarizeToolBlock,
+  extractImagePartData,
 };

@@ -1012,3 +1012,270 @@ test('Pi extension (extensions/v2-delegation.ts) loads cleanly via Pi loader and
   const statusOut = await callTool('delegate_status', {});
   assert.match(statusOut.content[0].text, /Pi->Codex task/);
 });
+
+test('Delegation reliability: paginated >60KB delegate_read, live tail progress, MCP wait clamp, provider-grouped delegate_agents, shutdown=incomplete, and timeline_events coalescing', async t => {
+  const nb = new MasterNotebook(':memory:');
+  const longLines = Array.from({ length: 1200 }, (_, i) => `Section ${String(i).padStart(4, '0')}: architectural finding line payload value=${i * 7}.`);
+  const hugeReply = longLines.join('\n'); // > 70 KB
+
+  // Build a realistic 100+ model multi-provider Pi catalog so alphabetical slicing would hide openai-codex & claude-code!
+  const piModels = [];
+  for (let i = 1; i <= 25; i++) piModels.push({ id: `anthropic/claude-fable-${i}`, provider: 'anthropic', label: `claude-fable-${i}` });
+  for (let i = 1; i <= 45; i++) piModels.push({ id: `fireworks/fw-model-${i}`, provider: 'fireworks', label: `fw-model-${i}` });
+  piModels.push(
+    { id: 'claude-code/claude-opus-4-6', provider: 'claude-code', label: 'claude-opus-4-6' },
+    { id: 'claude-code/claude-opus-5-6', provider: 'claude-code', label: 'claude-opus-5-6' },
+    { id: 'openai-codex/gpt-5.6-luna', provider: 'openai-codex', label: 'gpt-5.6-luna' },
+    { id: 'openai-codex/gpt-6.3-astra', provider: 'openai-codex', label: 'gpt-6.3-astra' },
+    { id: 'openrouter/deepseek-v3', provider: 'openrouter', label: 'deepseek-v3' },
+  );
+
+  const liveRuns = new Map();
+  const customHands = {
+    async call(op) {
+      if (op === 'discover') {
+        return [
+          makeAdapterDescriptor({
+            id: 'pi',
+            name: 'Pi',
+            account: 'default',
+            accountLabel: 'Pi',
+            available: true,
+            defaultModelId: 'openai-codex/gpt-6.3-astra',
+            models: piModels,
+            capabilities: { look: capabilitySupported(), ask: capabilitySupported(), full: capabilitySupported() },
+          }),
+        ];
+      }
+      if (op === 'statExternalSession') return { exists: false };
+      return null;
+    },
+    async startRun(spec, handlers) {
+      const mode = String(spec.promptText || '').includes('HUGE_REPLY')
+        ? 'huge'
+        : String(spec.promptText || '').includes('STREAM_HOLD')
+          ? 'stream_hold'
+          : 'shutdown_test';
+      const state = { spec, handlers, aborted: false };
+      liveRuns.set(spec.runId, state);
+
+      if (mode === 'huge') {
+        setTimeout(() => {
+          handlers.onEvent({ kind: 'text_delta', delta: hugeReply });
+          handlers.onDone({ status: 'completed', text: hugeReply, nativeSessionId: 'ns_huge' });
+        }, 15);
+      } else if (mode === 'stream_hold') {
+        // Emit 1500 chars initially, then another chunk after 25ms, and stay running until aborted
+        setTimeout(() => {
+          if (state.aborted) return;
+          handlers.onEvent({ kind: 'tool_start', callId: 'tc_live', name: 'bash', args: { command: 'npm test' }, summary: 'npm test' });
+          handlers.onEvent({ kind: 'text_delta', delta: 'PREFIX_HEAD '.repeat(80) + '\nLIVE_TAIL_MARKER_42_ACTIVE_NOW' });
+        }, 15);
+      } else if (mode === 'shutdown_test') {
+        setTimeout(() => {
+          if (state.aborted) return;
+          handlers.onEvent({ kind: 'text_delta', delta: 'Partial review before server restart' });
+        }, 10);
+      }
+      return { started: true, runId: spec.runId };
+    },
+    async abortRun(runId) {
+      const r = liveRuns.get(runId);
+      if (r && !r.aborted) {
+        r.aborted = true;
+        // Simulate fast-settling Pi adapter emitting `status: 'cancelled'` on abort!
+        r.handlers.onDone({ status: 'cancelled', text: 'Partial review before server restart' });
+      }
+      return { ok: true };
+    },
+    close() {},
+  };
+
+  const coord = new AgentCoordinator({ notebook: nb, hands: customHands });
+  const dm = new DelegationManager({ notebook: nb });
+  const srv = createV2Server({ notebook: nb, hands: customHands, coordinator: coord, delegations: dm, authToken: 'rel-tok' });
+  const port = await new Promise(resolve => {
+    srv.server.listen(0, '127.0.0.1', () => resolve(srv.server.address().port));
+  });
+  t.after(async () => { dm.close(); await srv.close(); nb.close(); });
+
+  const parent = nb.createConversation({ title: 'Reliability Root', cwd: '/tmp', projectId: 'demo' });
+  const u1 = nb.createNode({ conversationId: parent.id, kind: 'user', text: 'Run checks', setHead: true });
+  const a1 = nb.createNode({ conversationId: parent.id, parentId: u1.id, kind: 'assistant', agentId: 'agy', text: 'Working', setHead: true });
+
+  // 1. Spawn real stdio MCP server with short CHATTERING_MCP_MAX_WAIT_SEC=10 to verify wait clamping
+  const mcp = spawn(process.execPath, [path.join(ROOT, 'harness', 'terminal', 'chattering-mcp.js')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      CHATTERING_PORT: String(port),
+      CHATTERING_TOKEN: 'rel-tok',
+      CHATTERING_DELEGATION: '1',
+      CHATTERING_CONV_ID: parent.id,
+      CHATTERING_NODE_ID: a1.id,
+      CHATTERING_AGENT_ID: 'agy',
+      CHATTERING_ACCESS_MODE: 'full',
+      CHATTERING_SESSION: 'v2:' + parent.id,
+      CHATTERING_MCP_MAX_WAIT_SEC: '10',
+    },
+  });
+  t.after(() => { try { mcp.kill(); } catch {} });
+
+  let buf = '';
+  const pending = new Map();
+  mcp.stdout.setEncoding('utf8');
+  mcp.stdout.on('data', chunk => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const p = pending.get(msg.id);
+      if (p) { pending.delete(msg.id); p(msg); }
+    }
+  });
+  const call = (id, method, params) => new Promise((resolve, reject) => {
+    pending.set(id, resolve);
+    mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    setTimeout(() => { if (pending.has(id)) { pending.delete(id); reject(new Error(`timeout ${id}`)); } }, 15000);
+  });
+
+  await call(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  const toolsList = await call(2, 'tools/list', {});
+  const waitTool = toolsList.result.tools.find(x => x.name === 'delegate_wait');
+  const readTool = toolsList.result.tools.find(x => x.name === 'delegate_read');
+  const agentsTool = toolsList.result.tools.find(x => x.name === 'delegate_agents');
+  const showTool = toolsList.result.tools.find(x => x.name === 'records_show');
+  assert.equal(waitTool.inputSchema.properties.timeout_sec.maximum, 150, 'MCP delegate_wait advertises <=150s ceiling');
+  assert.ok(readTool.inputSchema.properties.offset, 'delegate_read exposes offset');
+  assert.ok(readTool.inputSchema.properties.max_chars, 'delegate_read exposes max_chars');
+  assert.ok(agentsTool.inputSchema.properties.provider, 'delegate_agents exposes provider filter');
+  assert.ok(showTool.inputSchema.properties.full && showTool.inputSchema.properties.offset, 'records_show exposes full & offset');
+
+  // 2. Provider-grouped delegate_agents surfaces openai-codex/gpt-6.3-astra & claude-code/claude-opus-5-6 despite 70 alphabetical models ahead of them!
+  const agentsRes = await call(3, 'tools/call', { name: 'delegate_agents', arguments: {} });
+  const agentsTxt = agentsRes.result.content[0].text;
+  assert.match(agentsTxt, /providers \(\d+ models across 5 providers/);
+  assert.match(agentsTxt, /openai-codex \(2\): openai-codex\/gpt-6\.3-astra/);
+  assert.match(agentsTxt, /claude-code \(2\): claude-code\/claude-opus-5-6/);
+
+  const filteredRes = await call(4, 'tools/call', { name: 'delegate_agents', arguments: { provider: 'openai-codex' } });
+  assert.match(filteredRes.result.content[0].text, /openai-codex\/gpt-6\.3-astra/);
+  assert.ok(!filteredRes.result.content[0].text.includes('anthropic/claude-fable-1'));
+
+  // 3. >70KB single-turn reply: delegate_wait notes truncation & delegate_read pages losslessly with offset!
+  const spawnHuge = await call(5, 'tools/call', {
+    name: 'delegate',
+    arguments: { title: 'Huge Review', prompt: 'HUGE_REPLY', agent: 'pi', model: 'openai-codex/gpt-6.3-astra', wait: true },
+  });
+  const hugeBrief = spawnHuge.result.content[0].text;
+  const hugeId = /Delegation (del_[a-f0-9]+)/.exec(hugeBrief)[1];
+  assert.match(hugeBrief, /Summary truncated at 4,000 of \d[\d,]* chars — call delegate_read/);
+
+  const chunk1 = dm.readDelegationTranscript(hugeId, { includeTools: false, tail: 1, maxChars: 25000 });
+  assert.equal(chunk1.truncated, true);
+  assert.ok(chunk1.nextOffset > 0 && chunk1.nextOffset < chunk1.totalChars);
+  assert.ok(!chunk1.text.includes('pass smaller tail'), 'must not suggest smaller tail when already tail=1 & include_tools=false');
+  assert.match(chunk1.text, new RegExp(`offset=${chunk1.nextOffset}`));
+
+  // Page through entire transcript via real MCP delegate_read and verify both start and final line are retrieved
+  const mcpP1 = await call(6, 'tools/call', { name: 'delegate_read', arguments: { id: hugeId, tail: 1, include_tools: false, offset: 0, max_chars: 30000 } });
+  const t1 = mcpP1.result.content[0].text;
+  const nextOff1 = Number(/offset=(\d+)/.exec(t1)[1]);
+  assert.ok(t1.includes('Section 0000:'));
+  const mcpP2 = await call(7, 'tools/call', { name: 'delegate_read', arguments: { id: hugeId, tail: 1, include_tools: false, offset: nextOff1, max_chars: 30000 } });
+  const t2 = mcpP2.result.content[0].text;
+  const nextOff2Match = /offset=(\d+)/.exec(t2);
+  let tailText = t2;
+  if (nextOff2Match) {
+    const mcpP3 = await call(8, 'tools/call', { name: 'delegate_read', arguments: { id: hugeId, tail: 1, include_tools: false, offset: Number(nextOff2Match[1]), max_chars: 30000 } });
+    tailText = mcpP3.result.content[0].text;
+  }
+  assert.ok(tailText.includes('Section 1199:'), 'paging reaches the final line of a >70KB reply');
+
+  // 4. Live progress telemetry while streaming prose: output chars, active tool, last activity, live tail (not frozen head!)
+  const spawnStream = await call(9, 'tools/call', {
+    name: 'delegate',
+    arguments: { title: 'Streaming Child', prompt: 'STREAM_HOLD', agent: 'pi', wait: false },
+  });
+  const streamId = /Delegation (del_[a-f0-9]+)/.exec(spawnStream.result.content[0].text)[1];
+  await sleep(80);
+  const waitCheckpoint = await call(10, 'tools/call', {
+    name: 'delegate_wait',
+    arguments: { ids: [streamId], timeout_sec: 1 },
+  });
+  const cpText = waitCheckpoint.result.content[0].text;
+  assert.match(cpText, /Still running \(wait checkpoint reached/);
+  assert.match(cpText, /output: \d[\d,]* chars/);
+  assert.match(cpText, /last activity:/);
+  assert.match(cpText, /active tool: bash \(npm test\)/);
+  assert.match(cpText, /LIVE_TAIL_MARKER_42_ACTIVE_NOW/, 'running status surfaces live tail instead of frozen first 600 chars');
+
+  // 5. Graceful server shutdown (`reason: 'shutdown'`) marks fast-aborting Pi child as `incomplete` (NOT `cancelled`)
+  const shutdownDel = await dm.spawnDelegation({
+    parentConversationId: parent.id,
+    title: 'Shutdown Test Child',
+    prompt: 'SHUTDOWN_TEST ' + 'X'.repeat(4000),
+    agentId: 'pi',
+    coordinator: coord,
+    wait: false,
+  });
+  await sleep(40);
+  await coord.stopConversation(shutdownDel.childConversation.id, null, { reason: 'shutdown' });
+  await sleep(30);
+  const afterShutdownDel = nb.getDelegation(shutdownDel.delegation.id);
+  const afterShutdownNodes = nb.getConversationNodes(shutdownDel.childConversation.id);
+  const asstNode = afterShutdownNodes.find(n => n.kind === 'assistant');
+  assert.equal(asstNode.status, 'incomplete', 'shutdown marks child node incomplete, not cancelled');
+  assert.match(asstNode.errorText, /Server restarted/);
+  assert.equal(afterShutdownDel.status, 'incomplete', 'shutdown marks delegation incomplete, not cancelled');
+  assert.equal(afterShutdownDel.cancelRequested, false, 'shutdown does not set cancelRequested so delegate_send can resume');
+  assert.match(afterShutdownDel.errorText, /Server restarted/);
+
+  // 6. timeline_events coalesces repeated delegation_updated rows and omits multi-KB prompt
+  for (let i = 0; i < 15; i++) {
+    nb.updateDelegation(shutdownDel.delegation.id, { resultSummary: `tick ${i}` }, { progressOnly: true });
+  }
+  const evRows = nb.db.prepare(
+    "SELECT conversation_id, payload_json FROM timeline_events WHERE type = 'delegation_updated' AND payload_json LIKE ?"
+  ).all(`%${shutdownDel.delegation.id}%`);
+  const byConv = new Map();
+  for (const r of evRows) {
+    byConv.set(r.conversation_id, (byConv.get(r.conversation_id) || 0) + 1);
+    const parsed = JSON.parse(r.payload_json);
+    assert.equal(parsed.delegation.prompt, undefined, 'delegation_updated omits multi-KB prompt');
+  }
+  for (const [cid, count] of byConv.entries()) {
+    assert.equal(count, 1, `expected 1 coalesced delegation_updated row for ${cid}, got ${count}`);
+  }
+
+  // Clean up streaming run
+  await dm.controlDelegation(streamId, 'cancel', { stopConversation: cid => coord.stopConversation(cid) });
+});
+
+test('Pi adapter discover() honors defaultProvider/defaultModel in ~/.pi/agent/settings.json', async t => {
+  const pi = require('../hands/adapters/pi.js');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'chattering-pi-def-'));
+  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
+  const agentDir = path.join(tmpHome, '.pi', 'agent');
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(path.join(agentDir, 'settings.json'), JSON.stringify({
+    defaultProvider: 'openai-codex',
+    defaultModel: 'gpt-6.3-astra',
+  }));
+  const fakePi = path.join(tmpHome, 'fake-pi');
+  fs.writeFileSync(fakePi, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.10.0"; exit 0; fi
+printf "provider  model  context  max  thinking  images\\n"
+printf "anthropic  claude-fable-5  1M  128K  yes  yes\\n"
+printf "openai-codex  gpt-6.3-astra  1M  128K  yes  yes\\n"
+`, { mode: 0o755 });
+
+  const descs = await pi.discover({
+    env: { ...process.env, HOME: tmpHome, PI_CODING_AGENT_DIR: agentDir, CHATTERING_PI: fakePi },
+    refresh: true,
+  });
+  assert.equal(descs[0].defaultModelId, 'openai-codex/gpt-6.3-astra');
+});

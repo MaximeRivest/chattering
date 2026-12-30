@@ -51,6 +51,19 @@
     if (state.here && state.here.stale) parts.push(line('here', state.here, 'here'));
     el.innerHTML = parts.join('');
     el.hidden = !parts.length;
+    try {
+      const rem = state.remote && state.remote.stale ? state.remote : null;
+      const loc = state.here && state.here.stale ? state.here : null;
+      const changed = (rem ? Number(rem.changed) || 0 : 0) + (loc ? Number(loc.changed) || 0 : 0);
+      window.dispatchEvent(new CustomEvent('chattering:app-update', {
+        detail: {
+          stale: parts.length > 0,
+          changed,
+          pending: Boolean((rem && rem.pending) || (loc && loc.pending)),
+          installed: (rem && rem.installed) || (loc && loc.installed) || null,
+        },
+      }));
+    } catch {}
     // Once per new state, a toast too (phones have no side panel).
     const sig = JSON.stringify([state.remote && state.remote.stale && [state.remote.changed, state.remote.installed], state.here && state.here.stale && [state.here.changed, state.here.installed]]);
     if (parts.length && sig !== told && typeof toast === 'function') {

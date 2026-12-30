@@ -16,6 +16,7 @@ const agyTranscript = require('./adapters/agy-transcript.js');
 const codexTranscript = require('./adapters/codex-transcript.js');
 const museTranscript = require('./adapters/muse-transcript.js');
 const { normalizeUsage } = require('../protocol/schema.js');
+const { summarizeArgs } = require('./adapters/base.js');
 
 function homeDir(env = process.env) {
   return (env && env.HOME) || process.env.HOME || os.homedir();
@@ -62,7 +63,7 @@ function extractTextContent(content) {
     .join('\n');
 }
 
-async function collectFiles(dir, matchFn, { maxDepth = 4, limit = 500 } = {}) {
+async function collectFiles(dir, matchFn, { maxDepth = 4, limit = 5000 } = {}) {
   const found = [];
   async function walk(cur, depth) {
     if (depth > maxDepth) return;
@@ -76,7 +77,16 @@ async function collectFiles(dir, matchFn, { maxDepth = 4, limit = 500 } = {}) {
       } else if (e.isFile() && matchFn(full, e.name)) {
         try {
           const st = await fsp.stat(full);
-          if (st.size > 0) found.push({ full, name: e.name, mtimeMs: Math.round(st.mtimeMs), sizeBytes: st.size });
+          if (st.size > 0) {
+            let mtimeMs = Math.round(st.mtimeMs);
+            if (full.endsWith('.db')) {
+              try {
+                const wal = await fsp.stat(full + '-wal');
+                if (Math.round(wal.mtimeMs) > mtimeMs) mtimeMs = Math.round(wal.mtimeMs);
+              } catch {}
+            }
+            found.push({ full, name: e.name, mtimeMs, sizeBytes: st.size });
+          }
         } catch {}
       }
     }
@@ -140,6 +150,7 @@ async function peekClaudeJsonl(file) {
   await scanJsonlHead(file, rec => {
     if (rec.cwd && !cwd) cwd = rec.cwd;
     if (rec.sessionId) sessionId = rec.sessionId;
+    if (rec.isSidechain) return false;
     if (rec.type === 'user' && !rec.isMeta && rec.message && !firstUser) {
       firstUser = extractTextContent(rec.message.content);
     }
@@ -429,7 +440,8 @@ async function parsePiFullTree(file) {
           fullText += (fullText ? '\n\n' : '') + c.text;
           blocks.push({ kind: 'text', text: c.text });
         } else if (c.type === 'toolCall') {
-          blocks.push({ kind: 'tool', callId: c.id, name: c.name, args: c.arguments || {}, output: '', done: true });
+          const toolArgs = c.arguments || {};
+          blocks.push({ kind: 'tool', callId: c.id, name: c.name, args: toolArgs, summary: summarizeArgs(c.name, toolArgs), output: '', done: true });
         }
       }
       if (fullText || blocks.length) {
@@ -494,6 +506,7 @@ async function parseClaudeFull(file) {
     try { rec = JSON.parse(line); } catch { continue; }
     if (rec.cwd && !cwd) cwd = rec.cwd;
     if (rec.sessionId) sessionId = rec.sessionId;
+    if (rec.isSidechain) continue;
     if (rec.type === 'system' && rec.subtype === 'compact_boundary') {
       const preTok = Number((rec.compactMetadata && rec.compactMetadata.preTokens) || 0);
       const prev = messages[messages.length - 1];
@@ -546,7 +559,8 @@ async function parseClaudeFull(file) {
           fullText += (fullText ? '\n\n' : '') + c.text;
           blocks.push({ kind: 'text', text: c.text });
         } else if (c.type === 'tool_use') {
-          blocks.push({ kind: 'tool', callId: c.id, name: c.name, args: c.input || {}, output: '', done: true });
+          const toolArgs = c.input || {};
+          blocks.push({ kind: 'tool', callId: c.id, name: c.name, args: toolArgs, summary: summarizeArgs(c.name, toolArgs), output: '', done: true });
         }
       }
       if (fullText || blocks.length) {
@@ -641,11 +655,32 @@ function collapseFlatMessages(flatMessages, harness) {
           ...(m.append ? { Append: true } : {}),
         };
       }
+      // Preserve full shell commands and structured arguments from native transcripts
+      // instead of clipping them down to a 200-char summary.
+      const lowerTool = String(synthName || '').toLowerCase();
+      if (/^(bash|shell|run_command|exec_command|shell_command|local_shell)$/.test(lowerTool)) {
+        if (!synthArgs.command && !synthArgs.CommandLine && m.text) {
+          synthArgs = { ...synthArgs, command: String(m.text) };
+        }
+      } else if (m.text && !m.artifact) {
+        const trimmed = String(m.text).trim();
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          try {
+            const parsedObj = JSON.parse(trimmed);
+            if (parsedObj && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+              synthArgs = { ...parsedObj, ...synthArgs };
+            }
+          } catch {}
+        } else if (!Object.keys(synthArgs).length && trimmed) {
+          synthArgs = { input: trimmed };
+        }
+      }
       const b = {
         kind: 'tool',
         callId: m.id || '',
         name: synthName,
         args: synthArgs,
+        ...(Array.isArray(m.paths) && m.paths.length ? { paths: m.paths.slice(0, 24) } : {}),
         ...(m.diff ? { diff: m.diff } : {}),
         ...(m.diffStats ? { diffStats: m.diffStats } : {}),
         ...(m.artifact ? { artifact: m.artifact } : {}),
@@ -662,7 +697,7 @@ function collapseFlatMessages(flatMessages, harness) {
             sessionId: m.subagent.id || null,
           }],
         } : {}),
-        summary: String(m.summary || m.text || '').slice(0, 200),
+        summary: String(m.summary || summarizeArgs(synthName, synthArgs) || m.text || '').slice(0, 200),
         output: '',
         done: true,
       };

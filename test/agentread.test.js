@@ -243,3 +243,57 @@ test('groups: normalize drops broken entries; applyDelta mirrors the server', ()
   assert.deepEqual(copy.groups, s.groups);
   assert.deepEqual(copy.member, s.member);
 });
+
+test('migrateKey transfers open marks, pins, groups, and retires old key with applyDelta parity', () => {
+  const s = R.createState(1000);
+  R.open(s, 'pi:old', 2000);
+  R.markRead(s, 'pi:old', { now: 2500 });
+  R.setPinned(s, 'pi:old', true, 2600);
+  R.applyGroups(s, { groups: { gWork01: { name: 'Work' } }, member: { 'pi:old': 'gWork01' } });
+  const copy = R.normalize(JSON.parse(JSON.stringify(s)));
+  const d = R.migrateKey(s, 'pi:old', 'v2:conv_1', { fromMtimeMs: 2200, toMtimeMs: 2400 });
+  assert.ok(d, 'returns delta');
+  assert.equal(R.isListed(s, 'v2:conv_1', 2400), true);
+  assert.equal(R.isListed(s, 'pi:old', 2200), false);
+  assert.equal('pi:old' in s.opened, false);
+  assert.equal('pi:old' in s.read, false);
+  assert.equal('pi:old' in s.pinned, false);
+  assert.equal('pi:old' in s.member, false);
+  assert.equal(s.pinned['v2:conv_1'], 2600);
+  assert.equal(s.member['v2:conv_1'], 'gWork01');
+  assert.equal(s.read['v2:conv_1'], 2500);
+  R.applyDelta(copy, d);
+  assert.deepEqual(copy, s, 'applyDelta reproduces migrated state bit-for-bit');
+  assert.equal(R.migrateKey(s, 'pi:old', 'v2:conv_1', { fromMtimeMs: 2200, toMtimeMs: 2400 }), null, 'idempotent');
+});
+
+test('migrateKey keeps closed v1 conversations closed even when v2 mtimeMs is newer', () => {
+  const s = R.createState(1000);
+  R.open(s, 'pi:closed', 2000);
+  R.dismiss(s, 'pi:closed', { now: 3000, mtimeMs: 2500 });
+  assert.equal(R.isListed(s, 'pi:closed', 2500), false);
+  const copy = R.normalize(JSON.parse(JSON.stringify(s)));
+  const d = R.migrateKey(s, 'pi:closed', 'v2:conv_closed', { fromMtimeMs: 2500, toMtimeMs: 9000 });
+  assert.ok(d);
+  assert.equal(R.isListed(s, 'v2:conv_closed', 9000), false, 'closed chat must not reopen on migration');
+  assert.equal(s.dismissed['v2:conv_closed'], 9000);
+  assert.equal('pi:closed' in s.opened, false);
+  assert.equal('pi:closed' in s.dismissed, false);
+  R.applyDelta(copy, d);
+  assert.deepEqual(copy, s);
+});
+
+test('migrateKey retires orphaned open v1 key without reopening an already-closed v2 conversation', () => {
+  const s = R.createState(1000);
+  // Orphaned v1 key left open from old buggy client migration, while v2 chat was explicitly closed.
+  R.open(s, 'pi:orphan', 2000);
+  R.open(s, 'v2:conv_2', 3000);
+  R.dismiss(s, 'v2:conv_2', { now: 5000, mtimeMs: 4000 });
+  const copy = R.normalize(JSON.parse(JSON.stringify(s)));
+  const d = R.migrateKey(s, 'pi:orphan', 'v2:conv_2', { fromMtimeMs: 2000, toMtimeMs: 4000 });
+  assert.ok(d);
+  assert.equal(R.isListed(s, 'v2:conv_2', 4000), false, 'already-closed v2 stays closed');
+  assert.equal('pi:orphan' in s.opened, false, 'orphaned v1 key is retired');
+  R.applyDelta(copy, d);
+  assert.deepEqual(copy, s);
+});

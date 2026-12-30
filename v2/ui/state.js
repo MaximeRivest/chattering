@@ -121,6 +121,11 @@ function persistSnapshotToStorage(entry) {
       canAct: entry.canAct,
       delegation: entry.delegation || null,
       delegationGraph: entry.delegationGraph || null,
+      goal: entry.goal || null,
+      goalAttempts: Array.isArray(entry.goalAttempts) ? entry.goalAttempts : [],
+      computeGraphs: Array.isArray(entry.computeGraphs) ? entry.computeGraphs : [],
+      stepNarrations: entry.stepNarrations || {},
+      stepRibbonConfig: entry.stepRibbonConfig || null,
       cachedAt: entry.cachedAt,
       _partialCached: deferred,
     };
@@ -160,6 +165,11 @@ function readPersistedSnapshot(convId) {
     canAct: saved.canAct !== false,
     delegation: saved.delegation || null,
     delegationGraph: saved.delegationGraph || null,
+    goal: saved.goal || null,
+    goalAttempts: Array.isArray(saved.goalAttempts) ? saved.goalAttempts : [],
+    computeGraphs: Array.isArray(saved.computeGraphs) ? saved.computeGraphs : [],
+    stepNarrations: (saved.stepNarrations && typeof saved.stepNarrations === 'object') ? saved.stepNarrations : {},
+    stepRibbonConfig: saved.stepRibbonConfig || null,
     cachedAt: Number(saved.cachedAt),
     _fromStorage: true,
     _partialCached: Boolean(saved._partialCached),
@@ -179,6 +189,11 @@ function cacheSnapshot(snap, { persist = true } = {}) {
     canAct: snap.canAct !== false,
     delegation: snap.delegation || null,
     delegationGraph: snap.delegationGraph || null,
+    goal: snap.goal || null,
+    goalAttempts: Array.isArray(snap.goalAttempts) ? snap.goalAttempts : [],
+    computeGraphs: Array.isArray(snap.computeGraphs) ? snap.computeGraphs : [],
+    stepNarrations: (snap.stepNarrations && typeof snap.stepNarrations === 'object') ? snap.stepNarrations : {},
+    stepRibbonConfig: snap.stepRibbonConfig || null,
     cachedAt: Date.now(),
   };
   _snapshotCache.set(id, entry);
@@ -218,6 +233,58 @@ export function findMatchingModel(models, rawId) {
   return models.find(m => m && m.modelId === raw)
     || models.find(m => m && m.label === raw)
     || null;
+}
+
+// Applies one live node patch (built by v2/brain/live-patch.js) copy-on-write:
+// only the objects on changed paths are copied, so unchanged blocks keep their
+// identity and the timeline leaves their DOM alone. Returns the patched node,
+// or null when the patch does not fit this node (a missed patch): the caller
+// must resync instead of showing a corrupted answer.
+export function applyLivePatch(node, patch) {
+  if (!node || !patch || !Array.isArray(patch.ops)) return null;
+  const root = {
+    text: typeof node.text === 'string' ? node.text : '',
+    blocks: Array.isArray(node.blocks) ? node.blocks : [],
+    usage: node.usage || null,
+  };
+  const owned = new Set([root]);
+  const own = (parent, key) => {
+    const cur = parent[key];
+    if (cur === null || typeof cur !== 'object') return null;
+    if (owned.has(cur)) return cur;
+    const copy = Array.isArray(cur) ? cur.slice() : { ...cur };
+    parent[key] = copy;
+    owned.add(copy);
+    return copy;
+  };
+  for (const op of patch.ops) {
+    const path = op && Array.isArray(op.p) ? op.p : null;
+    if (!path || !path.length || !['text', 'blocks', 'usage'].includes(path[0])) return null;
+    let parent = root;
+    for (let i = 0; i < path.length - 1; i++) {
+      parent = own(parent, path[i]);
+      if (!parent) return null;
+    }
+    const key = path[path.length - 1];
+    if (Array.isArray(parent) && (!Number.isInteger(key) || key < 0 || key > parent.length)) return null;
+    if ('a' in op || 'w' in op) {
+      const cur = parent[key];
+      if (typeof cur !== 'string' || cur.length !== op.o) return null;
+      parent[key] = 'a' in op ? cur + op.a : cur.slice(op.s) + op.w;
+    } else if ('v' in op) {
+      parent[key] = op.v;
+    } else if ('u' in op) {
+      if (Array.isArray(parent)) return null;
+      delete parent[key];
+    } else if ('n' in op) {
+      const arr = own(parent, key);
+      if (!Array.isArray(arr) || !Number.isInteger(op.n) || op.n < 0 || op.n > arr.length) return null;
+      arr.length = op.n;
+    } else {
+      return null;
+    }
+  }
+  return { ...node, text: root.text, blocks: root.blocks, usage: root.usage, liveSeq: patch.liveSeq };
 }
 
 export class Store {
@@ -271,10 +338,19 @@ export class Store {
     this.conversation = null;
     this.canAct = true;
     this.nodes = new Map();       // nodeId -> node
+    this.liveActivityByNode = new Map(); // nodeId -> ephemeral activity hint (transient)
+    this.stepNarrations = new Map(); // nodeId -> Step Ribbon narration (Pass 1 / Pass 2)
+    this.stepRibbonConfig = { enabled: false, modelLabel: '', available: false };
+    this._stepRibbonReqKeys = new Set();
     this.approvals = new Map();   // approvalId -> approval
     this.queue = [];
     this.delegation = null;
     this.delegationGraph = null;
+    this.goal = null;
+    this.goalAttempts = [];
+    this.computeGraphs = [];
+    this.allComputeGraphs = [];
+    this.activeGraphDetail = null;
     this.latestSeq = 0;
     this._delegRefreshTimer = null;
 
@@ -286,6 +362,8 @@ export class Store {
 
     // Draft / user selection defaults (persisted locally)
     this.draftCwd = '';
+    this.draftProjectId = '';
+    this.draftArea = '';
     this.selectedTargets = this._loadJson('ch2_targets', []);
     this.selectedEffort = localStorage.getItem('ch2_effort') || 'normal';
     this.selectedAccess = localStorage.getItem('ch2_access') || 'full';
@@ -328,7 +406,64 @@ export class Store {
       canAct: this.canAct,
       delegation: this.delegation || null,
       delegationGraph: this.delegationGraph || null,
+      goal: this.goal || null,
+      goalAttempts: Array.isArray(this.goalAttempts) ? this.goalAttempts : [],
+      stepNarrations: Object.fromEntries(this.stepNarrations),
+      stepRibbonConfig: this.stepRibbonConfig || null,
     });
+  }
+
+  getStepDisplayMode() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const v = localStorage.getItem('ch2_step_display');
+        if (v === 'ribbon' || v === 'classic') return v;
+      }
+    } catch {}
+    return (this.stepRibbonConfig && this.stepRibbonConfig.enabled) ? 'ribbon' : 'classic';
+  }
+
+  setStepDisplayMode(mode) {
+    const next = mode === 'ribbon' ? 'ribbon' : 'classic';
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('ch2_step_display', next);
+    } catch {}
+    if (next === 'ribbon') this._stepRibbonReqKeys.clear();
+    this.emit('step_display_changed');
+    return next;
+  }
+
+  syncStepDisplayDefault(enabled) {
+    this.stepRibbonConfig = { ...(this.stepRibbonConfig || {}), enabled: Boolean(enabled) };
+    this.emit('step_display_changed');
+  }
+
+  async requestStepRibbon(nodeId, { force = false, pass = 'auto', stepCount = 0 } = {}) {
+    const convId = this.activeConvId;
+    if (!convId || !nodeId || this.disposed) return null;
+    if (this.stepRibbonConfig && this.stepRibbonConfig.available === false) return null;
+    const reqKey = `${convId}:${nodeId}:${pass}:${stepCount}`;
+    if (!force && this._stepRibbonReqKeys.has(reqKey)) return null;
+    this._stepRibbonReqKeys.add(reqKey);
+    if (this._stepRibbonReqKeys.size > 400) {
+      const first = this._stepRibbonReqKeys.values().next().value;
+      if (first !== undefined) this._stepRibbonReqKeys.delete(first);
+    }
+    try {
+      const res = await api(`/api/v2/conversations/${encodeURIComponent(convId)}/step-ribbon`, {
+        method: 'POST',
+        body: { nodeId, force, pass },
+      });
+      if (this.disposed || this.activeConvId !== convId) return null;
+      if (res && res.narration) {
+        this.stepNarrations.set(nodeId, res.narration);
+        this.emit('step_ribbon');
+      }
+      return res;
+    } catch (err) {
+      if (force) this._stepRibbonReqKeys.delete(reqKey);
+      return null;
+    }
   }
 
   _loadJson(key, fallback) {
@@ -450,6 +585,20 @@ export class Store {
     this.emit('agents');
   }
 
+  async refreshPlanLimits() {
+    const res = await api('/api/v2/plan-limits').catch(() => null);
+    if (this.disposed || !res) return;
+    this.planLimits = res.planLimits || null;
+    this.emit('agents');
+  }
+
+  async loadProjects() {
+    const res = await api('/api/v2/projects').catch(() => null);
+    if (this.disposed || !res) return;
+    this.projects = res.projects || [];
+    this.emit('bootstrap');
+  }
+
   _ensureValidTargets() {
     const available = this.agents.filter(a => a.available && a.models && a.models.length);
     if (!available.length) return;
@@ -483,7 +632,7 @@ export class Store {
     this.emit('conversations');
   }
 
-  _applySnapshot(snap) {
+  _applySnapshot(snap, { reason = 'conversation_opened' } = {}) {
     const convId = snap.conversation ? snap.conversation.id : null;
     this.activeConvId = convId;
     this.conversation = snap.conversation;
@@ -493,17 +642,47 @@ export class Store {
       this.selectedModeKey = snap.conversation.modeKey || '';
     }
     this.nodes = new Map((snap.nodes || []).map(n => [n.id, n]));
+    this.liveActivityByNode = new Map();
+    if (snap.liveActivity && typeof snap.liveActivity === 'object') {
+      for (const [nid, act] of Object.entries(snap.liveActivity)) {
+        if (nid && act && typeof act === 'object') this.liveActivityByNode.set(nid, act);
+      }
+    }
+    this.stepNarrations = new Map();
+    if (snap.stepNarrations && typeof snap.stepNarrations === 'object') {
+      for (const [nid, nar] of Object.entries(snap.stepNarrations)) {
+        if (nid && nar && typeof nar === 'object') this.stepNarrations.set(nid, nar);
+      }
+    }
+    if (snap.stepRibbonConfig && typeof snap.stepRibbonConfig === 'object') {
+      this.stepRibbonConfig = { ...this.stepRibbonConfig, ...snap.stepRibbonConfig };
+    }
+    if (reason === 'conversation_opened') {
+      this._stepRibbonReqKeys.clear();
+    }
     this.approvals = new Map((snap.approvals || []).map(a => [a.id, a]));
     this.queue = snap.queue || [];
     this.delegation = snap.delegation || null;
     this.delegationGraph = snap.delegationGraph || null;
+    this.goal = snap.goal || null;
+    this.goalAttempts = Array.isArray(snap.goalAttempts) ? snap.goalAttempts : [];
+    this.computeGraphs = Array.isArray(snap.computeGraphs) ? snap.computeGraphs : [];
+    this.activeGraphDetail = null;
     this.latestSeq = Number(snap.latestSeq || 0);
+    // If this is a `[Graph]` worker conversation or a project with an active/recent
+    // Compute Graph, hydrate its parent/project graph so Studio is always 1 click away.
+    const cgMeta = snap.conversation && snap.conversation.meta && snap.conversation.meta.computeGraph;
+    if (cgMeta && cgMeta.runId && !this.computeGraphs.some(r => r && r.id === cgMeta.runId)) {
+      this.loadComputeGraph(cgMeta.runId).catch(() => {});
+    } else if (!this.computeGraphs.length && snap.conversation && snap.conversation.projectId) {
+      this.loadComputeGraphs({ projectId: snap.conversation.projectId, forConvId: snap.conversation.id }).catch(() => {});
+    }
     if (!this.agents.length && this.canAct) {
       this.refreshAgents(false).catch(() => {});
     }
     this._syncSelectionFromConversation();
     this._subscribeWsToActive();
-    this.emit('conversation_opened');
+    this.emit(reason);
   }
 
   async openConversation(convId, { forceRefresh = false } = {}) {
@@ -539,7 +718,7 @@ export class Store {
             this._openAbort = null;
             cacheSnapshot(fresh);
             if (cached._partialCached || Number(fresh.latestSeq || 0) > this.latestSeq || (fresh.nodes || []).length !== this.nodes.size) {
-              this._applySnapshot(fresh);
+              this._applySnapshot(fresh, { reason: 'conversation_revalidated' });
             }
           })
           .catch(() => {});
@@ -658,7 +837,7 @@ export class Store {
     return null;
   }
 
-  startBlankDraft({ cwd = '', projectId = '' } = {}) {
+  startBlankDraft({ cwd = '', projectId = '', area = '' } = {}) {
     this._saveActiveToCache();
     this._openSeq += 1;
     if (this._openAbort) {
@@ -670,12 +849,20 @@ export class Store {
     this.conversation = null;
     this.canAct = true;
     this.nodes = new Map();
+    this.liveActivityByNode = new Map();
     this.approvals = new Map();
     this.queue = [];
     this.delegation = null;
     this.delegationGraph = null;
+    this.goal = null;
+    this.goalAttempts = [];
+    this.computeGraphs = [];
+    this.allComputeGraphs = [];
+    this.activeGraphDetail = null;
     this.latestSeq = 0;
     this.draftCwd = cwd || (projectId && (this.projects.find(p => p.id === projectId) || {}).path) || '';
+    this.draftProjectId = projectId || '';
+    this.draftArea = area || '';
     // Restore the user's saved default preferences so opening an older conversation
     // never leaks its model/effort/mode into a brand-new conversation.
     const savedTargets = this._loadJson('ch2_targets', null);
@@ -788,6 +975,14 @@ export class Store {
         if (Array.isArray(msg.events)) {
           for (const e of msg.events) this.applyEvent(e);
         }
+        if (msg.conversationId === this.activeConvId && msg.liveActivity && typeof msg.liveActivity === 'object') {
+          this.liveActivityByNode = new Map();
+          for (const [nid, act] of Object.entries(msg.liveActivity)) {
+            if (nid && act && typeof act === 'object') this.liveActivityByNode.set(nid, act);
+          }
+          this.emit('live_activity');
+        }
+        if (msg.conversationId) this._applyLiveNodes(msg.conversationId, msg.liveNodes);
       } else if (msg.type === 'resync_required' && this.activeConvId === msg.conversationId) {
         this.openConversation(this.activeConvId, { forceRefresh: true }).catch(() => {});
       } else if (msg.type === 'event' && msg.event) {
@@ -856,7 +1051,87 @@ export class Store {
       type: 'subscribe',
       conversationId: this.activeConvId,
       afterSeq: this.latestSeq,
+      // Running answers stream as small patches (`node_stream`) instead of
+      // whole-node snapshots; servers that predate this ignore the flag.
+      features: { nodeStream: 1 },
     }));
+  }
+
+  // A live patch did not fit (missed or out of order): ask the server for the
+  // exact live state again. Re-subscribing returns it in `liveNodes`; the full
+  // HTTP refresh is the fallback if that does not heal it.
+  _onLiveGap() {
+    if (this._liveGapTimer || this.disposed) return;
+    const convId = this.activeConvId;
+    this._liveGapTimer = setTimeout(() => {
+      this._liveGapTimer = null;
+      if (this.disposed || this.activeConvId !== convId) return;
+      this._liveGapStrikes = (this._liveGapStrikes || 0) + 1;
+      if (this._liveGapStrikes > 2) {
+        this._liveGapStrikes = 0;
+        this.openConversation(convId, { forceRefresh: true }).catch(() => {});
+      } else {
+        this._subscribeWsToActive();
+      }
+    }, 120);
+  }
+
+  _applyLiveNodes(convId, liveNodes) {
+    if (!Array.isArray(liveNodes) || !liveNodes.length || convId !== this.activeConvId) return;
+    let changed = false;
+    for (const n of liveNodes) {
+      if (!n || !n.id || n.conversationId !== convId) continue;
+      this.nodes.set(n.id, n);
+      changed = true;
+    }
+    if (changed) {
+      this._liveGapStrikes = 0;
+      clearTimeout(this._liveGapTimer);
+      this._liveGapTimer = null;
+      this.emit('timeline');
+    }
+  }
+
+  _applyNodeStream(evt) {
+    const p = evt.payload || {};
+    const cur = p.nodeId ? this.nodes.get(p.nodeId) : null;
+    if (!cur || !Number.isInteger(p.liveSeq)) return;
+    // Without a live snapshot this node cannot take patches yet; one arrives
+    // with the subscription (`liveNodes`) or the next status change.
+    if (!Number.isInteger(cur.liveSeq)) return;
+    if (p.liveSeq <= cur.liveSeq) return;
+    if (p.liveSeq !== cur.liveSeq + 1) { this._onLiveGap(); return; }
+    const next = applyLivePatch(cur, p);
+    if (!next) { this._onLiveGap(); return; }
+    this.nodes.set(p.nodeId, next);
+    this._emitTimelineOncePerFrame();
+  }
+
+  // Patches can arrive faster than a screen paints (several running answers,
+  // a burst after a network stall). The data is always current; drawing
+  // happens at most once per frame, and not at all in a hidden tab.
+  _emitTimelineOncePerFrame() {
+    if (typeof requestAnimationFrame !== 'function') { this.emit('timeline'); return; }
+    if (this._timelineFrame) return;
+    this._timelineFrame = requestAnimationFrame(() => {
+      this._timelineFrame = 0;
+      if (!this.disposed) this.emit('timeline');
+    });
+  }
+
+  async refreshGoal() {
+    const cid = this.activeConvId;
+    if (!cid || this.disposed) return null;
+    try {
+      const res = await api(`/api/v2/conversations/${encodeURIComponent(cid)}/goal`);
+      if (this.disposed || this.activeConvId !== cid) return null;
+      this.goal = (res && res.goal) || null;
+      this.goalAttempts = (res && Array.isArray(res.attempts)) ? res.attempts : [];
+      this.emit('goal');
+      return this.goal;
+    } catch {
+      return null;
+    }
   }
 
   async refreshDelegationGraph() {
@@ -882,8 +1157,79 @@ export class Store {
     }, 120);
   }
 
+  upsertComputeGraphRun(run, detail = null) {
+    if (!run || !run.id) return;
+    const mergeInto = arr => {
+      const list = Array.isArray(arr) ? [...arr] : [];
+      const idx = list.findIndex(r => r && r.id === run.id);
+      if (idx >= 0) list[idx] = { ...list[idx], ...run };
+      else list.unshift(run);
+      return list;
+    };
+    this.computeGraphs = mergeInto(this.computeGraphs);
+    this.allComputeGraphs = mergeInto(this.allComputeGraphs);
+    if (detail && detail.run && detail.run.id === run.id) {
+      this.activeGraphDetail = detail;
+    } else if (this.activeGraphDetail && this.activeGraphDetail.run && this.activeGraphDetail.run.id === run.id) {
+      this.activeGraphDetail = { ...this.activeGraphDetail, run: { ...this.activeGraphDetail.run, ...run } };
+    }
+    this.emit('compute_graph');
+  }
+
+  async loadComputeGraphs({ conversationId = null, projectId = null, all = false, forConvId = null } = {}) {
+    if (this.disposed) return [];
+    const params = new URLSearchParams({ limit: all ? '40' : '20' });
+    if (!all && conversationId) params.set('conversationId', conversationId);
+    if (!all && projectId) params.set('projectId', projectId);
+    try {
+      const res = await api(`/api/v2/graphs/runs?${params.toString()}`);
+      if (this.disposed) return [];
+      const runs = (res && Array.isArray(res.runs)) ? res.runs : [];
+      if (all) {
+        this.allComputeGraphs = runs;
+        this.emit('compute_graph');
+      } else if (!forConvId || forConvId === this.activeConvId) {
+        this.computeGraphs = runs;
+        this.emit('compute_graph');
+      }
+      return runs;
+    } catch {
+      return [];
+    }
+  }
+
+  async loadComputeGraph(runId) {
+    if (!runId || this.disposed) return null;
+    const detail = await api(`/api/v2/graphs/runs/${encodeURIComponent(runId)}`);
+    if (this.disposed || !detail || !detail.run) return null;
+    this.upsertComputeGraphRun(detail.run, detail);
+    return detail;
+  }
+
   applyEvent(evt) {
     if (!evt) return;
+    if (evt.transient) {
+      if (evt.conversationId === this.activeConvId && evt.type === 'node_stream') {
+        this._applyNodeStream(evt);
+        return;
+      }
+      if (evt.conversationId === this.activeConvId && evt.type === 'node_activity') {
+        const p = evt.payload || {};
+        if (p.nodeId) {
+          if (p.activity && typeof p.activity === 'object') this.liveActivityByNode.set(p.nodeId, p.activity);
+          else this.liveActivityByNode.delete(p.nodeId);
+          this.emit('live_activity');
+        }
+      }
+      if (evt.conversationId === this.activeConvId && evt.type === 'step_ribbon_updated') {
+        const p = evt.payload || {};
+        if (p.nodeId && p.narration && typeof p.narration === 'object') {
+          this.stepNarrations.set(p.nodeId, p.narration);
+          this.emit('step_ribbon');
+        }
+      }
+      return;
+    }
     if (evt.conversationId === this.activeConvId) {
       if (evt.seq <= this.latestSeq) return; // strict monotonic deduplication!
       this.latestSeq = evt.seq;
@@ -894,6 +1240,62 @@ export class Store {
     }
 
     const p = evt.payload || {};
+    if (evt.type === 'goal_updated' || evt.type === 'goal_attempt_updated' || evt.type === 'goal_cleared') {
+      if (evt.conversationId) _snapshotCache.delete(evt.conversationId);
+      const goalId = (p.goal && p.goal.id) || (p.attempt && p.attempt.goalId) || p.goalId || null;
+      const matchesActive = Boolean(
+        this.activeConvId && (
+          evt.conversationId === this.activeConvId
+          || (this.goal && goalId && this.goal.id === goalId)
+        )
+      );
+      if (matchesActive) {
+        if (evt.type === 'goal_updated' && p.goal) {
+          this.goal = p.goal;
+          this.emit('goal');
+        } else if (evt.type === 'goal_attempt_updated' && p.attempt) {
+          const next = Array.isArray(this.goalAttempts) ? [...this.goalAttempts] : [];
+          const idx = next.findIndex(a => a && a.id === p.attempt.id);
+          if (idx >= 0) next[idx] = p.attempt;
+          else next.push(p.attempt);
+          next.sort((a, b) => (Number(a.roundNum || 0) - Number(b.roundNum || 0)) || (Number(a.seatIndex || 0) - Number(b.seatIndex || 0)) || Number(a.createdAt || 0) - Number(b.createdAt || 0));
+          this.goalAttempts = next;
+          this.emit('goal');
+        } else if (evt.type === 'goal_cleared') {
+          this.goal = null;
+          this.goalAttempts = [];
+          this.emit('goal');
+        }
+      }
+      if (evt.type === 'goal_updated' || evt.type === 'goal_cleared') {
+        this.loadConversations().catch(() => {});
+      }
+      return;
+    }
+    if (evt.type === 'graph_run_updated' || evt.type === 'graph_node_updated') {
+      if (evt.conversationId) _snapshotCache.delete(evt.conversationId);
+      const runId = p.runId || (p.run && p.run.id) || null;
+      const matchesActive = Boolean(
+        (this.activeConvId && (evt.conversationId === this.activeConvId || p.conversationId === this.activeConvId))
+        || (this.activeGraphDetail && this.activeGraphDetail.run && runId && this.activeGraphDetail.run.id === runId)
+        || (runId && Array.isArray(this.computeGraphs) && this.computeGraphs.some(r => r && r.id === runId))
+      );
+      if (matchesActive) {
+        if (evt.type === 'graph_run_updated' && p.run) {
+          this.upsertComputeGraphRun(p.run);
+        } else if (evt.type === 'graph_node_updated' && p.node && runId) {
+          if (this.activeGraphDetail && this.activeGraphDetail.run && this.activeGraphDetail.run.id === runId) {
+            const nodes = Array.isArray(this.activeGraphDetail.nodes) ? [...this.activeGraphDetail.nodes] : [];
+            const idx = nodes.findIndex(n => n && n.nodeId === p.node.nodeId);
+            if (idx >= 0) nodes[idx] = { ...nodes[idx], ...p.node };
+            else nodes.push(p.node);
+            this.activeGraphDetail = { ...this.activeGraphDetail, nodes };
+          }
+          this.emit('compute_graph');
+        }
+      }
+      return;
+    }
     if (evt.type === 'delegation_created' || evt.type === 'delegation_updated') {
       const d = p.delegation || null;
       if (d) {
@@ -916,7 +1318,9 @@ export class Store {
       if (touchesActive) {
         this._scheduleDelegationGraphRefresh();
       }
-      this.loadConversations().catch(() => {});
+      if (!p.progressOnly) {
+        this.loadConversations().catch(() => {});
+      }
       return;
     }
     if (evt.type === 'conversation_created' || evt.type === 'conversation_updated') {
@@ -961,6 +1365,7 @@ export class Store {
       this.emit('timeline');
     } else if ((evt.type === 'node_updated' || evt.type === 'node_status') && p.node) {
       this.nodes.set(p.node.id, p.node);
+      if (p.node.status !== 'running') this.liveActivityByNode.delete(p.node.id);
       this.emit('timeline');
       if (evt.type === 'node_status') this.loadConversations().catch(() => {});
     } else if ((evt.type === 'approval_requested' || evt.type === 'approval_resolved') && p.approval) {

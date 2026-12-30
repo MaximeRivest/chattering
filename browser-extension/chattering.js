@@ -335,3 +335,17 @@ export async function saveLink(url, title = '') {
   return call(s.server, '/api/browser/device/save', { method: 'POST', credential: s.credential, body: { url, title } });
 }
 
+// ---- Web Watchers (design/118): optional browser-side harvesting for Windows/Lilly ----
+export async function fetchExtensionWatchers() {
+  const s = await state();
+  if (!linked(s)) return [];
+  const d = await call(s.server, '/api/browser/device/signals/watchers', { credential: s.credential });
+  return Array.isArray(d && d.watchers) ? d.watchers : [];
+}
+
+export async function ingestWatchedSignals(items) {
+  const s = await state();
+  if (!linked(s) || !Array.isArray(items) || !items.length) return { inserted: 0 };
+  return call(s.server, '/api/browser/device/signals/ingest', { method: 'POST', credential: s.credential, body: { items } });
+}
+

@@ -14,7 +14,7 @@
    shell holds), which hands it to the shell, which carries it through the
    tunnel to the computer's preview server. It never shows the shell. */
 'use strict';
-const VERSION = 'anywhere-19';
+const VERSION = 'anywhere-20';
 const HEAD_TIMEOUT_MS = 50000;
 const PREVIEW = location.hostname.startsWith('previews.');
 const SHELL_CACHE = (PREVIEW ? 'anywhere-carrier-' : 'anywhere-shell-') + VERSION;
@@ -44,6 +44,7 @@ self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (url.origin !== location.origin) return;
   if (url.pathname === '/sw.js' || url.pathname === '/healthz') return;
+  if (url.pathname === '/_anywhere/uploader.html' || url.pathname === '/_anywhere/uploader.js') return;
   if (url.pathname.startsWith('/_anywhere/')) return e.respondWith(shellFile(e.request));
   // The preview address: everything else is the computer's.
   if (PREVIEW) return e.respondWith(throughTunnel(e));
@@ -71,7 +72,10 @@ async function pickShell(e) {
     const carriers = all.filter(c => new URL(c.url).pathname === '/_anywhere/carrier.html');
     return carriers.find(c => c.visibilityState === 'visible') || carriers[0] || null;
   }
-  const tops = all.filter(c => c.frameType === 'top-level');
+  const tops = all.filter(c => {
+    if (c.frameType !== 'top-level') return false;
+    try { return !c.url || new URL(c.url).pathname !== '/_anywhere/uploader.html'; } catch { return true; }
+  });
   if (e && e.clientId) {
     const own = tops.find(c => c.id === e.clientId);
     if (own) return own;

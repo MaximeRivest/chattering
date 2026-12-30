@@ -40,7 +40,10 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { buildConfig true }
+    buildFeatures {
+        buildConfig true
+        aidl true
+    }
     // The phone's page for the encrypted link (design/85): the repository's
     // anywhere/ files, copied at build time, so the app carries the same
     // code the relay serves to browsers, signed into the APK.
@@ -70,4 +73,10 @@ dependencies {
     // camera UI is Google Play services', so the app asks for no camera
     // permission and sees only the scanned text).
     implementation "com.google.android.gms:play-services-code-scanner:16.1.0"
+    // Privileged dual-track call capture via Shizuku (design/117): captures
+    // cellular calls (VOICE_UPLINK + VOICE_DOWNLINK) and VoIP calls (Messenger,
+    // WhatsApp, Zoom, Meet via AudioPolicy LOOP_BACK|RENDER + MIC) on unrooted
+    // Android without speakerphone or announcements.
+    implementation "dev.rikka.shizuku:api:13.1.5"
+    implementation "dev.rikka.shizuku:provider:13.1.5"
 }

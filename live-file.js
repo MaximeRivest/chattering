@@ -199,7 +199,7 @@ function liveFileHead(ws) {
     <button id="liveBeside" class="lf-wide lf-page-only" title="Put this file beside, and go back to where you were (the editor moves as it is)">◨ Beside</button>
     <button id="liveAsk" class="lf-wide" title="Ask an agent for a change here: a box opens over the text · ${modKey('K')}">✦ Ask</button>
     ${md ? '<button id="docComments" hidden title="Open all comments in this document">💬 0</button>' : ''}
-    ${md ? '<button id="docRun" class="lf-wide" title="Run the cell at the cursor · Ctrl+Enter">▶ Run</button>' : ''}
+    ${md ? '<button id="docRun" class="lf-wide" title="Run the cell (or selected code) at the cursor · Ctrl+Enter">▶ Run</button>' : ''}
     ${md && liveFileCanShare() ? '<button id="liveShare" class="lf-wide" title="A link for people to read, comment on, or edit this document live, from this computer">Share</button>' : ''}
     <button id="${md ? 'docSave' : 'fwSave'}" ${md ? '' : 'disabled'} title="Save to disk · Ctrl+S">Save</button>
     <details class="live-more"><summary aria-label="Editor options">⋯</summary><div>
@@ -212,7 +212,7 @@ function liveFileHead(ws) {
       ${typeof OpenFiles !== 'undefined' ? `<button data-keep-menu="${fgAttr(ws.path)}">${esc(OpenFiles.menuLabel(ws.path))}</button>` : ''}
       ${ws.project ? '<button id="liveBrowse">Browse this folder</button>' : ''}
       <button id="liveAi">✦ AI commands (${modKey('J')})</button>
-      ${md ? '<button id="docCommentsMenu">💬 Comments</button><button id="docAddCommentMenu">+ Add comment (' + modKey('Shift+M') + ')</button><button id="docRunAll">Run all cells</button><button id="docVars">Variables</button><button id="docKernel">Kernel: restart, clear, shut down…</button><button id="docSource">Markdown source</button><button id="docUnwrap" hidden>Unwrap prose</button>' : ''}
+      ${md ? '<button id="docCommentsMenu">💬 Comments</button><button id="docAddCommentMenu">+ Add comment (' + modKey('Shift+M') + ')</button><button id="docRunRegion">▶ Run semantic region (Alt+Enter)</button><button id="docRunLine">▶ Run line (' + modKey('Shift+Enter') + ')</button><button id="docRunAll">Run all cells</button><button id="docVars">Variables &amp; Explorer</button><button id="docInspectClickMenu">⌖ Click variable to explore</button><button id="docKernel">Kernel: restart, clear, shut down…</button><button id="docSource">Markdown source</button><button id="docUnwrap" hidden>Unwrap prose</button>' : ''}
       <span id="liveAnnotationStatus">Gutter: changes and line attribution</span>
       ${fileViewControlsHtml(md ? 'md' : 'code')}
       <button id="liveKeys">Keyboard shortcuts (Ctrl+?)</button>

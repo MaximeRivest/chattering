@@ -26,11 +26,12 @@
     excerpt: 'Only the messages or sections you tick in the preview.',
     full: 'All of it, word for word.',
   };
-  const TYPE_ICON = { chat: '💬', memory: '◆', doc: '✎', epic: '❖', file: '▤' };
+  const TYPE_ICON = { chat: '💬', memory: '◆', doc: '✎', epic: '❖', meeting: '🎙', file: '▤' };
   const CHIPS = [
     { id: 'inProject', label: 'this project', needsProject: true },
     { id: 'recent', label: 'last 2 weeks' },
     { id: 'chat', label: 'conversations', type: true },
+    { id: 'meeting', label: 'meetings', type: true },
     { id: 'memory', label: 'memory', type: true },
     { id: 'epic', label: 'epics', type: true },
     { id: 'doc', label: 'notes', type: true },
@@ -63,9 +64,10 @@
     if (!item) return '';
     if (item.type === 'chat') return 'chat:' + item.key;
     if (item.type === 'doc') return 'doc:' + item.file;
+    if (item.type === 'meeting') return 'meeting:' + item.id;
     if (item.type === 'file') return 'file:' + item.path;
     if (item.type === 'note') return 'note';
-    return 'mem:' + item.project + ':' + item.kind;
+    return item.area ? ('mem:' + item.project + '@' + item.area + ':' + item.kind) : ('mem:' + item.project + ':' + item.kind);
   }
   // The depth an attached item is at, in the finder's words.
   function depthOfItem(item) {
@@ -105,8 +107,8 @@
     const $ = s => root.querySelector(s);
     const input = $('.cf-search input');
     const st = {
-      key: state.key, project: api ? api.project : '', q: state.q || '',
-      chips: { inProject: !!(api && api.project), recent: false, types: new Set() },
+      key: state.key, project: api ? api.project : '', area: (api && api.area) || '', q: state.q || '',
+      chips: { inProject: !!(api && api.project), inArea: !!(api && api.project && api.area), recent: false, types: new Set() },
       groups: [], rows: [], sel: 0, choice: {}, picks: {}, sources: {}, summaries: {},
       exact: {}, raw: false, seq: 0, ctl: null, timer: 0, draftTimer: 0, previewSeq: 0, budgetSeq: 0, meaning: null,
       status: '', ranking: 'relevance', repairing: null,
@@ -129,17 +131,32 @@
         if (c.id === 'inProject') b.title = 'Only ' + st.project + ' (its conversations, memory, epics and notes)';
         b.onclick = () => {
           if (c.type) { if (st.chips.types.has(c.id)) st.chips.types.delete(c.id); else st.chips.types.add(c.id); }
-          else st.chips[c.id] = !st.chips[c.id];
+          else {
+            st.chips[c.id] = !st.chips[c.id];
+            if (c.id === 'inProject' && !st.chips.inProject) st.chips.inArea = false;
+          }
           drawChips(); search();
         };
         box.append(b);
+        if (c.id === 'inProject' && st.area) {
+          const ab = document.createElement('button');
+          ab.type = 'button'; ab.className = 'cf-chip'; ab.setAttribute('aria-pressed', String(!!st.chips.inArea));
+          ab.textContent = 'area: ' + st.area.split('/').pop();
+          ab.title = 'Narrow to area ' + st.area + ' (its conversations, area memory and files)';
+          ab.onclick = () => {
+            st.chips.inArea = !st.chips.inArea;
+            if (st.chips.inArea) st.chips.inProject = true;
+            drawChips(); search();
+          };
+          box.append(ab);
+        }
       }
     }
 
     // ---- searching ----
     function request(stage) {
       return {
-        key: st.key, project: st.project, q: st.q, draft: st.q ? '' : (api ? api.draftText() : ''),
+        key: st.key, project: st.project, area: st.chips.inArea ? st.area : '', q: st.q, draft: st.q ? '' : (api ? api.draftText() : ''),
         inProject: st.chips.inProject, sinceDays: st.chips.recent ? 14 : 0, types: [...st.chips.types], stage, channel: st.channel,
       };
     }
@@ -211,7 +228,7 @@
     }
     function depthsOf(row) {
       const ds = Object.keys(row.sizes || {}).filter(d => DEPTH_LABEL[d]);
-      if ((row.type === 'chat' || row.type === 'memory' || row.type === 'doc') && !ds.includes('excerpt')) ds.splice(ds.indexOf('full'), 0, 'excerpt');
+      if ((row.type === 'chat' || row.type === 'memory' || row.type === 'doc' || row.type === 'meeting') && !ds.includes('excerpt')) ds.splice(ds.indexOf('full'), 0, 'excerpt');
       return ['link', 'summary', 'excerpt', 'full'].filter(d => ds.includes(d));
     }
     function sizeOf(row, d) {
@@ -240,6 +257,11 @@
       if (row.type === 'memory' || row.type === 'doc') {
         const item = { ...row.item, depth: d };
         if (d === 'excerpt') item.sections = [...(st.picks[row.id] || defaultPicks(row))];
+        return item;
+      }
+      if (row.type === 'meeting') {
+        const item = { ...row.item, depth: d };
+        if (d === 'excerpt') item.pick = [...(st.picks[row.id] || defaultPicks(row))];
         return item;
       }
       if (row.type === 'file') return d === 'link' ? { ...row.item, depth: 'link' } : { ...row.item };
@@ -552,7 +574,7 @@
       if (api) api.focusComposer();
     }
     // The message being written changes what is related to it.
-    const draftBox = document.getElementById('agentText');
+    const draftBox = (api && typeof api.draftElement === 'function' && api.draftElement()) || document.getElementById('agentText');
     const onDraft = () => {
       if (st.q) return;
       clearTimeout(st.draftTimer);

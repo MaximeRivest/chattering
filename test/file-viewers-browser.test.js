@@ -6,6 +6,17 @@ const path = require('node:path');
 const http = require('node:http');
 const { viewerBrowser, samplePDF } = require('./helpers/viewer-browser');
 
+function sampleWAV(seconds = 1.5, sampleRate = 16000) {
+  const count = Math.round(seconds * sampleRate), dataBytes = count * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0); buf.writeUInt32LE(36 + dataBytes, 4); buf.write('WAVE', 8);
+  buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24); buf.writeUInt32LE(sampleRate * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36); buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < count; i++) buf.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * i / sampleRate) * 12000), 44 + i * 2);
+  return buf;
+}
+
 test('media and HTML viewers: real server, desktop, phone, tablet and security boundaries', { timeout: 120000 }, async t => {
   const b = await viewerBrowser(t);
   const { work, base, auth, evaluate: run, until, open, command, size } = b;
@@ -14,6 +25,8 @@ test('media and HTML viewers: real server, desktop, phone, tablet and security b
   fs.copyFileSync(path.join(__dirname, 'fixtures/media/password.pdf'), path.join(work, 'password.pdf'));
   for (const ext of ['webm', 'mp4']) fs.copyFileSync(path.join(__dirname, 'fixtures/media/clip.' + ext), path.join(work, 'clip.' + ext));
   fs.writeFileSync(path.join(work, 'broken.mp4'), 'not a video');
+  fs.writeFileSync(path.join(work, 'sample.wav'), sampleWAV(1.5, 16000));
+  fs.writeFileSync(path.join(work, 'broken.wav'), 'not a wav');
   const mediaURL = file => base + '/api/file/media?' + new URLSearchParams({ path: path.join(work, file) });
   const remote = { 'X-Forwarded-For': '100.100.100.100' }, signedIn = { ...remote, Cookie: 'chattering=viewer-test-token' };
   assert.equal((await fetch(mediaURL('clip.webm'), { headers: remote })).status, 401, 'remote media needs login');
@@ -35,6 +48,20 @@ test('media and HTML viewers: real server, desktop, phone, tablet and security b
     await open('broken.mp4'); await until(`$('mediaMessage').textContent.includes('could not play')`, 'unsupported video error');
     assert.equal(await run(`previousVideo.paused && !previousVideo.getAttribute('src')`), true, 'navigation stops and detaches playback');
   }
+  // WAV audio viewer: ranged streaming, metadata, waveform, speed, loop, teardown and corrupt audio error.
+  const wavRange = await fetch(mediaURL('sample.wav'), { headers: { ...signedIn, Range: 'bytes=0-43' } });
+  assert.equal(wavRange.status, 206); assert.equal(wavRange.headers.get('content-type'), 'audio/wav'); assert.equal((await wavRange.arrayBuffer()).byteLength, 44);
+  await open('sample.wav'); await until(`$('fileAudio')?.readyState>=1 && $('fileAudio').duration>=1.4`, 'wav metadata loads');
+  assert.equal(await run(`$('fileAudio').paused && $('fileAudio').controls`), true);
+  await until(`!document.querySelector('.lf-audio-wave-wrap').hidden`, 'wav waveform canvas decodes and renders');
+  assert.match(await run(`$('docStatus').textContent`), /16 kHz.*mono.*16-bit PCM/);
+  await run(`document.querySelector('.lf-audio-btn[data-rate="1.5"]').click(); document.querySelector('.lf-audio-loop').click()`);
+  assert.equal(await run(`$('fileAudio').playbackRate === 1.5 && $('fileAudio').loop === true`), true);
+  await run(`$('fileAudio').currentTime=0.75`); await until(`!$('fileAudio').seeking && $('fileAudio').currentTime>=0.7`, 'wav seek completes');
+  await command('Runtime.evaluate', { expression: `window.previousAudio=$('fileAudio');previousAudio.muted=true;previousAudio.play()`, userGesture: true, awaitPromise: true });
+  await until(`!$('fileAudio').paused`, 'wav plays');
+  await open('broken.wav'); await until(`$('mediaMessage').textContent.includes('could not play')`, 'unsupported audio error');
+  assert.equal(await run(`previousAudio.paused && !previousAudio.getAttribute('src')`), true, 'navigation stops and detaches audio playback');
   // A delayed conversation load cannot replace a file opened in the meantime.
   await run(`window.viewerFetch=window.fetch;window.fetch=(url,opts)=>String(url).startsWith('/api/session?')?new Promise(resolve=>{window.releaseSession=()=>viewerFetch(url,opts).then(resolve)}):viewerFetch(url,opts);window.pendingConversation=open('pi:fixture/media.jsonl');void 0`);
   await open('clip.webm');

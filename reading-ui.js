@@ -62,8 +62,16 @@
   function load(force = false) {
     if (lib.loading) return lib.loading;
     if (!force && lib.data && Date.now() - lib.at < 3000) return Promise.resolve(lib.data);
-    lib.loading = api('/api/reading').then(d => { lib.data = d; lib.at = Date.now(); lib.error = null; return d; })
-      .catch(e => { lib.error = e.message; throw e; }).finally(() => { lib.loading = null; });
+    lib.loading = api('/api/reading').then(d => {
+      lib.data = d; lib.at = Date.now(); lib.error = null;
+      if (Array.isArray(d && d.items)) {
+        if (typeof window.recordSpaceProjectCounts === 'function') window.recordSpaceProjectCounts('reading', d.items);
+        if (typeof window.updateSpaceBadges === 'function') {
+          window.updateSpaceBadges({ readingTodo: d.items.filter(it => it && it.state !== 'done').length });
+        }
+      }
+      return d;
+    }).catch(e => { lib.error = e.message; throw e; }).finally(() => { lib.loading = null; });
     return lib.loading;
   }
   const itemOf = id => (lib.data && lib.data.items.find(it => it.id === id)) || null;
@@ -81,6 +89,12 @@
   // ---- routes ----------------------------------------------------------------
   function dispatch(hash) {
     if (hash.startsWith('browser-connect=')) { let c = hash.slice(16); try { c = decodeURIComponent(c); } catch {} return showList({ code: c }); }
+    if (hash.startsWith('reading&')) {
+      const params = new URLSearchParams(hash.slice('reading&'.length));
+      const proj = params.get('project') || '';
+      if (proj) { filters.project = proj; saveFilters(); }
+      return showList({ hash });
+    }
     if (hash.startsWith('reading=')) { let id = hash.slice(8); try { id = decodeURIComponent(id); } catch {} return showItem(id); }
     return showList();
   }
@@ -97,10 +111,10 @@
 
   // ---- the list ----------------------------------------------------------------
   let pendingCode = null;
-  async function showList({ code = null } = {}) {
+  async function showList({ code = null, hash = null } = {}) {
     disposeScreen();
     call('markSettingsClosed');
-    call('setRoute', 'reading', code ? 'browser-connect=' + encodeURIComponent(code) : 'reading');
+    call('setRoute', 'reading', code ? 'browser-connect=' + encodeURIComponent(code) : (hash || 'reading'));
     screen = { kind: 'list' };
     if (code) pendingCode = { code, info: null };
     if (!lib.data) view().innerHTML = '<div class="empty">opening your reading list…</div>';
@@ -1094,6 +1108,7 @@
 
   window.ReadingUI = {
     dispatch, describe, open, read, changed, mountBeside, hashFor, takeShared,
+    isLoaded: () => Boolean(lib.data),
     /** The person's reading list as last read (a promise; rejects for someone who has none). */
     library: force => load(!!force),
     currentId: () => (screen && screen.kind === 'item' ? screen.id : ''),

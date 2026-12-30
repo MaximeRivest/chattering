@@ -35,10 +35,45 @@ process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'ass
   return cli;
 }
 
+function fakeAgy(dir) {
+  const cli = path.join(dir, 'fake-agy');
+  fs.writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('agy 1.0.0-test'); process.exit(0); }
+if (args.includes('models')) {
+  console.log(JSON.stringify({ command: { data: { models: [
+    { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+    { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+  ] } } }));
+  process.exit(0);
+}
+if (args.includes('/config') || args.includes('/usage') || args.includes('/skills')) {
+  console.log(JSON.stringify({ command: { data: {} } }));
+  process.exit(0);
+}
+let stdin = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', c => stdin += c);
+process.stdin.on('end', () => {
+  const mIdx = args.indexOf('--model');
+  const model = mIdx >= 0 ? args[mIdx + 1] : 'gemini-4-neon-low';
+  fs.appendFileSync(${JSON.stringify(path.join(dir, 'agy-calls.jsonl'))}, JSON.stringify({ model, stdin }) + '\\n');
+  const text = /shorter|long text/.test(stdin)
+    ? '<shorter_text>\\nShorter via Neon.\\n</shorter_text>'
+    : '<kind>\\nreplace\\n</kind>\\n<result>\\nRewritten via Neon.\\n</result>';
+  console.log(JSON.stringify({ event: 'init', conversation_id: '33333333-3333-3333-3333-333333333333', init: { model } }));
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', text_delta: text, state: 'DONE', usage: { input_tokens: 12, output_tokens: 5 } } }));
+  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', conversation_id: '33333333-3333-3333-3333-333333333333', response: text, usage: { input_tokens: 12, output_tokens: 5 } } }));
+});
+`, { mode: 0o755 });
+  return cli;
+}
+
 test('browser: a starter hotkey, a computer linked by its code, a press answered', { timeout: 150000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hotkeys-app-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const { evaluate, until, exceptions, base, auth } = await viewerBrowser(t, { env: { FUNCTAI_LOG_CALLS: path.join(dir, 'calls'), CHATTERING_PI_CLI: fakePi(dir) } });
+  const { evaluate, until, exceptions, base, auth } = await viewerBrowser(t, { env: { FUNCTAI_LOG_CALLS: path.join(dir, 'calls'), CHATTERING_PI_CLI: fakePi(dir), CHATTERING_AGY: fakeAgy(dir) } });
   const click = sel => evaluate(`document.querySelector(${JSON.stringify(sel)}).click()`);
   const text = sel => evaluate(`(document.querySelector(${JSON.stringify(sel)}) || {}).innerText || ''`);
   const call = async (p, { method = 'GET', body, headers = {} } = {}) => {
@@ -163,6 +198,37 @@ test('browser: a starter hotkey, a computer linked by its code, a press answered
   await evaluate(`location.hash = '#settings=profile'`);
   await evaluate(`location.hash = '#settings=hotkeys'`);
   await until(`/testbox: no layer shell here/.test((document.querySelector('.hk-frog') || {}).innerText || '')`, 'the frog\u2019s word from the computer');
+
+  // Multi-harness picker in Settings → Hotkeys: pick Antigravity · Gemini Neon
+  // for the Frog's Book and for a spell, then verify both route through agy.
+  await click('#hkFrogModelPick');
+  await until(`document.querySelector('.mpick .mp-row[data-hkey="agy:default:gemini-4-neon"]')`, 'agy neon in frog picker');
+  await click('.mpick .mp-row[data-hkey="agy:default:gemini-4-neon"]');
+  await until(`/Antigravity · gemini-4-neon/.test((document.querySelector('#hkFrogModelPick') || {}).innerText || '')`, 'frog picker updated to agy neon');
+  assert.ok(await evaluate(`Boolean(document.querySelector('#hkFrogModelReset'))`), 'reset button shown');
+  const agyAsked = await call('/api/hotkeys/device/ask', { method: 'POST', body: { request: 'polish', text: 'some rough prose' }, headers: device });
+  assert.equal(agyAsked.status, 200, JSON.stringify(agyAsked.body));
+  assert.equal(agyAsked.body.text, 'Rewritten via Neon.');
+  assert.equal(agyAsked.body.model, 'agy/gemini-4-neon');
+
+  // Edit the shorter spell to use Antigravity · Gemini Neon with medium thinking.
+  await evaluate(`[...document.querySelectorAll('.hk-row')].find(r => /shorter/.test(r.innerText)).querySelector('[data-edit]').click()`);
+  await until(`document.querySelector('#hkModelPick')`, 'hotkey model picker');
+  await click('#hkModelPick');
+  await until(`document.querySelector('.mpick .mp-row[data-hkey="agy:default:gemini-4-neon"]')`, 'agy neon in hotkey picker');
+  await click('.mpick .mp-row[data-hkey="agy:default:gemini-4-neon"]');
+  await until(`document.querySelector('#hkModelThinking')`, 'hotkey thinking selector');
+  await evaluate(`(() => { const s = document.querySelector('#hkModelThinking'); s.value = 'medium'; s.dispatchEvent(new Event('change')); })()`);
+  await click('#hkSave');
+  await until(`/Antigravity · gemini-4-neon \\(medium\\)/.test((document.querySelector('#hkRoot') || {}).innerText || '')`, 'saved agy neon on spell row');
+  const agyShort = await call('/api/hotkeys/device/run', { method: 'POST', body: { id: shorterSpell.id, text: 'a long text to shorten' }, headers: device });
+  assert.equal(agyShort.status, 200, JSON.stringify(agyShort.body));
+  assert.equal(agyShort.body.text, 'Shorter via Neon.');
+  assert.equal(agyShort.body.model, 'agy/gemini-4-neon');
+
+  // Reset frog model back to settings default.
+  await click('#hkFrogModelReset');
+  await until(`/the settings model/.test((document.querySelector('#hkFrogModelPick') || {}).innerText || '')`, 'frog model reset to default');
 
   // Unlinked on the page: its credential opens nothing.
   await evaluate(`window.confirm = () => true`);

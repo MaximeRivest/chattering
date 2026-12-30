@@ -157,7 +157,7 @@ export function parseClientUsage(raw, { agentId = '', modelId = '', contextWindo
   };
 }
 
-export function formatTurnUsage(raw, { agentId = '', modelId = '', prevContextTokens = null } = {}) {
+export function formatTurnUsage(raw, { agentId = '', modelId = '', prevContextTokens = null, hasVisibleThinking = null } = {}) {
   const u = parseClientUsage(raw, { agentId, modelId });
   if (!u) return { text: '', title: '', parsed: null };
   const parts = [];
@@ -172,6 +172,9 @@ export function formatTurnUsage(raw, { agentId = '', modelId = '', prevContextTo
     parts.push('inspect ctx');
   }
   if (u.output > 0) parts.push(`${fmtTokens(u.output, false)} out`);
+  if (u.thinking > 0 && hasVisibleThinking === false) {
+    parts.push(`${fmtTokens(u.thinking, false)} thought (hidden)`);
+  }
   if (u.cost > 0) parts.push(`$${u.cost >= 0.1 ? u.cost.toFixed(2) : u.cost.toFixed(3)}`);
 
   const tipParts = [];
@@ -183,6 +186,9 @@ export function formatTurnUsage(raw, { agentId = '', modelId = '', prevContextTo
     tipParts.push('Legacy cumulative usage record — click to inspect exact per-step context from the session database.');
   }
   if (u.output > 0) tipParts.push(`Output: ${u.output.toLocaleString()}` + (u.thinking > 0 ? ` (${u.thinking.toLocaleString()} thinking)` : ''));
+  if (u.thinking > 0 && hasVisibleThinking === false) {
+    tipParts.push(`Reasoning: ${u.thinking.toLocaleString()} tokens spent, kept hidden/encrypted by provider`);
+  }
   tipParts.push('Click to open Context Inspector');
 
   return { text: parts.join(' · '), title: tipParts.join('\n'), parsed: u };

@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const keys = require('./hotkeys-keys.js');
+const settingsLib = require('./settings.js');
 const spellsText = require('./overlay/spells-text.js');
 
 const KEY_PREFIX = 'chk_';
@@ -149,6 +150,21 @@ function newCode() {
 const normalCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^(.{4})(.{4})$/, '$1-$2');
 
 /**
+ * A hotkey's or frog's optional harness+model override (Pi, Antigravity,
+ * Claude Code, or Codex, with optional account and thinking level), or null
+ * to inherit Settings → Model. Reuses settings.js's single-turn target format.
+ */
+function normalizeModel(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.harness != null && String(raw.harness).trim() !== '') {
+    const h = String(raw.harness).trim().toLowerCase();
+    if (!settingsLib.SINGLE_TURN_HARNESSES.includes(h)) return null;
+  }
+  const choice = settingsLib.normalizeModelChoice(raw, { allowThinking: true });
+  return settingsLib.targetHasModel(choice) ? choice : null;
+}
+
+/**
  * One hotkey as saved: checked and in its canonical form. Throws a sentence
  * a person can act on. `id` is kept when given (the page edits in place).
  */
@@ -168,10 +184,7 @@ function normalizeBinding(raw) {
   if (!/^[a-z][a-z0-9_]{0,47}$/.test(program)) throw fail('Choose the program this hotkey runs.');
   const field = raw.field == null || raw.field === '' ? null : String(raw.field);
   if (field !== null && !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(field)) throw fail(`${field} is not an input name.`);
-  let model = null;
-  if (raw.model && typeof raw.model === 'object' && raw.model.provider && raw.model.model) {
-    model = { provider: clean(raw.model.provider, 80), model: clean(raw.model.model, 160) };
-  }
+  const model = normalizeModel(raw.model);
   const id = /^[a-z0-9]{6,32}$/.test(String(raw.id || '')) ? String(raw.id) : crypto.randomBytes(6).toString('hex');
   const label = clean(raw.label, 60) || null;
   if (!combo && raw.book === false) throw fail('Give it keys, or keep it in the frog\u2019s book: otherwise nothing can run it.');
@@ -217,7 +230,7 @@ function normalizeFrog(raw) {
   const theme = /^[a-z0-9][a-z0-9-]{0,47}$/.test(String(r.theme || '')) ? String(r.theme) : FROG_DEFAULTS.theme;
   const skip = Array.isArray(r.skip) ? [...new Set(r.skip.map(x => clean(x, 80).toLowerCase()).filter(Boolean))].slice(0, 40) : FROG_DEFAULTS.skip;
   const minWords = Number.isInteger(r.minWords) ? Math.max(1, Math.min(50, r.minWords)) : FROG_DEFAULTS.minWords;
-  const model = r.model && typeof r.model === 'object' && r.model.provider && r.model.model ? { provider: clean(r.model.provider, 80), model: clean(r.model.model, 160) } : null;
+  const model = normalizeModel(r.model);
   let summonKeys = FROG_DEFAULTS.summonKeys;
   if (r.summonKeys === null || r.summonKeys === '') summonKeys = null;
   else if (r.summonKeys !== undefined) { try { summonKeys = keys.format(keys.parse(r.summonKeys)); } catch (e) { throw fail(e.message); } }
@@ -421,4 +434,4 @@ function createHotkeys({ file, now = () => Date.now() }) {
   };
 }
 
-module.exports = { createHotkeys, kindOf, KINDS, normalizeBinding, normalizeFrog, spellsOf, FROG_DEFAULTS, FROG_MODES, FROG_SIZES, fieldFor, answerText, normalCode, INPUTS, OUTPUTS, STARTERS, KEY_PREFIX, PAIR_TTL_MS };
+module.exports = { createHotkeys, kindOf, KINDS, normalizeModel, normalizeBinding, normalizeFrog, spellsOf, FROG_DEFAULTS, FROG_MODES, FROG_SIZES, fieldFor, answerText, normalCode, INPUTS, OUTPUTS, STARTERS, KEY_PREFIX, PAIR_TTL_MS };

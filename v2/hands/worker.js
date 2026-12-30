@@ -11,12 +11,40 @@
 //             { type: 'run_error', runId, error: { message, code, status } }
 
 const files = require('./files.js');
+const goals = require('./goals.js');
+const cgOps = require('./compute-graph-ops.js');
 const registry = require('./adapters/registry.js');
 const externalSessions = require('./external-sessions.js');
 const contextInspector = require('./context-inspector.js');
 const traceEngine = require('./trace-engine.js');
 
 const activeRuns = new Map(); // runId -> { abort, respondApproval }
+let turnCheckpointStore = null;
+
+async function captureTurnCheckpoint(spec, phase, { isError = false } = {}) {
+  if (!spec || !spec.cwd || spec.accessMode === 'look' || process.env.CHATTERING_NO_CHECKPOINTS === '1') return null;
+  // Pi loads `extensions/checkpoints.ts` for exact per-tool before/after captures;
+  // skip turn-level boundaries for Pi so we never mark Pi's own tools as overlapping.
+  if (spec.agentId === 'pi') return null;
+  try {
+    const { isLooseCwd } = require('../../projectfolds.js');
+    if (isLooseCwd(spec.cwd)) return null;
+    const { CheckpointStore } = require('../../checkpoint-store.js');
+    if (!turnCheckpointStore) turnCheckpointStore = new CheckpointStore({ autoMaintain: false });
+    const budgetMs = phase === 'before' ? 2000 : 8000;
+    const cpPhase = phase === 'before' ? 'before' : (isError ? 'after-error' : 'after');
+    const res = await turnCheckpointStore.capture(spec.cwd, {
+      session: spec.conversationId ? `v2:${spec.conversationId}` : '',
+      run: spec.runId || '',
+      call: spec.nodeId ? `turn:${spec.nodeId}` : '',
+      phase: cpPhase,
+      tool: spec.agentId || 'v2',
+    }, { budget: budgetMs });
+    return (res && res.id) || null;
+  } catch {
+    return null;
+  }
+}
 
 function send(msg) {
   if (typeof process.send === 'function') {
@@ -61,8 +89,8 @@ const OPS = {
     return files.loadProjectMemory(cwd, process.env, opts || {});
   },
 
-  async filesList(cwd, relPath) {
-    return files.listDirectory(cwd, relPath);
+  async filesList(cwd, relPath, opts) {
+    return files.listDirectory(cwd, relPath, opts);
   },
 
   async filesSearch(cwd, query, opts) {
@@ -73,12 +101,76 @@ const OPS = {
     return files.readWorkspaceFile(cwd, relPath, opts);
   },
 
-  async filesWrite(cwd, relPath, content) {
-    return files.writeWorkspaceFile(cwd, relPath, content);
+  async filesReadBatch(cwd, spec, opts) {
+    return files.readWorkspaceBatch(cwd, spec, opts);
   },
 
-  async gitDiff(cwd) {
-    return files.gitDiff(cwd);
+  async filesWrite(cwd, relPath, content, opts) {
+    return files.writeWorkspaceFile(cwd, relPath, content, opts);
+  },
+
+  async gitDiff(cwd, opts) {
+    return files.gitDiff(cwd, opts);
+  },
+
+  async goalGitProbe(cwd) {
+    return goals.goalGitProbe(cwd, process.env);
+  },
+
+  async goalWorktreeCreate(spec) {
+    return goals.goalWorktreeCreate(spec, process.env);
+  },
+
+  async goalWorktreeSnapshot(spec) {
+    return goals.goalWorktreeSnapshot(spec, process.env);
+  },
+
+  async goalVerifyCommand(spec) {
+    return goals.goalVerifyCommand(spec, process.env);
+  },
+
+  async goalWorktreeApply(spec) {
+    return goals.goalWorktreeApply(spec, process.env);
+  },
+
+  async goalWorktreeCleanup(spec) {
+    return goals.goalWorktreeCleanup(spec, process.env);
+  },
+
+  async cgHarvestGroundTruth(spec) {
+    return cgOps.cgHarvestGroundTruth(spec, process.env);
+  },
+
+  async cgReadFileSlice(spec) {
+    return cgOps.cgReadFileSlice(spec);
+  },
+
+  async cgWorktreeCreate(spec) {
+    return cgOps.cgWorktreeCreate(spec, process.env);
+  },
+
+  async cgWorktreeSnapshot(spec) {
+    return cgOps.cgWorktreeSnapshot(spec, process.env);
+  },
+
+  async cgWorktreeMerge(spec) {
+    return cgOps.cgWorktreeMerge(spec, process.env);
+  },
+
+  async cgWorktreePrune(spec) {
+    return cgOps.cgWorktreePrune(spec, process.env);
+  },
+
+  async cgWorktreeApply(spec) {
+    return cgOps.cgWorktreeApply(spec, process.env);
+  },
+
+  async cgRunVerifier(spec) {
+    return cgOps.cgRunVerifier(spec, process.env);
+  },
+
+  async cgSpillContextFile(spec) {
+    return cgOps.cgSpillContextFile(spec);
   },
 
   async scanExternalSessions(opts = {}) {
@@ -123,17 +215,24 @@ const OPS = {
           ...(!process.env.CHATTERING_TOKEN && !process.env.CHATTERING_TOKEN_FILE && spec.chatteringToken ? { CHATTERING_TOKEN: String(spec.chatteringToken) } : {}),
         }
       : process.env;
+    const beforeCheckpointId = await captureTurnCheckpoint(spec, 'before');
     const handle = adapter.runTurn({ ...spec, env: runEnv }, ev => {
       send({ type: 'run_event', runId, event: ev });
     });
     activeRuns.set(runId, handle);
     handle.done.then(
-      outcome => {
+      async outcome => {
         activeRuns.delete(runId);
-        send({ type: 'run_done', runId, outcome });
+        const isErr = Boolean(outcome && (outcome.status === 'failed' || outcome.status === 'cancelled'));
+        const afterCheckpointId = await captureTurnCheckpoint(spec, 'after', { isError: isErr });
+        const enriched = (beforeCheckpointId || afterCheckpointId)
+          ? { ...(outcome || {}), checkpoints: { before: beforeCheckpointId, after: afterCheckpointId } }
+          : outcome;
+        send({ type: 'run_done', runId, outcome: enriched });
       },
-      err => {
+      async err => {
         activeRuns.delete(runId);
+        await captureTurnCheckpoint(spec, 'after', { isError: true });
         send({ type: 'run_error', runId, error: serializeError(err) });
       }
     );
@@ -163,15 +262,49 @@ const OPS = {
   },
 
   // Tucked-away fallback command generator (never opens a terminal automatically).
-  async rawTerminalCommand({ agentId, cwd, nativeSessionId }) {
-    const safeCwd = cwd || process.env.HOME || '/';
+  async rawTerminalCommand({ agentId, accountId = 'default', cwd, nativeSessionId }) {
+    const path = require('node:path');
+    const home = process.env.HOME || '/';
+    const safeCwd = cwd || home;
+    const acct = String(accountId || 'default').trim() || 'default';
+    const isAlt = acct !== 'default';
     let cmd = '';
-    if (agentId === 'agy') cmd = nativeSessionId ? `agy --conversation ${nativeSessionId}` : 'agy';
-    else if (agentId === 'claude') cmd = nativeSessionId ? `claude --resume ${nativeSessionId}` : 'claude';
-    else if (agentId === 'codex') cmd = nativeSessionId ? `codex resume ${nativeSessionId}` : 'codex';
-    else if (agentId === 'muse') cmd = nativeSessionId ? `muse resume ${nativeSessionId}` : 'muse';
-    else cmd = nativeSessionId ? `pi --session ${nativeSessionId}` : 'pi';
-    return { cwd: safeCwd, command: `cd ${JSON.stringify(safeCwd)} && ${cmd}` };
+    if (agentId === 'agy') {
+      const base = nativeSessionId ? `agy --conversation ${nativeSessionId}` : 'agy';
+      if (isAlt) {
+        const from = path.join(home, '.gemini-accounts', acct);
+        const to = path.join(home, '.gemini', 'antigravity-cli');
+        cmd = `bwrap --dev-bind / / --bind ${JSON.stringify(from)} ${JSON.stringify(to)} -- ${base}`;
+      } else {
+        cmd = base;
+      }
+    } else if (agentId === 'claude') {
+      const base = nativeSessionId ? `claude --resume ${nativeSessionId}` : 'claude';
+      if (isAlt) {
+        const acctRoot = process.env.CHATTERING_CLAUDE_ACCOUNTS_DIR || path.join(home, '.claude-accounts');
+        cmd = `CLAUDE_CONFIG_DIR=${JSON.stringify(path.join(acctRoot, acct))} ${base}`;
+      } else {
+        cmd = base;
+      }
+    } else if (agentId === 'codex') {
+      const base = nativeSessionId ? `codex resume ${nativeSessionId}` : 'codex';
+      if (isAlt) {
+        cmd = `CODEX_HOME=${JSON.stringify(path.join(home, '.codex-accounts', acct))} ${base}`;
+      } else {
+        cmd = base;
+      }
+    } else if (agentId === 'muse') {
+      const base = nativeSessionId ? `muse resume ${nativeSessionId}` : 'muse';
+      if (isAlt) {
+        const root = path.join(home, '.muse-accounts', acct);
+        cmd = `XDG_CONFIG_HOME=${JSON.stringify(path.join(root, 'config'))} XDG_DATA_HOME=${JSON.stringify(path.join(root, 'data'))} XDG_CACHE_HOME=${JSON.stringify(path.join(root, 'cache'))} XDG_STATE_HOME=${JSON.stringify(path.join(root, 'state'))} ${base}`;
+      } else {
+        cmd = base;
+      }
+    } else {
+      cmd = nativeSessionId ? `pi --session ${nativeSessionId}` : 'pi';
+    }
+    return { cwd: safeCwd, accountId: acct, command: `cd ${JSON.stringify(safeCwd)} && ${cmd}` };
   },
 };
 

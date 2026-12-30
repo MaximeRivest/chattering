@@ -21,7 +21,7 @@ const {
   normalizeUsage,
   providerErrorText,
 } = require('../../protocol/schema.js');
-const { buildPiImportLines } = require('../../protocol/handoff.js');
+const { buildPiImportLines, splitLeadingInjectedContext } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
 const {
   summarizeArgs,
@@ -29,6 +29,7 @@ const {
   chatteringMcpEnv,
   chatteringPiExtensionArgs,
   chatteringAskPiExtensionPath,
+  chatteringContextPiExtensionPath,
   USE_PROCESS_GROUP,
   isProcessGroupAlive,
   terminateProcessTree,
@@ -38,8 +39,8 @@ const {
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const PI_DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
 const MODEL_CACHE_MS = 5 * 60 * 1000;
-let cachedCatalog = null;
-let catalogInflight = null;
+const catalogCache = new Map(); // slot -> { at, version, models, error }
+const catalogInflight = new Map(); // slot -> Promise
 
 function readConfiguredPiContextWindow(modelId, env = process.env) {
   if (!modelId) return 0;
@@ -71,6 +72,33 @@ function readConfiguredPiContextWindow(modelId, env = process.env) {
     }
   } catch {}
   return 0;
+}
+
+function readConfiguredPiDefaultModel(models, env = process.env) {
+  const list = Array.isArray(models) ? models : [];
+  if (!list.length) return null;
+  try {
+    const agentDir = (env && env.PI_CODING_AGENT_DIR) || path.join(homeDir(env), '.pi', 'agent');
+    const settingsPath = path.join(agentDir, 'settings.json');
+    if (fs.existsSync(settingsPath)) {
+      const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+      const defProv = raw && typeof raw.defaultProvider === 'string' ? raw.defaultProvider.trim() : '';
+      const defModel = raw && typeof raw.defaultModel === 'string' ? raw.defaultModel.trim() : '';
+      if (defModel) {
+        const full = defProv && !defModel.includes('/') ? `${defProv}/${defModel}` : defModel;
+        const exact = list.find(m => m && m.id === full);
+        if (exact) return exact.id;
+        const lowFull = full.toLowerCase();
+        const ci = list.find(m => m && String(m.id || '').toLowerCase() === lowFull);
+        if (ci) return ci.id;
+        if (!defProv) {
+          const byModel = list.find(m => m && m.modelId === defModel);
+          if (byModel) return byModel.id;
+        }
+      }
+    }
+  } catch {}
+  return list[0].id;
 }
 
 function fmtCompactTok(n) {
@@ -187,35 +215,50 @@ async function discover({ env = process.env, refresh = false } = {}) {
     })];
   }
 
+  const slot = `${homeDir(env)}:${(env && env.PI_CODING_AGENT_DIR) || ''}`;
+  // Include bundled fallback claude-code extension during discovery when not installed in ~/.pi/agent/extensions/claude-code.
+  const discoverExtArgs = [];
+  const home = homeDir(env);
+  const userClaudeExt = path.join(home, '.pi', 'agent', 'extensions', 'claude-code');
+  const bundledClaudeExt = path.resolve(__dirname, '..', '..', '..', 'owner-extensions', 'claude-code');
+  if (!fs.existsSync(userClaudeExt) && fs.existsSync(bundledClaudeExt)) {
+    discoverExtArgs.push('-e', bundledClaudeExt);
+  }
+
   const fetchCatalog = () => {
-    if (catalogInflight) return catalogInflight;
+    const existing = catalogInflight.get(slot);
+    if (existing) return existing;
     const p = (async () => {
       const at = Date.now();
+      const prev = catalogCache.get(slot);
+      let entry;
       try {
         const [verOut, listOut] = await Promise.all([
           execPi(cmd.file, [...cmd.prefixArgs, '--version'], env, 8000).catch(() => ''),
-          execPi(cmd.file, [...cmd.prefixArgs, '--list-models'], env, 15000).catch(() => ''),
+          execPi(cmd.file, [...cmd.prefixArgs, ...discoverExtArgs, '--list-models'], env, 15000).catch(() => ''),
         ]);
         const version = String(verOut).trim().split('\n')[0] || null;
         const models = parsePiListModels(listOut);
-        cachedCatalog = { at, version, models, error: null };
+        entry = { at, version, models, error: null };
       } catch (e) {
-        cachedCatalog = (cachedCatalog && cachedCatalog.models && cachedCatalog.models.length)
-          ? { ...cachedCatalog, at }
+        entry = (prev && prev.models && prev.models.length)
+          ? { ...prev, at }
           : { at, version: null, models: [], error: e.message };
       }
-      return cachedCatalog;
+      catalogCache.set(slot, entry);
+      return entry;
     })().finally(() => {
-      if (catalogInflight === p) catalogInflight = null;
+      if (catalogInflight.get(slot) === p) catalogInflight.delete(slot);
     });
-    catalogInflight = p;
+    catalogInflight.set(slot, p);
     return p;
   };
 
   const now = Date.now();
-  if (refresh || !cachedCatalog) {
-    await fetchCatalog();
-  } else if (now - cachedCatalog.at > MODEL_CACHE_MS) {
+  let hit = catalogCache.get(slot);
+  if (refresh || !hit) {
+    hit = await fetchCatalog();
+  } else if (now - hit.at > MODEL_CACHE_MS) {
     fetchCatalog().catch(() => {});
   }
 
@@ -224,11 +267,11 @@ async function discover({ env = process.env, refresh = false } = {}) {
     id: 'pi',
     name: 'Pi',
     maker: 'All configured providers',
-    available: cachedCatalog.models.length > 0 || !cachedCatalog.error,
-    unavailableReason: cachedCatalog.error || (cachedCatalog.models.length ? null : 'No models configured in Pi.'),
-    version: cachedCatalog.version,
-    models: cachedCatalog.models,
-    defaultModelId: cachedCatalog.models[0] ? cachedCatalog.models[0].id : null,
+    available: hit.models.length > 0 || !hit.error,
+    unavailableReason: hit.error || (hit.models.length ? null : 'No models configured in Pi.'),
+    version: hit.version,
+    models: hit.models,
+    defaultModelId: readConfiguredPiDefaultModel(hit.models, env),
     capabilities: {
       streaming: capabilitySupported('pi-rpc'),
       images: capabilitySupported('pi-rpc'),
@@ -399,7 +442,41 @@ function runTurn(req, emit) {
     if (askExt) extArgs.push('-e', askExt);
   }
 
+  // Separate Chattering-injected context wrappers (`<project_memory>`, `<attached_*>`,
+  // mode instructions, etc.) from the user's raw prompt so Pi delivers them via
+  // `extensions/v2-context.ts` as a `custom_message` before the user turn. That keeps
+  // Pi's `input` hooks (e.g. `@file` auto-inject extensions) and Turn 1 `/command`
+  // expansion scoped strictly to what the human typed, with zero text mutation.
+  const rawPromptText = String(req.promptText || '');
+  const hasImages = Array.isArray(req.images) && req.images.length > 0;
+  const splitCtx = splitLeadingInjectedContext(rawPromptText);
+  const ctxExt = chatteringContextPiExtensionPath();
+  let stagedContextPath = null;
+  let promptMessageText = rawPromptText;
+  if (splitCtx.injectedContext && (splitCtx.userText || hasImages) && ctxExt) {
+    try {
+      const ctxDir = sessionsStoreDir(env);
+      const tmpCtx = path.join(ctxDir, `.ctx-${sessionId}-${crypto.randomBytes(4).toString('hex')}.txt`);
+      fs.writeFileSync(tmpCtx, splitCtx.injectedContext, { mode: 0o600 });
+      stagedContextPath = tmpCtx;
+      promptMessageText = splitCtx.userText;
+      extArgs.push('-e', ctxExt);
+    } catch {
+      stagedContextPath = null;
+      promptMessageText = rawPromptText;
+    }
+  }
+  const cleanupStagedContext = () => {
+    if (!stagedContextPath) return;
+    const p = stagedContextPath;
+    stagedContextPath = null;
+    try { fs.unlinkSync(p); } catch {}
+  };
+
   const args = [...cmd.prefixArgs, '--mode', 'rpc', '--session', canonicalSessionPath, ...extArgs];
+  if (req.modeStep && typeof req.modeStep.text === 'string' && req.modeStep.text.trim()) {
+    args.push('--append-system-prompt', req.modeStep.text.trim());
+  }
   if (req.modelId) {
     const slash = req.modelId.indexOf('/');
     if (slash > 0) {
@@ -415,12 +492,27 @@ function runTurn(req, emit) {
   }
 
   let launch = { file: cmd.file, args };
-  if (req.accessMode === 'look' && findBwrap(env)) {
+  const alreadySandboxed = Boolean((env && env.CHATTERING_SANDBOXED === '1') || process.env.CHATTERING_SANDBOXED === '1');
+  if (req.accessMode === 'look' && !alreadySandboxed && findBwrap(env)) {
+    const extraW = [storeDir, path.dirname(canonicalSessionPath)];
+    if (stagedContextPath) extraW.push(path.dirname(stagedContextPath));
+    // Pi's `claude-code` / `claude-code-<name>` providers read and refresh OAuth tokens in
+    // `~/.claude` / `~/.claude-accounts/<name>` — unlock them inside `Just look` bwrap.
+    const piProv = req.modelId && req.modelId.includes('/') ? req.modelId.split('/')[0] : '';
+    if (piProv === 'claude-code' || piProv.startsWith('claude-code-')) {
+      const h = homeDir(env);
+      const claudeMain = (env && env.CLAUDE_CONFIG_DIR) || path.join(h, '.claude');
+      const claudeAccts = (env && env.CHATTERING_CLAUDE_ACCOUNTS_DIR) || path.join(h, '.claude-accounts');
+      extraW.push(claudeMain, path.join(h, '.claude.json'));
+      if (piProv.startsWith('claude-code-')) {
+        extraW.push(path.join(claudeAccts, piProv.slice('claude-code-'.length)));
+      }
+    }
     launch = wrapCommand(cmd.file, args, {
       agentId: 'pi',
       cwd,
       access: 'look',
-      extraWritable: [storeDir, path.dirname(canonicalSessionPath)],
+      extraWritable: extraW,
       env,
     });
   }
@@ -453,11 +545,13 @@ function runTurn(req, emit) {
         env: cleanChildEnv(env, {
           ...chatteringMcpEnv(req, env, canonicalSessionPath),
           ...(req.accessMode === 'ask' ? { CHATTERING_PI_ASK: '1' } : {}),
+          CHATTERING_PI_CONTEXT_FILE: stagedContextPath || '',
         }),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: USE_PROCESS_GROUP,
       });
     } catch (e) {
+      cleanupStagedContext();
       return reject(e);
     }
 
@@ -475,14 +569,20 @@ function runTurn(req, emit) {
     let sawAssistantError = null;
     let attemptTextStart = 0;
     let attemptThinkingChars = 0;
+    let lastContentKind = null;
+    let lastThinkingKey = null;
+    let msgSeq = 0;
     let lastAssistantStopReason = null;
     let lastAssistantOutputTokens = 0;
     const openTools = new Map();
+    const streamingTools = new Map(); // contentIndex -> { tempId, callId, name, rawArgs, argsTruncated, lastEmitAt }
     const knownWin = (() => {
       const configured = readConfiguredPiContextWindow(req.modelId, env);
       if (configured > 0) return configured;
-      if (!cachedCatalog || !Array.isArray(cachedCatalog.models) || !req.modelId) return 0;
-      const hit = cachedCatalog.models.find(m => m && (m.id === req.modelId || m.modelId === req.modelId));
+      const slot = `${homeDir(env)}:${(env && env.PI_CODING_AGENT_DIR) || ''}`;
+      const cat = catalogCache.get(slot);
+      if (!cat || !Array.isArray(cat.models) || !req.modelId) return 0;
+      const hit = cat.models.find(m => m && (m.id === req.modelId || m.modelId === req.modelId));
       return hit && Number(hit.contextWindow) > 0 ? Number(hit.contextWindow) : 0;
     })();
 
@@ -527,6 +627,7 @@ function runTurn(req, emit) {
       if (settled) return;
       settled = true;
       aborter.cancel();
+      cleanupStagedContext();
       if (child && isProcessGroupAlive(child)) {
         terminateProcessTree(child, {
           isSettled: () => !isProcessGroupAlive(child),
@@ -566,8 +667,10 @@ function runTurn(req, emit) {
         return;
       }
       if (rec.type === 'message_start' && rec.message?.role === 'assistant') {
+        msgSeq++;
         attemptTextStart = finalText.length;
         attemptThinkingChars = 0;
+        streamingTools.clear();
         return;
       }
       if (rec.type === 'auto_retry_start') {
@@ -577,16 +680,93 @@ function runTurn(req, emit) {
           textChars: finalText.length - attemptTextStart, thinkingChars: attemptThinkingChars });
         finalText = finalText.slice(0, attemptTextStart);
         attemptThinkingChars = 0;
+        lastContentKind = null;
+        lastThinkingKey = null;
+        streamingTools.clear();
         return;
       }
       if (rec.type === 'message_update' && rec.assistantMessageEvent) {
         const ae = rec.assistantMessageEvent;
         if (ae.type === 'text_delta' && ae.delta) {
           finalText += ae.delta;
+          lastContentKind = 'text';
           emit({ kind: 'text_delta', delta: ae.delta });
         } else if (ae.type === 'thinking_delta' && ae.delta) {
+          const tKey = `${msgSeq}:${ae.contentIndex ?? 0}`;
+          if (lastContentKind === 'thinking' && lastThinkingKey && lastThinkingKey !== tKey) {
+            attemptThinkingChars += 2;
+            emit({ kind: 'thinking_delta', delta: '\n\n' });
+          }
+          lastContentKind = 'thinking';
+          lastThinkingKey = tKey;
           attemptThinkingChars += ae.delta.length;
           emit({ kind: 'thinking_delta', delta: ae.delta });
+        } else if (ae.type === 'toolcall_start') {
+          const ci = ae.contentIndex ?? 0;
+          const partialPart = ae.partial && Array.isArray(ae.partial.content) ? ae.partial.content[ci] : null;
+          const name = (ae.toolCall && ae.toolCall.name) || (partialPart && partialPart.name) || '?';
+          const realId = (ae.toolCall && ae.toolCall.id) || (partialPart && partialPart.id) || null;
+          const tempId = realId || `pi_prep_${msgSeq}_${ci}`;
+          streamingTools.set(ci, { tempId, callId: realId, name, rawArgs: '', sentLen: 0, argsTruncated: false, lastEmitAt: Date.now() });
+          lastContentKind = 'tool';
+          emit({ kind: 'tool_args_delta', callId: tempId, name, argsDelta: '', argsOffset: 0, phase: 'args' });
+        } else if (ae.type === 'toolcall_delta') {
+          const ci = ae.contentIndex ?? 0;
+          let st = streamingTools.get(ci);
+          if (!st) {
+            const partialPart = ae.partial && Array.isArray(ae.partial.content) ? ae.partial.content[ci] : null;
+            const name = (partialPart && partialPart.name) || '?';
+            const realId = (partialPart && partialPart.id) || null;
+            st = { tempId: realId || `pi_prep_${msgSeq}_${ci}`, callId: realId, name, rawArgs: '', sentLen: 0, argsTruncated: false, lastEmitAt: 0 };
+            streamingTools.set(ci, st);
+          } else if (st.name === '?' && ae.partial && Array.isArray(ae.partial.content) && ae.partial.content[ci]?.name) {
+            st.name = ae.partial.content[ci].name;
+          }
+          const incoming = st.rawArgs + (ae.delta || '');
+          if (incoming.length > 262144) st.argsTruncated = true;
+          st.rawArgs = incoming.slice(0, 262144);
+          const nowMs = Date.now();
+          if ((nowMs - st.lastEmitAt >= 50 || st.rawArgs.length <= 256) && st.rawArgs.length > st.sentLen) {
+            st.lastEmitAt = nowMs;
+            // Only the new piece: what the model wrote since the last event.
+            emit({
+              kind: 'tool_args_delta',
+              callId: st.callId || st.tempId,
+              name: st.name,
+              argsDelta: st.rawArgs.slice(st.sentLen),
+              argsOffset: st.sentLen,
+              argsTruncated: st.argsTruncated,
+              phase: 'args',
+            });
+            st.sentLen = st.rawArgs.length;
+          }
+        } else if (ae.type === 'toolcall_end' && ae.toolCall) {
+          const ci = ae.contentIndex ?? 0;
+          const st = streamingTools.get(ci);
+          streamingTools.delete(ci);
+          const realId = ae.toolCall.id || (st && st.tempId) || crypto.randomUUID();
+          const name = ae.toolCall.name || (st && st.name) || 'tool';
+          const argsObj = (ae.toolCall.arguments && typeof ae.toolCall.arguments === 'object') ? ae.toolCall.arguments : {};
+          // The model's own text streamed already: send its last unsent piece.
+          // Without streaming, the arguments themselves stand in for it.
+          let argsText;
+          if (st) {
+            argsText = { argsDelta: st.rawArgs.slice(st.sentLen), argsOffset: st.sentLen, argsTruncated: st.argsTruncated };
+          } else {
+            let raw = '';
+            try { raw = JSON.stringify(argsObj); } catch {}
+            argsText = { rawArgs: raw.slice(0, 262144), argsTruncated: raw.length > 262144 };
+          }
+          emit({
+            kind: 'tool_args_delta',
+            callId: realId,
+            ...(st && st.tempId && st.tempId !== realId ? { tempCallId: st.tempId } : {}),
+            name,
+            args: argsObj,
+            summary: summarizeArgs(name, argsObj),
+            ...argsText,
+            phase: 'ready',
+          });
         }
         return;
       }
@@ -630,7 +810,7 @@ function runTurn(req, emit) {
           ? providerErrorText(rec.message.errorMessage) || 'Model returned an error.' : null;
         return;
       }
-      if (rec.type === 'auto_compaction_end' || rec.type === 'compaction') {
+      if (rec.type === 'auto_compaction_end' || rec.type === 'compaction_end' || rec.type === 'compaction') {
         sawCompaction = true;
         const summary = String((rec.result && rec.result.summary) || rec.summary || '').trim();
         const beforeTokens = Number((rec.result && rec.result.tokensBefore) || rec.tokensBefore || prevCallCtx || 0);
@@ -643,6 +823,7 @@ function runTurn(req, emit) {
         return;
       }
       if (rec.type === 'tool_execution_start') {
+        lastContentKind = 'tool';
         const callId = rec.toolCallId || crypto.randomUUID();
         const tName = rec.toolName || 'tool';
         const args = rec.args || {};
@@ -770,7 +951,7 @@ function runTurn(req, emit) {
     const rpcPrompt = {
       type: 'prompt',
       id: 'p-' + crypto.randomBytes(4).toString('hex'),
-      message: String(req.promptText || ''),
+      message: promptMessageText,
     };
     if (Array.isArray(req.images) && req.images.length) {
       rpcPrompt.images = req.images.map(img => ({

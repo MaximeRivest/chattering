@@ -761,7 +761,7 @@
     const keeps = p => next && next.kind === 'document' && next.path === p && !next.readOnly;
     if (window.Pair && was.kind === 'document' && !was.readOnly && !keeps(was.path)) Pair.release(was);
     else if (window.Pair && was.editing && !keeps(was.editing)) Pair.release({ kind: 'document', path: was.editing });
-    if (was.kind === 'file' && fileReader) { fileReader(); fileReader = null; }
+    if (fileReader) { fileReader(); fileReader = null; }
     if (was.kind === 'folder' && typeof fbDisposeBeside === 'function') fbDisposeBeside();
     if (was.kind === 'lists' && typeof parkLists === 'function') parkLists();
     if (was.kind === 'context' && window.ContextFinder) ContextFinder.dispose();
@@ -958,8 +958,18 @@
       body.replaceChildren(frame);
     } else if (r.kind === 'image') {
       body.innerHTML = `<div class="art-media"><img alt="${escHtml(state.title || '')}" src="${escHtml(blob())}"></div>`;
-    } else if (r.kind === 'video' || r.kind === 'audio') {
-      body.innerHTML = `<div class="art-media"><${r.kind} controls preload="metadata" src="${escHtml(blob())}"></${r.kind}></div>`;
+    } else if (r.kind === 'video') {
+      body.innerHTML = `<div class="art-media"><video controls preload="metadata" src="${escHtml(blob())}"></video></div>`;
+    } else if (r.kind === 'audio') {
+      if (fileReader) { fileReader(); fileReader = null; }
+      body.innerHTML = '<div class="art-media"></div>';
+      const box = body.firstElementChild;
+      if (typeof mountAudioPlayer === 'function') {
+        const player = mountAudioPlayer(box, { url: blob(), name: state.title || r.relPath || 'Audio', place: state.path ? { path: state.path } : null });
+        fileReader = player.dispose;
+      } else {
+        box.innerHTML = `<audio controls preload="metadata" src="${escHtml(blob())}"></audio>`;
+      }
     } else {
       const res = await fetch(blob());
       const text = res.ok ? await res.text() : 'Could not read this file.';
@@ -1131,7 +1141,7 @@
 
   const shortPath = p => typeof shortFilePath === 'function' ? shortFilePath(p) : String(p || '').replace(/^\/home\/[^/]+/, '~');
 
-  window.Artifacts = { wire, salvage, liveStrip, openPanel, closePanel, show, hide: hidePanel, hideFor, remember, rekey, onConversation, onHeadChange, onLeaveConversation, previewOrigin, hostContext, codePage, setFloating, state: () => state, floating: () => floating };
+  window.Artifacts = { wire, salvage, liveStrip, openPanel, closePanel, show, hide: hidePanel, hideFor, remember, rekey, onConversation, onHeadChange, onLeaveConversation, previewOrigin, loadConfig, hostContext, codePage, setFloating, state: () => state, floating: () => floating };
 })();
 
 /* ---- the artifact library (design/67) --------------------------------------
@@ -1158,7 +1168,7 @@
     if (e === 'svg') return 'svg';
     if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp'].includes(e)) return 'image';
     if (['mp4', 'm4v', 'webm', 'ogv', 'mov'].includes(e)) return 'video';
-    if (['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(e)) return 'audio';
+    if (['mp3', 'wav', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac', 'weba'].includes(e)) return 'audio';
     return 'text';
   }
   const idOf = it => it.widget ? 'w|' + it.key + '|' + it.call : 'f|' + it.path;
@@ -1177,7 +1187,10 @@
         const it = { ...a, key: s.key, project: proj, conversation: conv, kind: kindOf(a) };
         if (filter === 'files' && it.widget) continue;
         if (filter === 'inline' && !it.widget) continue;
-        if (q && !`${it.title} ${it.path || ''} ${conv} ${proj}`.toLowerCase().includes(q)) continue;
+        if (q) {
+          const hay = `${it.title} ${it.path || ''} ${conv} ${proj}`.toLowerCase();
+          if (!q.split(/\s+/).every(tok => hay.includes(tok))) continue;
+        }
         if (it.widget) { out.push(it); continue; }
         const prev = byPath.get(it.path);
         if (!prev) { it.conversations = 1; byPath.set(it.path, it); continue; }
@@ -1217,7 +1230,10 @@
     const chips = [['all', 'all'], ['files', 'files'], ['inline', 'inline']].map(([v, l]) =>
       `<button type="button" data-art-lib-filter="${v}" class="${listState.filter === v ? 'on' : ''}" aria-pressed="${listState.filter === v}">${l}</button>`).join('');
     const empty = listState.query || listState.filter !== 'all' ? 'No artifact matches.' : 'No artifacts yet. When an agent makes a page, an app, slides or a document, it appears here.';
-    return `<div class="art-lib"><div class="ag-files-head"><input type="search" class="art-lib-search" placeholder="Find an artifact" aria-label="Find an artifact" value="${escHtml(listState.query)}"><span class="ag-scope" role="group" aria-label="Kind">${chips}</span></div>` +
+    const galleryBar = window.ArtifactGallery
+      ? `<div class="ag-beside-bar"><span class="dim">${all.length} artifact${all.length === 1 ? '' : 's'}</span><button type="button" data-art-open-gallery="${escHtml(project || '')}" title="Open visual gallery with previews, filters &amp; present mode (Shift+A / Alt+A)">⊞ Visual gallery</button></div>`
+      : '';
+    return `<div class="art-lib">${galleryBar}<div class="ag-files-head"><input type="search" class="art-lib-search" placeholder="Find an artifact" aria-label="Find an artifact" value="${escHtml(listState.query)}"><span class="ag-scope" role="group" aria-label="Kind">${chips}</span></div>` +
       (rows || `<div class="ag-empty">${escHtml(empty)}</div>`) + (typeof panelListMore === 'function' ? panelListMore('artifacts', all.length) : '') + '</div>';
   }
   // Open an artifact where it was made: its conversation, read at the
@@ -1249,6 +1265,8 @@
     if (!host || host.dataset.artLibWired) return;
     host.dataset.artLibWired = '1';
     host.addEventListener('click', e => {
+      const gal = e.target.closest('[data-art-open-gallery]');
+      if (gal && window.ArtifactGallery) { e.stopPropagation(); ArtifactGallery.openModal({ project: gal.dataset.artOpenGallery || undefined }); return; }
       const row = e.target.closest('[data-art-lib]');
       if (row) { e.stopPropagation(); openItem(find(row.dataset.artLib)); return; }
       const mark = e.target.closest('[data-art-owner]');

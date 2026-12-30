@@ -115,3 +115,98 @@ test('read-only viewers can watch but not submit; revocation closes the stream; 
   a.close(); await tick();
   assert.deepEqual(f.read().pages[0].strokes.map(s => s.t0), [1, 3]);
 });
+
+test('viewport sync is transient, validated, sent to joining peers, and cleared on leave', async () => {
+  const f = fixture(), tablet = f.join('tablet', true, true), pc = f.join('pc', true, true), old = f.join('old', true, false);
+  // Layout switches sync cleanly through ink-changes.
+  const n0 = F.empty({ layout: 'pages' }), n1 = F.empty({ layout: 'canvas' });
+  const ld = C.validate(C.diff(n0, n1, 0));
+  assert.equal(ld.layout, 'canvas');
+  assert.equal(C.apply(n0, ld).layout, 'canvas');
+
+  // Tablet sends camera viewport; pc receives it with source id, old non-preview peer does not.
+  tablet.write({ type: 'view', cx: -250.5, cy: 140, zoom: 1.5, w: 800, h: 600, active: true, junk: 'dropped' });
+  await tick();
+  const vp = pc.messages.find(m => m.type === 'view');
+  assert.ok(vp, 'pc receives view');
+  assert.equal(vp.cx, -250.5);
+  assert.equal(vp.cy, 140);
+  assert.equal(vp.zoom, 1.5);
+  assert.equal(vp.active, true);
+  assert.ok(!('junk' in vp));
+  assert.ok(!tablet.messages.some(m => m.type === 'view'), 'no echo back to sender');
+  assert.ok(!old.messages.some(m => m.type === 'view'), 'older non-preview peers skip view');
+
+  // Newly joining preview peer immediately gets tablet's cached view.
+  const late = f.join('late', false, true);
+  await tick();
+  const lateVp = late.messages.find(m => m.type === 'view');
+  assert.ok(lateVp && lateVp.source === vp.source && lateVp.cx === -250.5);
+
+  // Invalid view payload is silently ignored (not fatal, not broadcast).
+  tablet.write({ type: 'view', cx: 1e9, cy: 0, zoom: 1, w: 800, h: 600 });
+  await tick();
+  assert.equal(pc.messages.filter(m => m.type === 'view').length, 1);
+
+  // Leaving clears the peer's viewport frame on watchers.
+  tablet.close();
+  await tick();
+  assert.ok(pc.messages.some(m => m.type === 'viewOff' && m.source === vp.source));
+  assert.ok(late.messages.some(m => m.type === 'viewOff' && m.source === vp.source));
+  await f.live.flushAll();
+  assert.equal(f.count(), 0, 'viewport sync never triggers a disk save');
+  pc.close(); late.close(); old.close();
+});
+
+test('live pen cursor is opt-in, transient, validated, allowed for read-only viewers, and cleared on leave', async () => {
+  const f = fixture(), tablet = f.join('tablet', true, true), pc = f.join('pc', true, true), viewer = f.join('reader', false, true), old = f.join('old', true, false);
+  await tick();
+  const scr = tablet.messages.filter(m => m.type === 'screens').at(-1);
+  assert.equal(scr.cursor, true, 'screens advertises cursor capability');
+
+  tablet.write({ type: 'cursor', page: 0, x: -120.5, y: 340, state: 'hover', tool: 'pan', color: '#1b6e44', r: 12.5, extra: 'dropped' });
+  await tick();
+  const cur = pc.messages.find(m => m.type === 'cursor');
+  assert.ok(cur, 'pc receives live cursor');
+  assert.equal(cur.x, -120.5);
+  assert.equal(cur.y, 340);
+  assert.equal(cur.state, 'hover');
+  assert.equal(cur.tool, 'pan');
+  assert.equal(cur.color, '#1b6e44');
+  assert.equal(cur.r, 12.5);
+  assert.ok(!('extra' in cur), 'unknown cursor fields stripped');
+  assert.ok(!tablet.messages.some(m => m.type === 'cursor'), 'no echo to sender');
+  assert.ok(!old.messages.some(m => m.type === 'cursor'), 'older non-preview peers skip cursor');
+
+  // Read-only viewer can point/hover to guide discussion.
+  viewer.write({ type: 'cursor', page: 0, x: 50, y: 60, state: 'hover', tool: 'pen' });
+  await tick();
+  const vc = tablet.messages.find(m => m.type === 'cursor');
+  assert.ok(vc && vc.x === 50 && vc.y === 60 && vc.tool === 'pen', 'read-only viewer cursor reaches presenter');
+
+  // Invalid payloads and non-preview senders are rejected and never broadcast.
+  const beforeCount = pc.messages.filter(m => m.type === 'cursor').length;
+  const bad1 = f.join('bad1', true, true), bad2 = f.join('bad2', true, true), bad3 = f.join('bad3', true, true);
+  bad1.write({ type: 'cursor', page: 0, x: 1e9, y: 0, state: 'hover', tool: 'pen' });
+  bad2.write({ type: 'cursor', page: 0, x: 10, y: 10, state: 'flying', tool: 'pen' });
+  bad3.write({ type: 'cursor', page: 0, x: 10, y: 10, state: 'hover', tool: 'laser' });
+  old.write({ type: 'cursor', page: 0, x: 10, y: 10, state: 'hover', tool: 'pen' });
+  await tick();
+  assert.equal(bad1.closed, true, 'out-of-range cursor rejected');
+  assert.equal(bad2.closed, true, 'invalid cursor state rejected');
+  assert.equal(bad3.closed, true, 'invalid cursor tool rejected');
+  assert.equal(old.closed, true, 'non-preview peer cannot send cursor');
+  assert.equal(pc.messages.filter(m => m.type === 'cursor').length, beforeCount);
+
+  // Explicit cursorOff clears on peers; closing a pointing peer also emits cursorOff.
+  tablet.write({ type: 'cursorOff' });
+  await tick();
+  assert.ok(pc.messages.some(m => m.type === 'cursorOff' && m.source === cur.source));
+  viewer.close();
+  await tick();
+  assert.ok(pc.messages.some(m => m.type === 'cursorOff' && m.source === vc.source));
+
+  await f.live.flushAll();
+  assert.equal(f.count(), 0, 'cursor messages never trigger disk saves');
+  tablet.close(); pc.close();
+});

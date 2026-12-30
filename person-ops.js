@@ -425,6 +425,160 @@ const OPS = {
   'git.readRemoteUrl': (root, remote) => require('./gitmeta.js').readRemoteUrl(abs(root), remote),
   'git.listWorktrees': root => require('./gitmeta.js').listWorktrees(abs(root)),
   'git.worktreesStamp': root => require('./gitmeta.js').worktreesStamp(abs(root)),
+  'git.commonDir': async root => {
+    const gm = require('./gitmeta.js');
+    const gitDir = await gm.gitDirOf(abs(root));
+    return gm.commonDirOf(gitDir);
+  },
+  // Fast .gitignore-aware file enumeration for a git repo (including direct
+  // depth-1 nested git repos in an umbrella workspace like ~/Projects/bigspin).
+  'git.listFiles': async (root, subDir = '') => {
+    const base = abs(root);
+    const gm = require('./gitmeta.js');
+    const gitRoot = await gm.findGitRoot(base);
+    if (!gitRoot) return null;
+    const target = subDir ? path.resolve(base, String(subDir)) : base;
+    if (target !== base && !target.startsWith(base + path.sep)) return null;
+    const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard'];
+    const relSub = path.relative(gitRoot, target);
+    if (relSub && !relSub.startsWith('..')) args.push('--', relSub);
+    const out = await run('git', ['-C', gitRoot, ...args], { timeout: 10000, maxBuffer: 32 * 1024 * 1024 });
+    const files = [];
+    for (const f of String(out || '').split('\0')) {
+      if (!f) continue;
+      const full = path.join(gitRoot, f);
+      if (full !== base && !full.startsWith(base + path.sep)) continue;
+      files.push(path.relative(base, full).split(path.sep).join('/'));
+    }
+    // Also include direct nested git repos under `target` (often .gitignored by an umbrella repo).
+    if (!subDir) {
+      const SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', 'target', 'dist', 'build', '.next', '.cache', '__pycache__', '.direnv']);
+      let ents = [];
+      try { ents = await fsp.readdir(base, { withFileTypes: true }); } catch {}
+      for (const e of ents) {
+        if (!e.isDirectory() || e.name.startsWith('.') || SKIP.has(e.name)) continue;
+        const sub = path.join(base, e.name);
+        try { await fsp.stat(path.join(sub, '.git')); } catch { continue; }
+        try {
+          const subOut = await run('git', ['-C', sub, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { timeout: 10000, maxBuffer: 32 * 1024 * 1024 });
+          const pref = e.name + '/';
+          for (const f of String(subOut || '').split('\0')) {
+            if (f) files.push(pref + f);
+          }
+        } catch {}
+      }
+    }
+    return [...new Set(files)];
+  },
+  // Detailed worktree inventory for a git repository (branch, head, dirty, prunable).
+  'git.worktreeStatus': async root => {
+    const dir = abs(root);
+    const raw = await run('git', ['-C', dir, 'worktree', 'list', '--porcelain'], { timeout: 10000 });
+    const blocks = String(raw || '').split(/\n\n+/).filter(Boolean);
+    const out = [];
+    for (const block of blocks) {
+      const rec = { path: '', head: '', branch: null, bare: false, detached: false, prunable: false, locked: false, dirty: 0, lastTs: null };
+      for (const line of block.split('\n')) {
+        if (line.startsWith('worktree ')) rec.path = line.slice(9).trim();
+        else if (line.startsWith('HEAD ')) rec.head = line.slice(5).trim();
+        else if (line.startsWith('branch ')) rec.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+        else if (line === 'bare') rec.bare = true;
+        else if (line === 'detached') rec.detached = true;
+        else if (line.startsWith('prunable')) rec.prunable = true;
+        else if (line.startsWith('locked')) rec.locked = true;
+      }
+      if (!rec.path) continue;
+      rec.isMain = out.length === 0;
+      if (!rec.bare && !rec.prunable) {
+        try {
+          const st = await run('git', ['-C', rec.path, 'status', '--porcelain=v1'], { timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+          rec.dirty = String(st || '').split('\n').filter(Boolean).length;
+        } catch {}
+        try {
+          const ts = await run('git', ['-C', rec.path, 'log', '-1', '--format=%cI'], { timeout: 4000 });
+          rec.lastTs = String(ts || '').trim() || null;
+        } catch {}
+      }
+      out.push(rec);
+    }
+    return out;
+  },
+  // Create a new linked worktree on a new (or existing) branch.
+  'git.worktreeCreate': async (first, second) => {
+    const opts = typeof first === 'string' ? { repoRoot: first, ...(second || {}) } : (first || {});
+    const { repoRoot, destPath, branch, baseRef = 'HEAD' } = opts;
+    const root = abs(repoRoot);
+    const dest = abs(destPath);
+    const b = String(branch || '').trim();
+    if (!b || !/^[A-Za-z0-9._/-]{1,120}$/.test(b) || b.includes('..') || b.startsWith('-')) {
+      throw Object.assign(new Error('Invalid branch name.'), { status: 400 });
+    }
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    // Check if branch already exists; if so check it out, else create -b from baseRef.
+    let exists = false;
+    try { await run('git', ['-C', root, 'show-ref', '--verify', '--quiet', 'refs/heads/' + b], { timeout: 4000 }); exists = true; } catch {}
+    const args = exists
+      ? ['worktree', 'add', dest, b]
+      : ['worktree', 'add', '-b', b, dest, String(baseRef || 'HEAD')];
+    await run('git', ['-C', root, ...args], { timeout: 30000 });
+    return { ok: true, path: dest, branch: b, createdBranch: !exists };
+  },
+  // Safely remove a linked worktree (refuses dirty worktrees unless force=true).
+  'git.worktreeRemove': async (first, second, third) => {
+    const opts = typeof first === 'string'
+      ? { repoRoot: first, worktreePath: second, ...(third || {}) }
+      : (first || {});
+    const { repoRoot, worktreePath, force = false } = opts;
+    const root = abs(repoRoot);
+    const wt = abs(worktreePath);
+    if (path.resolve(root) === path.resolve(wt)) {
+      throw Object.assign(new Error('Cannot remove the main worktree.'), { status: 400 });
+    }
+    const args = force ? ['worktree', 'remove', '--force', wt] : ['worktree', 'remove', wt];
+    await run('git', ['-C', root, ...args], { timeout: 30000 });
+    return { ok: true, removed: wt };
+  },
+  'git.worktreePrune': async repoRoot => {
+    const root = abs(repoRoot);
+    const out = await run('git', ['-C', root, 'worktree', 'prune', '-v'], { timeout: 15000 });
+    return { ok: true, output: String(out || '').trim() };
+  },
+  // Discover polyglot sub-packages & nested git repos under a project root (for area suggestions).
+  'project.packages': async (root, { depth = 3, limit = 300, skip = [] } = {}) => {
+    const base = abs(root);
+    const MARKERS = ['package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'AGENTS.md', 'CLAUDE.md', 'Makefile'];
+    const skipping = new Set([
+      '.git', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', 'build', 'target',
+      '.next', '.cache', 'coverage', '.turbo', '.tox', '.mypy_cache', '.pytest_cache',
+      'site-packages', '.gradle', '.idea', '.vscode', '.direnv', ...skip,
+    ]);
+    const found = [];
+    let visited = 0;
+    const walk = async (dir, rel, d) => {
+      if (d > depth || visited >= limit) return;
+      let ents = [];
+      try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+      ents.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of ents) {
+        if (visited >= limit) return;
+        if (!ent.isDirectory() || ent.name.startsWith('.') || skipping.has(ent.name)) continue;
+        if (ent.name.includes('automated-do-not-edit')) continue;
+        visited++;
+        const childRel = rel ? rel + '/' + ent.name : ent.name;
+        const full = path.join(dir, ent.name);
+        let childNames;
+        try { childNames = new Set(await fsp.readdir(full)); } catch { continue; }
+        const git = childNames.has('.git');
+        const markers = MARKERS.filter(m => childNames.has(m));
+        if (git || markers.length) {
+          found.push({ rel: childRel, git, markers });
+        }
+        await walk(full, childRel, d + 1);
+      }
+    };
+    await walk(base, '', 1);
+    return found;
+  },
 };
 
 // The composer's @ completion: the files of a folder of theirs, listed as them.
@@ -477,6 +631,31 @@ OPS['reading'] = async (method, root, ...args) => {
   if (!lib.STORE_METHODS.includes(method)) throw Object.assign(new Error('unknown reading operation ' + method), { code: 'ENOSYS' });
   return lib.store[method](abs(root), ...args);
 };
+// Their meetings & voice clusters (meetings.js, design/117): kept in their own
+// home folder, read and written strictly as them.
+OPS['meetings'] = async (method, root, ...args) => {
+  const lib = require('./meetings-store.js');
+  if (!lib.STORE_METHODS.includes(method)) throw Object.assign(new Error('unknown meetings operation ' + method), { code: 'ENOSYS' });
+  return lib.store[method](abs(root), ...args);
+};
+// Their Signals & Context ledger (signals.js, design/118): kept in their own
+// home folder, read and written strictly as them.
+OPS['signals'] = async (method, root, ...args) => {
+  const lib = require('./signals-store.js');
+  return lib.dispatch(method, abs(root), ...args);
+};
+// Their Autonomous Persistent Systems (systems.js, design/118): editable folders
+// + runs.sqlite kept in their own home, read and written strictly as them.
+OPS['systems'] = async (method, root, ...args) => {
+  const lib = require('./systems-store.js');
+  return lib.dispatch(method, abs(root), ...args);
+};
+// Their connector polls & local check probes (signal-connectors.js, design/118):
+// gh CLI, IMAP, Slack, agent-browser Unix sockets, and local checks run as them.
+OPS['connector'] = async (method, ...args) => {
+  const lib = require('./signal-connectors.js');
+  return lib.dispatch(method, ...args);
+};
 // The Files browser's operations in a folder of theirs, as them; what they
 // delete waits in their own "recently deleted" (in their home), never in
 // anyone else's. `roots`: the project's folders a restore may go back into.
@@ -510,6 +689,438 @@ OPS['files.op'] = async ({ op, root, rel, to, id, project, user, roots = [] }) =
     return { id: record.id, from: entry.abs, directory: record.directory };
   }
   throw new Error('unknown file operation');
+};
+
+// ---- Artifact gallery inspection & thumbnailing (design/67, design/106) -----
+// All reads and local media tools run as the file's owner/requester so Linux
+// enforces permissions per account and the hub never touches user files directly.
+const ART_EXT_KIND = {
+  '.html': 'web', '.htm': 'web',
+  '.svg': 'svg',
+  '.pdf': 'pdf',
+  '.md': 'markdown', '.markdown': 'markdown', '.mdx': 'markdown', '.qmd': 'markdown', '.rmd': 'markdown',
+  '.png': 'image', '.jpg': 'image', '.jpeg': 'image', '.gif': 'image', '.webp': 'image', '.avif': 'image', '.bmp': 'image', '.ico': 'image',
+  '.mp4': 'video', '.m4v': 'video', '.webm': 'video', '.ogv': 'video', '.mov': 'video',
+  '.mp3': 'audio', '.wav': 'audio', '.ogg': 'audio', '.oga': 'audio', '.opus': 'audio', '.m4a': 'audio', '.aac': 'audio', '.flac': 'audio', '.weba': 'audio',
+};
+
+function artStripEntities(s) {
+  return String(s || '')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => { const c = Number(n); return c >= 32 && c < 0x10ffff ? String.fromCodePoint(c) : ' '; })
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => { const c = parseInt(h, 16); return c >= 32 && c < 0x10ffff ? String.fromCodePoint(c) : ' '; });
+}
+
+function artExtractHtml(raw) {
+  const src = String(raw || '').slice(0, 260000);
+  const titleM = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(src);
+  const title = titleM ? artStripEntities(titleM[1]).replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+  const descM = /<meta\s+[^>]*name\s*=\s*["']description["'][^>]*content\s*=\s*["']([^"']+)["']/i.exec(src)
+    || /<meta\s+[^>]*content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']description["']/i.exec(src);
+  const description = descM ? artStripEntities(descM[1]).replace(/\s+/g, ' ').trim().slice(0, 260) : '';
+  const headings = [];
+  for (const m of src.matchAll(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1>/gi)) {
+    const t = artStripEntities(m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (t && !headings.includes(t)) { headings.push(t.slice(0, 120)); if (headings.length >= 8) break; }
+  }
+  const stripped = src
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ');
+  const text = artStripEntities(stripped).replace(/\s+/g, ' ').trim().slice(0, 10000);
+  return { title, description, headings, text };
+}
+
+function artExtractMarkdown(raw, docAbs) {
+  const src = String(raw || '').slice(0, 200000);
+  const lines = src.split('\n');
+  let i = 0, fmTitle = '';
+  if (lines.length >= 3 && lines[0].trim() === '---') {
+    for (let k = 1; k < Math.min(lines.length, 40); k++) {
+      const t = lines[k].trim();
+      if (t === '---' || t === '...') { i = k + 1; break; }
+      const tm = /^title\s*:\s*(.+)$/i.exec(t);
+      if (tm) fmTitle = tm[1].trim().replace(/^["']|["']$/g, '').slice(0, 160);
+    }
+  }
+  let h1 = '', excerpt = '';
+  const headings = [];
+  let inFence = false, para = [];
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*(`{3,}|~{3,})/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const hm = /^(#{1,3})\s+(.+)$/.exec(line.trim());
+    if (hm) {
+      const clean = hm[2].replace(/\s*#+\s*$/, '').replace(/[*_`~]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim();
+      if (hm[1].length === 1 && !h1) h1 = clean.slice(0, 160);
+      else if (clean && headings.length < 6) headings.push(clean.slice(0, 100));
+      if (para.length && !excerpt) excerpt = para.join(' ').trim();
+      para = [];
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (para.length && !excerpt) excerpt = para.join(' ').trim();
+      para = [];
+      continue;
+    }
+    if (!excerpt && !/^[|>\-+=*_#!]/.test(trimmed) && !/^<iframe/i.test(trimmed)) {
+      const cleanLine = trimmed.replace(/!\[[^\]]*\]\([^)]+\)/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*_`~]/g, '').trim();
+      if (cleanLine) para.push(cleanLine);
+    }
+  }
+  if (!excerpt && para.length) excerpt = para.join(' ').trim();
+  const words = src.replace(/```[\s\S]*?```/g, ' ').split(/\s+/).filter(Boolean).length;
+  // Find first local image referenced in Markdown so the doc card can display a hero preview if present.
+  let heroImage = '';
+  const imgM = /!\[[^\]]*\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/.exec(src) || /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i.exec(src);
+  if (imgM && imgM[1] && !/^(?:https?:|data:|blob:)/i.test(imgM[1])) {
+    const relImg = imgM[1].split(/[?#]/)[0];
+    if (relImg && !relImg.includes('\0') && /\.(png|jpe?g|webp|gif|svg|avif)$/i.test(relImg)) {
+      const cand = path.resolve(path.dirname(docAbs), decodeURIComponent(relImg));
+      if (cand.startsWith(path.dirname(docAbs) + path.sep)) {
+        try { const st = fs.statSync(cand); if (st.isFile() && st.size < 25 * 1024 * 1024) heroImage = cand; } catch {}
+      }
+    }
+  }
+  const plainText = src.replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|[\]()]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 10000);
+  return {
+    title: h1 || fmTitle || '',
+    headings,
+    excerpt: excerpt.slice(0, 260),
+    words,
+    readMin: Math.max(1, Math.round(words / 220)),
+    heroImage: heroImage || undefined,
+    text: plainText,
+  };
+}
+
+function artExtractSvg(raw) {
+  const src = String(raw || '').slice(0, 200000);
+  const titleM = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(src);
+  const title = titleM ? artStripEntities(titleM[1]).replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+  const texts = [];
+  for (const m of src.matchAll(/<text\b[^>]*>([\s\S]*?)<\/text>/gi)) {
+    const t = artStripEntities(m[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (t) texts.push(t);
+    if (texts.length >= 80) break;
+  }
+  let width = 0, height = 0;
+  const vb = /\bviewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(src);
+  if (vb) { width = Math.round(Number(vb[1]) || 0); height = Math.round(Number(vb[2]) || 0); }
+  else {
+    const wm = /\bwidth\s*=\s*["']([\d.]+)/i.exec(src);
+    const hm = /\bheight\s*=\s*["']([\d.]+)/i.exec(src);
+    if (wm) width = Math.round(Number(wm[1]) || 0);
+    if (hm) height = Math.round(Number(hm[1]) || 0);
+  }
+  return { title, width, height, text: texts.join(' ').slice(0, 6000) };
+}
+
+function artParseImageDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) return null;
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  // GIF
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  // WebP
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+    }
+    if (chunk === 'VP8 ' && buf.length >= 30) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (chunk === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+  }
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let off = 2;
+    while (off + 9 < buf.length) {
+      if (buf[off] !== 0xff) { off++; continue; }
+      const marker = buf[off + 1];
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { off += 2; continue; }
+      const len = buf.readUInt16BE(off + 2);
+      if (len < 2) break;
+      if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+        return { height: buf.readUInt16BE(off + 5), width: buf.readUInt16BE(off + 7) };
+      }
+      off += 2 + len;
+    }
+  }
+  return null;
+}
+
+function artParseWavHeader(buf, fileSize = 0) {
+  if (!Buffer.isBuffer(buf) || buf.length < 44) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let off = 12, channels = 0, sampleRate = 0, byteRate = 0, bitsPerSample = 0, dataBytes = 0;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const sz = buf.readUInt32LE(off + 4);
+    const next = off + 8 + sz + (sz & 1);
+    if (id === 'fmt ' && off + 24 <= buf.length && sz >= 16) {
+      channels = buf.readUInt16LE(off + 10);
+      sampleRate = buf.readUInt32LE(off + 12);
+      byteRate = buf.readUInt32LE(off + 16);
+      bitsPerSample = buf.readUInt16LE(off + 22);
+    } else if (id === 'data') {
+      dataBytes = sz > 0 ? sz : (fileSize > off + 8 ? fileSize - (off + 8) : 0);
+      break;
+    }
+    if (next <= off) break;
+    off = next;
+  }
+  if (!sampleRate || !channels) return null;
+  const durationSec = byteRate > 0 && dataBytes > 0 ? Math.round(dataBytes / byteRate) : 0;
+  return { sampleRate, channels, bitsPerSample, durationSec };
+}
+
+async function artReadHead(file, maxBytes = 65536) {
+  const fh = await fsp.open(file, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead);
+  } finally { await fh.close(); }
+}
+
+OPS['artifact.statBatch'] = async paths => {
+  const list = Array.isArray(paths) ? paths.slice(0, 600) : [];
+  const out = {};
+  await Promise.all(list.map(async raw => {
+    let p;
+    try { p = abs(raw); } catch { return; }
+    try {
+      const st = await fsp.stat(p);
+      const isDir = st.isDirectory();
+      let dirKind = null, entryMtime = st.mtimeMs, entrySize = st.size;
+      if (isDir) {
+        const idx = await fsp.stat(path.join(p, 'index.html')).catch(() => null);
+        if (idx && idx.isFile()) { dirKind = 'web'; entryMtime = Math.max(entryMtime, idx.mtimeMs); entrySize = idx.size; }
+        else {
+          const deck = await fsp.stat(path.join(p, 'deck.json')).catch(() => null);
+          if (deck && deck.isFile()) { dirKind = 'slides'; entryMtime = Math.max(entryMtime, deck.mtimeMs); entrySize = deck.size; }
+          else dirKind = 'folder';
+        }
+      }
+      out[raw] = { exists: true, isDir, size: entrySize, mtimeMs: entryMtime, ino: st.ino, dirKind };
+    } catch {
+      out[raw] = { exists: false };
+    }
+  }));
+  return out;
+};
+
+OPS['artifact.inspect'] = async (rawPath, opts = {}) => {
+  const p = abs(rawPath);
+  let st;
+  try { st = await fsp.stat(p); } catch { return { exists: false }; }
+  const isDir = st.isDirectory();
+  let entryFile = p;
+  let kind = null;
+  if (isDir) {
+    const idx = await fsp.stat(path.join(p, 'index.html')).catch(() => null);
+    const deck = !idx ? await fsp.stat(path.join(p, 'deck.json')).catch(() => null) : null;
+    if (idx && idx.isFile()) { kind = 'web'; entryFile = path.join(p, 'index.html'); st = idx; }
+    else if (deck && deck.isFile()) { kind = 'slides'; entryFile = path.join(p, 'deck.json'); st = deck; }
+    else kind = 'folder';
+  } else {
+    const ext = path.extname(p).toLowerCase();
+    kind = ART_EXT_KIND[ext] || 'text';
+  }
+  const declaredType = opts && typeof opts.declaredType === 'string' && opts.declaredType !== 'auto' ? opts.declaredType : '';
+  if (declaredType && ['web', 'slides', 'pdf', 'markdown', 'image', 'svg', 'video', 'audio', 'text', 'folder'].includes(declaredType)) {
+    kind = declaredType;
+  }
+  const contentSig = `${st.size}:${Math.round(st.mtimeMs)}:${st.ino}`;
+  const meta = { size: st.size, mtimeMs: st.mtimeMs };
+  let text = '';
+
+  try {
+    if (kind === 'web' && !isDir || (isDir && entryFile.endsWith('index.html'))) {
+      const raw = (await artReadHead(entryFile, 260000)).toString('utf8');
+      const h = artExtractHtml(raw);
+      if (h.title) meta.extractedTitle = h.title;
+      if (h.description) meta.excerpt = h.description;
+      if (h.headings.length) meta.headings = h.headings;
+      text = [h.title, h.description, ...h.headings, h.text].filter(Boolean).join('\n').slice(0, 10000);
+    } else if (kind === 'slides' && entryFile.endsWith('deck.json')) {
+      const raw = (await artReadHead(entryFile, 200000)).toString('utf8');
+      const deck = JSON.parse(raw);
+      const slides = Array.isArray(deck.slides) ? deck.slides : [];
+      meta.slideCount = slides.length;
+      if (deck.title) meta.extractedTitle = String(deck.title).slice(0, 160);
+      const titles = slides.map(s => (typeof s === 'string' ? s : s && (s.title || s.name || s.file)) || '').filter(Boolean);
+      if (titles.length) meta.headings = titles.slice(0, 8);
+      text = [deck.title || '', ...titles].filter(Boolean).join('\n').slice(0, 8000);
+    } else if (kind === 'markdown') {
+      const raw = (await artReadHead(entryFile, 200000)).toString('utf8');
+      const md = artExtractMarkdown(raw, entryFile);
+      if (md.title) meta.extractedTitle = md.title;
+      if (md.headings.length) meta.headings = md.headings;
+      if (md.excerpt) meta.excerpt = md.excerpt;
+      meta.words = md.words;
+      meta.readMin = md.readMin;
+      if (md.heroImage) meta.heroImage = md.heroImage;
+      text = [md.title, ...md.headings, md.text].filter(Boolean).join('\n').slice(0, 10000);
+    } else if (kind === 'svg') {
+      const raw = (await artReadHead(entryFile, 200000)).toString('utf8');
+      const s = artExtractSvg(raw);
+      if (s.title) meta.extractedTitle = s.title;
+      if (s.width && s.height) { meta.width = s.width; meta.height = s.height; }
+      text = [s.title, s.text].filter(Boolean).join('\n').slice(0, 6000);
+    } else if (kind === 'image') {
+      const head = await artReadHead(entryFile, 65536);
+      const dims = artParseImageDimensions(head);
+      if (dims && dims.width > 0 && dims.height > 0) { meta.width = dims.width; meta.height = dims.height; }
+    } else if (kind === 'pdf') {
+      const info = await run('pdfinfo', [entryFile], { timeout: 3000 }).catch(() => '');
+      const pm = /^Pages:\s*(\d+)/mi.exec(info);
+      if (pm) meta.pageCount = Number(pm[1]);
+      const tm = /^Title:\s*(.+)$/mi.exec(info);
+      if (tm && tm[1].trim() && tm[1].trim().toLowerCase() !== 'untitled') meta.extractedTitle = tm[1].trim().slice(0, 160);
+      const txt = await run('pdftotext', ['-f', '1', '-l', '3', '-nopgbrk', entryFile, '-'], { timeout: 3500, maxBuffer: 2 * 1024 * 1024 }).catch(() => '');
+      if (txt) {
+        const clean = txt.replace(/\s+/g, ' ').trim();
+        meta.excerpt = clean.slice(0, 240);
+        text = clean.slice(0, 10000);
+      }
+    } else if (kind === 'video' || kind === 'audio') {
+      const out = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration:stream=width,height,sample_rate,channels,codec_name', '-of', 'json', entryFile], { timeout: 3500 }).catch(() => '');
+      if (out) {
+        try {
+          const parsed = JSON.parse(out);
+          const dur = Number(parsed.format && parsed.format.duration);
+          if (Number.isFinite(dur) && dur > 0) meta.durationSec = Math.round(dur);
+          const vs = (parsed.streams || []).find(s => s && s.width && s.height);
+          if (vs) { meta.width = Number(vs.width); meta.height = Number(vs.height); }
+          const as = (parsed.streams || []).find(s => s && (s.sample_rate || s.channels));
+          if (as) {
+            const sr = Number(as.sample_rate);
+            const ch = Number(as.channels);
+            if (Number.isFinite(sr) && sr > 0) meta.sampleRate = sr;
+            if (Number.isFinite(ch) && ch > 0) meta.channels = ch;
+            if (as.codec_name) meta.codec = String(as.codec_name);
+          }
+        } catch {}
+      }
+      if (kind === 'audio' && path.extname(entryFile).toLowerCase() === '.wav' && (!meta.sampleRate || !meta.durationSec)) {
+        const wav = artParseWavHeader(await artReadHead(entryFile, 4096), st.size);
+        if (wav) {
+          if (!meta.sampleRate && wav.sampleRate) meta.sampleRate = wav.sampleRate;
+          if (!meta.channels && wav.channels) meta.channels = wav.channels;
+          if (!meta.durationSec && wav.durationSec) meta.durationSec = wav.durationSec;
+        }
+      }
+    } else if (kind === 'text' && !isDir && st.size <= 512 * 1024) {
+      const raw = (await artReadHead(entryFile, 32768)).toString('utf8');
+      const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
+      meta.excerpt = lines.slice(0, 4).join(' ').slice(0, 240);
+      text = raw.slice(0, 8000);
+    } else if (kind === 'folder') {
+      const names = (await fsp.readdir(p).catch(() => [])).filter(n => !n.startsWith('.')).slice(0, 40);
+      meta.fileCount = names.length;
+      meta.excerpt = names.slice(0, 8).join(', ');
+      text = names.join(' ');
+    }
+  } catch {}
+
+  return { exists: true, isDir, entryFile, kind, size: st.size, mtimeMs: st.mtimeMs, contentSig, meta, text };
+};
+
+OPS['artifact.thumb'] = async (rawPath, opts = {}) => {
+  const p = abs(rawPath);
+  const st = await fsp.stat(p);
+  if (!st.isFile()) throw Object.assign(new Error('not a file'), { status: 400 });
+  const ext = path.extname(p).toLowerCase();
+  const kind = (opts && opts.kind) || ART_EXT_KIND[ext] || 'text';
+  const maxW = Math.max(160, Math.min(960, Number(opts && opts.width) || 640));
+  const maxH = Math.max(100, Math.min(600, Number(opts && opts.height) || 400));
+
+  if (kind === 'image') {
+    try {
+      const bytes = await run('magick', [`${p}[0]`, '-auto-orient', '-thumbnail', `${maxW}x${maxH}>`, '-strip', '-quality', '82', 'webp:-'], { timeout: 10000, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+      if (Buffer.isBuffer(bytes) && bytes.length > 32) return { bytes, mime: 'image/webp' };
+    } catch {}
+    if (st.size <= 2 * 1024 * 1024) {
+      const bytes = await fsp.readFile(p);
+      const mime = ext === '.png' ? 'image/png' : (ext === '.jpg' || ext === '.jpeg') ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'application/octet-stream';
+      return { bytes, mime };
+    }
+    throw new Error('Could not build image thumbnail');
+  }
+
+  if (kind === 'svg') {
+    try {
+      const bytes = await run('magick', ['-background', 'none', '-density', '144', p, '-thumbnail', `${maxW}x${maxH}>`, '-quality', '84', 'webp:-'], { timeout: 10000, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+      if (Buffer.isBuffer(bytes) && bytes.length > 32) return { bytes, mime: 'image/webp' };
+    } catch {}
+    if (st.size <= 512 * 1024) {
+      return { bytes: await fsp.readFile(p), mime: 'image/svg+xml' };
+    }
+    throw new Error('Could not build SVG thumbnail');
+  }
+
+  if (kind === 'pdf') {
+    const png = await run('pdftoppm', ['-png', '-f', '1', '-l', '1', '-singlefile', '-scale-to', String(maxW), p], { timeout: 12000, encoding: 'buffer', maxBuffer: 12 * 1024 * 1024 });
+    if (!Buffer.isBuffer(png) || png.length < 32) throw new Error('pdftoppm produced no output');
+    try {
+      const webp = await run('magick', ['png:-', '-thumbnail', `${maxW}x${maxH}>`, '-strip', '-quality', '84', 'webp:-'], { input: png, timeout: 8000, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+      if (Buffer.isBuffer(webp) && webp.length > 32) return { bytes: webp, mime: 'image/webp' };
+    } catch {}
+    return { bytes: png, mime: 'image/png' };
+  }
+
+  if (kind === 'video') {
+    let dur = Number(opts && opts.durationSec) || 0;
+    if (!dur) {
+      const out = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', p], { timeout: 4000 }).catch(() => '');
+      dur = Number(String(out || '').trim()) || 0;
+    }
+    const seek = dur > 2 ? Math.min(10, Math.max(0.5, dur * 0.12)).toFixed(2) : '0';
+    const bytes = await run('ffmpeg', ['-v', 'error', '-ss', seek, '-i', p, '-frames:v', '1', '-vf', `scale='min(${maxW},iw)':-2`, '-f', 'image2pipe', '-vcodec', 'libwebp', '-quality', '80', '-'], { timeout: 15000, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+    let spriteBytes = null;
+    if (opts && opts.sprite && dur >= 3) {
+      try {
+        const fps = Math.max(0.05, 4 / dur).toFixed(4);
+        const sb = await run('ffmpeg', ['-v', 'error', '-i', p, '-vf', `fps=${fps},scale=320:200:force_original_aspect_ratio=decrease,pad=320:200:(ow-iw)/2:(oh-ih)/2,tile=4x1`, '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'libwebp', '-quality', '72', '-'], { timeout: 18000, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+        if (Buffer.isBuffer(sb) && sb.length > 64) spriteBytes = sb;
+      } catch {}
+    }
+    if (!Buffer.isBuffer(bytes) || bytes.length < 32) throw new Error('ffmpeg produced no frame');
+    return { bytes, mime: 'image/webp', durationSec: dur ? Math.round(dur) : 0, ...(spriteBytes ? { spriteBytes } : {}) };
+  }
+
+  if (kind === 'audio') {
+    let dur = Number(opts && opts.durationSec) || 0;
+    if (!dur) {
+      const out = await run('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', p], { timeout: 4000 }).catch(() => '');
+      dur = Number(String(out || '').trim()) || 0;
+    }
+    const w = Math.max(320, Math.min(640, maxW)), h = Math.max(160, Math.min(360, Math.round(w * 0.56)));
+    const bytes = await run('ffmpeg', [
+      '-v', 'error', '-i', p,
+      '-filter_complex', `aformat=channel_layouts=mono,showwavespic=s=${w}x${h}:colors=#3d9a58:scale=sqrt`,
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'libwebp', '-quality', '82', '-',
+    ], { timeout: 15000, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+    if (!Buffer.isBuffer(bytes) || bytes.length < 32) throw new Error('ffmpeg produced no waveform');
+    return { bytes, mime: 'image/webp', durationSec: dur ? Math.round(dur) : 0 };
+  }
+
+  throw Object.assign(new Error('unsupported thumbnail kind: ' + kind), { status: 400 });
 };
 
 function has(name) { return Object.prototype.hasOwnProperty.call(OPS, name); }

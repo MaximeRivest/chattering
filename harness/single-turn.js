@@ -27,7 +27,40 @@ const { createAgyTranslator, resolveAgyModel } = require('./agy-events.js');
 const KEEP_DONE_MS = 5 * 60 * 1000;
 const STDERR_KEEP = 8000;
 const EFFORT_RANK = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MIME_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' };
+const MAX_IMAGES = 8;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const runs = new Map();
+
+function normalizeImages(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  if (list.length > MAX_IMAGES) throw Object.assign(new Error('Too many images (max ' + MAX_IMAGES + ').'), { status: 400 });
+  const out = [];
+  let totalBytes = 0;
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const mime = String(item.mimeType || item.mime || 'image/png').toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) throw Object.assign(new Error('Unsupported image type: ' + mime), { status: 400 });
+    const raw = String(item.data || '').replace(/^data:[^;]+;base64,/, '').trim();
+    if (!raw) continue;
+    const buf = Buffer.from(raw, 'base64');
+    totalBytes += buf.length;
+    if (!buf.length || totalBytes > MAX_IMAGE_BYTES) throw Object.assign(new Error('Image payload is empty or too large.'), { status: 413 });
+    out.push({ mimeType: mime, data: buf.toString('base64'), buf });
+  }
+  return out;
+}
+
+function stageImages(root, images) {
+  const files = [];
+  for (let i = 0; i < images.length; i++) {
+    const f = path.join(root, `image-${i + 1}${MIME_EXT[images[i].mimeType] || '.png'}`);
+    fs.writeFileSync(f, images[i].buf, { mode: 0o600 });
+    files.push(f);
+  }
+  return files;
+}
 
 const home = (env = process.env) => (env && env.HOME) || process.env.HOME || os.homedir();
 
@@ -80,6 +113,7 @@ function cleanEnv(baseEnv, extra = {}) {
   for (const k of Object.keys(env)) {
     if (k.startsWith('CHATTERING_') && ![
       'CHATTERING_AGY', 'CHATTERING_CLAUDE', 'CHATTERING_CODEX', 'CHATTERING_BWRAP',
+      'CHATTERING_PI_CLI', 'CHATTERING_PI_PACKAGE_DIR',
       'CHATTERING_SINGLE_TURN_SYSTEM_FILE',
     ].includes(k)) {
       delete env[k];
@@ -211,6 +245,10 @@ function finishRun(rec, { message = null, error = null } = {}) {
 // ---- Antigravity (`agy`) single-turn -----------------------------------------
 
 async function startAgy(spec) {
+  const images = normalizeImages(spec.images);
+  if (images.length) {
+    throw Object.assign(new Error('Antigravity single-turn does not accept inline images directly; use Pi, Claude, Codex, or a configured OCR endpoint.'), { status: 400, code: 'IMAGES_UNSUPPORTED' });
+  }
   const baseEnv = spec.env || process.env;
   const bin = spec.bin || agyHost.findAgy(baseEnv);
   if (!bin) throw Object.assign(new Error('Antigravity CLI (`agy`) is not installed on this computer.'), { code: 'AGY_MISSING', status: 503 });
@@ -223,7 +261,7 @@ async function startAgy(spec) {
   let families = [];
   if (!spec.skipMenuLookup) {
     try {
-      const m = await agyHost.menus({ account, env: baseEnv, bin });
+      const m = await agyHost.menus({ account, env: baseEnv, bin, modelsOnly: true });
       families = (m && m.models) || [];
     } catch {}
   }
@@ -422,6 +460,7 @@ async function startAgy(spec) {
 // ---- Claude Code (`claude`) single-turn --------------------------------------
 
 function startClaude(spec) {
+  const images = normalizeImages(spec.images);
   const baseEnv = spec.env || process.env;
   const bin = spec.bin || findClaude(baseEnv);
   if (!bin) throw Object.assign(new Error('Claude Code CLI (`claude`) is not installed on this computer.'), { code: 'CLAUDE_MISSING', status: 503 });
@@ -568,9 +607,16 @@ function startClaude(spec) {
   });
 
   try {
+    const content = [
+      ...images.map(img => ({
+        type: 'image',
+        source: { type: 'base64', media_type: img.mimeType, data: img.data },
+      })),
+      { type: 'text', text: userText },
+    ];
     child.stdin.write(JSON.stringify({
       type: 'user',
-      message: { role: 'user', content: [{ type: 'text', text: userText }] },
+      message: { role: 'user', content },
     }) + '\n');
     child.stdin.end();
   } catch (e) {
@@ -582,6 +628,7 @@ function startClaude(spec) {
 // ---- Codex (`codex exec --ephemeral --json`) single-turn ---------------------
 
 function startCodex(spec) {
+  const images = normalizeImages(spec.images);
   const baseEnv = spec.env || process.env;
   const bin = spec.bin || findCodex(baseEnv);
   if (!bin) throw Object.assign(new Error('Codex CLI (`codex`) is not installed on this computer.'), { code: 'CODEX_MISSING', status: 503 });
@@ -597,6 +644,7 @@ function startCodex(spec) {
 
   const { root, cwd } = makeTempWorkRoot('ch-st-codex-', baseEnv);
   const rec = createRunRecord('codex', spec.model || 'codex', root);
+  const imageFiles = stageImages(root, images);
 
   const systemText = String(spec.system || '').trim();
   const sysWithNoTools = systemText
@@ -613,6 +661,7 @@ function startCodex(spec) {
     '-C', cwd,
     '-c', 'mcp_servers={}',
   ];
+  for (const imgPath of imageFiles) args.push('--image', imgPath);
   if (spec.model) args.push('-m', String(spec.model));
   if (effort) args.push('-c', `model_reasoning_effort=${JSON.stringify(effort)}`);
 
@@ -721,11 +770,145 @@ function startCodex(spec) {
   return { id: rec.id, pid: child.pid || null };
 }
 
+// ---- Pi (`pi -p --mode json`) single-turn (supports inline @image files) ----
+
+function startPi(spec) {
+  const images = normalizeImages(spec.images);
+  const baseEnv = spec.env || process.env;
+  const runtimeLib = require('../runtime.js');
+
+  const { root, cwd } = makeTempWorkRoot('ch-st-pi-', baseEnv);
+  const rec = createRunRecord('pi', spec.model || 'pi', root);
+  const imageFiles = stageImages(root, images);
+
+  const sysFile = path.join(root, 'system.md');
+  const systemText = String(spec.system || '').trim();
+  const sysWithNoTools = systemText
+    ? systemText + '\n\nDo not call any tools; reply directly with the requested text.'
+    : 'Single-turn tool-less call: reply directly with the requested text.';
+  fs.writeFileSync(sysFile, sysWithNoTools, { mode: 0o600 });
+
+  const piArgs = [
+    '-p',
+    '--no-session',
+    '--no-tools',
+    '--no-extensions',
+    '--no-skills',
+    '--no-prompt-templates',
+    '--no-themes',
+    '--no-context-files',
+    '--no-mcp',
+    '--mode', 'json',
+    '--system-prompt', sysFile,
+  ];
+  if (spec.provider) piArgs.push('--provider', String(spec.provider));
+  if (spec.model) piArgs.push('--model', String(spec.model));
+  const thinking = String(spec.thinking || '').trim().toLowerCase();
+  if (thinking && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(thinking)) {
+    piArgs.push('--thinking', thinking);
+  }
+  for (const imgPath of imageFiles) piArgs.push('@' + imgPath);
+
+  let cmd;
+  if (spec.bin) {
+    cmd = { file: spec.bin, args: piArgs };
+  } else {
+    cmd = runtimeLib.piCommand(piArgs, { env: baseEnv });
+  }
+
+  const child = spawn(cmd.file, cmd.args, {
+    cwd,
+    env: cleanEnv(baseEnv),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  });
+  rec.child = child;
+
+  let buf = '';
+  let text = '';
+  let thinkingText = '';
+  let finalMsg = null;
+
+  const processLine = line => {
+    let d;
+    try { d = JSON.parse(line); } catch { return; }
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'message_update' && d.assistantMessageEvent) {
+      const u = d.assistantMessageEvent;
+      if (u.type === 'text_delta' && u.delta) {
+        text += u.delta;
+        rec.events.push({ type: 'text_delta', delta: String(u.delta) });
+      } else if (u.type === 'thinking_delta' && u.delta) {
+        thinkingText += u.delta;
+        rec.events.push({ type: 'thinking_delta', delta: String(u.delta) });
+      }
+    } else if (d.type === 'message_end' && d.message && d.message.role === 'assistant') {
+      finalMsg = d.message;
+    } else if (d.type === 'agent_end' && Array.isArray(d.messages)) {
+      for (let i = d.messages.length - 1; i >= 0; i--) {
+        if (d.messages[i] && d.messages[i].role === 'assistant') { finalMsg = d.messages[i]; break; }
+      }
+    }
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).replace(/\r$/, '');
+      buf = buf.slice(nl + 1);
+      if (line.trim()) processLine(line);
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { rec.stderr = (rec.stderr + chunk).slice(-STDERR_KEEP); });
+  child.on('error', err => finishRun(rec, { error: err.message }));
+  child.on('close', code => {
+    if (buf.trim()) { processLine(buf.trim()); buf = ''; }
+    if (rec.aborted) {
+      return finishRun(rec, {
+        message: { role: 'assistant', provider: spec.provider || 'pi', model: rec.model, content: [], stopReason: 'aborted', timestamp: Date.now() },
+      });
+    }
+    if (finalMsg) {
+      if (finalMsg.stopReason === 'error') {
+        return finishRun(rec, { error: String(finalMsg.errorMessage || rec.stderr.trim() || 'pi call failed') });
+      }
+      return finishRun(rec, { message: finalMsg });
+    }
+    if (code !== 0 && !text) return finishRun(rec, { error: rec.stderr.trim() || `pi exited with code ${code}` });
+    if (!text) return finishRun(rec, { error: rec.stderr.trim() || 'pi gave no answer' });
+    const content = [];
+    if (thinkingText) content.push({ type: 'thinking', thinking: thinkingText });
+    content.push({ type: 'text', text });
+    finishRun(rec, {
+      message: {
+        role: 'assistant',
+        provider: spec.provider || 'pi',
+        model: rec.model,
+        content,
+        stopReason: 'stop',
+        timestamp: Date.now(),
+      },
+    });
+  });
+
+  try {
+    child.stdin.end(String(spec.input || ''));
+  } catch (e) {
+    finishRun(rec, { error: e.message });
+  }
+  return { id: rec.id, pid: child.pid || null };
+}
+
 // ---- Public pull-streaming entry points --------------------------------------
 
 async function start(spec = {}) {
   sweep();
   const harness = String(spec.harness || '').trim().toLowerCase();
+  if (harness === 'pi') return startPi(spec);
   if (harness === 'agy') return startAgy(spec);
   if (harness === 'claude') return startClaude(spec);
   if (harness === 'codex') return startCodex(spec);

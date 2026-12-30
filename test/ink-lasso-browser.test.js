@@ -14,7 +14,7 @@ test('lasso: select, move, undo, delete, ask', { timeout: 180000 }, async t => {
   const { evaluate: run, until, command } = b;
   const read = file => F.parse(fs.readFileSync(file, 'utf8'));
   await until(`typeof InkNotes!=='undefined'`);
-  const file = await run(`InkNotes.create('')`);
+  const file = await run(`InkNotes.create('', { layout: 'pages' })`);
   await until(`!!document.querySelector('.ink-view .ink-page') && $('docStatus').textContent==='Saved'`);
   const pen = async (points) => {
     const ev = (type, x, y, buttons) => command('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons, clickCount: 1, pointerType: 'pen', force: 0.5 });

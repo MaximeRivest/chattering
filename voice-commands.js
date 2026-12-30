@@ -2479,12 +2479,14 @@ function voicePaintOffButton() {
   // heads keep free (--corner-l). A phone: in the message box's row. Else
   // the bottom corner.
   const foot = $('sideFootSlot');
+  const railVoice = $('compactRailVoiceSlot');
   const unfold = $('sideUnfold');
-  const corner = !voiceVisible(foot) && unfold && getComputedStyle(unfold).display !== 'none' ? unfold.getBoundingClientRect() : null;
+  const railVisible = !voiceVisible(foot) && voiceVisible(railVoice);
+  const corner = !voiceVisible(foot) && !railVisible && unfold && getComputedStyle(unfold).display !== 'none' ? unfold.getBoundingClientRect() : null;
   const row = document.querySelector('#agentCompose .compose-left, .v2-chat-root .compose-left');
-  const home = voiceVisible(foot) ? foot : corner ? document.body : row && voiceVisible(row) ? row : voiceDock();
+  const home = voiceVisible(foot) ? foot : railVisible ? railVoice : corner ? document.body : row && voiceVisible(row) ? row : voiceDock();
   b.classList.toggle('inline', home === row);
-  b.classList.toggle('side', home === foot);
+  b.classList.toggle('side', home === foot || home === railVoice);
   b.classList.toggle('corner', !!corner);
   document.body.classList.toggle('voice-corner', !!corner);
   if (b.parentElement !== home) home.appendChild(b);

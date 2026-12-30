@@ -29,7 +29,8 @@
     "scripting",
     "contextMenus",
     "storage",
-    "downloads"
+    "downloads",
+    "alarms"
   ],
   "optional_host_permissions": [
     "http://*/*",

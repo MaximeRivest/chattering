@@ -85,17 +85,26 @@ export default function frog(pi: ExtensionAPI) {
   });
   register({
     name: "send_to_conversation", label: "Send to conversation",
-    description: "Send a message to another conversation, as the person. Its agent starts working on it (or takes it after its current turn). The person's own words, cleaned of fillers, unless they asked you to write it.",
-    parameters: Type.Object({ id, text: Type.String() }),
+    description: "Send a message to another conversation, as the person. Its agent starts working on it (or takes it after its current turn). Preserves the conversation's existing harness, subscription account, and model unless you explicitly override them. The person's own words, cleaned of fillers, unless they asked you to write it.",
+    parameters: Type.Object({
+      id, text: Type.String(),
+      harness: Type.Optional(Type.String({ description: "Optional harness override: agy, claude, codex, pi, or muse" })),
+      account: Type.Optional(Type.String({ description: "Optional subscription account override (e.g. default, bigspin, personal-me, work)" })),
+      model: Type.Optional(Type.String({ description: "Optional model id override" })),
+    }),
     async execute(_id, p, signal) { return out(await call("send", p, signal)); },
   });
   register({
     name: "start_conversation", label: "Start conversation",
-    description: "Start a new conversation in a project (or any folder) with a first message; its agent starts at once. Optionally a title, a model (provider/model), a prompt mode, a side-list group. To build something for yourself (a watcher, a timer, a notifier), start it in the assistant project.",
+    description: "Start a new conversation in a project (or any folder) with a first message; its agent starts at once. Optionally pick any harness (agy, claude, codex, pi, muse), subscription account (e.g. default, bigspin, personal-me), model, access mode (look/ask/full), title, prompt mode, or side-list group. To build something for yourself (a watcher, a timer, a notifier), start it in the assistant project.",
     parameters: Type.Object({
       project: Type.Optional(Type.String()), folder: Type.Optional(Type.String({ description: "A folder path, when it is not a project's" })),
       prompt: Type.String({ description: "The first message: a complete brief, since that agent does not see this conversation" }),
-      title: Type.Optional(Type.String()), model: Type.Optional(Type.String({ description: "provider/model; default: the person's last pick" })),
+      title: Type.Optional(Type.String()),
+      harness: Type.Optional(Type.String({ description: "Target harness: agy, claude, codex, pi, or muse" })),
+      account: Type.Optional(Type.String({ description: "Subscription account name on that harness (e.g. default, bigspin, personal-me, work)" })),
+      model: Type.Optional(Type.String({ description: "Model id (or provider/model for Pi); default: the harness default" })),
+      access_mode: Type.Optional(Type.String({ description: "Workspace access: look (read-only), ask (confirm), or full (default)" })),
       mode: Type.Optional(Type.String()), group: Type.Optional(Type.String({ description: "Put it in this side-list group (made if missing)" })),
     }),
     async execute(_id, p, signal) { return out(await call("start", p, signal)); },
@@ -180,6 +189,32 @@ export default function frog(pi: ExtensionAPI) {
     description: "Save a web address (a paper, an article, a PDF) to the person's reading list, to read and mark later on any device. Chattering fetches the page and the paper's details. Give the project when the person says which; otherwise it is guessed, or waits in the inbox.",
     parameters: Type.Object({ url: Type.String(), project: Type.Optional(Type.String()), title: Type.Optional(Type.String()) }),
     async execute(_id, p, signal) { return out(await call("reading/save", p, signal)); },
+  });
+  register({
+    name: "meetings_list", label: "Meetings",
+    description: "List the person's recorded meetings and calls (Zoom, Google Meet, Slack Huddle, in-person): id, title, duration, speakers, projects, and summary. Filter by project, speaker name, or query words.",
+    parameters: Type.Object({
+      project: Type.Optional(Type.String({ description: "Only meetings linked to this project" })),
+      speaker: Type.Optional(Type.String({ description: "Filter by speaker name (e.g. Sarah)" })),
+      q: Type.Optional(Type.String({ description: "Words in title or summary" })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 40 })),
+    }),
+    async execute(_id, p, signal) { const d = await get("meetings", p, signal); return out(d, d.text); },
+  });
+  register({
+    name: "meeting_show", label: "Read meeting",
+    description: "Read one meeting's human notes, AI-enhanced summary/decisions/action items, and optionally its full speaker-attributed transcript.",
+    parameters: Type.Object({
+      id: Type.String({ description: "The meeting id from meetings_list" }),
+      transcript: Type.Optional(Type.Boolean({ description: "Include full speaker-attributed transcript (default false)" })),
+    }),
+    async execute(_id, p, signal) { const d = await get("meetings/show", { id: p.id, ...(p.transcript ? { transcript: "1" } : {}) }, signal); return out(d, d.text); },
+  });
+  register({
+    name: "meeting_voices", label: "Voice directory",
+    description: "List known people and recurring unnamed voice clusters discovered across meetings, with meeting count and total talk time.",
+    parameters: Type.Object({}),
+    async execute(_id, _p, signal) { const d = await get("meetings/voices", {}, signal); return out(d, d.text); },
   });
   register({
     name: "fresh_start", label: "Fresh start",

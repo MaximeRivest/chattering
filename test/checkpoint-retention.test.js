@@ -228,3 +228,42 @@ test('only the server upgrades a store that already holds history', async t => {
   const worker = new CheckpointStore(store.dir, { autoMaintain: false });
   worker.close();
 });
+
+test('protected-over-budget maintenance does not re-compact already-packed repos with zero pending work', async t => {
+  const { store, root, capture } = await fixture(t, { mb: 1 });
+  for (let i = 0; i < 3; i++) { await fs.writeFile(path.join(root, 'notes.md'), noise(400)); await capture(); }
+  const first = await store.maintain();
+  assert.equal(first.protectedOverBudget, true);
+  assert.equal(first.compacted.length, 1, 'initial over-budget run compacts the pending repo');
+  const second = await store.maintain();
+  assert.equal(second.protectedOverBudget, true);
+  assert.equal(second.compacted.length, 0, 'subsequent run skips already-packed repo with 0 pending work');
+});
+
+test('per-file history Tier 2 prunes oldest single-version passive observations when full, keeping human saves and pinned/recent versions', async t => {
+  const dir = fsSync.realpathSync.native(fsSync.mkdtempSync(path.join(os.tmpdir(), 'archive-tier2-')));
+  const archive = new FileArchive(path.join(dir, 'versions.sqlite'));
+  t.after(() => { archive.close(); fsSync.rmSync(dir, { recursive: true, force: true }); });
+  const now = Date.now();
+  // Every file has ONLY 1 version (so Tier 1 has 0 non-newest candidates)
+  const passive = [];
+  for (let i = 0; i < 16; i++) {
+    const f = path.join(dir, `passive-${i}.txt`);
+    passive.push({ file: f, v: archive.observe(f, { text: noise(64) + i, ts: now - (40 - i) * DAY, actor: 'unknown', source: 'filesystem observation' }) });
+  }
+  const humanFile = path.join(dir, 'human.md');
+  const humanV = archive.observe(humanFile, { text: 'human authored\n', ts: now - 50 * DAY, actor: 'human', source: 'editor save' });
+  const recentFile = path.join(dir, 'recent.txt');
+  const recentV = archive.observe(recentFile, { text: 'recent passive\n', ts: now - 3600000, actor: 'unknown', source: 'watch' });
+
+  // Simulate full budget where Tier 1 cannot remove anything
+  archive.budget = Math.ceil(archive.used() / 0.95);
+  const report = await archive.retain({ now, protect: new Set([passive[0].v.id]) });
+  assert.ok(report.removed > 0 && report.passivePruned > 0, 'Tier 2 evicted passive single-version rows');
+  assert.ok(archive.used() <= archive.budget * 0.6, 'reclaimed usage below 60%');
+  assert.equal(archive.snapshot(passive[0].file, passive[0].v.id).state, 'present', 'review-pinned passive version stays');
+  assert.equal(archive.snapshot(humanFile, humanV.id).content, 'human authored\n', 'human-authored save stays even if old');
+  assert.equal(archive.snapshot(recentFile, recentV.id).content, 'recent passive\n', 'last 24h stays');
+  assert.throws(() => archive.snapshot(passive[1].file, passive[1].v.id), /Removed to free space/);
+  assert.equal(archive.observe(path.join(dir, 'new.md'), { text: 'saving works again' }).state, 'present');
+});

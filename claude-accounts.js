@@ -19,6 +19,7 @@
 //
 // Pi's Claude Code extension (~/.pi/agent/extensions/claude-code-fable-5)
 // reads the same folders: one model provider per account.
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -48,7 +49,7 @@ function createClaudeAccounts({ home = os.homedir(), root = process.env.CHATTERI
   const has = id => list().some(a => a.id === id);
 
   function writePrivate(file, text) {
-    const tmp = file + '.' + process.pid + '.tmp';
+    const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
     fs.writeFileSync(tmp, text, { mode: 0o600 });
     fs.renameSync(tmp, file);
   }

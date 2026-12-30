@@ -109,7 +109,7 @@ test('notes: the first mark decides, typed text on a page, nothing lost', { time
   await onDisk(typedAgain, 'Hello there, friend');
 
   // ---- a page with writing: typed text goes on the page ----
-  const file = await run(`InkNotes.create('')`);
+  const file = await run(`InkNotes.create('', { layout: 'pages' })`);
   await until(`!!InkNotes.current && InkNotes.current.ws.path===${JSON.stringify(file)} && ${saved}`);
   let box = await pageBox();
   const at = (fx, fy) => [box.x + box.w * fx, box.y + box.h * fy];

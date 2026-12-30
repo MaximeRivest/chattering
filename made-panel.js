@@ -335,7 +335,7 @@
   function artifactsHtml(list) {
     if (!list.length) return '';
     const rows = list.map(it => {
-      const glyph = it.widget ? '◇' : KIND_GLYPH[{ web: 'web', slides: 'web', pdf: 'pdf', markdown: 'page', image: 'image', video: 'video' }[it.kind] || 'web'];
+      const glyph = it.widget ? '◇' : KIND_GLYPH[{ web: 'web', slides: 'web', pdf: 'pdf', markdown: 'page', image: 'image', video: 'video', audio: 'audio' }[it.kind] || 'web'];
       return `<div class="made-row" role="listitem"><button type="button" class="made-main" data-made-art="${h(it.key + '\n' + (it.path || it.call || ''))}" title="${h((it.title || 'Artifact') + (it.path ? '\n' + it.path : '') + '\nOpen it where it was made')}">
         <span class="made-l1"><span class="made-glyph" aria-hidden="true">${glyph}</span><span class="made-name">${h(it.title || 'Artifact')}</span>${it.ts ? `<span class="made-age">${h(age(Date.parse(it.ts)))}</span>` : ''}</span>
         ${it.path ? `<span class="made-l2"><span class="made-dir">${h(it.path.replace(/^.*\/(?=[^/]+\/[^/]+$)/, '…/'))}</span></span>` : ''}</button></div>`;

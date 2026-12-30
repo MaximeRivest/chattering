@@ -31,13 +31,14 @@ const LineDiff = require('./linediff');
 const L = require('./task-locations');
 const { isScratch } = require('./made');
 
-const SHELL = /^(bash|shell)$/i;
-const FILE_TOOL = /^(write|edit|multiedit|multi_edit|notebookedit|notebook_edit|str_replace_editor)$/i;
+const SHELL = /^(bash|shell|run_command|exec_command|shell_command|local_shell)$/i;
+const FILE_TOOL = /^(write|write_file|write_to_file|create_file|edit|edit_file|replace|replace_file_content|multi_replace_file_content|multiedit|multi_edit|notebookedit|notebook_edit|str_replace_editor|apply_patch)$/i;
 // Tools that do not write files themselves. What changed while they ran was
 // someone else's work (a sub-agent's for delegate), never theirs.
-const NO_WRITES = /^(read|ls|find|grep|glob|web_?fetch|web_?search|todo_?write|todo_?read|show|artifact|delegate|task|agent_browser|ask_?\w*|chattering_\w+|exit_?plan_?mode)$/i;
+const NO_WRITES = /^(read|read_file|view_file|view_file_outline|view_code_item|ls|list_dir|find|find_by_name|grep|grep_search|glob|web_?fetch|web_?search|search_web|read_url_content|todo_?write|todo_?read|show|artifact|delegate|delegate_\w+|invoke_subagent|send_message|task|agent_browser|ask_?\w*|chattering_\w+|records_\w+|goal_\w+|list_resources|read_resource|exit_?plan_?mode)$/i;
 const TEXT_MAX = 2 * 1024 * 1024;
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
+const AUDIO = /\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|weba)$/i;
 const OTHER_OPEN_MS = 15 * 60 * 1000;   // a step with no end, assumed to run this long
 
 class Lru {
@@ -123,22 +124,52 @@ async function sessionTools(file, readText = f => fsp.readFile(f, 'utf8'), { sta
   return out;
 }
 
+function hunksFromUnifiedDiff(diffText) {
+  const lines = String(diffText || '').replace(/\r\n/g, '\n').split('\n');
+  const hunks = [];
+  let curOld = [];
+  let curNew = [];
+  let add = 0;
+  let del = 0;
+  const flush = () => {
+    if (!curOld.length && !curNew.length) return;
+    hunks.push({ old: curOld.join('\n'), next: curNew.join('\n') });
+    curOld = [];
+    curNew = [];
+  };
+  for (const ln of lines) {
+    if (ln.startsWith('@@')) { flush(); continue; }
+    if (ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('diff --git ') || ln.startsWith('index ')) continue;
+    if (ln.startsWith('+')) { curNew.push(ln.slice(1)); add++; }
+    else if (ln.startsWith('-')) { curOld.push(ln.slice(1)); del++; }
+    else if (ln.startsWith(' ')) { curOld.push(ln.slice(1)); curNew.push(ln.slice(1)); }
+    else if (ln === '\\ No newline at end of file') continue;
+  }
+  flush();
+  return { hunks, add, del };
+}
+
 // The files a step names as what it writes: the edit tool's path, a shell
 // command's outputs. Absolute paths on this machine.
 function namedPaths(tool, cwd) {
   const out = new Set();
-  const name = tool.name.toLowerCase();
+  const name = String(tool.name || '').replace(/^mcp__chattering__/, '').toLowerCase();
   const input = tool.input || {};
+  const addPath = raw => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    let p = raw.trim();
+    if (p.startsWith('@')) p = p.slice(1);
+    if (p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
+    out.add(path.resolve(cwd || '/', p));
+  };
   if (FILE_TOOL.test(name)) {
-    const raw = input.path || input.file_path || input.notebook_path;
-    if (typeof raw === 'string') {
-      let p = raw.startsWith('@') ? raw.slice(1) : raw;
-      if (p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
-      out.add(path.resolve(cwd || '/', p));
+    if (Array.isArray(input.changes)) {
+      for (const ch of input.changes) if (ch && typeof ch.path === 'string') addPath(ch.path);
     }
-  } else if (SHELL.test(name) && typeof (input.command || input.cmd) === 'string') {
+    addPath(input.path || input.file_path || input.notebook_path || input.Path || input.TargetFile || input.AbsolutePath || input.FilePath);
+  } else if (SHELL.test(name) && typeof (input.command || input.CommandLine || input.cmd) === 'string') {
     try {
-      for (const l of L.inspectShell(input.command || input.cmd, { host: 'local', cwd }).locations)
+      for (const l of L.inspectShell(input.command || input.CommandLine || input.cmd, { host: 'local', cwd }).locations)
         if (l.host === 'local' && l.path && (l.role === 'output' || l.role === 'copy-destination')) out.add(l.path);
     } catch {}
   }
@@ -183,7 +214,9 @@ function createStepChanges(deps) {
   // ---- one conversation's steps ----
   async function computeSteps(ctx, calls) {
     const cp = store(), out = new Map();
-    const { tools } = await sessionTools(ctx.file, deps.readSession, { stat: p => io.stat(p), readDbTools: deps.readTools || null });
+    const { tools } = (ctx.source === 'v2' && typeof deps.readV2Tools === 'function')
+      ? { tools: await deps.readV2Tools(ctx.key) }
+      : await sessionTools(ctx.file, deps.readSession, { stat: p => io.stat(p), readDbTools: deps.readTools || null });
     const rowsAll = await cp.boundariesByCalls(calls);
     const rowsBy = new Map();
     for (const r of rowsAll) {
@@ -191,10 +224,13 @@ function createStepChanges(deps) {
       if (!rowsBy.has(r.call)) rowsBy.set(r.call, []);
       rowsBy.get(r.call).push(r);
     }
+    const ownSession = sess => sess === ctx.file || (ctx.nativeFiles && ctx.nativeFiles.has(sess));
     const pairs = new Map();
+    const ownPairs = new Set();
     for (const call of calls) {
       const rows = rowsBy.get(call) || [];
-      const own = rows.filter(r => r.session === ctx.file);
+      const own = rows.filter(r => ownSession(r.session));
+      if (own.length) ownPairs.add(call);
       pairs.set(call, pairOf(own.length ? own : rows));
     }
     const heads = await cp.snapshotHeads([...pairs.values()].flatMap(p => [p.before?.snapshot, p.after?.snapshot]));
@@ -212,9 +248,16 @@ function createStepChanges(deps) {
 
     const unnamed = [];   // [step, change] waiting for the concurrency check
     for (const call of calls) {
-      const tool = tools.get(call);
+      const pair = pairs.get(call);
+      const recordedTool = tools.get(call);
+      // A live tool may finish its checkpoint before the debounced v2 DB flush writes its block;
+      // if this conversation owns a checkpoint boundary for `call`, compute from it right away.
+      const syntheticTool = !recordedTool && ownPairs.has(call) && Boolean(pair && (pair.before || pair.after));
+      const tool = recordedTool || (syntheticTool
+        ? { name: (pair.before && pair.before.tool) || (pair.after && pair.after.tool) || 'tool', args: {}, done: Boolean(observable(pair) || pair.settled) }
+        : null);
       if (!tool) continue;
-      const pair = pairs.get(call), name = tool.name.toLowerCase();
+      const name = tool.name.toLowerCase();
       const named = namedPaths(tool, ctx.cwd);
       const step = { call, tool: tool.name, files: new Map(), during: new Map(), observed: false,
         done: !!tool.done && (!pair.before || !!pair.after || pair.settled), from: null, to: null, root: null };
@@ -262,7 +305,7 @@ function createStepChanges(deps) {
           c.kind = kindOf(c.old, c.next);
           if (!c.kind) continue;
           if (named.has(c.abs)) { c.how = 'named'; step.files.set(c.abs, c); }
-          else if (!FILE_TOOL.test(name) && !NO_WRITES.test(name)) unnamed.push([step, c]);
+          else if (syntheticTool || (!FILE_TOOL.test(name) && !NO_WRITES.test(name))) unnamed.push([step, c]);
         }
         // A command's named output that no snapshot covered (ignored by Git,
         // outside the folder and not saved by name) is read from the command.
@@ -277,7 +320,7 @@ function createStepChanges(deps) {
       }
       // No snapshots: what the conversation itself recorded.
       for (const e of recordedBy.get(call) || []) {
-        if (e.outcome === 'failed') continue;
+        if (e.outcome === 'failed' || e.outcome === 'error') continue;
         const abs = e.path;
         if (e.kind === 'shell') {
           if (step.files.has(abs)) continue;
@@ -288,10 +331,35 @@ function createStepChanges(deps) {
         }
         let c = step.files.get(abs);
         if (!c) { c = { abs, kind: 'modified', how: 'recorded', add: 0, del: 0, binary: false, old: { recorded: true }, next: { recorded: true } }; step.files.set(abs, c); }
-        if (e.kind === 'write') { c.kind = 'written'; c.add = lineTotal(e.newText || ''); c.del = 0; c.old = { unknown: 'not recorded' }; }
-        else {
-          const s = lineStats(e.oldText || '', e.newText || '');
-          if (s) { c.add += s.add; c.del += s.del; }
+        if (e.kind === 'write') {
+          c.kind = 'written';
+          if (e.diffStats && typeof e.diffStats.add === 'number') {
+            c.add = e.diffStats.add;
+            c.del = e.diffStats.del || 0;
+          } else if (e.newText) {
+            c.add = lineTotal(e.newText);
+            c.del = 0;
+          } else if (e.diff) {
+            const hd = hunksFromUnifiedDiff(e.diff);
+            c.add = hd.add;
+            c.del = hd.del;
+          } else {
+            c.add = null;
+            c.del = 0;
+          }
+          c.old = { unknown: 'not recorded' };
+        } else {
+          if (e.oldText || e.newText) {
+            const s = lineStats(e.oldText || '', e.newText || '');
+            if (s) { c.add += s.add; c.del += s.del; }
+          } else if (e.diffStats && typeof e.diffStats.add === 'number') {
+            c.add += e.diffStats.add;
+            c.del += e.diffStats.del || 0;
+          } else if (e.diff) {
+            const hd = hunksFromUnifiedDiff(e.diff);
+            c.add += hd.add;
+            c.del += hd.del;
+          }
         }
       }
     }
@@ -322,7 +390,7 @@ function createStepChanges(deps) {
         const overlapping = new Map();
         const treePairs = [];
         for (const step of steps) {
-          const list = intervals.filter(i => !(i.session === ctx.file && i.call === step.call) && i.start < step.to && i.end > step.from);
+          const list = intervals.filter(i => !(ownSession(i.session) && (i.call === step.call || step.call.startsWith('turn:'))) && i.start < step.to && i.end > step.from);
           overlapping.set(step, list);
           for (const i of list) {
             const a = oHeads.get(i.before.snapshot), b = i.after && oHeads.get(i.after.snapshot);
@@ -393,13 +461,25 @@ function createStepChanges(deps) {
     }
     const files = new Map(), netPairs = new Map();
     for (const [abs, list] of touched) {
-      const first = list[0], last = list.at(-1);
-      const net = { abs, how: list.some(x => x.c.how === 'named' || x.c.how === 'recorded') ? (list.find(x => x.c.how === 'recorded') ? 'recorded' : 'named') : last.c.how,
-        old: first.c.old, next: last.c.next, add: first.c.add, del: first.c.del, binary: list.some(x => x.c.binary), shared: list.some(x => x.c.shared),
-        calls: [...new Set(list.map(x => x.step.call))], first: first.step.call, last: last.step.call };
-      if (list.length > 1) {
-        if (list.every(x => x.c.how === 'command')) { net.add = last.c.add; net.del = null; }
-        else if (list.every(x => x.c.how === 'recorded')) { net.add = list.reduce((n, x) => n + (x.c.add || 0), 0); net.del = list.reduce((n, x) => n + (x.c.del || 0), 0); }
+      const obsList = list.filter(x => x.step.observed && seen(x.c.old) && seen(x.c.next));
+      const nonTurnList = list.filter(x => !String(x.step.call || '').startsWith('turn:'));
+      const hasNamedOrRecorded = list.some(x => x.c.how === 'named' || x.c.how === 'recorded');
+      const useObs = obsList.length > 0 && (list.every(x => x.step.observed) || list.some(x => String(x.step.call || '').startsWith('turn:')));
+      const refList = useObs ? obsList : list;
+      const first = refList[0], last = refList.at(-1);
+      const countCalls = nonTurnList.length ? [...new Set(nonTurnList.map(x => x.step.call))] : [...new Set(list.map(x => x.step.call))];
+      const net = {
+        abs,
+        how: useObs
+          ? (hasNamedOrRecorded ? 'named' : last.c.how)
+          : (hasNamedOrRecorded ? (list.find(x => x.c.how === 'recorded') ? 'recorded' : 'named') : last.c.how),
+        old: first.c.old, next: last.c.next, add: first.c.add, del: first.c.del,
+        binary: list.some(x => x.c.binary), shared: list.some(x => x.c.shared),
+        calls: countCalls, first: first.step.call, last: last.step.call,
+      };
+      if (refList.length > 1) {
+        if (refList.every(x => x.c.how === 'command')) { net.add = last.c.add; net.del = null; }
+        else if (refList.every(x => x.c.how === 'recorded')) { net.add = refList.reduce((n, x) => n + (x.c.add || 0), 0); net.del = refList.reduce((n, x) => n + (x.c.del || 0), 0); }
         else if (first.step.observed && last.step.observed && first.step.root === last.step.root && seen(first.c.old) && seen(last.c.next)) {
           if (!first.c.byName && !last.c.byName) {
             // Inside the folder: the two snapshots' trees, compared by Git.
@@ -411,7 +491,7 @@ function createStepChanges(deps) {
         } else { net.add = null; net.del = null; }
       }
       net.kind = kindOf(net.old, net.next) || (first.c.kind === 'written' ? 'written' : null);
-      if (list.some(x => x.c.kind === 'written') && net.old.unknown) net.kind = 'written';
+      if (!useObs && list.some(x => x.c.kind === 'written') && net.old.unknown) net.kind = 'written';
       files.set(abs, net);
     }
     const cp = netPairs.size ? store() : null;
@@ -444,7 +524,7 @@ function createStepChanges(deps) {
       : f.abs.startsWith(os.homedir() + path.sep) ? '~/' + path.relative(os.homedir(), f.abs).split(path.sep).join('/') : f.abs;
     const slash = rel.lastIndexOf('/');
     return { path: f.abs, rel, name: slash >= 0 ? rel.slice(slash + 1) : rel, dir: slash >= 0 ? rel.slice(0, slash + 1) : '',
-      kind: f.kind || 'modified', how: f.how, add: f.add ?? null, del: f.del ?? null, binary: !!f.binary, image: IMAGE.test(f.abs),
+      kind: f.kind || 'modified', how: f.how, add: f.add ?? null, del: f.del ?? null, binary: !!f.binary, image: IMAGE.test(f.abs), audio: AUDIO.test(f.abs),
       scratch: !!(deps.isScratch || isScratch)(f.abs) && !(cwd && (deps.isScratch || isScratch)(cwd)), shared: !!f.shared,
       steps: f.calls ? f.calls.length : 1, ...extra };
   }
@@ -452,7 +532,8 @@ function createStepChanges(deps) {
 
   async function contextOf(key) {
     const s = await deps.session(key);
-    return { key, file: s.file, cwd: s.cwd || '', source: s.source || '' };
+    const nativeFiles = new Set((s.nativeFiles || []).filter(Boolean));
+    return { key, file: s.file, cwd: s.cwd || '', source: s.source || '', nativeFiles };
   }
 
   /**
@@ -507,7 +588,7 @@ function createStepChanges(deps) {
     const ck = ctx.file + '\0' + group.calls.join(',') + '\0' + f.abs;
     const hit = rebuilt.get(ck);
     if (hit && Date.now() - hit.at < 5000) return hit.value;
-    const events = (await deps.recorded(ctx.key)).filter(e => e.path === f.abs && e.kind !== 'shell' && e.outcome !== 'failed');
+    const events = (await deps.recorded(ctx.key)).filter(e => e.path === f.abs && e.kind !== 'shell' && e.outcome !== 'failed' && e.outcome !== 'error');
     const inGroup = e => group.calls.includes(e.callId);
     const firstAt = events.findIndex(inGroup), lastAt = events.findLastIndex(inGroup);
     const mine = events.filter(inGroup);
@@ -555,9 +636,33 @@ function createStepChanges(deps) {
     }
     if (!value) {
       const writes = mine.filter(e => e.kind === 'write');
-      value = writes.length && mine.at(-1).kind === 'write'
-        ? { old: { unavailable: 'not recorded' }, next: { text: mine.at(-1).newText || '' } }
-        : { old: { unavailable: 'not recorded' }, next: { unavailable: 'not recorded' }, hunks: mine.filter(e => e.kind !== 'write').map(e => ({ old: e.oldText || '', next: e.newText || '' })) };
+      if (writes.length && mine.at(-1).kind === 'write') {
+        const lastW = mine.at(-1);
+        if (lastW.newText) {
+          value = { old: { unavailable: 'not recorded' }, next: { text: lastW.newText } };
+        } else if (lastW.diff) {
+          const hd = hunksFromUnifiedDiff(lastW.diff);
+          if (hd.hunks.length) value = { old: { unavailable: 'not recorded' }, next: { unavailable: 'not recorded' }, hunks: hd.hunks };
+          else if (disk.text != null) value = { old: { unavailable: 'not recorded' }, next: { text: disk.text } };
+          else value = { old: { unavailable: 'not recorded' }, next: { unavailable: 'not recorded' } };
+        } else if (disk.text != null) {
+          value = { old: { unavailable: 'not recorded' }, next: { text: disk.text } };
+        } else {
+          value = { old: { unavailable: 'not recorded' }, next: { text: '' } };
+        }
+      } else {
+        const hunks = [];
+        for (const e of mine) {
+          if (e.kind === 'write') continue;
+          if (e.oldText || e.newText) {
+            hunks.push({ old: e.oldText || '', next: e.newText || '' });
+          } else if (e.diff) {
+            const hd = hunksFromUnifiedDiff(e.diff);
+            hunks.push(...hd.hunks);
+          }
+        }
+        value = { old: { unavailable: 'not recorded' }, next: { unavailable: 'not recorded' }, hunks };
+      }
     }
     rebuilt.set(ck, { at: Date.now(), value });
     return value;

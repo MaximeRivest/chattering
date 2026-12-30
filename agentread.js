@@ -238,13 +238,106 @@ function importState(state, raw) {
   return changed ? delta : null;
 }
 
+// Transfer a person's side-list marks from a superseded key (`fromKey`, e.g. a
+// raw native v1 session) to its unified key (`toKey`, e.g. `v2:<id>`), and
+// retire `fromKey` so it can never resurface as a ghost row or reopen a
+// conversation that was already closed.
+function migrateKey(state, fromKey, toKey, { fromMtimeMs = 0, toMtimeMs = 0 } = {}) {
+  if (!fromKey || !toKey || fromKey === toKey) return null;
+  const hasAny = MARK_MAPS.some(m => fromKey in state[m])
+    || (fromKey in state.read)
+    || (fromKey in state.finished)
+    || (fromKey in state.member);
+  if (!hasAny) return null;
+
+  const delta = {};
+  const setMap = (map, k, v) => { (delta[map] ||= {})[k] = v; };
+  const toHasLifecycle = !!(num(state.opened[toKey]) || num(state.dismissed[toKey]));
+  const fromWasDismissed = isDismissed(state, fromKey, fromMtimeMs);
+
+  const fromRead = num(state.read[fromKey]);
+  if (fromRead > num(state.read[toKey])) {
+    state.read[toKey] = fromRead;
+    delete state.finished[toKey];
+    setMap('read', toKey, fromRead);
+  }
+  if (fromKey in state.read) {
+    delete state.read[fromKey];
+    setMap('read', fromKey, 0);
+  }
+
+  const fromFin = num(state.finished[fromKey]);
+  if (fromFin > num(state.finished[toKey]) && fromFin > num(state.read[toKey])) {
+    state.finished[toKey] = fromFin;
+    setMap('finished', toKey, fromFin);
+  }
+  if (fromKey in state.finished) {
+    delete state.finished[fromKey];
+    setMap('finished', fromKey, 0);
+  }
+
+  if (!toHasLifecycle) {
+    const fromOpen = num(state.opened[fromKey]);
+    if (fromOpen) {
+      state.opened[toKey] = fromOpen;
+      setMap('opened', toKey, fromOpen);
+    }
+    if (fromWasDismissed) {
+      const disAt = Math.max(num(state.dismissed[fromKey]), num(toMtimeMs), num(state.finished[toKey]));
+      if (disAt) {
+        state.dismissed[toKey] = disAt;
+        setMap('dismissed', toKey, disAt);
+      }
+    }
+    const fromFlag = num(state.flagged[fromKey]);
+    if (fromFlag && fromFlag > num(state.read[toKey])) {
+      state.flagged[toKey] = fromFlag;
+      setMap('flagged', toKey, fromFlag);
+    }
+  }
+
+  const fromPin = num(state.pinned[fromKey]);
+  if (fromPin && !num(state.pinned[toKey]) && !isDismissed(state, toKey, toMtimeMs)) {
+    state.pinned[toKey] = fromPin;
+    setMap('pinned', toKey, fromPin);
+  }
+
+  const fromGroup = state.member[fromKey];
+  if (fromGroup && state.groups[fromGroup] && !state.member[toKey]) {
+    state.member[toKey] = fromGroup;
+    setMap('member', toKey, fromGroup);
+  }
+
+  for (const map of MARK_MAPS) {
+    if (fromKey in state[map]) {
+      delete state[map][fromKey];
+      setMap(map, fromKey, 0);
+    }
+  }
+  if (fromKey in state.member) {
+    delete state.member[fromKey];
+    setMap('member', fromKey, '');
+  }
+  for (const gid of dropEmptyGroups(state)) {
+    setMap('groups', gid, 0);
+  }
+
+  return Object.keys(delta).length ? delta : null;
+}
+
 // Apply a broadcast delta to a copy of the state (what browsers do). In the
-// mark maps a value of 0 means "removed".
+// mark maps (and read/finished) a value of 0 means "removed".
 function applyDelta(state, delta) {
   if (!delta || typeof delta !== 'object') return state;
   if (num(delta.since)) state.since = num(delta.since);
-  for (const [k, v] of Object.entries(delta.read || {})) { state.read[k] = num(v); delete state.finished[k]; }
-  for (const [k, v] of Object.entries(delta.finished || {})) state.finished[k] = Math.max(num(state.finished[k]), num(v));
+  for (const [k, v] of Object.entries(delta.read || {})) {
+    if (num(v)) { state.read[k] = num(v); delete state.finished[k]; }
+    else delete state.read[k];
+  }
+  for (const [k, v] of Object.entries(delta.finished || {})) {
+    if (num(v)) state.finished[k] = Math.max(num(state.finished[k]), num(v));
+    else delete state.finished[k];
+  }
   for (const map of MARK_MAPS) for (const [k, v] of Object.entries(delta[map] || {})) {
     if (num(v)) state[map][k] = num(v); else delete state[map][k];
   }
@@ -310,4 +403,4 @@ function splitByPerson(state, { people, personsOf, fallback }) {
   return out;
 }
 
-module.exports = { splitByPerson, GROUP_ID, GROUP_NAME_MAX, applyGroups, pruneGroups, createState, normalize, markRead, markFinished, open, markUnread, dismiss, restore, setPinned, importState, applyDelta, unreadAt, isDismissed, isListed, pinnedKeys, activityAt };
+module.exports = { splitByPerson, GROUP_ID, GROUP_NAME_MAX, applyGroups, pruneGroups, createState, normalize, markRead, markFinished, open, markUnread, dismiss, restore, setPinned, migrateKey, importState, applyDelta, unreadAt, isDismissed, isListed, pinnedKeys, activityAt };

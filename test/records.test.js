@@ -329,5 +329,41 @@ test('help and unknown ops', async t => {
   const { records } = build(t);
   const help = await records.run('help');
   assert.match(help.text, /chattering search "<query>"/);
+  assert.match(help.text, /--full \[--offset CHARS\]/);
   await assert.rejects(records.run('nope', {}), /unknown records op "nope"\. Ops: help, search, show/);
+});
+
+test('show --full and --offset: actionable clip hint and lossless paging over >60KB messages', async t => {
+  const { records } = build(t);
+  // Message #6 in KEY_A is ~5,760 chars (exceeds CLIP.assistant=4000).
+  const clipped = await records.run('show', { id: '0a1b2c3d', last: 1 });
+  assert.match(clipped.text, /\[\+\d+ chars; full: chattering show 0a1b2c3d --from 6 --to 6 --full --offset \d+\]/);
+
+  // --at 6 --full defaults context to 0 (single message) and returns the entire unclipped message.
+  const fullSingle = await records.run('show', { id: '0a1b2c3d', at: 6, full: 'true' });
+  assert.equal(fullSingle.from, 6);
+  assert.equal(fullSingle.to, 6);
+  assert.equal(fullSingle.nextOffset, null);
+  assert.ok(!fullSingle.text.includes('[+'), 'full mode does not clip at 4000 chars');
+  assert.ok(fullSingle.text.includes('#6 09:10 assistant'));
+
+  // Paging with small max reconstructs the full body losslessly.
+  const p1 = await records.run('show', { id: '0a1b2c3d', from: 6, to: 6, full: true, max: 2000 });
+  assert.ok(p1.nextOffset > 0 && p1.nextOffset < p1.totalChars);
+  assert.match(p1.text, /Next: chattering show 0a1b2c3d --from 6 --to 6 --full --offset \d+/);
+
+  let cursor = p1.nextOffset;
+  let pages = 1;
+  while (cursor !== null) {
+    const px = await records.run('show', { id: '0a1b2c3d', from: 6, to: 6, full: true, offset: cursor, max: 2000 });
+    assert.match(px.text, /chars \d+–\d+ of \d+/);
+    cursor = px.nextOffset;
+    pages++;
+    assert.ok(pages < 10, 'paging must terminate cleanly');
+  }
+  assert.ok(pages >= 3, 'paged across multiple chunks');
+
+  const pastEnd = await records.run('show', { id: '0a1b2c3d', from: 6, to: 6, full: true, offset: 999999 });
+  assert.match(pastEnd.text, /at\/past end/);
+  assert.equal(pastEnd.nextOffset, null);
 });

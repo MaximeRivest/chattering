@@ -1,6 +1,7 @@
 package app.rockfrog.chattering
 
 import kotlin.math.max
+import kotlin.math.roundToInt
 import android.annotation.SuppressLint
 import android.Manifest
 import android.app.DownloadManager
@@ -19,6 +20,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -49,6 +51,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import rikka.shizuku.Shizuku
 
 class MainActivity : AppCompatActivity() {
     companion object {
@@ -60,6 +63,7 @@ class MainActivity : AppCompatActivity() {
         private const val NOTIFY_PERMISSION_REQUEST = 4109
         private const val MIC_PERMISSION_REQUEST = 4111
         private const val WEB_MIC_PERMISSION_REQUEST = 4112
+        private const val MEETING_MIC_PERMISSION_REQUEST = 4113
     }
 
     // Notifications (design/100, push-ui.js). On Android 13+ the
@@ -126,6 +130,207 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun takeOpen(): String { val how = pendingOpen ?: ""; pendingOpen = null; return how }
     }
+
+    // Dual-track phone call & meeting recorder (MeetingRecorderService, design/117).
+    inner class MeetingBridge {
+        @JavascriptInterface
+        fun status(): String = MeetingRecorderService.statusJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun setAutoRecord(on: Boolean) {
+            runOnUiThread {
+                MeetingRecorderService.setAutoRecordEnabled(this@MainActivity, on)
+                if (on) askBatteryOnce()
+                tellPageMeetingStatus()
+            }
+        }
+
+        @JavascriptInterface
+        fun startManual(title: String) {
+            runOnUiThread {
+                val clean = title.trim().ifEmpty { "In-person meeting" }
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    pendingManualMeetingTitle = clean
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MEETING_MIC_PERMISSION_REQUEST)
+                    return@runOnUiThread
+                }
+                askBatteryOnce()
+                MeetingRecorderService.startManual(this@MainActivity, clean)
+            }
+        }
+
+        @JavascriptInterface
+        fun stop() {
+            runOnUiThread { MeetingRecorderService.stopRecording(this@MainActivity, discard = false) }
+        }
+
+        @JavascriptInterface
+        fun discard() {
+            runOnUiThread { MeetingRecorderService.stopRecording(this@MainActivity, discard = true) }
+        }
+
+        @JavascriptInterface
+        fun requestShizukuPermission() {
+            runOnUiThread {
+                try {
+                    if (!Shizuku.pingBinder()) {
+                        openShizuku()
+                        return@runOnUiThread
+                    }
+                    if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                        MeetingRecorderService.startWatcher(this@MainActivity)
+                        MeetingRecorderService.instance?.onShizukuPermissionGranted()
+                        tellPageMeetingStatus()
+                        return@runOnUiThread
+                    }
+                    // Samsung Deep Sleep (DISABLED_UNTIL_USED) hides Shizuku's
+                    // ContentProvider so RequestPermissionActivity crashes after 5s.
+                    // Wake Shizuku via its launcher / App Info instead.
+                    if (MeetingRecorderService.isShizukuSleeping(this@MainActivity)) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Shizuku is in Deep Sleep — open Shizuku once (or remove from Deep sleeping apps), then return to Chattering.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        openShizuku()
+                        return@runOnUiThread
+                    }
+                    Shizuku.requestPermission(MeetingRecorderService.SHIZUKU_PERMISSION_CODE)
+                } catch (_: Throwable) {
+                    openShizuku()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun openShizuku() {
+            runOnUiThread {
+                MeetingRecorderService.ensureWirelessDebuggingOnWifi(this@MainActivity)
+                try {
+                    val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                    if (launch != null) {
+                        startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        return@runOnUiThread
+                    }
+                } catch (_: Throwable) {}
+                // If Shizuku is in Samsung Deep Sleep (DISABLED_UNTIL_USED),
+                // getLaunchIntentForPackage returns null — open its App Info page
+                // or MainActivity directly so the user can wake it.
+                if (MeetingRecorderService.isShizukuInstalled(this@MainActivity)) {
+                    try {
+                        val direct = Intent(Intent.ACTION_MAIN)
+                            .addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setComponent(android.content.ComponentName("moe.shizuku.privileged.api", "moe.shizuku.manager.MainActivity"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(direct)
+                        return@runOnUiThread
+                    } catch (_: Throwable) {}
+                    try {
+                        val settings = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                            .setData(Uri.parse("package:moe.shizuku.privileged.api"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(settings)
+                        return@runOnUiThread
+                    } catch (_: Throwable) {}
+                }
+                Toast.makeText(this@MainActivity, "Install or open Shizuku to enable dual-track call capture.", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun syncServer(origin: String, cookie: String) {
+            MeetingRecorderService.syncPageAuth(this@MainActivity, origin, cookie)
+        }
+
+        @JavascriptInterface
+        fun pendingSpool(): String = MeetingRecorderService.listPendingSpoolJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun readSpoolPcm(localId: String, pcmName: String): String =
+            MeetingRecorderService.readSpoolPcmBase64(this@MainActivity, localId, pcmName)
+
+        @JavascriptInterface
+        fun ackSpoolChunk(localId: String, metaName: String, pcmName: String) {
+            MeetingRecorderService.ackSpoolChunk(this@MainActivity, localId, metaName, pcmName)
+        }
+
+        @JavascriptInterface
+        fun setSpoolRemoteId(localId: String, remoteId: String) {
+            MeetingRecorderService.setSpoolRemoteId(this@MainActivity, localId, remoteId)
+        }
+
+        @JavascriptInterface
+        fun ackSpoolDone(localId: String) {
+            MeetingRecorderService.ackSpoolSessionDone(this@MainActivity, localId)
+            tellPageMeetingStatus()
+        }
+
+        @JavascriptInterface
+        fun kickUpload() {
+            MeetingRecorderService.instance?.kickUploadQueue(force = true)
+        }
+    }
+
+    // Opt-in Android notification listener bridge (SignalNotifListener, design/118).
+    private inner class SignalsBridge {
+        @JavascriptInterface
+        fun status(): String = SignalNotifListener.statusJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun openSettings() {
+            runOnUiThread {
+                try { SignalNotifListener.openPermissionSettings(this@MainActivity) } catch (_: Throwable) {}
+            }
+        }
+
+        @JavascriptInterface
+        fun setFilter(enabled: Boolean, mode: String, packagesJson: String) {
+            val list = mutableListOf<String>()
+            try {
+                val arr = org.json.JSONArray(packagesJson)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) list.add(v)
+                }
+            } catch (_: Throwable) {}
+            SignalNotifListener.setFilter(this@MainActivity, enabled, mode, list)
+        }
+
+        @JavascriptInterface
+        fun drainSpool(): String = SignalNotifListener.drainSpoolJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun ackSpool(filesJson: String) {
+            val list = mutableListOf<String>()
+            try {
+                val arr = org.json.JSONArray(filesJson)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) list.add(v)
+                }
+            } catch (_: Throwable) {}
+            SignalNotifListener.ackSpoolFiles(this@MainActivity, list)
+        }
+    }
+
+    @Volatile private var pendingManualMeetingTitle: String? = null
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == MeetingRecorderService.SHIZUKU_PERMISSION_CODE) {
+            runOnUiThread {
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    MeetingRecorderService.startWatcher(this)
+                    MeetingRecorderService.instance?.onShizukuPermissionGranted()
+                }
+                tellPageMeetingStatus()
+            }
+        }
+    }
+
+    private fun tellPageMeetingStatus() {
+        if (!::web.isInitialized) return
+        val status = MeetingRecorderService.statusJson(this)
+        PageCall.run(web, "w.chatteringPhoneMeetingStatus&&w.chatteringPhoneMeetingStatus($status)")
+    }
     @Volatile var pageReady = false; private set
     @Volatile private var pendingOpen: String? = null
     @Volatile private var resumed = false
@@ -186,7 +391,31 @@ class MainActivity : AppCompatActivity() {
     private var visibleBarsBeforeFullscreen = 0
     private var barsBehaviorBeforeFullscreen = 0
 
+    private var lastPanelRefresh = -1000L
+
+    // The AINOTE's quick-settings tile asks for one full frame. Do not
+    // change the persistent display mode or reload the WebView.
+    private fun refreshPanel() {
+        if (!isEinkDevice || !hasWindowFocus() || ink.isDrawing()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPanelRefresh < 900L) return
+        lastPanelRefresh = now
+        pendingUndo?.let { web.removeCallbacks(it); pendingUndo = null }
+        try {
+            val manager = getSystemService(Class.forName("android.os.EbookManager"))
+                ?: error("No e-paper service")
+            manager.javaClass.getMethod("sendOneFullFrame").invoke(manager)
+        } catch (e: Exception) {
+            android.util.Log.w("ChatteringInk", "Panel refresh unavailable", e)
+            Toast.makeText(this, "Use the tablet’s Refresh tile or double-tap with two fingers.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     inner class InkBridge {
+        @JavascriptInterface
+        fun refreshScreen() {
+            runOnUiThread { refreshPanel() }
+        }
         @JavascriptInterface
         fun setEnabled(on: Boolean) {
             runOnUiThread {
@@ -232,10 +461,38 @@ class MainActivity : AppCompatActivity() {
             // turned the lasso's dots into a solid line.
             runOnUiThread { ink.setPen(safe, tone.coerceIn(-1, 0xfff), argb) }
         }
+        @JavascriptInterface
+        fun setBrush(pressure: Float, tilt: Float) {
+            if (pressure.isFinite() && tilt.isFinite()) runOnUiThread { ink.setBrush(pressure, tilt) }
+        }
+        @JavascriptInterface
+        fun setForceProfile(light: Float, normal: Float, firm: Float, darkness: Float) {
+            if (light.isFinite() && normal.isFinite() && firm.isFinite() && darkness.isFinite()) {
+                runOnUiThread { ink.setForceProfile(light, normal, firm, darkness) }
+            }
+        }
+        @JavascriptInterface
+        fun setMaterial(flow: Float, flex: Float, angle: Float, load: Float, zoom: Float) {
+            if (flow.isFinite() && flex.isFinite() && angle.isFinite() && load.isFinite() && zoom.isFinite()) {
+                runOnUiThread { ink.setMaterial(flow, flex, angle, load, zoom) }
+            }
+        }
         /** Only while another screen is watching this note. A zero stops previews. */
         @JavascriptInterface
         fun setInkPreview(session: Int) {
-            runOnUiThread { ink.previewSession = session }
+            runOnUiThread {
+                ink.previewSession = session
+                if (session == 0) streamHover(false)
+            }
+        }
+        /** Forward stylus hover & contact pointer updates to the page (from 0.3.21). */
+        @JavascriptInterface
+        fun setCursorActive(on: Boolean) {
+            runOnUiThread {
+                cursorActive = on
+                ink.cursorActive = on
+                if (!on) resetCursorPipe()
+            }
         }
         /** The page's devicePixelRatio: its css pixel in device pixels. */
         @JavascriptInterface
@@ -271,6 +528,24 @@ class MainActivity : AppCompatActivity() {
     // A link or a PDF shared from another app, for the page's reading list (design/111).
     private val share by lazy { ShareIngest(this) }
     private lateinit var ink: InkOverlay
+    private var cursorActive = false
+    // 1-in-flight coalesced IPC queue for live stylus cursor updates so hover
+    // events can never pile up behind slow WebView JS frames on e-ink.
+    private var cursorInFlight = false
+    private var cursorPending = false
+    private var cursorUrgent = false
+    private var pendingCx10 = 0
+    private var pendingCy10 = 0
+    private var pendingCState = "off"
+    private var pendingCErase = false
+    private var lastSentCState = "off"
+    private var cursorSentAt = 0L
+    private var cursorGen = 0
+    private var hoverInsideRegion = false
+    private var unbufferedHover = false
+    private val webAt = IntArray(2)
+    private var webAtMs = 0L
+    private val flushCursor = Runnable { flushPendingCursor() }
     private lateinit var setup: View
     private lateinit var error: TextView
     private lateinit var status: TextView
@@ -344,11 +619,15 @@ class MainActivity : AppCompatActivity() {
             prefs.getString("mode", null) == "anywhere" -> openAnywhere(null, notificationPath(intent))
             saved.isNotEmpty() && prefs.contains("token") -> {
                 mode = "server"
-                openServer(saved, prefs.getString("token", "") ?: "", intent?.getStringExtra(NotifyService.EXTRA_KEY))
+                val openKey = intent?.getStringExtra(NotifyService.EXTRA_KEY)
+                val openRawHash = if (openKey == null) intent?.getStringExtra(NotifyService.EXTRA_URL)?.takeIf { it.startsWith("/#") }?.removePrefix("/") else null
+                openServer(saved, prefs.getString("token", "") ?: "", openKey, openRawHash)
             }
             else -> openAnywhere(null)
         }
         NotifyService.startIfEnabled(this)
+        try { Shizuku.addRequestPermissionResultListener(shizukuPermListener) } catch (_: Throwable) {}
+        MeetingRecorderService.startIfEnabled(this)
         if (intent?.action == FrogCallService.ACTION_OPEN) openedForCall(intent.getStringExtra(FrogCallService.EXTRA_HOW) ?: "start")
         // Started by Share: the page takes it when it has loaded (takeShared).
         share.take(intent)
@@ -364,17 +643,24 @@ class MainActivity : AppCompatActivity() {
         // Shared from another app while open: the loaded page is told (an
         // older page, without the hook, finds it when it next loads).
         if (share.take(intent)) { if (::web.isInitialized) PageCall.run(web, "w.chatteringShared&&w.chatteringShared()"); return }
-        val key = intent?.getStringExtra(NotifyService.EXTRA_KEY) ?: return
+        val key = intent?.getStringExtra(NotifyService.EXTRA_KEY)
+        val urlExtra = intent?.getStringExtra(NotifyService.EXTRA_URL)?.takeIf { it.startsWith("/") && !it.startsWith("//") }
+        if (key == null && urlExtra == null) return
         if (web.visibility != View.VISIBLE) return
         // Through the encrypted link the shell opens it, at the computer the
         // notification came from (anywhere/public/shell.js, openAt).
         if (mode == "anywhere") {
-            val url = intent?.getStringExtra(NotifyService.EXTRA_URL) ?: ("/#" + Uri.encode(key))
+            val url = urlExtra ?: ("/#" + Uri.encode(key!!))
             val home = intent?.getStringExtra(NotifyService.EXTRA_HOME) ?: ""
             web.evaluateJavascript("window.anywhereOpen&&window.anywhereOpen(${JSONObject.quote(home)},${JSONObject.quote(url)})", null)
             return
         }
-        val encoded = Uri.encode(key)
+        if (key == null && urlExtra != null && urlExtra.startsWith("/#")) {
+            val rawHash = urlExtra.removePrefix("/")
+            PageCall.run(web, "w.location.hash=${JSONObject.quote(rawHash)}")
+            return
+        }
+        val encoded = Uri.encode(key!!)
         PageCall.run(web, "w.location.hash='#$encoded'")
     }
 
@@ -383,6 +669,12 @@ class MainActivity : AppCompatActivity() {
         // Focus goes before an app switch animates: the panel overlay must be
         // cleared and handed back now, or its ink shows over the next app.
         if (!hasFocus && ::ink.isInitialized) ink.clearAll()
+        if (!hasFocus) {
+            hoverInsideRegion = false
+            val wasCursor = cursorActive
+            resetCursorPipe()
+            if (wasCursor && ::web.isInitialized) PageCall.run(web, "w.fileInkCursor&&w.fileInkCursor(0,0,'off',false)")
+        }
         if (hasFocus && mode == "anywhere" && ::web.isInitialized) web.evaluateJavascript("window.anywhereAppFocus&&window.anywhereAppFocus()", null)
     }
 
@@ -391,7 +683,11 @@ class MainActivity : AppCompatActivity() {
         resumed = true
         NotifyService.appOnScreen = true
         FrogCallService.onScreen(this)
-        if (::web.isInitialized) web.onResume()
+        MeetingRecorderService.ensureWirelessDebuggingOnWifi(this)
+        if (::web.isInitialized) {
+            web.onResume()
+            tellPageMeetingStatus()
+        }
         if (::listen.isInitialized) listen.onResume()
         if (::mic.isInitialized) mic.onResume()
         // Coming back from background in Anywhere mode: WebView timers were
@@ -409,6 +705,10 @@ class MainActivity : AppCompatActivity() {
         resumed = false
         NotifyService.appOnScreen = false
         if (::ink.isInitialized) ink.clearAll()
+        hoverInsideRegion = false
+        val wasCursor = cursorActive
+        resetCursorPipe()
+        if (wasCursor && ::web.isInitialized) PageCall.run(web, "w.fileInkCursor&&w.fileInkCursor(0,0,'off',false)")
         // In a call with the frog the page goes on behind the screen: its
         // microphone and its voice are the call's (FrogCallService; the
         // bridges skip their pause too). callEnded() pauses it when the
@@ -485,10 +785,90 @@ class MainActivity : AppCompatActivity() {
         status.visibility = View.VISIBLE
     }
 
+    // The MotionEvent overload only unbatches *touch*. On a 45 Hz tablet,
+    // waiting for the next display frame before forwarding hover costs up
+    // to 22 ms. The class overload covers fingers too, so request it only
+    // while pointing over the note for an audience, never for scrolling.
+    private fun streamHover(on: Boolean) {
+        if (Build.VERSION.SDK_INT < 30 || unbufferedHover == on) return
+        unbufferedHover = on
+        ink.requestUnbufferedDispatch(if (on) InputDevice.SOURCE_CLASS_POINTER else InputDevice.SOURCE_CLASS_NONE)
+    }
+
+    private fun resetCursorPipe() {
+        streamHover(false)
+        main.removeCallbacks(flushCursor)
+        cursorGen++
+        cursorInFlight = false
+        cursorPending = false
+        cursorUrgent = false
+        lastSentCState = "off"
+    }
+
+    private fun cancelPendingHover() {
+        if (cursorPending && pendingCState != "down") {
+            main.removeCallbacks(flushCursor)
+            cursorPending = false
+            cursorUrgent = false
+        }
+    }
+
+    private fun queueCursor(x10: Int, y10: Int, state: String, erasing: Boolean, immediate: Boolean = false) {
+        if (!::web.isInitialized || web.visibility != View.VISIBLE) return
+        val now = SystemClock.uptimeMillis()
+        // Watchdog: recover if a WebView ValueCallback was dropped during a stall.
+        if (cursorInFlight && now - cursorSentAt > 1500L) {
+            cursorInFlight = false
+            cursorGen++
+        }
+        val stateChanged = state != lastSentCState
+        pendingCx10 = x10
+        pendingCy10 = y10
+        pendingCState = state
+        pendingCErase = erasing
+        cursorPending = true
+        if (immediate || stateChanged || state == "off") cursorUrgent = true
+        scheduleCursor()
+    }
+
+    private fun scheduleCursor() {
+        if (cursorInFlight || !cursorPending) return
+        val gap = if (ink.previewSession != 0) InkOverlay.MOTION_MS else 20L
+        val wait = if (cursorUrgent) 0L else gap - (SystemClock.uptimeMillis() - cursorSentAt)
+        main.removeCallbacks(flushCursor)
+        if (wait <= 0L) flushPendingCursor() else main.postDelayed(flushCursor, wait)
+    }
+
+    private fun flushPendingCursor() {
+        main.removeCallbacks(flushCursor)
+        if (!cursorPending || cursorInFlight || !::web.isInitialized || web.visibility != View.VISIBLE) return
+        val x10 = pendingCx10
+        val y10 = pendingCy10
+        val state = pendingCState
+        val erasing = pendingCErase
+        cursorPending = false
+        cursorUrgent = false
+        cursorInFlight = true
+        lastSentCState = state
+        cursorSentAt = SystemClock.uptimeMillis()
+        val gen = cursorGen
+        PageCall.run(web, "w.fileInkCursor&&w.fileInkCursor($x10,$y10,'$state',$erasing)") {
+            if (gen != cursorGen) return@run
+            cursorInFlight = false
+            scheduleCursor()
+        }
+    }
+
     private fun configureInk() {
-        ink.onPreview = { session, start, samples ->
+        ink.onStrokeStart = { cancelPendingHover() }
+        ink.onPreview = { gen, session, start, samples, tilt, azimuth ->
             // Only decimal integers produced by InkOverlay, never page text.
-            PageCall.run(web, "w.fileInkPreview&&w.fileInkPreview($session,$start,[$samples])")
+            PageCall.run(web, "w.fileInkPreview&&w.fileInkPreview($session,$start,[$samples],$tilt,$azimuth)") {
+                ink.onPreviewDone(gen)
+            }
+        }
+        ink.onCursor = { x10, y10, state, erasing ->
+            queueCursor(x10, y10, state, erasing, immediate = state == "off")
         }
         ink.listener = InkOverlay.Listener { packed, erase, pen ->
             val safe = packed.replace("'", "")
@@ -526,6 +906,8 @@ class MainActivity : AppCompatActivity() {
         web.addJavascriptInterface(mic, "ChatteringMic")
         web.addJavascriptInterface(NotifyBridge(), "ChatteringNotify")
         web.addJavascriptInterface(CallBridge(), "ChatteringCall")
+        web.addJavascriptInterface(MeetingBridge(), "ChatteringMeetings")
+        web.addJavascriptInterface(SignalsBridge(), "ChatteringSignals")
         web.addJavascriptInterface(AppBridge(), "ChatteringApp")
         web.setDownloadListener { url, userAgent, disposition, mime, _ ->
             downloadMedia(url, userAgent, disposition, mime)
@@ -623,6 +1005,10 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageReady = false
+                cursorActive = false
+                hoverInsideRegion = false
+                if (::ink.isInitialized) ink.cursorActive = false
+                resetCursorPipe()
                 applyReading(false)
                 view?.evaluateJavascript(deviceScript(), null)
             }
@@ -789,6 +1175,17 @@ class MainActivity : AppCompatActivity() {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             NotifyService.setEnabled(this, granted)
             tellPageNotify(granted)
+        } else if (requestCode == MEETING_MIC_PERMISSION_REQUEST) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val title = pendingManualMeetingTitle ?: "In-person meeting"
+            pendingManualMeetingTitle = null
+            if (granted) {
+                askBatteryOnce()
+                MeetingRecorderService.startManual(this, title)
+            } else {
+                Toast.makeText(this, "Microphone permission is required to record in-person meetings.", Toast.LENGTH_LONG).show()
+            }
+            tellPageMeetingStatus()
         }
     }
 
@@ -925,7 +1322,7 @@ class MainActivity : AppCompatActivity() {
      * setup screen with the actual reason; the network callback and onResume
      * retry it on their own once conditions change.
      */
-    private fun openServer(rawBase: String, pin: String, conversationKey: String? = null) {
+    private fun openServer(rawBase: String, pin: String, conversationKey: String? = null, rawHash: String? = null) {
         val base = ServerReach.normalizeBase(rawBase)
         if (base.isEmpty()) { showSetup(); return }
         serverBase = base
@@ -949,7 +1346,11 @@ class MainActivity : AppCompatActivity() {
                 if (generation != connectGeneration) return@probe
                 when (probe.status) {
                     200 -> {
-                        val hash = if (conversationKey != null) "#" + Uri.encode(conversationKey) else ""
+                        val hash = when {
+                            conversationKey != null -> "#" + Uri.encode(conversationKey)
+                            !rawHash.isNullOrEmpty() && rawHash.startsWith("#") -> rawHash
+                            else -> ""
+                        }
                         val target = if (pin.isEmpty()) "$base/$hash" else "$base/?token=$pin$hash"
                         web.loadUrl(target)
                     }
@@ -1013,8 +1414,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (ink.visibility == View.VISIBLE && InkOverlay.isStylusTool(ev.getToolType(ev.actionIndex))) {
-            ink.markStylus()
+        val idx = ev.actionIndex
+        val toolType = ev.getToolType(idx)
+        val stylus = InkOverlay.isStylusTool(toolType)
+        if (stylus && ::ink.isInitialized) {
+            if (ink.visibility == View.VISIBLE) ink.markStylus()
+            val action = ev.actionMasked
+            val webReady = ::web.isInitialized && web.visibility == View.VISIBLE
+            var lx = 0f
+            var ly = 0f
+            var haveLocal = false
+            if (webReady && (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE)) {
+                val now = SystemClock.uptimeMillis()
+                if (action == MotionEvent.ACTION_HOVER_ENTER || now - webAtMs > 500L) {
+                    web.getLocationInWindow(webAt)
+                    webAtMs = now
+                }
+                lx = ev.getX(idx) - webAt[0]
+                ly = ev.getY(idx) - webAt[1]
+                haveLocal = true
+            }
+            val overPaper = haveLocal && ink.region != null && ink.inRegion(lx, ly)
+            streamHover(cursorActive && ink.previewSession != 0 && overPaper)
+            if (cursorActive && webReady) {
+                when (action) {
+                    MotionEvent.ACTION_HOVER_EXIT -> {
+                        queueCursor(0, 0, "off", false, immediate = true)
+                    }
+                    MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                        val cssPx = if (ink.cssPx > 0.25f) ink.cssPx else resources.displayMetrics.density
+                        val x10 = (lx * 10f / cssPx).roundToInt()
+                        val y10 = (ly * 10f / cssPx).roundToInt()
+                        val erasing = toolType == MotionEvent.TOOL_TYPE_ERASER
+                        queueCursor(x10, y10, "hover", erasing, immediate = action == MotionEvent.ACTION_HOVER_ENTER)
+                    }
+                }
+            }
+            // Swallow steady-state 120 Hz stylus hover moves inside the note's
+            // writing area (outside holes/popups/HUD) so Chromium WebView does
+            // not burn CPU hit-testing and firing pointermove/pointerrawupdate
+            // behind our native overlay. Let the first move entering the region
+            // pass once so any prior toolbar :hover clears cleanly.
+            if (action == MotionEvent.ACTION_HOVER_EXIT) {
+                hoverInsideRegion = false
+            } else if (action == MotionEvent.ACTION_HOVER_MOVE && overPaper &&
+                (ink.visibility == View.VISIBLE || cursorActive)) {
+                if (hoverInsideRegion) return true
+                hoverInsideRegion = true
+            } else if (action == MotionEvent.ACTION_HOVER_MOVE) {
+                hoverInsideRegion = false
+            }
         }
         return super.dispatchGenericMotionEvent(ev)
     }
@@ -1032,7 +1481,10 @@ class MainActivity : AppCompatActivity() {
     // quick succession are the AINOTE's own gesture (a full refresh of the
     // e-ink screen), and must not undo. Any touch in that wait cancels it.
     private var pendingUndo: Runnable? = null
-    private val DOUBLE_TAP_MS = 350L
+    private val DOUBLE_TAP_MS = 260L
+    // A finger touch rejected at down (palm or active pen) stays blocked until
+    // lift so it never leaks orphan moves into the WebView once the pen leaves.
+    private var blockingTouch = false
 
     private fun watchTap(ev: MotionEvent) {
         val d = resources.displayMetrics.density
@@ -1056,12 +1508,12 @@ class MainActivity : AppCompatActivity() {
         }
         for (i in 0 until ev.pointerCount) {
             val at = tapDown[ev.getPointerId(i)] ?: continue
-            if (Math.hypot((ev.getX(i) - at[0]).toDouble(), (ev.getY(i) - at[1]).toDouble()) > 20.0 * d) tapBad = true
+            if (Math.hypot((ev.getX(i) - at[0]).toDouble(), (ev.getY(i) - at[1]).toDouble()) > 26.0 * d) tapBad = true
         }
         if (ev.actionMasked == MotionEvent.ACTION_UP) {
             // A pen touching meanwhile is in this same stream (marked bad above);
             // a pen only hovering, held in the tapping hand, does not count.
-            val ok = !tapBad && ev.eventTime - tapT0 <= 400 && (tapMax == 2 || tapMax == 3) && !ink.isDrawing()
+            val ok = !tapBad && ev.eventTime - tapT0 <= 500 && (tapMax == 2 || tapMax == 3) && !ink.isDrawing()
             tapDown.clear()
             if (ok && tapMax == 3) PageCall.run(web, "w.fileInkGesture&&w.fileInkGesture('redo')")
             if (ok && tapMax == 2) {
@@ -1073,6 +1525,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) streamHover(false)
         if (ink.visibility != View.VISIBLE) return super.dispatchTouchEvent(ev)
         watchTap(ev)
         var stylus = false
@@ -1100,18 +1553,41 @@ class MainActivity : AppCompatActivity() {
         } finally {
             local.recycle()
         }
-        val finger = ev.getToolType(ev.actionIndex) == MotionEvent.TOOL_TYPE_FINGER
-                || ev.getToolType(ev.actionIndex) == MotionEvent.TOOL_TYPE_UNKNOWN
-        if (finger && (ink.isDrawing() || SystemClock.uptimeMillis() - ink.lastStylusMs < 1500)) {
-            return true
+        val idx = ev.actionIndex
+        val finger = ev.getToolType(idx) == MotionEvent.TOOL_TYPE_FINGER
+                || ev.getToolType(idx) == MotionEvent.TOOL_TYPE_UNKNOWN
+        if (finger) {
+            val d = resources.displayMetrics.density
+            val since = SystemClock.uptimeMillis() - ink.lastStylusMs
+            val palm = ev.getTouchMajor(idx) > 46f * d
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // Active pen/hover keeps all fingers out (220 ms lets a
+                    // deliberate pan follow a stroke immediately on an infinite
+                    // canvas); palm-sized contacts stay blocked much longer.
+                    blockingTouch = ink.isDrawing() || since < 220L || (palm && since < 1500L)
+                    if (blockingTouch) return true
+                    // A finger pans/zooms the canvas: the pen's fixed overlay copy goes first.
+                    ink.wipeNow()
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (blockingTouch || ink.isDrawing() || since < 220L) return true
+                    ink.wipeNow()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (blockingTouch) { blockingTouch = false; return true }
+                }
+                else -> {
+                    if (blockingTouch || ink.isDrawing()) return true
+                }
+            }
         }
-        // A finger scrolls the page: the pen's copy, fixed on the panel, goes first.
-        if (finger && ev.actionMasked == MotionEvent.ACTION_DOWN) ink.wipeNow()
         return super.dispatchTouchEvent(ev)
     }
 
     override fun onDestroy() {
         if (current === this) current = null
+        try { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) } catch (_: Throwable) {}
         // No page, no call: its microphone and voice were the page's. (Not
         // on a recreation for a changed setting: the new page takes it up.)
         if (isFinishing && FrogCallService.onCall) FrogCallService.hangUp(this)

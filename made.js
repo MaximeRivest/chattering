@@ -47,7 +47,7 @@ const KINDS = [
   ['web', /\.(html?|svg)$/i],
   ['image', /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i],
   ['video', /\.(mp4|webm|mov|mkv)$/i],
-  ['audio', /\.(wav|mp3|ogg|m4a|flac)$/i],
+  ['audio', /\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|weba)$/i],
   ['pdf', /\.pdf$/i],
   ['data', /\.(csv|tsv|jsonl|parquet|xlsx?|sqlite|db)$/i],
 ];
@@ -199,9 +199,17 @@ function createMade(deps) {
   // One agent: its analysis from the cache, or worked out now.
   async function agentPart(service, agent, index, keys) {
     let stat;
-    try { stat = await fsp.stat(agent.session); } catch { return { sub: null, source: null, warning: `${agent.title}: its conversation file is gone` }; }
-    const signature = service.agentSignature(agent.session, stat);
-    const hit = agentCache.get(agent.session);
+    const cacheSession = agent.session || agent.key;
+    const sigSessions = Array.isArray(agent.sessions) && agent.sessions.length ? agent.sessions : cacheSession;
+    if (agent.session) {
+      try { stat = await fsp.stat(agent.session); } catch { return { sub: null, source: null, warning: `${agent.title}: its conversation file is gone` }; }
+    } else if (deps.statAgent) {
+      stat = await deps.statAgent(agent);
+    } else {
+      return { sub: null, source: null, warning: `${agent.title}: its conversation file is gone` };
+    }
+    const signature = service.agentSignature(sigSessions, stat);
+    const hit = agentCache.get(cacheSession);
     if (hit && hit.signature === signature) return { ...hit.part, source: hit.part.source && { ...hit.part.source, agent: index } };
     const input = await deps.input(agent, keys);
     let sub = null;
@@ -211,8 +219,9 @@ function createMade(deps) {
       sub = { root: a.root, base: a.base, head: a.head, coverage: a.coverage, files: a.files, artifacts: a.artifacts, otherFiles: a.otherFiles,
         exclusions: a.exclusions, warnings: a.warnings, steps: a.steps.map(({ call, tool, start, end, before, after, failed }) => ({ call, tool, start, end, before, after, failed, taskFiles: [] })) };
     }
-    const part = { sub, source: input ? { agent: index, cwd: input.cwd, tools: input.tools.filter(t => ['bash', 'shell'].includes(t.name)) } : null };
-    agentCache.set(agent.session, { signature, part });
+    const shellNames = new Set(['bash', 'shell', 'run_command', 'exec_command', 'shell_command', 'local_shell']);
+    const part = { sub, source: input ? { agent: index, cwd: input.cwd, tools: input.tools.filter(t => shellNames.has(String(t.name || '').toLowerCase())) } : null };
+    agentCache.set(cacheSession, { signature, part });
     return part;
   }
 

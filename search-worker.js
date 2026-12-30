@@ -99,6 +99,7 @@ async function run({ op, args = {} }) {
     try { return ftsCheck(db); } finally { db.close(); }
   }
   if (op === 'repair') return repair();
+  if (op === 'close') { resetReader(); return { closed: true }; }
   throw new Error('unknown search worker operation: ' + op);
 }
 
@@ -122,6 +123,7 @@ async function repair() {
     db.exec("INSERT INTO units_fts(units_fts) VALUES ('optimize')");
     const check = ftsCheck(db);
     resetReader();
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {}
     return { ...check, units: total, ms: Date.now() - t0 };
   } finally { db.close(); }
 }

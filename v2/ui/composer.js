@@ -220,6 +220,68 @@ export function findNextSnipStop(value, from = 0, to = null) {
   return scan(from, typeof to === 'number' ? to : str.length) || scan(0, str.length);
 }
 
+// Detect `@...` file/folder trigger immediately before a collapsed caret.
+// Supports long paths (up to 300 chars), punctuation boundaries, and quoted
+// paths with spaces (`@"my folder/file.js`), while ignoring emails (`a@b.com`).
+export function mentionQueryAt(value, selectionStart, selectionEnd = selectionStart) {
+  if (selectionStart !== selectionEnd) return null;
+  const before = String(value || '').slice(0, selectionStart);
+  const qm = /(?:^|[\s(\["'«—,])@("[^"\n@]{0,300}"?)$/.exec(before);
+  if (qm) {
+    const raw = qm[1];
+    const query = raw.replace(/^"/, '').replace(/"$/, '');
+    return { start: selectionStart - raw.length - 1, end: selectionStart, query, quoted: true };
+  }
+  const m = /(?:^|[\s(\["'«—,])@([^\s@]{0,300})$/.exec(before);
+  if (!m) return null;
+  const query = m[1];
+  return { start: selectionStart - query.length - 1, end: selectionStart, query, quoted: false };
+}
+
+export function formatMentionPathToken(relPath, isDir = false) {
+  let p = String(relPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (isDir && p) p += '/';
+  if (!p) return '@';
+  return /[\s"\\]/.test(p) ? `@"${p.replace(/"/g, '')}` : `@${p}`;
+}
+
+export function renderHighlightedSlice(text, hlIndices, sliceOffset = 0) {
+  const s = String(text || '');
+  if (!s) return '';
+  if (!Array.isArray(hlIndices) || !hlIndices.length) return esc(s);
+  const hitSet = new Set();
+  for (const idx of hlIndices) {
+    const local = idx - sliceOffset;
+    if (local >= 0 && local < s.length) hitSet.add(local);
+  }
+  if (!hitSet.size) return esc(s);
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (hitSet.has(i)) {
+      let j = i + 1;
+      while (j < s.length && hitSet.has(j)) j++;
+      out += `<mark class="mention-hl">${esc(s.slice(i, j))}</mark>`;
+      i = j;
+    } else {
+      let j = i + 1;
+      while (j < s.length && !hitSet.has(j)) j++;
+      out += esc(s.slice(i, j));
+      i = j;
+    }
+  }
+  return out;
+}
+
+function fmtCompactTokens(tok) {
+  const n = Number(tok) || 0;
+  if (n <= 0) return '';
+  if (n >= 100000) return `~${Math.round(n / 1000)}K`;
+  if (n >= 10000) return `~${Math.round(n / 1000)}K`;
+  if (n >= 1000) return `~${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`;
+  return `~${n}`;
+}
+
 export function formatTargetLabel(store, t) {
   const conn = (store.agents || []).find(c => c.agentId === t.agentId && (c.account || 'default') === (t.accountId || 'default'));
   const prefix = conn && conn.account && conn.account !== 'default' ? `${conn.accountLabel} · ` : '';
@@ -260,17 +322,36 @@ export class ComposerController {
     onOpenTree = null,
     onOpenFiles = null,
     onOpenDiff = null,
+    onOpenGoalModal = null,
+    onOpenComputeGraphModal = null,
+    onOpenComputeGraphStudio = null,
     wireSpeech = null,
+    getSpeechTarget = null,
+    onBeforeSubmit = null,
     getSnippetTrigger = null,
     onOpenSnippetForm = null,
     initialParts = [],
     allowDestinationToggle = false,
     hasLiveStrip = false,
+    onFork = null,
+    onRequestTuck = null,
+    onRequestExpand = null,
+    onMetaChange = null,
+    getAutoTuck = null,
+    onToggleAutoTuck = null,
   } = {}) {
     this.hostEl = hostEl;
     this.store = store;
     this.compact = compact;
     this.hasLiveStrip = !!hasLiveStrip;
+    this.onFork = typeof onFork === 'function' ? onFork : null;
+    this.onRequestTuck = typeof onRequestTuck === 'function' ? onRequestTuck : null;
+    this.onRequestExpand = typeof onRequestExpand === 'function' ? onRequestExpand : null;
+    this.onMetaChange = typeof onMetaChange === 'function' ? onMetaChange : null;
+    this.getAutoTuck = typeof getAutoTuck === 'function' ? getAutoTuck : null;
+    this.onToggleAutoTuck = typeof onToggleAutoTuck === 'function' ? onToggleAutoTuck : null;
+    this._lastUsageInfo = { text: '', shortText: '', title: '', warn: false, clickable: false };
+    this._boxResizeObserver = null;
     this.onInspectPart = onInspectPart;
     this.onInspectImage = onInspectImage;
     this.onFocusChange = onFocusChange;
@@ -282,7 +363,12 @@ export class ComposerController {
     this.onOpenTree = onOpenTree;
     this.onOpenFiles = onOpenFiles;
     this.onOpenDiff = onOpenDiff;
+    this.onOpenGoalModal = onOpenGoalModal;
+    this.onOpenComputeGraphModal = onOpenComputeGraphModal;
+    this.onOpenComputeGraphStudio = onOpenComputeGraphStudio;
     this.wireSpeech = wireSpeech;
+    this.getSpeechTarget = typeof getSpeechTarget === 'function' ? getSpeechTarget : null;
+    this.onBeforeSubmit = typeof onBeforeSubmit === 'function' ? onBeforeSubmit : null;
     this.getSnippetTrigger = typeof getSnippetTrigger === 'function' ? getSnippetTrigger : null;
     this.onOpenSnippetForm = typeof onOpenSnippetForm === 'function' ? onOpenSnippetForm : null;
     this.allowDestinationToggle = allowDestinationToggle;
@@ -296,7 +382,24 @@ export class ComposerController {
     this.pickerFilter = '';
     this.mentionOpen = false;
     this.mentionItems = [];
+    this.mentionRows = [];
+    this.mentionData = null;
+    this.mentionSel = 0;
+    this.mentionQuery = '';
     this.mentionRange = null;
+    this.mentionDir = undefined;
+    this.mentionFilter = '';
+    this._mentionSeq = 0;
+    this._mentionTimer = null;
+    this._mentionAbort = null;
+    this._mentionCache = new Map();
+    this._mentionPending = new Set();
+    this._mentionCancelled = new Set();
+    this._mentionPickedCount = 0;
+    this._mentionJustToggled = false;
+    this._mentionLoading = false;
+    this._mentionBatchBusy = false;
+    this._suppressMentionInput = false;
     this.snippetOpen = false;
     this.snippetDetached = false;
     this.snippetItems = [];
@@ -322,6 +425,14 @@ export class ComposerController {
   _renderShell() {
     this.hostEl.innerHTML = `
       <div class="composer-box" data-composer-box>
+        ${!this.compact && this.onRequestTuck ? `
+          <div class="v2-composer-handle" data-composer-handle title="Click or drag down to tuck prompt box while reading">
+            <span class="v2-composer-grab" aria-hidden="true"></span>
+            <button type="button" class="v2-composer-tuck-btn" data-composer-tuck aria-label="Hide prompt box while reading" title="Hide prompt box while reading">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+          </div>
+        ` : ''}
         ${this.allowDestinationToggle ? `
           <div class="composer-banner" data-ask-dest-bar>
             <span>Send to:</span>
@@ -349,16 +460,20 @@ export class ComposerController {
                 </div>
                 <button type="button" data-ctx-btn hidden title="Inspect and attach background knowledge">Context</button>
                 <button type="button" data-tools-inspect-ctx hidden title="Open Trace Studio: sections, context growth, and exact provider wire payload (Shift+X)">Trace &amp; wire inspector</button>
-                <button type="button" data-attach-btn title="Attach an image">Attach image</button>
+                <button type="button" data-attach-btn title="Attach an image or file">Attach file / image</button>
                 <button type="button" data-tools-snippets title="Insert a saved snippet (;; or Alt+;)">Snippets</button>
+                <button type="button" data-tools-goal hidden title="Start an autonomous goal (/goal)">◎ Start a goal…</button>
+                <button type="button" data-tools-cg-studio hidden title="Open Compute Graph Studio (/graph open)">❖ Compute Graph Studio</button>
+                <button type="button" data-tools-cg hidden title="Build a verified artifact with Compute Graph (/graph)">❖ New Compute Graph…</button>
                 <button type="button" data-tools-tree hidden title="Open the conversation tree (Shift+T)">Conversation tree</button>
                 <button type="button" data-tools-files hidden title="Browse workspace files beside chat (Ctrl+B)">Workspace files</button>
                 <button type="button" data-tools-diff hidden title="Inspect git changes">Git diff</button>
                 <button type="button" data-tools-compact hidden title="Summarize older messages (/compact)">Compact conversation</button>
+                <button type="button" data-tools-autotuck hidden title="Automatically tuck the prompt box into a corner pill while reading">Auto-tuck prompt while reading</button>
                 <button type="button" data-tools-live-term hidden title="Open this agent’s interactive screen inside Chattering">Continue in agent’s own screen</button>
               </div>
             </details>
-            <input type="file" accept="image/*" multiple hidden data-file-input />
+            <input type="file" multiple hidden data-file-input />
             <button type="button" class="agent-mic v2-mic-btn" data-mic-btn hidden title="Start / stop dictation" aria-label="Start dictation" aria-pressed="false">
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="12" rx="4"></rect><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3M8 22h8"></path></svg>
             </button>
@@ -413,13 +528,15 @@ export class ComposerController {
           </div>
           <div class="picker-list" data-picker-list></div>
         </div>
-        <div class="mention-popover" data-mention hidden></div>
+        <div class="mention-popover" data-mention hidden role="listbox" aria-label="Workspace files and folders"></div>
         <div class="snippet-popover" data-snippet hidden role="listbox" aria-label="Snippets"></div>
       </div>
     `;
 
     this.el = {
       box: this.hostEl.querySelector('[data-composer-box]'),
+      composerHandle: this.hostEl.querySelector('[data-composer-handle]'),
+      composerTuckBtn: this.hostEl.querySelector('[data-composer-tuck]'),
       branchBanner: this.hostEl.querySelector('[data-branch-banner]'),
       branchText: this.hostEl.querySelector('[data-branch-text]'),
       clearBranch: this.hostEl.querySelector('[data-clear-branch]'),
@@ -433,10 +550,14 @@ export class ComposerController {
       toolsInspectCtx: this.hostEl.querySelector('[data-tools-inspect-ctx]'),
       attachBtn: this.hostEl.querySelector('[data-attach-btn]'),
       toolsSnippets: this.hostEl.querySelector('[data-tools-snippets]'),
+      toolsGoal: this.hostEl.querySelector('[data-tools-goal]'),
+      toolsCgStudio: this.hostEl.querySelector('[data-tools-cg-studio]'),
+      toolsCg: this.hostEl.querySelector('[data-tools-cg]'),
       toolsTree: this.hostEl.querySelector('[data-tools-tree]'),
       toolsFiles: this.hostEl.querySelector('[data-tools-files]'),
       toolsDiff: this.hostEl.querySelector('[data-tools-diff]'),
       toolsCompact: this.hostEl.querySelector('[data-tools-compact]'),
+      toolsAutoTuck: this.hostEl.querySelector('[data-tools-autotuck]'),
       toolsLiveTerm: this.hostEl.querySelector('[data-tools-live-term]'),
       fileInput: this.hostEl.querySelector('[data-file-input]'),
       micBtn: this.hostEl.querySelector('[data-mic-btn]'),
@@ -480,23 +601,25 @@ export class ComposerController {
   closeTransient() {
     if (this.openPop) { this._setOpenPop(null); return true; }
     if (this.el.toolsDetails && this.el.toolsDetails.open) { this.el.toolsDetails.open = false; return true; }
-    if (this.mentionOpen) { this._closeMention(); return true; }
+    if (this.mentionOpen) { this._finishMention({ stripTrigger: this._mentionPickedCount > 0 }); return true; }
     if (this.snippetOpen) { this._closeSnippets({ silent: true }); return true; }
     return false;
   }
 
   _bindEvents() {
     this._onDocClick = e => {
-      if (this.openPop && !this.el.box.contains(e.target)) {
+      const pathNodes = typeof e.composedPath === 'function' ? e.composedPath() : null;
+      const insideBox = pathNodes ? pathNodes.includes(this.el.box) : this.el.box.contains(e.target);
+      if (this.openPop && !insideBox) {
         this._setOpenPop(null);
       }
       if (this.el.toolsDetails && this.el.toolsDetails.open && !this.el.toolsDetails.contains(e.target)) {
         this.el.toolsDetails.open = false;
       }
-      if (this.mentionOpen && !this.el.box.contains(e.target)) {
-        this._closeMention();
+      if (this.mentionOpen && !insideBox && (!e.target || e.target.isConnected)) {
+        this._finishMention({ stripTrigger: this._mentionPickedCount > 0 });
       }
-      if (this.snippetOpen && !this.el.box.contains(e.target)) {
+      if (this.snippetOpen && !insideBox) {
         this._closeSnippets({ silent: true });
       }
     };
@@ -536,10 +659,80 @@ export class ComposerController {
 
     this.el.pickerSearch.addEventListener('input', () => {
       this.pickerFilter = this.el.pickerSearch.value;
+      this._pickerFocusIdx = 0;
       this._renderPicker();
     });
 
+    this.el.pickerSearch.addEventListener('keydown', async e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this._setOpenPop(null);
+        this.focus();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onToast('Refreshing models & quotas…');
+        await this.store.refreshAgents(true);
+        this._renderPicker();
+        return;
+      }
+      const rows = Array.from(this.el.pickerList.querySelectorAll('.picker-model-row'));
+      if (!rows.length) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        const cur = Number.isInteger(this._pickerFocusIdx) ? this._pickerFocusIdx : -1;
+        const next = e.key === 'ArrowDown'
+          ? (cur + 1) % rows.length
+          : (cur <= 0 ? rows.length - 1 : cur - 1);
+        this._pickerFocusIdx = next;
+        rows.forEach((r, idx) => r.classList.toggle('is-focused', idx === next));
+        rows[next].scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = Number.isInteger(this._pickerFocusIdx) && this._pickerFocusIdx >= 0 && this._pickerFocusIdx < rows.length
+          ? this._pickerFocusIdx
+          : 0;
+        const row = rows[idx];
+        if (!row) return;
+        const target = {
+          agentId: row.dataset.agentId,
+          accountId: row.dataset.accountId || 'default',
+          modelId: row.dataset.modelId,
+          modelLabel: row.dataset.modelLabel,
+        };
+        if (e.shiftKey) {
+          const cur = [...(this.store.selectedTargets || [])];
+          const found = cur.findIndex(t => this._sameTarget(t, target));
+          if (found >= 0) { if (cur.length > 1) cur.splice(found, 1); }
+          else cur.push(target);
+          this.store.selectedTargets = cur;
+        } else {
+          this.store.selectedTargets = [target];
+          this._setOpenPop(null);
+          this.focus();
+        }
+        this.store.savePreferences('targets');
+        this._reconcileAccessForTargets();
+        this.sync();
+        if (this.openPop === 'picker') this._renderPicker();
+      }
+    });
+
     this.el.pickerList.addEventListener('click', e => {
+      const moreBtn = e.target.closest('[data-picker-expand]');
+      if (moreBtn) {
+        if (!this._expandedGroups) this._expandedGroups = new Set();
+        this._expandedGroups.add(moreBtn.dataset.pickerExpand);
+        this._renderPicker();
+        return;
+      }
       const check = e.target.closest('input[type="checkbox"]');
       const row = e.target.closest('[data-pick-key]');
       if (!row) return;
@@ -616,6 +809,69 @@ export class ComposerController {
       });
     }
 
+    if (this.onToggleAutoTuck && !this.compact && this.el.toolsAutoTuck) {
+      this.el.toolsAutoTuck.hidden = false;
+      this.el.toolsAutoTuck.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onToggleAutoTuck();
+        this.sync();
+      });
+    }
+
+    if (this.el.composerTuckBtn && this.onRequestTuck) {
+      this.el.composerTuckBtn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onRequestTuck({ manual: true });
+      });
+    }
+    if (this.el.composerHandle && this.onRequestTuck) {
+      let startY = null;
+      this.el.composerHandle.addEventListener('pointerdown', e => {
+        if (e.target && e.target.closest && e.target.closest('[data-composer-tuck]')) return;
+        startY = e.clientY;
+        try { this.el.composerHandle.setPointerCapture(e.pointerId); } catch {}
+      });
+      this.el.composerHandle.addEventListener('pointerup', e => {
+        if (startY === null) return;
+        const dy = e.clientY - startY;
+        startY = null;
+        if (dy > 18 || Math.abs(dy) < 8) {
+          this.onRequestTuck({ manual: true });
+        }
+      });
+      this.el.composerHandle.addEventListener('pointercancel', () => { startY = null; });
+    }
+
+    if (this.el.box && typeof ResizeObserver !== 'undefined') {
+      this._boxResizeObserver = new ResizeObserver(() => this._syncUsageMeterText());
+      this._boxResizeObserver.observe(this.el.box);
+    }
+
+    if (this.onOpenGoalModal && !this.compact && this.el.toolsGoal) {
+      this.el.toolsGoal.hidden = false;
+      this.el.toolsGoal.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenGoalModal('');
+      });
+    }
+
+    if (this.onOpenComputeGraphStudio && !this.compact && this.el.toolsCgStudio) {
+      this.el.toolsCgStudio.hidden = false;
+      this.el.toolsCgStudio.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenComputeGraphStudio(null);
+      });
+    }
+
+    if (this.onOpenComputeGraphModal && !this.compact && this.el.toolsCg) {
+      this.el.toolsCg.hidden = false;
+      this.el.toolsCg.addEventListener('click', () => {
+        if (this.el.toolsDetails) this.el.toolsDetails.open = false;
+        this.onOpenComputeGraphModal(String((this.el.input && this.el.input.value) || '').trim());
+      });
+    }
+
     if (this.onOpenTree && !this.compact) {
       this.el.toolsTree.hidden = false;
       this.el.toolsTree.addEventListener('click', () => {
@@ -665,7 +921,7 @@ export class ComposerController {
     if (typeof this.wireSpeech === 'function') {
       try {
         this.el.micBtn.hidden = false;
-        this.wireSpeech(this.el.input, this.el.micBtn, () => this._autoGrow());
+        this.wireSpeech(this.el.input, this.el.micBtn, () => this._autoGrow(), this.getSpeechTarget);
       } catch {
         this.el.micBtn.hidden = true;
       }
@@ -704,12 +960,16 @@ export class ComposerController {
     this.el.input.addEventListener('input', () => {
       this._lastAutoChip = null;
       this._autoGrow();
+      this._emitMeta();
+      if (this._suppressMentionInput) return;
+      this._mentionJustToggled = false;
       if (this._checkSnippets()) return;
       this._checkMention();
     });
 
     this.el.input.addEventListener('click', () => {
       if (this.snippetOpen && !this.snippetDetached) this._checkSnippets();
+      if (this.mentionOpen) this._checkMention();
     });
 
     this.el.input.addEventListener('focus', () => {
@@ -757,10 +1017,23 @@ export class ComposerController {
           return;
         }
       }
+      if (this.mentionOpen && this._handleMentionKeydown(e)) {
+        return;
+      }
       if (e.key === 'Escape') {
         if (this.openPop) { this._setOpenPop(null); e.preventDefault(); return; }
         if (this.el.toolsDetails && this.el.toolsDetails.open) { this.el.toolsDetails.open = false; e.preventDefault(); return; }
-        if (this.mentionOpen) { this._closeMention(); e.preventDefault(); return; }
+        if (this.mentionOpen) {
+          this._finishMention({ stripTrigger: this._mentionPickedCount > 0 });
+          e.preventDefault();
+          return;
+        }
+        if (!this.compact && this.onRequestTuck && this.store.activeConvId && !this.el.input.value.trim()) {
+          e.preventDefault();
+          this.el.input.blur();
+          this.onRequestTuck({ manual: true });
+          return;
+        }
       }
       if (e.key === 'Tab' && e.shiftKey) {
         e.preventDefault();
@@ -770,17 +1043,20 @@ export class ComposerController {
         this.sync();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'm' || e.key === 'M')) {
+        const mic = this.el.micBtn;
+        if (mic && !mic.hidden && !mic.disabled) {
+          e.preventDefault();
+          mic.click();
+          return;
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         this.submit();
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey) {
-        if (this.mentionOpen && this.mentionItems.length) {
-          e.preventDefault();
-          this._pickMention(this.mentionItems[0]);
-          return;
-        }
         // Touch keyboards have no Shift+Enter: keep Return = newline (matches v1).
         if (isTouchKeyboardDevice()) return;
         e.preventDefault();
@@ -829,16 +1105,16 @@ export class ComposerController {
     });
     this.el.box.addEventListener('drop', e => {
       this.el.box.classList.remove('is-dragover');
-      const imgs = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter(looksLikeImageFile);
-      if (!imgs.length) return;
+      const all = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+      if (!all.length) return;
       e.preventDefault();
-      this.addImageFiles(imgs);
+      this.addDroppedFiles(all);
     });
 
     this.el.fileInput.addEventListener('change', () => {
       const picked = Array.from(this.el.fileInput.files || []);
       this.el.fileInput.value = '';
-      if (picked.length) this.addImageFiles(picked);
+      if (picked.length) this.addDroppedFiles(picked);
     });
 
     this.el.chips.addEventListener('click', e => {
@@ -849,10 +1125,16 @@ export class ComposerController {
       }
       const rm = e.target.closest('[data-rm-part]');
       if (rm) {
-        if (this._lastAutoChip && this._lastAutoChip.partId === rm.dataset.rmPart) this._lastAutoChip = null;
-        this.parts = this.parts.filter(p => p.id !== rm.dataset.rmPart);
+        const partId = rm.dataset.rmPart;
+        const removed = this.parts.find(p => p.id === partId);
+        if (this._lastAutoChip && this._lastAutoChip.partId === partId) this._lastAutoChip = null;
+        this.parts = this.parts.filter(p => p.id !== partId);
+        if (removed && typeof removed.onRemove === 'function') {
+          try { removed.onRemove(removed); } catch {}
+        }
         this._renderChips();
         this.sync();
+        if (this.mentionOpen) this._renderMention();
         return;
       }
       const rmImg = e.target.closest('[data-rm-img]');
@@ -860,6 +1142,7 @@ export class ComposerController {
         this.images = this.images.filter(i => i.id !== rmImg.dataset.rmImg);
         this._renderChips();
         this.sync();
+        if (this.mentionOpen) this._renderMention();
         return;
       }
       const imgInspect = e.target.closest('[data-inspect-img]');
@@ -869,16 +1152,108 @@ export class ComposerController {
         return;
       }
       const lbl = e.target.closest('[data-inspect-part]');
-      if (lbl && this.onInspectPart) {
+      if (lbl) {
         const part = this.parts.find(p => p.id === lbl.dataset.inspectPart);
-        if (part) this.onInspectPart(part);
+        if (part && typeof part.onClick === 'function') {
+          part.onClick(part);
+        } else if (part && this.onInspectPart) {
+          this.onInspectPart(part);
+        }
       }
     });
 
+    this.el.mention.addEventListener('mousedown', e => {
+      // Keep focus on the textarea while interacting with folders, breadcrumbs, and checkboxes.
+      e.preventDefault();
+    });
+
     this.el.mention.addEventListener('click', e => {
+      e.stopPropagation();
+      const doneBtn = e.target.closest('[data-mention-done]');
+      if (doneBtn) {
+        this._finishMention({ stripTrigger: true });
+        return;
+      }
+      const filterBtn = e.target.closest('[data-mention-filter]');
+      if (filterBtn) {
+        const nextFilter = filterBtn.dataset.mentionFilter || '';
+        this.mentionFilter = this.mentionFilter === nextFilter ? '' : nextFilter;
+        this.mentionSel = 0;
+        this._mentionJustToggled = false;
+        this._fetchMention({ immediate: true });
+        return;
+      }
+      const attachModBtn = e.target.closest('[data-mention-attach-modified]');
+      if (attachModBtn) {
+        this._attachBatchFiles({ modified: true }, { closeAfter: false, label: 'modified files' });
+        return;
+      }
+      const attachPatBtn = e.target.closest('[data-mention-attach-pattern]');
+      if (attachPatBtn) {
+        const paths = (this.mentionData && Array.isArray(this.mentionData.attachablePaths)) ? this.mentionData.attachablePaths : [];
+        if (paths.length) {
+          this._attachBatchFiles({ paths }, { closeAfter: false, label: this.mentionQuery || 'matching files' });
+        }
+        return;
+      }
+      const attachRecBtn = e.target.closest('[data-mention-attach-dir-recursive]');
+      if (attachRecBtn) {
+        const dirPath = attachRecBtn.dataset.mentionAttachDirRecursive || '';
+        if (dirPath) {
+          this._attachBatchFiles({ dir: dirPath, recursive: true }, { closeAfter: false, label: dirPath + '/ (all subfolders)' });
+        }
+        return;
+      }
+      const crumbBtn = e.target.closest('[data-mention-crumb]');
+      if (crumbBtn) {
+        this._navigateToDir(crumbBtn.dataset.mentionCrumb || '');
+        return;
+      }
+      const upBtn = e.target.closest('[data-mention-up]');
+      if (upBtn) {
+        this._stepUpDir();
+        return;
+      }
+      const cfBtn = e.target.closest('[data-mention-cf]');
+      if (cfBtn) {
+        this._jumpMentionToContextFinder();
+        return;
+      }
+      const folderAddBtn = e.target.closest('[data-mention-add-dir]');
+      if (folderAddBtn) {
+        const dirPath = folderAddBtn.dataset.mentionAddDir || '';
+        if (dirPath) this._attachBatchFiles({ dir: dirPath }, { closeAfter: false, label: dirPath + '/' });
+        return;
+      }
+      const dirBtn = e.target.closest('[data-mention-dir]');
+      if (dirBtn) {
+        const dirPath = dirBtn.dataset.mentionDir || '';
+        if (e.shiftKey) {
+          this._attachBatchFiles({ dir: dirPath }, { closeAfter: true, label: dirPath + '/' });
+        } else {
+          this._navigateToDir(dirPath);
+        }
+        return;
+      }
+      const toggleBtn = e.target.closest('[data-mention-toggle]');
+      if (toggleBtn) {
+        const p = toggleBtn.dataset.mentionToggle;
+        const row = this.mentionRows.find(r => r.kind === 'file' && r.item && r.item.path === p);
+        this._toggleAttachFile(row ? row.item : { path: p }, { mode: e.shiftKey ? 'link' : 'full', closeAfter: false, fromKeyboard: false });
+        return;
+      }
+      const linkBtn = e.target.closest('[data-mention-link]');
+      if (linkBtn) {
+        const p = linkBtn.dataset.mentionLink;
+        const row = this.mentionRows.find(r => r.kind === 'file' && r.item && r.item.path === p);
+        this._toggleAttachFile(row ? row.item : { path: p }, { mode: 'link', closeAfter: true });
+        return;
+      }
       const btn = e.target.closest('[data-mention-path]');
       if (!btn) return;
-      this._pickMention({ path: btn.dataset.mentionPath });
+      const p = btn.dataset.mentionPath;
+      const row = this.mentionRows.find(r => r.kind === 'file' && r.item && r.item.path === p);
+      this._toggleAttachFile(row ? row.item : { path: p }, { mode: e.shiftKey ? 'link' : 'full', closeAfter: true });
     });
 
     this.el.snippet.addEventListener('mousedown', e => {
@@ -905,6 +1280,9 @@ export class ComposerController {
 
   dispose() {
     document.removeEventListener('click', this._onDocClick);
+    if (this._mentionTimer) { clearTimeout(this._mentionTimer); this._mentionTimer = null; }
+    if (this._mentionAbort) { try { this._mentionAbort.abort(); } catch {} this._mentionAbort = null; }
+    if (this._boxResizeObserver) { try { this._boxResizeObserver.disconnect(); } catch {} this._boxResizeObserver = null; }
   }
 
   _sameTarget(a, b) {
@@ -942,13 +1320,76 @@ export class ComposerController {
     return this.addImageFiles(file ? [file] : []);
   }
 
+  async addDroppedFiles(files) {
+    const all = Array.from(files || []);
+    const imgs = all.filter(looksLikeImageFile);
+    const others = all.filter(f => !looksLikeImageFile(f));
+    let added = 0;
+    if (imgs.length) added += await this.addImageFiles(imgs);
+    const MAX_TEXT_BYTES = 512 * 1024;
+    for (const file of others) {
+      if (file.size > MAX_TEXT_BYTES) {
+        this.onToast(`${file.name} is too large to attach inline (>512 KB).`);
+        continue;
+      }
+      try {
+        const text = await file.text();
+        if (text.includes('\0')) {
+          this.onToast(`${file.name} looks like a binary file; attach it via workspace path or screenshot.`);
+          continue;
+        }
+        this.addPart({
+          kind: 'file',
+          label: file.name,
+          path: file.name,
+          text,
+        });
+        added++;
+      } catch (err) {
+        this.onToast(`Could not read ${file.name}.`);
+      }
+    }
+    if (added) this.sync();
+    return added;
+  }
+
+  getDraftState() {
+    const text = this.el && this.el.input ? String(this.el.input.value || '') : '';
+    const keepParts = (this.parts || []).filter(p => p && p.kind !== 'project-memory' && p.kind !== 'context-ref');
+    return { text, parts: keepParts };
+  }
+
+  setDraftState(draft) {
+    const d = draft && typeof draft === 'object' ? draft : { text: '', parts: [] };
+    if (this.el && this.el.input) {
+      this.el.input.value = String(d.text || '');
+      this._autoGrow();
+    }
+    this.parts = (this.parts || []).filter(p => p && (p.kind === 'project-memory' || p.kind === 'context-ref'));
+    if (Array.isArray(d.parts)) {
+      for (const p of d.parts) {
+        if (p && p.kind !== 'project-memory' && p.kind !== 'context-ref') this.parts.push(p);
+      }
+    }
+    this._renderChips();
+    this.sync();
+  }
+
   addPart(part) {
     if (!part) return;
     const id = part.id || ('part_' + Math.random().toString(36).slice(2, 9));
     if (part.kind === 'project-memory') {
       this.parts = this.parts.filter(p => p.kind !== 'project-memory');
-    } else if (this.parts.some(p => p.id === id)) {
-      return;
+    } else {
+      const existingIdx = this.parts.findIndex(p => p.id === id);
+      if (existingIdx >= 0) {
+        const existing = this.parts[existingIdx];
+        if (part.kind === 'file' && (existing.mode !== part.mode || part.replace)) {
+          this.parts[existingIdx] = { ...part, id };
+          this._renderChips();
+        }
+        return;
+      }
     }
     this.parts.push({ ...part, id });
     this._renderChips();
@@ -1054,6 +1495,7 @@ export class ComposerController {
       this._renderChips();
     }
     this.sync();
+    if (typeof this.onRequestExpand === 'function') this.onRequestExpand({ reason: 'branch' });
     this.el.input.focus();
   }
 
@@ -1064,6 +1506,7 @@ export class ComposerController {
   }
 
   focus() {
+    if (typeof this.onRequestExpand === 'function') this.onRequestExpand({ reason: 'focus' });
     this.el.input.focus();
   }
 
@@ -1071,59 +1514,780 @@ export class ComposerController {
     return (this.store.conversation && this.store.conversation.cwd) || this.store.draftCwd || '';
   }
 
-  async _checkMention() {
+  _currentArea() {
+    return (this.store.conversation && this.store.conversation.meta && this.store.conversation.meta.focusArea)
+      || this.store.draftArea
+      || '';
+  }
+
+  _isPathAttached(relPath) {
+    if (!relPath) return null;
+    const targetId = `file_${relPath}`;
+    return (this.parts || []).find(p => p && p.kind === 'file' && (p.path === relPath || p.id === targetId)) || null;
+  }
+
+  _attachedFilesSummary() {
+    let count = 0;
+    let tokens = 0;
+    for (const p of this.parts || []) {
+      if (!p || p.kind !== 'file') continue;
+      count++;
+      if (p.mode !== 'link') {
+        tokens += Number(p.estTokens) || (p.text ? Math.ceil(p.text.length / 4) : 0);
+      }
+    }
+    return { count, tokens };
+  }
+
+  _normalizeMentionResponse(res, fallbackQuery = '') {
+    if (res && !Array.isArray(res) && Array.isArray(res.items)) {
+      return res;
+    }
+    const rawFiles = Array.isArray(res) ? res : (res && Array.isArray(res.files) ? res.files : []);
     const cwd = this._currentCwd();
-    if (!cwd) { this._closeMention(); return; }
+    const rootName = cwd ? cwd.split('/').filter(Boolean).pop() : 'workspace';
+    const items = rawFiles.map(f => {
+      const p = String((f && f.path) || '');
+      const idx = p.lastIndexOf('/');
+      return {
+        type: f && f.type === 'dir' ? 'dir' : 'file',
+        path: p,
+        name: (f && f.name) || (idx >= 0 ? p.slice(idx + 1) : p),
+        dir: idx >= 0 ? p.slice(0, idx) : '',
+        inArea: Boolean(f && f.inArea),
+        inCwd: Boolean(f && f.inCwd),
+        size: f && typeof f.size === 'number' ? f.size : undefined,
+        estTokens: f && typeof f.estTokens === 'number' ? f.estTokens : (f && typeof f.size === 'number' ? Math.ceil(f.size / 4) : undefined),
+        gitStatus: (f && f.gitStatus) || '',
+        noisy: Boolean(f && f.noisy),
+        binary: Boolean(f && f.binary),
+        hl: Array.isArray(f && f.hl) ? f.hl : [],
+      };
+    });
+    return {
+      mode: fallbackQuery ? 'search' : 'browse',
+      root: cwd,
+      rootName,
+      cwdRel: '',
+      dir: '',
+      parentDir: null,
+      query: fallbackQuery,
+      filter: this.mentionFilter || '',
+      modifiedCount: 0,
+      items,
+      subItems: [],
+      totalCount: items.length,
+      truncated: false,
+      files: items.filter(x => x.type === 'file'),
+    };
+  }
+
+  _buildMentionRows(data) {
+    const rows = [];
+    const d = data || { mode: 'browse', dir: '', parentDir: null, items: [], subItems: [] };
+    if (d.mode === 'browse' && d.parentDir !== null && d.filter !== 'modified') {
+      rows.push({ kind: 'up', parentDir: d.parentDir, rootName: d.rootName || 'root' });
+    }
+    for (const item of d.items || []) {
+      rows.push({ kind: item.type === 'dir' ? 'dir' : 'file', item, section: 'primary' });
+    }
+    for (const item of d.subItems || []) {
+      rows.push({ kind: item.type === 'dir' ? 'dir' : 'file', item, section: 'sub' });
+    }
+    if (this.onOpenContext) {
+      rows.push({ kind: 'cf' });
+    }
+    return rows;
+  }
+
+  _checkMention() {
     const ta = this.el.input;
-    const pos = ta.selectionStart || 0;
-    const before = ta.value.slice(0, pos);
-    const m = /(?:^|\s)@([^\s@]{0,60})$/.exec(before);
-    if (!m) { this._closeMention(); return; }
-    const query = m[1];
-    this.mentionRange = { start: pos - query.length - 1, end: pos };
-    try {
-      const res = await api(`/api/v2/files/search?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(query)}`);
-      this.mentionItems = (res.files || []).slice(0, 10);
-      if (!this.mentionItems.length) { this._closeMention(); return; }
+    const hit = mentionQueryAt(ta.value, ta.selectionStart || 0, ta.selectionEnd || 0);
+    if (!hit) {
+      this._closeMention();
+      return;
+    }
+    const prevQuery = this.mentionQuery;
+    const wasOpen = this.mentionOpen;
+    this.mentionRange = { start: hit.start, end: hit.end };
+    this.mentionQuery = hit.query;
+    // Typing into the query clears any explicit root-crumb override unless query is still empty.
+    if (hit.query) this.mentionDir = undefined;
+    if (!wasOpen) {
+      this._mentionPickedCount = 0;
+      this._mentionJustToggled = false;
+      this.mentionFilter = '';
+    }
+    const immediate = !wasOpen || hit.query === '' || hit.query.endsWith('/') || prevQuery.endsWith('/');
+    this._fetchMention({ immediate });
+  }
+
+  _fetchMention({ immediate = false } = {}) {
+    if (this._mentionTimer) {
+      clearTimeout(this._mentionTimer);
+      this._mentionTimer = null;
+    }
+    const cwd = this._currentCwd();
+    const query = this.mentionQuery || '';
+    const area = this._currentArea();
+    const filter = this.mentionFilter || '';
+    const explicitDir = !query && this.mentionDir !== undefined ? this.mentionDir : undefined;
+
+    if (!cwd) {
+      const empty = this._normalizeMentionResponse({ items: [] }, query);
+      this.mentionData = empty;
+      this.mentionItems = [];
+      this.mentionRows = this._buildMentionRows(empty);
+      if (!this.mentionRows.length) { this._closeMention(); return; }
+      this.mentionSel = 0;
       this.mentionOpen = true;
       this.el.mention.hidden = false;
-      this.el.mention.innerHTML = this.mentionItems.map((f, i) =>
-        `<button type="button" class="mention-item ${i === 0 ? 'active' : ''}" data-mention-path="${esc(f.path)}">@${esc(f.path)}</button>`
-      ).join('');
-    } catch {
-      this._closeMention();
+      this._renderMention();
+      return;
+    }
+
+    const cacheKey = `${cwd}|${area}|${filter}|${explicitDir === undefined ? '~' : explicitDir}|${query}`;
+    const cached = this._mentionCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 5000) {
+      this._applyMentionData(cached.data);
+      return;
+    }
+
+    const run = async () => {
+      const seq = ++this._mentionSeq;
+      if (this._mentionAbort) {
+        try { this._mentionAbort.abort(); } catch {}
+      }
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      this._mentionAbort = ctl;
+
+      // Keep existing popover visible while fetching so fast typing never flickers.
+      if (this.mentionOpen) {
+        this._mentionLoading = true;
+      }
+
+      try {
+        const qs = new URLSearchParams({ cwd, q: query, scope: 'repo', rich: '1', limit: '60' });
+        if (area) qs.set('area', area);
+        if (filter) qs.set('filter', filter);
+        if (explicitDir !== undefined) qs.set('dir', explicitDir);
+        const res = await api(`/api/v2/files/search?${qs.toString()}`, ctl ? { signal: ctl.signal } : {});
+        if (seq !== this._mentionSeq) return;
+        const data = this._normalizeMentionResponse(res, query);
+        this._mentionCache.set(cacheKey, { at: Date.now(), data });
+        if (this._mentionCache.size > 60) {
+          this._mentionCache.delete(this._mentionCache.keys().next().value);
+        }
+        this._mentionLoading = false;
+        this._applyMentionData(data);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (seq !== this._mentionSeq) return;
+        this._mentionLoading = false;
+        const fallback = this._normalizeMentionResponse({ items: [] }, query);
+        this._applyMentionData(fallback);
+      }
+    };
+
+    if (immediate) {
+      run();
+    } else {
+      this._mentionTimer = setTimeout(() => {
+        this._mentionTimer = null;
+        run();
+      }, 35);
     }
   }
 
-  async _pickMention(item) {
+  _applyMentionData(data) {
+    this.mentionData = data;
+    this.mentionItems = [...(data.items || []), ...(data.subItems || [])];
+    this.mentionRows = this._buildMentionRows(data);
+    // Keep popover open while user is typing a query or browsing, even if 0 matches (so typos don't abruptly dismiss it).
+    if (!this.mentionRows.length && !this.mentionQuery && !this.mentionFilter && !this.onOpenContext) {
+      this._closeMention();
+      return;
+    }
+    // Default highlight to the first real file/folder rather than '..' when children exist.
+    const firstNonUp = this.mentionRows.findIndex(r => r.kind !== 'up' && r.kind !== 'cf');
+    this.mentionSel = firstNonUp >= 0 ? firstNonUp : 0;
+    this.mentionOpen = true;
+    this.el.mention.hidden = false;
+    this._renderMention();
+  }
+
+  _setMentionTokenInTextarea(newToken, { dir = undefined } = {}) {
+    const ta = this.el.input;
+    if (!ta || !this.mentionRange) return;
+    const start = this.mentionRange.start;
+    const end = this.mentionRange.end;
+    this._suppressMentionInput = true;
+    try {
+      this._replaceRange(ta, [start, end], newToken);
+      const nextEnd = start + newToken.length;
+      try { ta.setSelectionRange(nextEnd, nextEnd); } catch {}
+      this.mentionRange = { start, end: nextEnd };
+      const rawAfterAt = newToken.startsWith('@') ? newToken.slice(1) : newToken;
+      this.mentionQuery = rawAfterAt.replace(/^"/, '').replace(/"$/, '');
+      this.mentionDir = dir;
+      this._autoGrow();
+    } finally {
+      this._suppressMentionInput = false;
+    }
+    this._fetchMention({ immediate: true });
+  }
+
+  _navigateToDir(relDir) {
+    const norm = String(relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    this.mentionFilter = '';
+    this._mentionJustToggled = false;
+    if (!norm) {
+      this._setMentionTokenInTextarea('@', { dir: '' });
+    } else {
+      this._setMentionTokenInTextarea(formatMentionPathToken(norm, true), { dir: undefined });
+    }
+  }
+
+  _stepUpDir() {
+    const curDir = this.mentionData && typeof this.mentionData.dir === 'string' ? this.mentionData.dir : '';
+    if (!curDir) {
+      if (this.mentionQuery) this._setMentionTokenInTextarea('@', { dir: '' });
+      return;
+    }
+    const idx = curDir.lastIndexOf('/');
+    const parent = idx > 0 ? curDir.slice(0, idx) : '';
+    this._navigateToDir(parent);
+  }
+
+  _handleMentionKeydown(e) {
+    const rows = this.mentionRows || [];
+    const total = rows.length;
+    const ta = this.el.input;
+    const atEnd = Boolean(
+      ta && this.mentionRange
+      && ta.selectionStart === ta.selectionEnd
+      && ta.selectionStart === this.mentionRange.end
+    );
+
+    const isCtrlN = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'n';
+    const isCtrlP = e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p';
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || isCtrlN || isCtrlP) && total > 0) {
+      e.preventDefault();
+      this._mentionJustToggled = false;
+      const step = (e.key === 'ArrowDown' || isCtrlN) ? 1 : -1;
+      this.mentionSel = ((this.mentionSel || 0) + step + total) % total;
+      this._renderMention();
+      return true;
+    }
+
+    // Space right after Tab-toggling a file (at bare `@` or `@dir/`) finishes picking cleanly.
+    if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && this._mentionJustToggled && this._mentionPickedCount > 0) {
+      const q = this.mentionQuery || '';
+      if (!q || q.endsWith('/')) {
+        e.preventDefault();
+        this._finishMention({ stripTrigger: true });
+        return true;
+      }
+    }
+
+    // Backspace on trailing `/` pops the whole folder segment (`@v2/ui/` → `@v2/`).
+    if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && atEnd) {
+      const q = this.mentionQuery || '';
+      if (q.endsWith('/')) {
+        e.preventDefault();
+        this._stepUpDir();
+        return true;
+      }
+    }
+
+    // ArrowRight at end of `@query` descends into the highlighted folder.
+    if (e.key === 'ArrowRight' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && atEnd && total > 0) {
+      const row = rows[Math.max(0, Math.min(this.mentionSel || 0, total - 1))];
+      if (row && row.kind === 'dir') {
+        e.preventDefault();
+        this._navigateToDir(row.item.path);
+        return true;
+      }
+    }
+
+    // ArrowLeft at end of empty-tail browse (`@v2/ui/` or default subdir) steps up a folder.
+    if (e.key === 'ArrowLeft' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && atEnd) {
+      const q = this.mentionQuery || '';
+      if ((!q || q.endsWith('/')) && this.mentionData && this.mentionData.parentDir !== null && this.mentionFilter !== 'modified') {
+        e.preventDefault();
+        this._stepUpDir();
+        return true;
+      }
+    }
+
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      if (!total) return true;
+      const idx = Math.max(0, Math.min(this.mentionSel || 0, total - 1));
+      const row = rows[idx];
+      if (!row) return true;
+
+      if (row.kind === 'up') {
+        this._stepUpDir();
+        return true;
+      }
+      if (row.kind === 'cf') {
+        this._jumpMentionToContextFinder();
+        return true;
+      }
+      if (row.kind === 'dir') {
+        if (e.key === 'Enter' && e.shiftKey) {
+          this._attachBatchFiles({ dir: row.item.path }, { closeAfter: true, label: row.item.path + '/' });
+        } else {
+          this._navigateToDir(row.item.path);
+        }
+        return true;
+      }
+      if (row.kind === 'file') {
+        const mode = e.shiftKey ? 'link' : 'full';
+        if (e.key === 'Tab') {
+          this._toggleAttachFile(row.item, { mode, closeAfter: false, fromKeyboard: true });
+        } else {
+          this._toggleAttachFile(row.item, { mode, closeAfter: true, fromKeyboard: true });
+        }
+        return true;
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  _renderMention() {
+    if (!this.mentionOpen) return;
+    const data = this.mentionData || { mode: 'browse', rootName: 'workspace', dir: '', parentDir: null, modifiedCount: 0, items: [], subItems: [] };
+    const rows = this.mentionRows || [];
+    const showPathDir = data.mode === 'search' || data.mode === 'modified' || data.mode === 'pattern';
+
+    // 1. Header: clickable breadcrumbs + Modified filter pill + live attached counter & Done
+    const crumbs = [];
+    const rootName = data.rootName || 'workspace';
+    if (data.mode === 'modified') {
+      crumbs.push(`<button type="button" class="mention-crumb" data-mention-crumb="" title="Browse files in ${esc(rootName)}">${esc(rootName)}</button>`);
+      crumbs.push(`<span class="mention-crumb-sep">/</span><span class="mention-crumb-label">modified</span>`);
+    } else if (data.mode === 'pattern') {
+      crumbs.push(`<button type="button" class="mention-crumb" data-mention-crumb="" title="Browse root folder">${esc(rootName)}</button>`);
+      if (data.dir) {
+        let acc = '';
+        for (const seg of data.dir.split('/').filter(Boolean)) {
+          acc = acc ? `${acc}/${seg}` : seg;
+          crumbs.push(`<span class="mention-crumb-sep">/</span><button type="button" class="mention-crumb" data-mention-crumb="${esc(acc)}">${esc(seg)}</button>`);
+        }
+      }
+      crumbs.push(`<span class="mention-crumb-sep">·</span><span class="mention-crumb-label">${esc(data.patternKind || 'pattern')}</span>`);
+    } else if (data.mode === 'search') {
+      crumbs.push(`<button type="button" class="mention-crumb" data-mention-crumb="" title="Browse root folder">${esc(rootName)}</button>`);
+      crumbs.push(`<span class="mention-crumb-sep">·</span><span class="mention-crumb-label">search</span>`);
+    } else {
+      const segs = data.dir ? data.dir.split('/').filter(Boolean) : [];
+      crumbs.push(`<button type="button" class="mention-crumb ${segs.length === 0 ? 'is-here' : ''}" data-mention-crumb="" title="Jump to ${esc(rootName)}">${esc(rootName)}</button>`);
+      let acc = '';
+      segs.forEach((seg, i) => {
+        acc = acc ? `${acc}/${seg}` : seg;
+        const isLast = i === segs.length - 1;
+        crumbs.push(`<span class="mention-crumb-sep">/</span><button type="button" class="mention-crumb ${isLast ? 'is-here' : ''}" data-mention-crumb="${esc(acc)}">${esc(seg)}</button>`);
+      });
+    }
+
+    const attached = this._attachedFilesSummary();
+    const hdrActions = [];
+    if (data.mode === 'pattern' && data.attachableCount > 0 && !this._mentionBatchBusy) {
+      hdrActions.push(`<button type="button" class="mention-pill mention-pill-add" data-mention-attach-pattern="1" title="Attach all ${data.attachableCount} matching coding files">+ all (${data.attachableCount})</button>`);
+    } else if (data.mode === 'browse' && data.dir && data.dirTotalCodeCount > 0 && !this._mentionBatchBusy) {
+      hdrActions.push(`<button type="button" class="mention-pill mention-pill-add" data-mention-attach-dir-recursive="${esc(data.dir)}" title="Attach all ${data.dirTotalCodeCount} coding files in ${esc(data.dir)}/ including subfolders">+ all (${data.dirTotalCodeCount})</button>`);
+    }
+    if (data.modifiedCount > 0 && data.mode !== 'pattern') {
+      const modOn = data.mode === 'modified';
+      hdrActions.push(`<button type="button" class="mention-pill ${modOn ? 'active' : ''}" data-mention-filter="modified" title="Show git-modified files">Modified (${data.modifiedCount})</button>`);
+      if (modOn && (data.items || []).length > 0 && !this._mentionBatchBusy) {
+        hdrActions.push(`<button type="button" class="mention-pill mention-pill-add" data-mention-attach-modified="1" title="Attach all modified coding files to context">+ all</button>`);
+      }
+    }
+    if (attached.count > 0) {
+      const tokStr = attached.tokens > 0 ? ` · ${fmtCompactTokens(attached.tokens)}` : '';
+      hdrActions.push(`<span class="mention-attached-sum" title="${attached.count} file(s) attached to this message">${attached.count} file${attached.count === 1 ? '' : 's'}${tokStr}</span>`);
+      hdrActions.push(`<button type="button" class="mention-done-btn" data-mention-done="1" title="Finish attaching files (Esc)">Done</button>`);
+    }
+
+    const hdrHtml = `
+      <div class="mention-hdr">
+        <div class="mention-crumbs">${crumbs.join('')}</div>
+        <div class="mention-hdr-acts">${hdrActions.join('')}</div>
+      </div>
+    `;
+
+    // 2. Scrollable rows
+    const listParts = [];
+    let renderedSubHeader = false;
+    let cfHtml = '';
+
+    rows.forEach((row, i) => {
+      const active = i === this.mentionSel;
+
+      if (row.kind === 'cf') {
+        const qLabel = this.mentionQuery ? ` “${esc(this.mentionQuery)}”` : '';
+        cfHtml = `
+          <button type="button" class="mention-item mention-cf-jump ${active ? 'active' : ''}" role="option" aria-selected="${active}" data-mention-cf="1">
+            <span>⌕ Search chats, memory, notes &amp; epics${qLabel}…</span>
+            <span class="mention-hint">Context Finder</span>
+          </button>
+        `;
+        return;
+      }
+
+      if (row.section === 'sub' && !renderedSubHeader) {
+        renderedSubHeader = true;
+        listParts.push(`<div class="mention-sec-hdr">Matching inside ${esc(data.dir || rootName)}/ subfolders</div>`);
+      }
+
+      if (row.kind === 'up') {
+        const destLabel = row.parentDir ? row.parentDir + '/' : (row.rootName || 'root') + '/';
+        listParts.push(`
+          <div class="mention-row mention-row-up ${active ? 'active' : ''}" role="option" aria-selected="${active}">
+            <button type="button" class="mention-item mention-item-dir ${active ? 'active' : ''}" data-mention-up="1" title="Go up to ${esc(destLabel)} (Backspace or ←)">
+              <span class="mention-icon" aria-hidden="true">↰</span>
+              <span class="mention-main">
+                <span class="mention-name">..</span>
+                <span class="mention-dir">up to ${esc(destLabel)}</span>
+              </span>
+            </button>
+          </div>
+        `);
+        return;
+      }
+
+      if (row.kind === 'dir') {
+        const f = row.item;
+        const showDirCtx = showPathDir || row.section === 'sub';
+        const nameOffset = f.dir ? f.dir.length + 1 : 0;
+        const nameHtml = renderHighlightedSlice(f.name, f.hl, nameOffset);
+        const dirHtml = showDirCtx && f.dir
+          ? `<span class="mention-dir">${renderHighlightedSlice(f.dir, f.hl, 0)}/</span>`
+          : '';
+        const countLabel = f.fileCount > 0 ? `${f.fileCount} ${f.fileCount === 1 ? 'file' : 'files'}` : 'empty';
+        const modDot = f.hasModified ? '<span class="mention-mod-dot" title="Contains modified files">●</span>' : '';
+        const areaBadge = f.inArea && data.mode !== 'browse' ? '<span class="mention-tag">area</span>' : '';
+        const addDirBtn = f.attachableCount > 0
+          ? `<button type="button" class="mention-add-dir-btn" data-mention-add-dir="${esc(f.path)}" title="Attach ${f.attachableCount} coding file${f.attachableCount === 1 ? '' : 's'} from ${esc(f.path)}/ (Shift+Enter)">+ ${f.attachableCount}</button>`
+          : '';
+        listParts.push(`
+          <div class="mention-row mention-row-dir ${active ? 'active' : ''}" role="option" aria-selected="${active}" data-mention-dir="${esc(f.path)}">
+            <button type="button" class="mention-item mention-item-dir ${active ? 'active' : ''}" data-mention-dir="${esc(f.path)}" title="Enter or Tab: open ${esc(f.path)}/ · Shift+Enter: attach coding files">
+              <span class="mention-icon" aria-hidden="true">▸</span>
+              <span class="mention-main">
+                <span class="mention-name">${nameHtml}/</span>
+                ${dirHtml}
+              </span>
+              <span class="mention-meta">
+                ${modDot}
+                ${areaBadge}
+                <span class="mention-count">${esc(countLabel)}</span>
+              </span>
+            </button>
+            ${addDirBtn}
+          </div>
+        `);
+        return;
+      }
+
+      if (row.kind === 'file') {
+        const f = row.item;
+        const attachedPart = this._isPathAttached(f.path);
+        const pending = this._mentionPending.has(f.path);
+        const checked = Boolean(attachedPart) || pending;
+        const isLinked = Boolean(attachedPart && attachedPart.mode === 'link');
+        const showDirCtx = showPathDir || row.section === 'sub';
+        const nameOffset = f.dir ? f.dir.length + 1 : 0;
+        const nameHtml = renderHighlightedSlice(f.name, f.hl, nameOffset);
+        const dirHtml = showDirCtx && f.dir
+          ? `<span class="mention-dir">${renderHighlightedSlice(f.dir, f.hl, 0)}</span>`
+          : '';
+        const tok = f.estTokens || (typeof f.size === 'number' && f.size > 0 ? Math.ceil(f.size / 4) : 0);
+        const tokLabel = f.binary ? '' : fmtCompactTokens(tok);
+        const largeCls = tok >= 30000 ? ' is-large' : '';
+        const gitTag = f.gitStatus ? `<span class="mention-git" title="Git status: ${esc(f.gitStatus)}">${esc(f.gitStatus)}</span>` : '';
+        const areaBadge = f.inArea && data.mode !== 'browse' ? '<span class="mention-tag">area</span>' : '';
+        const modeTag = isLinked ? '<span class="mention-tag">linked</span>' : '';
+        const binTag = f.binary ? '<span class="mention-tag">binary</span>' : '';
+        const tokBadge = tokLabel ? `<span class="mention-tok${largeCls}" title="~${tok.toLocaleString()} tokens">${esc(tokLabel)}</span>` : '';
+        listParts.push(`
+          <div class="mention-row mention-row-file ${active ? 'active' : ''} ${checked ? 'is-attached' : ''} ${f.noisy || f.binary ? 'is-muted' : ''}" role="option" aria-selected="${active}" data-mention-path="${esc(f.path)}">
+            <button type="button" class="mention-check-btn ${checked ? 'is-checked' : ''} ${pending ? 'is-pending' : ''}" data-mention-toggle="${esc(f.path)}" title="Tab or click: toggle attach &amp; keep picking" aria-label="${checked ? 'Remove' : 'Attach'} ${esc(f.path)}" aria-pressed="${checked}">
+              ${pending ? '…' : checked ? '✓' : ''}
+            </button>
+            <button type="button" class="mention-item mention-item-file ${active ? 'active' : ''}" data-mention-path="${esc(f.path)}" title="${esc(f.path)} — Enter: attach full file · Tab: add &amp; keep picking · Shift+Enter: link path only">
+              <span class="mention-main">
+                <span class="mention-name">${nameHtml}</span>
+                ${dirHtml}
+              </span>
+              <span class="mention-meta">
+                ${gitTag}
+                ${modeTag}
+                ${binTag}
+                ${areaBadge}
+                ${tokBadge}
+              </span>
+            </button>
+            <button type="button" class="mention-link-btn" data-mention-link="${esc(f.path)}" title="Attach path link only (minimal tokens)">link</button>
+          </div>
+        `);
+      }
+    });
+
+    if (!listParts.length) {
+      const emptyMsg = this._mentionLoading
+        ? 'Searching workspace…'
+        : data.patternInvalid
+          ? 'Invalid regular expression'
+          : data.mode === 'modified'
+            ? 'No modified files match'
+            : this.mentionQuery
+              ? `No files or folders match “${esc(this.mentionQuery)}”`
+              : 'Empty folder';
+      listParts.push(`<div class="mention-empty">${emptyMsg}</div>`);
+    } else if (data.truncated && data.totalCount > (data.items || []).length) {
+      listParts.push(`<div class="mention-more-note">Showing ${(data.items || []).length} of ${data.totalCount} — type to filter</div>`);
+    }
+
+    const footHtml = `<div class="mention-foot"><span>Enter open/attach</span><span>Tab multi-add</span><span>Shift+Enter link/folder</span><span>←/Bksp up</span><span>Esc done</span></div>`;
+
+    this.el.mention.innerHTML = `${hdrHtml}<div class="mention-list" data-mention-list>${listParts.join('')}</div>${cfHtml}${footHtml}`;
+    const activeEl = this.el.mention.querySelector('.mention-row.active, .mention-cf-jump.active');
+    if (activeEl && activeEl.scrollIntoView) activeEl.scrollIntoView({ block: 'nearest' });
+  }
+
+  _jumpMentionToContextFinder() {
+    const q = this.mentionQuery || '';
+    this._finishMention({ stripTrigger: true });
+    if (this.onOpenContext) this.onOpenContext({ q });
+  }
+
+  async _toggleAttachFile(item, { mode = 'full', closeAfter = false, fromKeyboard = false } = {}) {
+    const relPath = item && item.path;
     const cwd = this._currentCwd();
-    if (this.mentionRange) {
+    if (!relPath) return;
+
+    const existing = this._isPathAttached(relPath);
+    const isPending = this._mentionPending.has(relPath);
+
+    if (closeAfter) {
+      this._finishMention({ stripTrigger: true });
+      if (!cwd) return;
+      // Already attached in the requested mode: closing finishes cleanly without duplicating or removing.
+      if (existing && (existing.mode || 'full') === mode) {
+        this.el.input.focus();
+        return;
+      }
+      await this._attachSingleFilePart(cwd, item, mode);
+      this.el.input.focus();
+      return;
+    }
+
+    // Multi-select mode (Tab or checkbox click): toggle off if already attached/pending, else attach & keep open!
+    if (existing && (existing.mode || 'full') === mode) {
+      this.removePart(existing.id);
+      this._mentionJustToggled = false;
+      this.sync();
+      if (this.mentionOpen) this._renderMention();
+      return;
+    }
+    if (isPending) {
+      this._mentionCancelled.add(relPath);
+      this._mentionPending.delete(relPath);
+      this._mentionJustToggled = false;
+      if (this.mentionOpen) this._renderMention();
+      return;
+    }
+
+    this._mentionPickedCount++;
+    this._mentionJustToggled = Boolean(fromKeyboard);
+
+    if (mode === 'link') {
+      this.addPart({
+        id: `file_${relPath}`,
+        kind: 'file',
+        mode: 'link',
+        label: `${relPath} · link`,
+        path: relPath,
+        size: item && typeof item.size === 'number' ? item.size : undefined,
+        text: '',
+      });
+      this.sync();
+    } else if (cwd) {
+      this._mentionCancelled.delete(relPath);
+      this._mentionPending.add(relPath);
+      if (this.mentionOpen) this._renderMention();
+      this._attachSingleFilePart(cwd, item, 'full').finally(() => {
+        this._mentionPending.delete(relPath);
+        if (this.mentionOpen) this._renderMention();
+      });
+    }
+
+    // Keyboard Tab workflow:
+    // - If user had a filter tail (`@comp` or `@v2/ui/comp`), reset filter back to
+    //   the active folder (`@v2/ui/` or `@`) so they can immediately type the next file!
+    // - If user was browsing without a filter (`@`, `@v2/ui/`, or `Modified`), advance
+    //   selection to the next item so Tab, Tab, Tab walks straight down sibling files!
+    if (fromKeyboard && this.mentionOpen) {
+      const q = this.mentionQuery || '';
+      const hasFilter = Boolean(q && !q.endsWith('/'));
+      if (hasFilter) {
+        const curDir = this.mentionData && this.mentionData.mode === 'scoped' ? (this.mentionData.dir || '') : '';
+        if (curDir) {
+          this._setMentionTokenInTextarea(formatMentionPathToken(curDir, true), { dir: undefined });
+        } else {
+          this._setMentionTokenInTextarea('@', { dir: this.mentionDir });
+        }
+        return;
+      }
+      const rows = this.mentionRows || [];
+      if (this.mentionSel + 1 < rows.length && rows[this.mentionSel + 1].kind !== 'cf') {
+        this.mentionSel++;
+      }
+    }
+    if (this.mentionOpen) this._renderMention();
+  }
+
+  async _attachSingleFilePart(cwd, item, mode = 'full') {
+    const relPath = item.path;
+    if (mode === 'link') {
+      this.addPart({
+        id: `file_${relPath}`,
+        kind: 'file',
+        mode: 'link',
+        label: `${relPath} · link`,
+        path: relPath,
+        size: item && typeof item.size === 'number' ? item.size : undefined,
+        text: '',
+      });
+      this.sync();
+      return;
+    }
+    try {
+      const res = await api(`/api/v2/files/read?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(relPath)}&scope=repo`);
+      if (this._mentionCancelled.has(relPath)) {
+        this._mentionCancelled.delete(relPath);
+        return;
+      }
+      const f = (res && res.file) || {};
+      const content = f.content || '';
+      this.addPart({
+        id: `file_${relPath}`,
+        kind: 'file',
+        mode: 'full',
+        label: relPath,
+        path: relPath,
+        absPath: f.absPath || undefined,
+        size: typeof f.size === 'number' ? f.size : content.length,
+        lines: typeof f.fullLineCount === 'number' ? f.fullLineCount : countTextLines(content),
+        estTokens: typeof f.estTokens === 'number' ? f.estTokens : Math.ceil(content.length / 4),
+        text: content,
+      });
+      this.sync();
+    } catch (e) {
+      this.onToast(`Could not attach ${relPath}: ${e.message}`);
+    }
+  }
+
+  async _attachBatchFiles(spec, { closeAfter = false, label = 'folder' } = {}) {
+    const cwd = this._currentCwd();
+    if (!cwd || this._mentionBatchBusy) return;
+    if (closeAfter) {
+      this._finishMention({ stripTrigger: true });
+    }
+    this._mentionBatchBusy = true;
+    if (this.mentionOpen) this._renderMention();
+    try {
+      const res = await api('/api/v2/files/read-batch', {
+        method: 'POST',
+        body: { cwd, scope: 'repo', ...spec },
+      });
+      const files = (res && Array.isArray(res.files)) ? res.files : [];
+      const skipped = (res && Array.isArray(res.skipped)) ? res.skipped : [];
+      let added = 0;
+      let totalTok = 0;
+      for (const f of files) {
+        if (!f || !f.path) continue;
+        const prev = this._isPathAttached(f.path);
+        const tok = typeof f.estTokens === 'number' ? f.estTokens : Math.ceil((f.content || '').length / 4);
+        if (!prev || prev.mode === 'link') {
+          added++;
+          totalTok += tok;
+        }
+        this.addPart({
+          id: `file_${f.path}`,
+          kind: 'file',
+          mode: 'full',
+          label: f.path,
+          path: f.path,
+          absPath: f.absPath || undefined,
+          size: typeof f.size === 'number' ? f.size : (f.content || '').length,
+          lines: typeof f.fullLineCount === 'number' ? f.fullLineCount : countTextLines(f.content || ''),
+          estTokens: tok,
+          text: f.content || '',
+        });
+      }
+      if (added > 0) this._mentionPickedCount += added;
+      this.sync();
+      if (files.length === 0) {
+        const why = skipped.length ? ` (skipped ${skipped.length}: ${skipped[0].reason})` : '';
+        this.onToast(`No attachable text files found in ${label}${why}.`);
+      } else {
+        const tokNote = totalTok > 0 ? ` (${fmtCompactTokens(totalTok)} tok)` : '';
+        const skipNote = skipped.length ? ` · skipped ${skipped.length}` : '';
+        this.onToast(added > 0
+          ? `Attached ${added} file${added === 1 ? '' : 's'} from ${label}${tokNote}${skipNote}.`
+          : `All ${files.length} files from ${label} are already attached.`);
+      }
+    } catch (e) {
+      this.onToast(`Could not attach ${label}: ${e.message}`);
+    } finally {
+      this._mentionBatchBusy = false;
+      if (this.mentionOpen) this._renderMention();
+      this.el.input.focus();
+    }
+  }
+
+  _finishMention({ stripTrigger = true } = {}) {
+    if (stripTrigger && this.mentionRange && this.el && this.el.input) {
       const ta = this.el.input;
-      ta.value = ta.value.slice(0, this.mentionRange.start) + ta.value.slice(this.mentionRange.end);
-      ta.selectionStart = ta.selectionEnd = this.mentionRange.start;
+      this._suppressMentionInput = true;
+      try {
+        this._replaceRange(ta, [this.mentionRange.start, this.mentionRange.end], '');
+        this._autoGrow();
+      } finally {
+        this._suppressMentionInput = false;
+      }
     }
     this._closeMention();
-    if (!cwd) return;
-    try {
-      const res = await api(`/api/v2/files/read?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(item.path)}`);
-      this.addPart({
-        id: `file_${item.path}`,
-        kind: 'file',
-        label: item.path,
-        path: item.path,
-        text: (res.file && res.file.content) || '',
-      });
-    } catch (e) {
-      this.onToast(`Could not attach ${item.path}: ${e.message}`);
-    }
-    this.el.input.focus();
+  }
+
+  _pickMention(item, { mode = 'full' } = {}) {
+    return this._toggleAttachFile(item, { mode, closeAfter: true });
   }
 
   _closeMention() {
+    this._mentionSeq++;
+    if (this._mentionTimer) { clearTimeout(this._mentionTimer); this._mentionTimer = null; }
+    if (this._mentionAbort) { try { this._mentionAbort.abort(); } catch {} this._mentionAbort = null; }
     this.mentionOpen = false;
     this.mentionItems = [];
+    this.mentionRows = [];
+    this.mentionData = null;
+    this.mentionSel = 0;
+    this.mentionQuery = '';
     this.mentionRange = null;
-    this.el.mention.hidden = true;
+    this.mentionDir = undefined;
+    this.mentionFilter = '';
+    this._mentionPickedCount = 0;
+    this._mentionJustToggled = false;
+    this._mentionLoading = false;
+    if (this.el && this.el.mention) this.el.mention.hidden = true;
   }
 
   _snippetTrigger() {
@@ -1453,10 +2617,28 @@ export class ComposerController {
   _renderChips() {
     const html = [];
     for (const p of this.parts) {
-      const cls = p.kind === 'project-memory' ? 'ctx-chip memory' : p.kind === 'pasted' ? 'ctx-chip pasted' : 'ctx-chip';
-      const icon = p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '▤' : p.kind === 'include-all' ? '⑂' : p.kind === 'pasted' ? '⎘' : '✎';
+      const cls = p.kind === 'project-memory'
+        ? 'ctx-chip memory'
+        : p.kind === 'pasted'
+          ? 'ctx-chip pasted'
+          : p.kind === 'context-ref'
+            ? 'ctx-chip context-ref'
+            : 'ctx-chip';
+      const icon = p.icon
+        || (p.kind === 'project-memory' ? '◈' : p.kind === 'file' ? '▤' : p.kind === 'include-all' ? '⑂' : p.kind === 'pasted' ? '⎘' : p.kind === 'context-ref' ? '◆' : '✎');
       let title = 'Click to inspect';
-      if (p.kind === 'pasted' && p.preview) {
+      if (p.kind === 'context-ref') {
+        title = p.title || 'Attached from Context Finder — click to open in Context Finder';
+      } else if (p.kind === 'file' && p.mode === 'link') {
+        title = `${p.path || p.label} — linked path only (agent reads on demand)`;
+      } else if (p.kind === 'file') {
+        const tok = Number(p.estTokens) || (p.text ? Math.ceil(p.text.length / 4) : 0);
+        const lines = Number(p.lines) || (p.text ? countTextLines(p.text) : 0);
+        const bits = [p.path || p.label];
+        if (lines > 0) bits.push(`${lines.toLocaleString()} lines`);
+        if (tok > 0) bits.push(`${fmtCompactTokens(tok)} tokens`);
+        title = `${bits.join(' · ')} — click to inspect`;
+      } else if (p.kind === 'pasted' && p.preview) {
         title = `${p.preview} — click to preview`;
       } else if (p.kind === 'project-memory') {
         const tok = p.estTokens || (p.text ? Math.ceil(p.text.length / 4) : 0);
@@ -1473,9 +2655,17 @@ export class ComposerController {
       const inlineBtn = p.kind === 'pasted'
         ? `<button type="button" class="ctx-chip-inline" data-inline-part="${esc(p.id)}" title="Move pasted text into the box to edit (or press Ctrl+Z right after pasting)">inline</button>`
         : '';
+      const fileTok = p.kind === 'file' && p.mode !== 'link'
+        ? (Number(p.estTokens) || (p.text ? Math.ceil(p.text.length / 4) : 0))
+        : 0;
+      const depthTag = p.kind === 'context-ref' && p.depthLabel
+        ? `<span class="ctx-chip-depth">${esc(p.depthLabel)}</span>`
+        : fileTok > 0
+          ? `<span class="ctx-chip-depth">${esc(fmtCompactTokens(fileTok))}</span>`
+          : '';
       html.push(`
         <span class="${cls}">
-          <span class="ctx-chip-label" data-inspect-part="${esc(p.id)}" title="${esc(title)}">${icon} ${esc(p.label)}</span>
+          <span class="ctx-chip-label" data-inspect-part="${esc(p.id)}" title="${esc(title)}">${icon} ${esc(p.label)}${depthTag}</span>
           ${inlineBtn}
           <button type="button" class="ctx-chip-rm" data-rm-part="${esc(p.id)}" aria-label="Remove ${esc(p.label)}">×</button>
         </span>
@@ -1495,6 +2685,53 @@ export class ComposerController {
     this.el.chips.innerHTML = html.join('');
   }
 
+  _planPoolFor(conn, model = null) {
+    const pl = this.store.planLimits;
+    if (!pl || !Array.isArray(pl.pools) || !pl.pools.length) return null;
+    const routes = pl.routes && typeof pl.routes === 'object' ? pl.routes : {};
+    const aid = conn.agentId || '';
+    const acct = conn.account || 'default';
+    const prov = model && model.id && model.id.includes('/') ? model.id.split('/')[0] : '';
+    const candidates = [];
+    if (aid === 'claude') candidates.push(acct !== 'default' ? `claude:${acct}` : 'claude:default', 'claude');
+    else if (aid === 'codex') candidates.push(acct !== 'default' ? `codex:${acct}` : 'codex', 'pi:openai-codex');
+    else if (aid === 'pi' && prov) candidates.push(`pi:${prov}`, prov);
+    else if (aid) candidates.push(acct !== 'default' ? `${aid}:${acct}` : aid);
+    for (const k of candidates) {
+      const r = routes[k];
+      const poolKey = typeof r === 'string' ? r : (r && (r.pool || r.poolKey));
+      if (poolKey) {
+        const hit = pl.pools.find(p => p && p.key === poolKey);
+        if (hit) return hit;
+      }
+    }
+    if (aid === 'claude') {
+      return pl.pools.find(p => p && p.kind === 'claude' && (acct === 'default' || String(p.key || '').includes(acct))) || null;
+    }
+    if (aid === 'codex' || (aid === 'pi' && prov === 'openai-codex')) {
+      return pl.pools.find(p => p && (p.kind === 'chatgpt' || String(p.key || '').startsWith('codex'))) || null;
+    }
+    return null;
+  }
+
+  _formatPlanBadge(pool) {
+    if (!pool) return null;
+    const wins = Array.isArray(pool.windows) ? pool.windows : [];
+    let worst = null;
+    for (const w of wins) {
+      if (!w || !Number.isFinite(Number(w.pct))) continue;
+      if (!worst || Number(w.pct) > Number(worst.pct)) worst = w;
+    }
+    const status = pool.status || (worst && worst.pct >= 100 ? 'limited' : worst && worst.pct >= 80 ? 'near' : 'ok');
+    const pct = worst ? Math.round(Number(worst.pct)) : null;
+    const label = status === 'limited'
+      ? `limit${worst && worst.label ? ' · ' + worst.label : ''}`
+      : pct != null
+        ? `${pct}%${worst && worst.label ? ' · ' + worst.label : ''}`
+        : (pool.planLabel || '');
+    return label ? { label, status, pct } : null;
+  }
+
   _renderPicker() {
     const q = this.pickerFilter.trim().toLowerCase();
     const avail = this.store.agents.filter(a => a.available && a.models && a.models.length);
@@ -1502,15 +2739,32 @@ export class ComposerController {
     const selected = this.store.selectedTargets || [];
     const parts = [];
 
+    // Estimate current conversation context tokens to preview context-window fit.
+    let curCtxTok = 0;
+    if (this.store.activeConvId) {
+      const last = [...this.store.getActivePath()].reverse().find(n => n && n.kind === 'assistant' && n.usage);
+      if (last && last.usage) {
+        curCtxTok = Number(last.usage.contextTokens || last.usage.input || 0);
+      }
+    }
+
     for (const conn of avail) {
       const matching = conn.models.filter(m =>
-        !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || conn.accountLabel.toLowerCase().includes(q)
+        !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || conn.accountLabel.toLowerCase().includes(q) || (m.group && m.group.toLowerCase().includes(q))
       );
       if (!matching.length) continue;
-      const quotaHtml = conn.quota && conn.quota.label ? `<span class="picker-quota">${esc(conn.quota.label)}</span>` : '';
+      const connPool = this._planPoolFor(conn, null);
+      const connPlanBadge = this._formatPlanBadge(connPool);
+      const quotaLabel = (conn.quota && conn.quota.label) || (connPlanBadge && connPlanBadge.label) || '';
+      const quotaCls = connPlanBadge && connPlanBadge.status === 'limited' ? ' is-limited' : connPlanBadge && connPlanBadge.status === 'near' ? ' is-near' : '';
+      const quotaHtml = quotaLabel ? `<span class="picker-quota${quotaCls}">${esc(quotaLabel)}</span>` : '';
+      const problemHtml = conn.agentProblem ? `<div class="picker-problem">${esc(conn.agentProblem)}</div>` : '';
       const askBadge = conn.capabilities && conn.capabilities.ask && conn.capabilities.ask.state === 'supported' ? 'ask' : '';
       const isSelectedModel = m => selected.some(t => t.agentId === conn.agentId && (t.accountId || 'default') === (conn.account || 'default') && t.modelId === m.id);
-      const visible = matching.slice(0, 28);
+      const expanded = Boolean(q || (this._expandedGroups && this._expandedGroups.has(conn.connectionId)));
+      const cap = expanded ? matching.length : 48;
+      const visible = matching.slice(0, cap);
+      const hiddenCount = Math.max(0, matching.length - visible.length);
       const visibleIds = new Set(visible.map(m => m.id));
       for (const m of matching) {
         if (isSelectedModel(m) && !visibleIds.has(m.id)) {
@@ -1523,8 +2777,17 @@ export class ComposerController {
           <span>${esc(conn.accountLabel)}${conn.maker ? ' · ' + esc(conn.maker) : ''}</span>
           ${quotaHtml}
         </div>
+        ${problemHtml}
         ${visible.map(m => {
           const isChecked = isSelectedModel(m);
+          const mPool = conn.agentId === 'pi' ? this._planPoolFor(conn, m) : null;
+          const mBadge = mPool ? this._formatPlanBadge(mPool) : null;
+          const cw = Number(m.contextWindow || 0);
+          const fitHtml = cw > 0
+            ? (curCtxTok > 0
+                ? `<span class="picker-fit${curCtxTok / cw > 0.8 ? ' is-near' : ''}">${Math.min(100, Math.round((curCtxTok / cw) * 100))}% of ${cw >= 1_000_000 ? (cw / 1_000_000).toFixed(0) + 'M' : Math.round(cw / 1000) + 'K'}</span>`
+                : `<span class="picker-fit">${cw >= 1_000_000 ? (cw / 1_000_000).toFixed(0) + 'M' : Math.round(cw / 1000) + 'K'}</span>`)
+            : '';
           return `
             <div class="picker-model-row ${isChecked ? 'checked' : ''}"
                  data-pick-key="${esc(conn.connectionId)}:${esc(m.id)}"
@@ -1537,12 +2800,15 @@ export class ComposerController {
                 <span>${esc(m.label)}</span>
               </div>
               <div class="picker-model-badges">
+                ${mBadge ? `<span class="picker-quota${mBadge.status === 'limited' ? ' is-limited' : mBadge.status === 'near' ? ' is-near' : ''}">${esc(mBadge.label)}</span>` : ''}
+                ${fitHtml}
                 ${askBadge ? `<span class="picker-tag">${esc(askBadge)}</span>` : ''}
                 ${m.group && m.group !== conn.name ? `<span>${esc(m.group)}</span>` : ''}
               </div>
             </div>
           `;
         }).join('')}
+        ${hiddenCount > 0 ? `<button type="button" class="picker-expand-btn" data-picker-expand="${esc(conn.connectionId)}">Show ${hiddenCount} more models…</button>` : ''}
       </div>`);
     }
 
@@ -1553,10 +2819,14 @@ export class ComposerController {
     }
 
     this.el.pickerList.innerHTML = parts.join('') || '<div class="picker-unavail">No matching models found.</div>';
+    if (Number.isInteger(this._pickerFocusIdx) && this._pickerFocusIdx >= 0) {
+      const rows = this.el.pickerList.querySelectorAll('.picker-model-row');
+      if (rows[this._pickerFocusIdx]) rows[this._pickerFocusIdx].classList.add('is-focused');
+    }
   }
 
   _computeUsageInfo() {
-    if (this.compact || !this.store.activeConvId) return { text: '', title: '', warn: false, clickable: false };
+    if (this.compact || !this.store.activeConvId) return { text: '', shortText: '', title: '', warn: false, clickable: false };
     const path = this.store.getActivePath();
     let lastUsage = null;
     let prevCtx = 0;
@@ -1589,12 +2859,13 @@ export class ComposerController {
     }
     if (!lastUsage) {
       return hasAnyAssistant
-        ? { text: 'context', title: 'Click to inspect system prompt, injections, and context window', warn: false, clickable: true }
-        : { text: '', title: '', warn: false, clickable: false };
+        ? { text: 'context', shortText: 'ctx', title: 'Click to inspect system prompt, injections, and context window', warn: false, clickable: true }
+        : { text: '', shortText: '', title: '', warn: false, clickable: false };
     }
     if (lastUsage.isCumulative && !lastUsage.contextTokens) {
       return {
         text: 'context · inspect',
+        shortText: 'ctx',
         title: 'Legacy cumulative token record — click to inspect exact per-step context window from the session database.',
         warn: false,
         clickable: true,
@@ -1607,15 +2878,19 @@ export class ComposerController {
       ? lastUsage.contextDelta
       : (prevCtx > 0 && used > 0 ? used - prevCtx : null);
     const parts = [];
+    let shortText = '';
     let warn = false;
     if (used > 0 && win > 0) {
       const pct = Math.min(100, Math.round((used / win) * 100));
       warn = pct >= 80;
       parts.push(`${warn ? '⚠ ' : ''}${fmtTokens(used, true)}/${fmtTokens(win, true)} (${pct}%)`);
+      shortText = `${warn ? '⚠ ' : ''}${pct}%`;
     } else if (used > 0) {
       parts.push(`${fmtTokens(used, true)} ctx`);
+      shortText = fmtTokens(used, true);
     } else if (lastUsage.output > 0) {
       parts.push(`${fmtTokens(lastUsage.output, true)} out`);
+      shortText = `${fmtTokens(lastUsage.output, true)} out`;
     }
     if (delta && used > 0) parts.push(fmtDelta(delta, true));
     if (lastUsage.cacheHitPct >= 5) parts.push(`${lastUsage.cacheHitPct}% cached`);
@@ -1631,7 +2906,51 @@ export class ComposerController {
     if (totalCost > 0) tipLines.push(`Branch cost: $${totalCost.toFixed(4)}`);
     tipLines.push('Click to inspect context window, system prompt, and per-turn growth');
 
-    return { text: parts.join(' · '), title: tipLines.join('\n'), warn, clickable: true };
+    return { text: parts.join(' · '), shortText: shortText || parts[0] || '', title: tipLines.join('\n'), warn, clickable: true };
+  }
+
+  _syncUsageMeterText() {
+    if (!this.el.usageMeter) return;
+    const u = this._lastUsageInfo || { text: '', shortText: '', title: '', warn: false, clickable: false };
+    const boxW = this.el.box ? this.el.box.clientWidth : 0;
+    const useShort = Boolean(u.shortText && boxW > 0 && boxW < 760);
+    const label = useShort ? u.shortText : u.text;
+    if (this.el.usageMeter.textContent !== label) this.el.usageMeter.textContent = label;
+    this.el.usageMeter.classList.toggle('is-compact-ctx', useShort);
+  }
+
+  _emitMeta() {
+    if (!this.onMetaChange || this.compact) return;
+    const raw = (this.el.input && this.el.input.value || '').trim();
+    const userParts = (this.parts || []).filter(p => p && p.kind !== 'project-memory');
+    const imgCount = (this.images || []).length;
+    const hasDraft = Boolean(raw || userParts.length || imgCount);
+    let draftLabel = '';
+    if (raw) {
+      const words = raw.split(/\s+/).filter(Boolean).length;
+      draftLabel = `Draft · ${words}w`;
+    } else if (userParts.length + imgCount > 0) {
+      const n = userParts.length + imgCount;
+      draftLabel = `Draft · ${n} attached`;
+    }
+    const targets = this.store.selectedTargets || [];
+    const modelLabel = targets.length
+      ? formatTargetLabel(this.store, targets[0]).chipText + (targets.length > 1 ? ` +${targets.length - 1}` : '')
+      : '';
+    const u = this._lastUsageInfo || {};
+    const mic = this.el.micBtn;
+    this.onMetaChange({
+      hasDraft,
+      draftLabel,
+      ctxShort: u.shortText || '',
+      ctxTitle: u.title || '',
+      ctxWarn: !!u.warn,
+      modelLabel,
+      micVisible: Boolean(mic && !mic.hidden),
+      micRecording: Boolean(mic && (mic.getAttribute('aria-pressed') === 'true' || mic.classList.contains('recording') || mic.classList.contains('live'))),
+      readOnly: Boolean(this.store.activeConvId && this.store.canAct === false),
+      busy: Boolean(this.store.isActiveBusy()),
+    });
   }
 
   sync() {
@@ -1643,9 +2962,13 @@ export class ComposerController {
         roBar = document.createElement('div');
         roBar.className = 'v2-readonly-bar';
         roBar.dataset.v2ReadonlyBar = '1';
-        roBar.textContent = 'Read only — you can read this conversation, but not write in it.';
         this.hostEl.appendChild(roBar);
       }
+      const owner = (this.store.conversation && this.store.conversation.ownerAccount) || '';
+      const who = owner ? ` (${owner}'s account)` : '';
+      roBar.innerHTML = `<span>Read only${esc(who)} — you can read this conversation, but not write in it.</span>${this.onFork ? ` <button type="button" class="ghost-btn" data-v2-ro-fork>Fork to continue</button>` : ''}`;
+      const fBtn = roBar.querySelector('[data-v2-ro-fork]');
+      if (fBtn && this.onFork) fBtn.onclick = () => this.onFork();
       roBar.hidden = false;
       this.el.input.disabled = true;
       return;
@@ -1753,14 +3076,23 @@ export class ComposerController {
       this.el.capNote.innerHTML = '';
     }
 
-    // Quiet clickable center context-window meter (`291K/512K (57%) · +18K · 97% cached`)
+    // Quiet clickable center context-window meter (`291K/512K (57%) · +18K · 97% cached`,
+    // automatically compacting to `57%` on Fold/tablet widths so the model name never vanishes)
+    const u = this._computeUsageInfo();
+    this._lastUsageInfo = u;
     if (this.el.usageMeter) {
-      const u = this._computeUsageInfo();
-      this.el.usageMeter.textContent = u.text;
+      this._syncUsageMeterText();
       this.el.usageMeter.title = u.title || 'Click to inspect context window';
       this.el.usageMeter.hidden = !u.text;
       this.el.usageMeter.classList.toggle('warn', !!u.warn);
       this.el.usageMeter.classList.toggle('is-clickable', Boolean(u.clickable && this.onInspectContext));
+    }
+    if (this.el.toolsAutoTuck && this.getAutoTuck) {
+      const on = Boolean(this.getAutoTuck());
+      this.el.toolsAutoTuck.textContent = (on ? '✓ ' : '') + 'Auto-tuck prompt while reading';
+    }
+    if (this.el.composerHandle) {
+      this.el.composerHandle.hidden = !this.store.activeConvId;
     }
 
     // Busy state: Steer (when supported by active harness) vs Queue next. When the
@@ -1793,12 +3125,281 @@ export class ComposerController {
         ? (steerInfo.reason || 'Queue below the active reply — will run next')
         : '';
     this.el.sendBtn.disabled = this.submitting || !targets.length;
+    this._emitMeta();
   }
 
   async submit({ forceQueue = false } = {}) {
     if (this.submitting) return;
     const text = this.el.input.value.trim();
     if (!text && !this.parts.length && !this.images.length) return;
+
+    const cgMatch = /^\/graph(?:\s+([\s\S]+))?$/i.exec(text);
+    if (cgMatch && !this.compact) {
+      const arg = (cgMatch[1] || '').trim();
+      const clearInput = () => {
+        if (typeof this.onBeforeSubmit === 'function') this.onBeforeSubmit();
+        this.el.input.value = '';
+        this.el.input.dispatchEvent(new Event('input', { bubbles: true }));
+        this._autoGrow();
+      };
+      if (!arg) {
+        clearInput();
+        if (this.onOpenComputeGraphModal) this.onOpenComputeGraphModal('');
+        return;
+      }
+      const lower = arg.toLowerCase();
+      const latestRun = (Array.isArray(this.store.computeGraphs) && this.store.computeGraphs[0]) || null;
+      if (lower === 'open' || lower === 'studio') {
+        clearInput();
+        if (this.onOpenComputeGraphStudio) this.onOpenComputeGraphStudio(latestRun ? latestRun.id : null);
+        return;
+      }
+      if (lower === 'cancel' || lower === 'stop') {
+        if (!latestRun) { this.onToast('No Compute Graph run in this conversation.'); return; }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/graphs/runs/${encodeURIComponent(latestRun.id)}/cancel`, { method: 'POST', body: {} });
+          if (res && res.run) this.store.upsertComputeGraphRun(res.run, res);
+          clearInput();
+          this.onToast('Compute Graph stopped.');
+        } catch (e) { this.onToast(e.message || 'Could not stop Compute Graph.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+      if (lower === 'approve') {
+        if (!latestRun || latestRun.status !== 'paused_gate') { this.onToast('No Compute Graph paused at Vision Gate.'); return; }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/graphs/runs/${encodeURIComponent(latestRun.id)}/approve`, { method: 'POST', body: {} });
+          if (res && res.run) this.store.upsertComputeGraphRun(res.run, res);
+          clearInput();
+          this.onToast('Vision Gate approved.');
+        } catch (e) { this.onToast(e.message || 'Could not approve gate.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+      if (lower === 'resume' || lower === 'continue' || lower.startsWith('resume ') || lower.startsWith('continue ')) {
+        if (!latestRun || (latestRun.status !== 'interrupted' && latestRun.status !== 'failed')) {
+          this.onToast('No interrupted or failed Compute Graph to resume.');
+          return;
+        }
+        const extraArg = arg.split(/\s+/).slice(1).join(' ').trim().toLowerCase();
+        const body = { retryFailed: true };
+        if (extraArg === 'unlimited' || extraArg === 'none' || extraArg === 'inf') {
+          body.maxBudgetUsd = null;
+        } else if (extraArg) {
+          const num = Number(extraArg.replace(/^\$/, ''));
+          if (Number.isFinite(num) && num > 0) body.maxBudgetUsd = num;
+        }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/graphs/runs/${encodeURIComponent(latestRun.id)}/resume`, { method: 'POST', body });
+          if (res && res.run) this.store.upsertComputeGraphRun(res.run, res);
+          clearInput();
+          if (this.onOpenComputeGraphStudio) this.onOpenComputeGraphStudio(latestRun.id);
+          this.onToast('Compute Graph resumed from checkpoint.');
+        } catch (e) { this.onToast(e.message || 'Could not resume Compute Graph.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+      if (lower === 'apply') {
+        if (!latestRun) { this.onToast('No verified Compute Graph run to apply.'); return; }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/graphs/runs/${encodeURIComponent(latestRun.id)}/apply`, { method: 'POST', body: {} });
+          if (res && res.run) this.store.upsertComputeGraphRun(res.run);
+          clearInput();
+          this.onToast('Verified Compute Graph changes applied.');
+        } catch (e) { this.onToast(e.message || 'Could not apply changes.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+
+      // Quick-start `/graph <goal>` directly into Compute Graph Studio!
+      this.submitting = true; this.sync();
+      try {
+        let convId = this.store.activeConvId;
+        const cwd = this._currentCwd();
+        const proj = this.store.projects.find(p => p.path === cwd);
+        const projectId = this.store.draftProjectId || (proj ? proj.id : (this.store.selectedProjectId || ''));
+        if (!convId) {
+          const created = await api('/api/v2/conversations', {
+            method: 'POST',
+            body: {
+              title: `❖ ${arg.slice(0, 56)}`,
+              cwd,
+              projectId,
+              focusArea: this._currentArea() || '',
+              modeKey: this.store.selectedModeKey || '',
+            },
+          });
+          convId = created.conversation.id;
+          await this.store.openConversation(convId);
+        }
+        const selectedTargets = Array.isArray(this.store.selectedTargets) ? this.store.selectedTargets : [];
+        // When 2+ models are explicitly multi-selected in the composer, use them as the swarm roster;
+        // otherwise leave roster empty so the Frontier Router spreads across all default frontier models.
+        const roster = selectedTargets.length >= 2
+          ? selectedTargets.map(t => ({
+              agentId: t.agentId,
+              accountId: t.accountId || 'default',
+              modelId: t.modelId,
+              effort: this.store.selectedEffort || undefined,
+            }))
+          : [];
+        const detail = await api('/api/v2/graphs/runs', {
+          method: 'POST',
+          body: {
+            goal: arg,
+            cwd,
+            projectId,
+            conversationId: convId,
+            sizing: 'auto',
+            roster,
+          },
+        });
+        if (detail && detail.run) {
+          this.store.upsertComputeGraphRun(detail.run, detail);
+          if (this.onOpenComputeGraphStudio) this.onOpenComputeGraphStudio(detail.run.id);
+        }
+        clearInput();
+        await this.store.loadConversations().catch(() => {});
+        this.onToast(`Compute Graph launched (${(detail && detail.run && detail.run.sizing) || 'standard'}).`);
+        this.onSubmitted(detail, convId);
+      } catch (e) {
+        this.onToast(e.message || 'Could not start Compute Graph.');
+      } finally {
+        this.submitting = false;
+        this.sync();
+      }
+      return;
+    }
+
+    const goalMatch = /^\/goal(?:\s+([\s\S]+))?$/i.exec(text);
+    if (goalMatch && !this.compact) {
+      const arg = (goalMatch[1] || '').trim();
+      const clearInput = () => {
+        if (typeof this.onBeforeSubmit === 'function') this.onBeforeSubmit();
+        this.el.input.value = '';
+        this.el.input.dispatchEvent(new Event('input', { bubbles: true }));
+        this._autoGrow();
+      };
+      if (!arg) {
+        clearInput();
+        if (this.onOpenGoalModal) this.onOpenGoalModal('');
+        return;
+      }
+      const lower = arg.toLowerCase();
+      const curGoal = this.store.goal;
+      if (lower === 'pause' || lower === 'stop') {
+        if (!curGoal) { this.onToast('No active goal on this conversation.'); return; }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/goals/${encodeURIComponent(curGoal.id)}/pause`, { method: 'POST', body: {} });
+          if (res && res.goal) { this.store.goal = res.goal; this.store.emit('goal'); }
+          clearInput();
+          this.onToast('Goal paused.');
+        } catch (e) { this.onToast(e.message || 'Could not pause goal.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+      if (lower === 'resume' || lower === 'continue') {
+        if (!curGoal) { this.onToast('No goal to resume on this conversation.'); return; }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/goals/${encodeURIComponent(curGoal.id)}/resume`, { method: 'POST', body: {} });
+          if (res && res.goal) { this.store.goal = res.goal; this.store.emit('goal'); }
+          clearInput();
+          this.onToast('Goal resumed.');
+        } catch (e) { this.onToast(e.message || 'Could not resume goal.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+      if (lower === 'clear' || lower === 'cancel') {
+        if (!curGoal) { this.onToast('No active goal to clear.'); return; }
+        this.submitting = true; this.sync();
+        try {
+          await api(`/api/v2/goals/${encodeURIComponent(curGoal.id)}`, { method: 'DELETE' });
+          this.store.goal = null;
+          this.store.goalAttempts = [];
+          this.store.emit('goal');
+          clearInput();
+          this.onToast('Goal cleared.');
+        } catch (e) { this.onToast(e.message || 'Could not clear goal.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+      if (lower === 'edit' || lower.startsWith('edit ')) {
+        const nextObj = arg.slice(4).trim();
+        if (!curGoal) {
+          clearInput();
+          if (this.onOpenGoalModal) this.onOpenGoalModal(nextObj);
+          return;
+        }
+        if (!nextObj) {
+          clearInput();
+          if (this.onOpenGoalModal) this.onOpenGoalModal('', curGoal);
+          return;
+        }
+        this.submitting = true; this.sync();
+        try {
+          const res = await api(`/api/v2/goals/${encodeURIComponent(curGoal.id)}`, { method: 'PATCH', body: { objective: nextObj } });
+          if (res && res.goal) { this.store.goal = res.goal; this.store.emit('goal'); }
+          clearInput();
+          this.onToast('Goal objective updated.');
+        } catch (e) { this.onToast(e.message || 'Could not update goal.'); }
+        finally { this.submitting = false; this.sync(); }
+        return;
+      }
+
+      // Quick-start `/goal <objective>` using currently selected model(s) as Roster!
+      const quickTargets = (this.store.selectedTargets || []).map(t => ({ ...t, effort: this.store.selectedEffort }));
+      this.submitting = true; this.sync();
+      try {
+        let convId = this.store.activeConvId;
+        if (!convId) {
+          const cwd = this._currentCwd();
+          const proj = this.store.projects.find(p => p.path === cwd);
+          const created = await api('/api/v2/conversations', {
+            method: 'POST',
+            body: {
+              title: `◎ ${arg.slice(0, 56)}`,
+              cwd,
+              projectId: this.store.draftProjectId || (proj ? proj.id : (this.store.selectedProjectId || '')),
+              focusArea: this._currentArea() || '',
+              modeKey: this.store.selectedModeKey || '',
+            },
+          });
+          convId = created.conversation.id;
+          await this.store.openConversation(convId);
+        }
+        const res = await api(`/api/v2/conversations/${encodeURIComponent(convId)}/goal`, {
+          method: 'POST',
+          body: {
+            objective: arg,
+            mode: 'goal',
+            strategy: quickTargets.length >= 2 ? 'cross_pollinate' : 'failover',
+            roster: quickTargets,
+            accessMode: this.store.selectedAccess,
+          },
+        });
+        if (res && res.goal) {
+          this.store.goal = res.goal;
+          this.store.goalAttempts = Array.isArray(res.attempts) ? res.attempts : [];
+          this.store.emit('goal');
+        }
+        clearInput();
+        await this.store.loadConversations().catch(() => {});
+        this.onToast(`Started goal (${quickTargets.length || 1} ${(quickTargets.length || 1) === 1 ? 'seat' : 'seats'}).`);
+        this.onSubmitted(res, convId);
+      } catch (e) {
+        this.onToast(e.message || 'Could not start goal.');
+      } finally {
+        this.submitting = false;
+        this.sync();
+      }
+      return;
+    }
 
     const compactMatch = /^\/compact(?:\s+([\s\S]+))?$/i.exec(text);
     if (compactMatch && this.store.activeConvId) {
@@ -1810,6 +3411,7 @@ export class ComposerController {
           method: 'POST',
           body: { target, instructions: (compactMatch[1] || '').trim() },
         });
+        if (typeof this.onBeforeSubmit === 'function') this.onBeforeSubmit();
         this.el.input.value = '';
         this.el.input.dispatchEvent(new Event('input', { bubbles: true }));
         this._autoGrow();
@@ -1832,6 +3434,7 @@ export class ComposerController {
       return;
     }
 
+    if (typeof this.onBeforeSubmit === 'function') this.onBeforeSubmit();
     this.submitting = true;
     this.sync();
 
@@ -1846,7 +3449,8 @@ export class ComposerController {
           body: {
             title: text.slice(0, 64) || 'New conversation',
             cwd,
-            projectId: proj ? proj.id : (this.store.selectedProjectId || ''),
+            projectId: this.store.draftProjectId || (proj ? proj.id : (this.store.selectedProjectId || '')),
+            focusArea: this._currentArea() || '',
             modeKey: this.store.selectedModeKey || '',
           },
         });
@@ -1861,10 +3465,15 @@ export class ComposerController {
         && typeof this.store.canSteerActiveRun === 'function'
         && this.store.canSteerActiveRun();
       const idempotencyKey = 'send_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+      const contextItems = this.parts
+        .filter(p => p && p.kind === 'context-ref' && p.contextItem)
+        .map(p => p.contextItem);
+      const sendParts = this.parts.filter(p => p && p.kind !== 'context-ref');
       const payload = {
         idempotencyKey,
         text,
-        parts: this.parts,
+        parts: sendParts,
+        ...(contextItems.length ? { contextItems } : {}),
         images: this.images.map(i => ({ label: i.label, mimeType: i.mimeType, data: i.data })),
         accessMode: this.store.selectedAccess,
         modeKey: this.store.selectedModeKey || '',
@@ -1890,7 +3499,7 @@ export class ComposerController {
       this._closeSnippets({ silent: true });
       this._closeMention();
       this.snippetStops = false;
-      this.parts = [];
+      this.parts = this.parts.filter(p => p && p.kind === 'context-ref');
       this.images = [];
       this.branchParentId = null;
       this.branchBannerText = '';

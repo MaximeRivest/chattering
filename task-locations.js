@@ -43,10 +43,28 @@ function location(raw, ctx, role = 'output', evidence = 'shell-literal') {
   const host = ctx.host || 'local';
   return { id: key([host, resolved || raw, resolved ? '' : ctx.cwd || '']), host, path: resolved, raw, cwd: ctx.cwd || null, role, evidence, reason };
 }
+const DIRECT_FILE_TOOLS = new Set([
+  'write', 'write_file', 'write_to_file', 'create_file',
+  'edit', 'edit_file', 'replace', 'replace_file_content',
+  'multiedit', 'multi_replace_file_content', 'notebookedit',
+  'apply_patch',
+]);
+const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'exec_command', 'shell_command', 'local_shell']);
 function directTargets(name, input, cwd) {
-  if (!['write', 'edit', 'multiedit'].includes(String(name).toLowerCase())) return [];
-  const raw = input?.path || input?.file_path;
-  if (typeof raw !== 'string') return [];
+  const lower = String(name || '').replace(/^mcp__chattering__/, '').toLowerCase();
+  if (!DIRECT_FILE_TOOLS.has(lower)) return [];
+  if (lower === 'apply_patch' && Array.isArray(input?.changes)) {
+    const out = [];
+    for (const ch of input.changes) {
+      const raw = ch && (ch.path || ch.file_path || ch.file || ch.new_path || ch.old_path);
+      if (typeof raw !== 'string' || !raw) continue;
+      const loc = location(raw.startsWith('@') ? raw.slice(1) : raw, { host: 'local', cwd }, 'output', 'explicit-tool');
+      out.push({ ...loc, raw });
+    }
+    return out;
+  }
+  const raw = input?.path || input?.file_path || input?.Path || input?.TargetFile || input?.AbsolutePath || input?.FilePath || input?.notebook_path;
+  if (typeof raw !== 'string' || !raw) return [];
   const loc = location(raw.startsWith('@') ? raw.slice(1) : raw, { host: 'local', cwd }, 'output', 'explicit-tool');
   return [{ ...loc, raw }];
 }
@@ -211,7 +229,8 @@ function inspectShell(source, initial, depth = 0) {
 }
 function inspectTool(tool, cwd, host = 'local') {
   const input = tool.input || tool.arguments || {};
-  if (['bash', 'shell'].includes(tool.name)) return inspectShell(String(input.command || input.cmd || ''), { host, cwd });
+  const lower = String(tool.name || '').replace(/^mcp__chattering__/, '').toLowerCase();
+  if (SHELL_TOOLS.has(lower)) return inspectShell(String(input.command || input.CommandLine || input.cmd || ''), { host, cwd });
   const targets = directTargets(tool.name, input, cwd);
   return { locations: host === 'local' ? targets : targets.map(l => location(l.raw, { host, cwd }, l.role, l.evidence)), copies: [], warnings: [] };
 }
@@ -219,7 +238,7 @@ function gather(tools, cwd, host = 'local') {
   const locations = new Map(), copies = [], warnings = [];
   let commandBytes = 0;
   for (const tool of tools) {
-    commandBytes += String(tool.input?.command || tool.arguments?.command || '').length;
+    commandBytes += String(tool.input?.command || tool.input?.CommandLine || tool.arguments?.command || tool.arguments?.CommandLine || '').length;
     if (commandBytes > 4 * 1024 * 1024) { warnings.push('Command analysis limit reached; narrow the selected tool group'); break; }
     const result = inspectTool(tool, cwd, host);
     for (const loc of result.locations) {

@@ -5,7 +5,7 @@ const assert = require('node:assert');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
-const { openSearchIndex, SearchIndex, parseQuery, matchExpr, mdSections, mdKind } = require('../searchindex.js');
+const { openSearchIndex, SearchIndex, ftsCheck, parseQuery, matchExpr, mdSections, mdKind } = require('../searchindex.js');
 
 function tmpDb() {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'chattering-search-')));
@@ -196,5 +196,38 @@ test('setProject re-attributes units after a project fold', () => {
   assert.ok(idx.search('capacitor project:merged').total > 0);
   // Same value again: nothing to do.
   assert.strictEqual(idx.setProject('conv:pi:one', 'merged'), 0);
+  idx.close();
+});
+
+test('embedded NUL bytes in indexed or pre-existing rows never corrupt FTS5 on update or removal', () => {
+  const dbPath = tmpDb();
+  const idx = openSearchIndex(dbPath);
+  if (!idx) return;
+  // 1. Writing text containing embedded NUL bytes sanitizes cleanly and remains FTS5-sound.
+  idx.putConversation('v2:conv_nul1', { ...ENTRY, title: 'Binary\0output' }, [
+    { role: 'user', text: 'inspect\0markeralpha', ts: '2026-08-20T09:00:00Z' },
+    { role: 'toolresult', text: 'prefix\0markerbeta\0suffix', ts: '2026-08-20T09:01:00Z' },
+  ]);
+  assert.ok(idx.search('markeralpha').total >= 1);
+  assert.ok(idx.search('markerbeta').total >= 1);
+  idx.removeConversation('v2:conv_nul1');
+  assert.strictEqual(ftsCheck(idx.db).ok, true);
+
+  // 2. Simulate pre-existing rows containing literal NUL bytes inserted before sanitization
+  //    (reproduces Node 22.23.4 node:sqlite SELECT truncation bug if deleted via JS round-trip).
+  idx.db.prepare('BEGIN').run();
+  const info = idx.db.prepare(
+    'INSERT INTO units(src, kind, key, idx, role, ts, off, project, source, path, title, text) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)'
+  ).run('conv:v2:legacy_nul', 'message', 'v2:legacy_nul', 0, 'toolresult', '2026-08-20T09:00:00Z', 0, 'chattering', 'v2', '', 'Legacy', 'beforenul\0afternul');
+  idx.db.prepare('INSERT INTO units_fts(rowid, text) VALUES(?, ?)').run(info.lastInsertRowid, 'beforenul\0afternul');
+  idx.db.prepare('INSERT OR REPLACE INTO srcs(src, sig) VALUES(?, ?)').run('conv:v2:legacy_nul', 'sig1');
+  idx.db.prepare('COMMIT').run();
+  assert.strictEqual(ftsCheck(idx.db).ok, true, 'pre-existing NUL row is valid before delete');
+
+  // Pure-SQL delete must remove all FTS5 tokens cleanly even when JS SELECT truncates at NUL.
+  idx.removeConversation('v2:legacy_nul');
+  const check = ftsCheck(idx.db);
+  assert.strictEqual(check.ok, true, 'FTS5 integrity check must pass after removing pre-existing NUL row: ' + (check.error || ''));
+  assert.strictEqual(idx.search('afternul').total, 0);
   idx.close();
 });

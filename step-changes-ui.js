@@ -44,6 +44,7 @@
   function countHtml(f) {
     if (f.pending) return '';
     if (f.image) return '<span class="sc-n"><span class="sc-meta">picture</span></span>';
+    if (f.audio) return '<span class="sc-n"><span class="sc-meta">audio</span></span>';
     if (f.binary) return '<span class="sc-n"><span class="sc-meta">binary</span></span>';
     if (f.add == null && f.del == null) return '';
     if (f.kind === 'added' || f.kind === 'written') return `<span class="sc-n"><span class="sc-add">+${f.add ?? 0}</span></span>`;
@@ -343,7 +344,34 @@
     s.hidden = !g.files.length && !(g.during || []).length;
   }
 
+  function anchorInScroll(root) {
+    if (!root) return null;
+    const sc = (root.closest && root.closest('.timeline-scroll, .v2-ls-blocks'))
+      || (root.querySelector && root.querySelector('.timeline-scroll'));
+    if (!sc) return null;
+    // Only anchor-compensate when the user is scrolled up (not pinned at bottom).
+    if (sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 24) return null;
+    const hostTop = sc.getBoundingClientRect().top;
+    const hostBot = sc.getBoundingClientRect().bottom;
+    const candidates = sc.querySelectorAll('.timeline-row, [data-seg-key], .md-body, details.v2-steps, .v2-ls-unit, .ls-b');
+    let anchor = null;
+    for (const el of candidates) {
+      const r = el.getBoundingClientRect();
+      if (r.height <= 0) continue;
+      if (r.top >= hostTop - 2 && r.top <= hostBot) { anchor = el; break; }
+      if (r.top < hostTop && r.bottom > hostTop + 12) anchor = el;
+    }
+    if (!anchor) return null;
+    return { sc, anchor, beforeTop: anchor.getBoundingClientRect().top };
+  }
+  function restoreAnchor(saved) {
+    if (!saved || !saved.anchor.isConnected || !saved.sc.isConnected) return;
+    const delta = saved.anchor.getBoundingClientRect().top - saved.beforeTop;
+    if (Math.abs(delta) > 0.5) saved.sc.scrollTop += delta;
+  }
+
   function paint(root, key) {
+    const savedAnchor = anchorInScroll(root);
     const d = store(key);
     for (const s of root.querySelectorAll('.sc-strip')) if (s.dataset.scKey === key) paintStrip(s, key);
     for (const c of root.querySelectorAll('.sc-chips')) {
@@ -374,6 +402,7 @@
       if (btn) placeStepCard(btn, key, id);
     }
     marks.prune();
+    restoreAnchor(savedAnchor);
   }
 
   // ---- opening and closing ----
@@ -398,7 +427,7 @@
     return true;
   }
   function placeStepCard(button, key, id) {
-    const step = button.closest('.msg') || button;
+    const step = button.closest('.v2-tool-line, .v2-tool-row, .msg') || button;
     let at = step;
     while (at.nextElementSibling && at.nextElementSibling.matches('.sc-card.sc-step-card')) at = at.nextElementSibling;
     at.insertAdjacentHTML('afterend', cardShellHtml(key, id, true));
@@ -559,11 +588,18 @@
   function bodyHtml(key, st, c, mode) {
     const q = side => '/api/conversation/change-blob?' + new URLSearchParams({ id: key, calls: st.calls.join(','), path: st.path, side });
     const nowPic = '/api/conversation/file-content?' + new URLSearchParams({ id: key, path: st.path });
+    const nowMedia = '/api/file/media?' + new URLSearchParams({ id: key, path: st.path });
     if (c.image && (c.binary || c.next?.binary || c.next?.unavailable || c.old?.binary)) {
       const pic = (src, label) => `<figure class="sc-pic"><img src="${e(src)}" alt="${e(label + ' ' + c.name)}" loading="lazy" decoding="async"><figcaption>${e(label)}</figcaption></figure>`;
       const next = c.next?.blob ? pic(q('next'), c.old?.blob ? 'after' : 'the picture') : c.current !== 'deleted' && !c.next?.absent ? pic(nowPic, 'as it is now') : '';
       const old = c.old?.blob ? pic(q('old'), 'before') : '';
       return `<div class="sc-pics">${old}${next || '<p class="sc-note">The picture is not on disk any more, and no copy was saved.</p>'}</div>`;
+    }
+    if (c.audio && (c.binary || c.next?.binary || c.next?.unavailable || c.old?.binary)) {
+      const clip = (src, label) => `<figure class="sc-audio"><audio controls preload="metadata" src="${e(src)}"></audio><figcaption>${e(label)}</figcaption></figure>`;
+      const next = c.next?.blob ? clip(q('next'), c.old?.blob ? 'after' : 'the audio') : c.current !== 'deleted' && !c.next?.absent ? clip(nowMedia, 'as it is now') : '';
+      const old = c.old?.blob ? clip(q('old'), 'before') : '';
+      return `<div class="sc-pics sc-audios">${old}${next || '<p class="sc-note">The audio file is not on disk any more, and no copy was saved.</p>'}</div>`;
     }
     if (mode === 'none') return c.kind === 'deleted' ? '' : `<p class="sc-note">${e(noteOf(c))}</p>`;
     if (mode === 'page') return pageHtml(st, c.next.text);
@@ -788,34 +824,80 @@
    * all the finished steps. Once the box is saved, the transcript's list for
    * the same calls is this one: no jump, open rows still open.
    */
-  const asking = new Set();
-  function liveStrip(strip, key, calls) {
+  const askingRoots = new Map();
+  function queueLiveHydrate(strip, key) {
+    let set = askingRoots.get(key);
+    if (!set) {
+      set = new Set();
+      askingRoots.set(key, set);
+      queueMicrotask(() => {
+        askingRoots.delete(key);
+        const roots = new Set();
+        for (const el of set) {
+          if (el && el.isConnected && el.parentElement) roots.add(el.parentElement);
+        }
+        for (const r of roots) hydrate(r, key);
+      });
+    }
+    set.add(strip);
+  }
+  function liveStrip(strip, key, calls, known = []) {
     const sig = sigOf(calls), d = store(key);
+    const knownArr = Array.isArray(known) ? known : [];
+    const knownSig = knownArr.join('\0');
+    if (knownArr.length) d.known.set(sig, knownArr);
     if (!strip) {
       const t = document.createElement('template');
-      t.innerHTML = stripHtml(key, calls);
+      t.innerHTML = stripHtml(key, calls, knownArr);
       strip = t.content.firstElementChild;
+      if (strip) strip._knownSig = knownSig;
     } else if (strip.dataset.scCalls !== sig) {
       const was = strip.dataset.scCalls;
       const open = openOf(key);
+      const migrated = new Map();
       for (const [id, st] of [...open]) {
         if (st.step || !id.startsWith(was + '\n')) continue;
+        const nextId = cardId(calls, st.path);
         open.delete(id);
-        open.set(cardId(calls, st.path), { ...st, calls });
+        open.set(nextId, { ...st, calls });
+        migrated.set(id, nextId);
+      }
+      // Update live card DOM ids BEFORE paintStrip so open cards are adopted in place with zero flash!
+      if (migrated.size) {
+        for (const card of strip.querySelectorAll('.sc-card[data-sc-card]')) {
+          const nextId = migrated.get(card.dataset.scCard);
+          if (nextId) card.dataset.scCard = nextId;
+        }
       }
       const prev = d.groups.get(was);
-      if (prev && !d.groups.has(sig)) d.groups.set(sig, { ...prev, pending: true });
+      if (prev && !d.groups.has(sig)) {
+        const prevPaths = new Set((prev.files || []).map(f => f.path));
+        const extra = knownArr
+          .filter(p => p && !prevPaths.has(p))
+          .map(p => ({ path: p, name: baseName(p), dir: '', pending: true }));
+        d.groups.set(sig, { ...prev, files: [...(prev.files || []), ...extra], pending: true });
+      }
       strip.dataset.scCalls = sig;
+      strip._knownSig = knownSig;
       paintStrip(strip, key);
+    } else if (knownSig && strip._knownSig !== knownSig) {
+      strip._knownSig = knownSig;
+      if (!d.groups.has(sig)) paintStrip(strip, key);
     }
     const g = d.groups.get(sig);
-    if (strip._asked !== sig && (!g || g.pending) && !asking.has(key)) {
+    if (strip._asked !== sig && (!g || g.pending)) {
       strip._asked = sig;
       // After the caller has placed the strip: hydrate finds it on the page.
-      asking.add(key);
-      queueMicrotask(() => { asking.delete(key); if (strip.isConnected) hydrate(strip.parentElement, key); });
+      queueLiveHydrate(strip, key);
     }
     return strip;
+  }
+
+  /** Collapse all open inline diff cards & expanded sub-folds for a conversation. */
+  function collapse(key) {
+    if (!key) return;
+    cards.delete(key);
+    folds.delete(key);
   }
 
   /** Every conversation with lists on the page (a merged answer brings its own). */
@@ -825,5 +907,5 @@
     for (const key of keys) hydrate(root, key);
   }
 
-  window.StepChanges = { stripHtml, liveStrip, chipsHtml, countSlot, hydrate, hydrateAll, claims, toggle, paint, _data: data };
+  window.StepChanges = { stripHtml, liveStrip, chipsHtml, countSlot, hydrate, hydrateAll, claims, toggle, paint, collapse, _data: data };
 })();

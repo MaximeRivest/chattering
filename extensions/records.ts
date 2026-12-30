@@ -82,30 +82,32 @@ export default function records(pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "chattering_show", label: "chattering show",
-    description: "Read one past conversation by its short id (from chattering_search or chattering_list), full key, or session file path. With no position: header plus an outline of every user turn. With at: the messages around #N, all roles. With from/to: a range. With last: the tail. Output is bounded and ends with the next command.",
+    description: "Read one past conversation by its short id (from chattering_search or chattering_list), full key, or session file path. With no position: header plus an outline of every user turn. With at: the messages around #N, all roles. With from/to: a range. With last: the tail. Pass full=true (and offset=N to page) to read a long message without the 4,000-char per-message clip.",
     promptSnippet: "Read one past conversation: outline, a slice around a message, or the tail",
     parameters: Type.Object({
       id: Type.String(),
       at: Type.Optional(Type.Integer({ minimum: 0, description: "Center message index; shows tools and thinking too" })),
-      context: Type.Optional(Type.Integer({ minimum: 0, maximum: 50, description: "Messages on each side of at (default 3)" })),
+      context: Type.Optional(Type.Integer({ minimum: 0, maximum: 50, description: "Messages on each side of at (default 3, or 0 when full=true)" })),
       from: Type.Optional(Type.Integer({ minimum: 0 })),
       to: Type.Optional(Type.Integer({ minimum: 0 })),
       last: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: "Last N user/assistant messages" })),
       roles: Type.Optional(StringEnum(["chat", "all"] as const)),
-      max: Type.Optional(Type.Integer({ minimum: 500, description: "Output character cap (default 12000)" })),
+      full: Type.Optional(Type.Boolean({ description: "Do not clip individual messages at 4,000 chars (bounded by max; page with offset)" })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Character offset into the rendered message body when paging long messages" })),
+      max: Type.Optional(Type.Integer({ minimum: 500, description: "Output character cap (default 12000, or 30000 when full=true / offset>0)" })),
     }),
     async execute(_id, params, signal) { return call("show", params, signal); },
   });
 
   pi.registerTool({
     name: "chattering_memory", label: "chattering memory",
-    description: "Read the AI-written memory map of a project (overview, intent, environment, status), of one declared area of a project, or of an epic. Each document carries a trust label. Default project: the one of the current folder.",
-    promptSnippet: "Read a project's, area's or epic's memory documents (overview, intent, environment, status)",
+    description: "Read the AI-written memory map of a project (overview, intent, environment, status, work), of one declared area of a project, or of an epic. Each document carries a trust label; `work` is an unverified scouting log of prior agent attempts and mistakes, not guidance. Default project: the one of the current folder.",
+    promptSnippet: "Read a project's, area's or epic's memory documents (overview, intent, environment, status, work)",
     parameters: Type.Object({
       project: Type.Optional(Type.String()),
       area: Type.Optional(Type.String({ description: "Declared area path inside the project" })),
       epic: Type.Optional(Type.String({ description: "Epic id; replaces project" })),
-      kind: Type.Optional(StringEnum(["overview", "intent", "environment", "status"] as const)),
+      kind: Type.Optional(StringEnum(["overview", "intent", "environment", "status", "work"] as const)),
       max: Type.Optional(Type.Integer({ minimum: 500 })),
     }),
     async execute(_id, params, signal, _update, ctx) { return call("memory", { ...params, dir: ctx.cwd }, signal); },

@@ -1,0 +1,1678 @@
+<!doctype html>
+<html lang="en" data-theme="rockfrog">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Step Ribbon · Bounded Sticky Widget</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='6' width='4' height='4' rx='1' fill='%237d9bb0'/%3E%3Crect x='6' y='5' width='4' height='6' rx='1' fill='%2345875b'/%3E%3Crect x='11' y='5' width='4' height='6' rx='1' fill='%23c05046'/%3E%3C/svg%3E" />
+<style>
+  :root, :root[data-theme="rockfrog"] {
+    --bg: var(--color-background-primary, #f5f6f3);
+    --surface: var(--color-background-secondary, #fbfcfa);
+    --surface-soft: #eef0eb;
+    --surface-hover: #eaede7;
+    --border: var(--color-border-primary, #e0e5de);
+    --border-strong: #c4cbc2;
+
+    --text: var(--color-text-primary, #171c18);
+    --text-dim: var(--color-text-secondary, #4d564f);
+    --text-faint: #7e8880;
+
+    /* Quiet, calm semantic palette */
+    --c-read: #859fb4;
+    --c-run: #bfa97e;
+    --c-edit: #408558;
+    --c-err: #c25248;
+    --c-mistake: #c76d47;
+    --c-deliver: #8f729d;
+
+    --err-tint: rgba(194, 82, 72, 0.065);
+    --mistake-tint: rgba(199, 109, 71, 0.065);
+    --err-solid-tint: #faf1f0;
+    --mistake-solid-tint: #fbf3ef;
+    --flash-tint: rgba(64, 133, 88, 0.14);
+
+    --diff-add-bg: rgba(64, 133, 88, 0.095);
+    --diff-add-fg: #1b5430;
+    --diff-del-bg: rgba(194, 82, 72, 0.085);
+    --diff-del-fg: #8c2a22;
+
+    --widget-shadow: 0 1px 2px rgba(16, 20, 18, 0.04), 0 6px 20px rgba(16, 20, 18, 0.045);
+    --font: var(--font-sans, Inter, system-ui, -apple-system, "Segoe UI", sans-serif);
+    --font-mono: var(--font-mono, "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace);
+    color-scheme: light;
+  }
+
+  :root[data-theme="dark"] {
+    --bg: #111513;
+    --surface: #181d1a;
+    --surface-soft: #1f2521;
+    --surface-hover: #242b26;
+    --border: #2c332e;
+    --border-strong: #464f48;
+
+    --text: #e1e6e1;
+    --text-dim: #aab4ac;
+    --text-faint: #768179;
+
+    --c-read: #6b8fa8;
+    --c-run: #a89668;
+    --c-edit: #63ab7c;
+    --c-err: #d9776e;
+    --c-mistake: #d68d65;
+    --c-deliver: #a986ba;
+
+    --err-tint: rgba(217, 119, 110, 0.09);
+    --mistake-tint: rgba(214, 141, 101, 0.09);
+    --err-solid-tint: #251b1a;
+    --mistake-solid-tint: #251e1a;
+    --flash-tint: rgba(99, 171, 124, 0.18);
+
+    --diff-add-bg: rgba(99, 171, 124, 0.11);
+    --diff-add-fg: #a2ddb5;
+    --diff-del-bg: rgba(217, 119, 110, 0.11);
+    --diff-del-fg: #f0aba4;
+    --widget-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+    color-scheme: dark;
+  }
+
+  :root[data-theme="eink"] {
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-soft: #ffffff;
+    --surface-hover: #ffffff;
+    --border: #000000;
+    --border-strong: #000000;
+
+    --text: #000000;
+    --text-dim: #000000;
+    --text-faint: #000000;
+
+    --c-read: #000000;
+    --c-run: #000000;
+    --c-edit: #000000;
+    --c-err: #000000;
+    --c-mistake: #000000;
+    --c-deliver: #000000;
+
+    --err-tint: #ffffff;
+    --mistake-tint: #ffffff;
+    --err-solid-tint: #ffffff;
+    --mistake-solid-tint: #ffffff;
+    --flash-tint: #ffffff;
+
+    --diff-add-bg: #ffffff;
+    --diff-add-fg: #000000;
+    --diff-del-bg: #ffffff;
+    --diff-del-fg: #000000;
+    --widget-shadow: none;
+    color-scheme: light;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 13.5px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+  code, pre { font-family: var(--font-mono); }
+  .ic {
+    font-family: var(--font-mono);
+    font-size: 0.91em;
+    background: var(--surface-soft);
+    padding: 0.5px 4px;
+    border-radius: 3px;
+    color: var(--text);
+  }
+  :root[data-theme="eink"] .ic {
+    background: #fff;
+    border: 1px solid #000;
+    border-radius: 0;
+  }
+
+  /* ---- Quiet 1-line prototype bar ---- */
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    padding: 7px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-faint);
+  }
+  .proto-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 11px;
+  }
+  .proto-link {
+    color: var(--text-faint);
+    padding: 2px 0;
+    border-bottom: 1.5px solid transparent;
+    transition: color 90ms;
+  }
+  .proto-link:hover { color: var(--text); }
+  .proto-link.active {
+    color: var(--text);
+    font-weight: 600;
+    border-bottom-color: var(--c-edit);
+  }
+  .proto-sep { opacity: 0.35; user-select: none; }
+
+  /* ---- 1:1 Chattering conversation column ---- */
+  .chat-col {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 18px 22px 72px;
+  }
+
+  .msg-user {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 14px;
+  }
+  .msg-user-box {
+    max-width: 78%;
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 9px 13px;
+    font-size: 13.5px;
+    color: var(--text);
+  }
+  .msg-user-prior {
+    font-size: 11px;
+    color: var(--text-faint);
+    margin-bottom: 3px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .msg-user-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* =====================================================================
+     TRACE WIDGET SHELL
+     Collapsed: zero chrome, just one delicate line on the canvas.
+     Unfolded:  calm, bounded widget with sticky ribbon + internal scroll!
+     ===================================================================== */
+  .trace-block {
+    margin: 2px -13px 16px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+  }
+  .trace-block.is-widget {
+    background: var(--surface);
+    border-color: var(--border);
+    box-shadow: var(--widget-shadow);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  :root[data-theme="eink"] .trace-block.is-widget { border-radius: 0; }
+
+  /* Sticky dock inside widget — identical horizontal inset collapsed vs open so ticks NEVER shift under the cursor! */
+  .widget-dock {
+    flex-shrink: 0;
+    padding: 0 12px;
+    background: transparent;
+  }
+  .trace-block.is-widget .widget-dock {
+    padding: 7px 12px 6px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .ribbon-line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 28px;
+    flex-wrap: wrap;
+  }
+
+  .ribbon-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: nowrap;
+    padding: 2px 4px 2px 0;
+  }
+  .ribbon-toggle:hover { color: var(--text); }
+  .caret {
+    display: inline-block;
+    width: 10px;
+    font-size: 10px;
+    color: var(--text-faint);
+    transition: transform 110ms ease;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .caret.open { transform: rotate(90deg); }
+
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--c-edit);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+  :root[data-theme="eink"] .live-dot { animation: none; background: #000; }
+
+  .ribbon-bars {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.5px;
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    user-select: none;
+  }
+
+  .seg-hit {
+    position: relative;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  /* Subtle visual breath between different step kinds while keeping every step individually hoverable/clickable */
+  .seg-hit.is-break { margin-left: 4px; }
+
+  .seg-bar {
+    display: block;
+    width: 100%;
+    height: 5px;
+    border-radius: 2.5px;
+    position: relative;
+    transition: height 90ms ease, opacity 90ms ease, box-shadow 90ms ease;
+  }
+
+  .seg-hit[data-kind="read"] .seg-bar { background: var(--c-read); height: 5px; opacity: 0.72; }
+  .seg-hit[data-kind="run"] .seg-bar { background: var(--c-run); height: 5px; opacity: 0.80; }
+  /* Normal failed test/run during iteration: calm warm sand with a subtle split notch (NOT red alarm!) */
+  .seg-hit[data-kind="run"][data-outcome="failed"] .seg-bar,
+  .seg-hit[data-kind="run"][data-outcome="mixed"] .seg-bar {
+    background: repeating-linear-gradient(90deg, var(--c-run) 0, var(--c-run) 3.5px, transparent 3.5px, transparent 5.5px);
+    height: 6px;
+    opacity: 0.94;
+  }
+  .seg-hit[data-kind="edit"] .seg-bar { background: var(--c-edit); height: 7px; opacity: 0.92; }
+  .seg-hit[data-kind="deliver"] .seg-bar { background: var(--c-deliver); height: 7px; opacity: 0.90; }
+  .seg-hit[data-kind="mistake"] .seg-bar { background: var(--c-mistake); height: 8px; opacity: 0.96; }
+
+  /* Subtle top dot reserved ONLY for genuine AI missteps & context traps */
+  .seg-hit[data-kind="mistake"]::after {
+    content: "";
+    position: absolute;
+    top: 1px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: var(--c-mistake);
+    pointer-events: none;
+  }
+
+  /* Open step indicator directly under its tick */
+  .seg-hit.is-open::before {
+    content: "";
+    position: absolute;
+    bottom: 2px;
+    left: 1px;
+    right: 1px;
+    height: 1.5px;
+    border-radius: 1px;
+    background: var(--text);
+    opacity: 0.8;
+    pointer-events: none;
+  }
+
+  /* Live scroll playhead: shows which step tick is currently at the top of the widget */
+  .seg-hit.is-inview .seg-bar {
+    height: 9px;
+    opacity: 1;
+    box-shadow: 0 0 0 1.25px var(--surface), 0 0 0 2.5px var(--border-strong);
+  }
+
+  .seg-hit:hover .seg-bar,
+  .seg-hit.is-linked .seg-bar {
+    height: 11px;
+    opacity: 1;
+  }
+  .seg-hit.is-entering .seg-bar { animation: popIn 180ms ease-out; }
+  @keyframes popIn { from { transform: scaleX(0.2); opacity: 0; } to { transform: scaleX(1); opacity: 1; } }
+
+  .seg-pending {
+    width: 12px;
+    height: 5px;
+    border-radius: 2.5px;
+    border: 1px dashed var(--border-strong);
+    animation: pulse 1.1s ease-in-out infinite;
+    margin-left: 3px;
+  }
+
+  :root[data-theme="eink"] .seg-bar { border-radius: 0; opacity: 1 !important; }
+  :root[data-theme="eink"] .seg-hit[data-kind="read"] .seg-bar { background: #fff; border: 1px solid #000; height: 6px; }
+  :root[data-theme="eink"] .seg-hit[data-kind="run"] .seg-bar { background: repeating-linear-gradient(-45deg, #fff, #fff 2px, #000 2px, #000 3.5px); border: 1px solid #000; height: 6px; }
+  :root[data-theme="eink"] .seg-hit[data-kind="edit"] .seg-bar { background: #000; height: 8px; }
+  :root[data-theme="eink"] .seg-hit[data-kind="deliver"] .seg-bar { background: #fff; border: 2px double #000; height: 8px; }
+  :root[data-theme="eink"] .seg-hit[data-kind="error"] .seg-bar,
+  :root[data-theme="eink"] .seg-hit[data-kind="mistake"] .seg-bar { background: #000; height: 10px; }
+
+  .ribbon-whisper {
+    font-size: 12px;
+    color: var(--text-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1 1 160px;
+  }
+  .ribbon-whisper strong { color: var(--text); font-weight: 550; }
+  .ribbon-whisper .w-err { color: var(--c-err); font-weight: 600; }
+  .ribbon-whisper .w-mistake { color: var(--c-mistake); font-weight: 600; }
+  .ribbon-whisper .w-edit { color: var(--c-edit); font-weight: 550; }
+
+  .dock-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .dock-actions button:hover { color: var(--text); }
+
+  /* Quiet filter/mode strip tucked inside the sticky dock */
+  .dock-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 4px;
+    padding-top: 5px;
+    border-top: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+  .dock-sub-grp {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .t-link { color: var(--text-faint); transition: color 80ms; }
+  .t-link { color: var(--text-faint); transition: color 80ms, opacity 80ms; }
+  .t-link:hover { color: var(--text); }
+  .t-link.active { color: var(--text); }
+  .t-link.is-disabled { opacity: 0.30; pointer-events: none; }
+
+  .replay-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 5px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+  .replay-strip input[type="range"] { width: 170px; accent-color: var(--c-edit); }
+
+  /* =====================================================================
+     INTERNAL BOUNDED SCROLL VIEWPORT
+     Always tall + reserved scrollbar gutter so opening any row causes ZERO reflow jitter!
+     ===================================================================== */
+  .widget-scroll {
+    max-height: clamp(460px, 74vh, 820px);
+    overflow-y: scroll;
+    scrollbar-gutter: stable;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+    overscroll-behavior: contain;
+    padding: 8px 10px 14px;
+    position: relative;
+  }
+  .widget-scroll::-webkit-scrollbar { width: 6px; }
+  .widget-scroll::-webkit-scrollbar-track { background: transparent; }
+  .widget-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+  .widget-scroll::-webkit-scrollbar-thumb:hover { background: var(--text-faint); }
+
+  .widget-story {
+    margin: 2px 8px 10px;
+    font-size: 13px;
+    color: var(--text-dim);
+    line-height: 1.56;
+  }
+
+  /* Quiet health tag (tucked unobtrusively on collapsed right edge & unfolded sub-bar) */
+  .health-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-faint);
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    transition: color 90ms, border-color 90ms, background 90ms;
+    flex-shrink: 0;
+  }
+  .health-tag:hover {
+    color: var(--text);
+    border-color: var(--border);
+    background: var(--surface-soft);
+  }
+  .health-tag.is-open {
+    color: var(--text);
+    border-color: var(--border-strong);
+    background: var(--surface-soft);
+  }
+  .health-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-faint);
+  }
+  .health-tag[data-health="smooth"] .health-dot { background: var(--c-edit); }
+  .health-tag[data-health="bumpy"] .health-dot { background: var(--c-mistake); }
+  .health-tag[data-health="struggling"] .health-dot { background: var(--c-err); }
+  .health-tag .h-caret { font-size: 9px; opacity: 0.7; }
+
+  :root[data-theme="eink"] .health-tag { border-color: #000; border-radius: 0; color: #000; }
+  :root[data-theme="eink"] .health-tag[data-health="smooth"] .health-dot { background: #fff; border: 1px solid #000; }
+  :root[data-theme="eink"] .health-tag[data-health="bumpy"] .health-dot,
+  :root[data-theme="eink"] .health-tag[data-health="struggling"] .health-dot { background: #000; }
+
+  /* Checkup drawer grows directly out of the dock right under the smooth/bumpy button! */
+  .ai-checkup {
+    margin: 6px -12px -6px;
+    padding: 9px 14px 10px;
+    background: var(--surface-soft);
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    line-height: 1.5;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .ai-checkup-verdict {
+    color: var(--text);
+    margin: 0;
+  }
+  .lesson-list {
+    margin: 7px 0 0;
+    padding: 6px 0 0;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .lesson-row {
+    display: grid;
+    grid-template-columns: 98px minmax(0, 1fr);
+    gap: 10px;
+    align-items: baseline;
+    color: var(--text-dim);
+  }
+  .lesson-k {
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-faint);
+  }
+  .lesson-k[data-lk="context"] { color: var(--c-mistake); }
+  .lesson-k[data-lk="prompt"] { color: var(--c-deliver); }
+  .lesson-k[data-lk="system"] { color: var(--c-read); }
+  @media (max-width: 560px) {
+    .lesson-row { grid-template-columns: 1fr; gap: 1px; }
+  }
+
+  .run-badge {
+    font-family: var(--font);
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+  .run-badge.failed { color: var(--c-run); font-weight: 600; }
+  .run-badge.passed { color: var(--c-edit); }
+
+  .snag-prevent {
+    margin-top: 4px;
+    color: var(--text-dim);
+  }
+  .snag-prevent em {
+    font-style: normal;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  /* =====================================================================
+     MINIMAL STEP LIST (no numbers, no text kind tags, no AI color gutter!)
+     ===================================================================== */
+  .phase-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .phase {
+    position: relative;
+    border-radius: 6px;
+    transition: background 140ms;
+  }
+  .phase.is-flashed { background: var(--flash-tint); }
+  .phase.is-linked > .phase-hdr { background: var(--surface-hover); }
+
+  .phase-hdr {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 9px;
+    padding: 5.5px 8px;
+    text-align: left;
+    border-radius: 6px;
+    border-bottom: 1px solid transparent;
+    background: transparent;
+    transition: background 80ms;
+  }
+  .phase-hdr:hover { background: var(--surface-hover); }
+
+  /* Expanded row header sticks quietly at top while reading long diffs — zero height shift! */
+  .phase.is-open > .phase-hdr {
+    position: sticky;
+    top: -8px;
+    z-index: 4;
+    background: var(--surface-soft);
+    border-bottom-color: var(--border);
+    border-radius: 6px 6px 0 0;
+  }
+  .phase[data-kind="mistake"] > .phase-hdr { background: var(--mistake-solid-tint); }
+  .phase[data-kind="mistake"] > .phase-hdr:hover { background: var(--mistake-tint); }
+
+  /* Tiny crisp geometric symbol replacing both numbers and "Read"/"Edit" words */
+  .p-sym {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    color: var(--text-faint);
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+  .p-sym svg { display: block; width: 12px; height: 12px; }
+  .phase[data-kind="read"] .p-sym { color: var(--c-read); }
+  .phase[data-kind="run"] .p-sym { color: var(--c-run); }
+  .phase[data-kind="edit"] .p-sym { color: var(--c-edit); }
+  .phase[data-kind="deliver"] .p-sym { color: var(--c-deliver); }
+  .phase[data-kind="mistake"] .p-sym { color: var(--c-mistake); opacity: 1; }
+  :root[data-theme="eink"] .p-sym { color: #000 !important; opacity: 1; }
+
+  .w-sym {
+    display: inline-flex;
+    align-items: center;
+    vertical-align: -2px;
+    margin-right: 4px;
+  }
+  .w-sym svg { display: block; width: 11px; height: 11px; }
+
+  .p-hl {
+    font-size: 13px;
+    color: var(--text);
+    font-weight: 460;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .phase.is-open > .phase-hdr .p-hl {
+    color: var(--text);
+  }
+
+  .p-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+  .p-right .plus { color: var(--c-edit); }
+  .p-right .minus { color: var(--c-err); }
+  .p-right .slip-lbl {
+    font-family: var(--font);
+    color: var(--c-mistake);
+    font-size: 11px;
+  }
+
+  @media (max-width: 600px) {
+    .phase-hdr { grid-template-columns: 16px minmax(0, 1fr); }
+    .p-right { grid-column: 2; justify-self: start; }
+  }
+
+  /* =====================================================================
+     INLINE EXPANDED STEP BODY (clean indent, zero colored border gutter!)
+     ===================================================================== */
+  .phase-body {
+    margin: 0 0 8px;
+    padding: 7px 8px 6px 33px;
+  }
+
+  .phase-why {
+    margin: 0 0 8px;
+    font-size: 12.5px;
+    color: var(--text-dim);
+    line-height: 1.54;
+    max-width: 68ch;
+  }
+
+  .snag-box {
+    background: var(--err-tint);
+    border-radius: 6px;
+    padding: 7px 10px;
+    margin: 0 0 8px;
+    font-size: 12.5px;
+    line-height: 1.48;
+    color: var(--text);
+  }
+  .phase[data-kind="mistake"] .snag-box { background: var(--mistake-tint); }
+  .snag-box strong { color: var(--c-err); font-weight: 600; }
+  .phase[data-kind="mistake"] .snag-box strong { color: var(--c-mistake); }
+  .jump-btn {
+    margin-left: 6px;
+    color: var(--c-edit);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  /* Child steps inside a multi-step phase — clean two-line rhythm so prose breathes */
+  .step-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .step-hdr {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 10px 26px minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 7px;
+    padding: 5px 6px;
+    text-align: left;
+    border-radius: 5px;
+    font-size: 12.5px;
+  }
+  .step-hdr:hover { background: var(--surface-hover); }
+  .step-id {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+  .step-main { min-width: 0; }
+  .step-hl { color: var(--text); font-weight: 550; line-height: 1.38; }
+  .step-sub-why {
+    color: var(--text-dim);
+    font-size: 12px;
+    line-height: 1.44;
+    margin-top: 2px;
+  }
+  .step-target {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-faint);
+    white-space: nowrap;
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .step-target .plus { color: var(--c-edit); }
+  .step-target .minus { color: var(--c-err); }
+  .step-target .th-dot { opacity: 0.6; margin-right: 4px; }
+
+  /* =====================================================================
+     LEVEL 3: STEP EVIDENCE & ANNOTATED DIFF
+     ===================================================================== */
+  .step-detail {
+    margin: 2px 0 8px 15px;
+    padding-left: 11px;
+    border-left: 1px dashed var(--border-strong);
+  }
+  .step-detail.direct { margin: 0; padding-left: 0; border-left: none; }
+
+  .think-inline {
+    margin: 4px 0 6px;
+    padding: 6px 10px;
+    border-left: 2px solid var(--border-strong);
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    background: var(--bg);
+  }
+  .think-inline-lbl {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    margin-bottom: 2px;
+    font-family: var(--font-mono);
+  }
+
+  .diff-wrap {
+    margin: 6px 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+  .diff-file-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4.5px 9px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-faint);
+    background: var(--surface-soft);
+    border-bottom: 1px solid var(--border);
+  }
+  .diff-file-hdr .fname { color: var(--text); font-weight: 550; }
+  .diff-file-hdr .plus { color: var(--c-edit); }
+  .diff-file-hdr .minus { color: var(--c-err); }
+
+  .diff-band {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 235px;
+    border-bottom: 1px solid var(--border);
+  }
+  .diff-band:last-child { border-bottom: none; }
+  .diff-code {
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.48;
+  }
+  .dl {
+    display: grid;
+    grid-template-columns: 36px 14px minmax(0, 1fr);
+    min-width: max-content;
+    padding-right: 8px;
+  }
+  .dl .n {
+    text-align: right;
+    padding: 0 6px;
+    color: var(--text-faint);
+    font-size: 10px;
+    user-select: none;
+    opacity: 0.7;
+  }
+  .dl .s { text-align: center; user-select: none; }
+  .dl .t { white-space: pre; }
+  .dl.add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+  .dl.del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+  .dl.gap { color: var(--text-faint); font-style: italic; }
+  :root[data-theme="eink"] .dl.del .t { text-decoration: line-through; }
+
+  .diff-margin {
+    padding: 7px 11px;
+    border-left: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 12px;
+    line-height: 1.44;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+  }
+  .diff-margin[data-tag="fix"] { border-left: 2px solid var(--c-err); }
+  .diff-band.plain .diff-margin { background: var(--bg); }
+
+  @media (max-width: 720px) {
+    .diff-band { grid-template-columns: minmax(0, 1fr); }
+    .diff-band.plain .diff-margin { display: none; }
+    .diff-code { order: 2; }
+    .diff-margin {
+      order: 1;
+      border-left: 2px solid var(--border-strong);
+      border-bottom: 1px dashed var(--border);
+      background: var(--surface-soft);
+      padding: 5px 9px;
+    }
+  }
+
+  .ev-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-top: 4px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+  .ev-links button:hover { color: var(--text); }
+  .ev-links button.active {
+    color: var(--text);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .ev-pane {
+    margin-top: 6px;
+    padding: 8px 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    max-height: 210px;
+    overflow: auto;
+    font-size: 11.5px;
+    line-height: 1.48;
+  }
+  .ev-pane pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .ev-pane .think { margin: 0; white-space: pre-wrap; color: var(--text-dim); }
+
+  /* ---- Assistant reply below ---- */
+  .msg-asst {
+    font-size: 13.5px;
+    color: var(--text);
+    line-height: 1.62;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg-asst-tail {
+    margin-top: 10px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script src="./traces-data.js"></script>
+<script>
+(() => {
+  'use strict';
+  const DATA = Array.isArray(window.TRACE_RIBBON_DATA) ? window.TRACE_RIBBON_DATA : [];
+
+  const state = {
+    traceIdx: 0,
+    pass: 'pass2',
+    theme: 'rockfrog',
+    treeOpen: false,
+    checkupOpen: false,
+    showThinking: false,
+    openSteps: new Set(),
+    stepEvidence: {},
+    hoveredStepId: null,
+    inViewStepId: null,
+    flashStepId: null,
+    copiedStepId: null,
+    replayActive: false,
+    replayStep: 0,
+    replayTimer: null,
+  };
+
+  function esc(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // Safely render `inline code` spans inside AI prose
+  function fmt(s) {
+    return esc(s).replace(/`([^`\n]{1,64})`/g, '<code class="ic">$1</code>');
+  }
+
+  function curBundle() { return DATA[state.traceIdx] || null; }
+
+  function kindName(k) {
+    return { read: 'Read', edit: 'Edit', run: 'Run', mistake: 'AI slip', deliver: 'Output' }[k] || k;
+  }
+
+  // Unified 1-to-1 step items (every single step S1..SN has its own ribbon tick and story row!)
+  function getModel(bundle) {
+    const rawSteps = bundle.trace.steps;
+    const p1ById = new Map(bundle.pass1.steps.map(s => [s.id, s]));
+    const p2ById = new Map(bundle.pass2.steps.map(s => [s.id, s]));
+
+    const isStreaming = state.replayActive && state.replayStep <= rawSteps.length;
+    const useP2 = !isStreaming && (state.pass === 'pass2' || (state.replayActive && state.replayStep > rawSteps.length));
+    const effectivePass = useP2 ? 'pass2' : 'pass1';
+    const visibleRaw = isStreaming ? rawSteps.slice(0, state.replayStep) : rawSteps;
+
+    let liveStatus = null;
+    if (isStreaming) {
+      const lastId = visibleRaw[visibleRaw.length - 1]?.id;
+      for (const w of bundle.pipelineMeta.pass1Waves || []) {
+        if (lastId && w.stepIds.includes(lastId)) { liveStatus = w.currentActivity || ''; break; }
+      }
+    }
+
+    const steps = visibleRaw.map((raw, idx) => {
+      const meta = (useP2 ? p2ById.get(raw.id) : p1ById.get(raw.id)) || {};
+      const p1 = p1ById.get(raw.id) || {};
+      const isAiMistake = useP2
+        ? (meta.status === 'ai-mistake' || Boolean(meta.aiMistake))
+        : Boolean(meta.isAiMistake);
+      const baseCat = meta.category || raw.category;
+      const kind = isAiMistake ? 'mistake' : baseCat;
+      const runOutcome = baseCat === 'run'
+        ? (meta.runOutcome || ((meta.runFailed || raw.isError) ? 'failed' : 'passed'))
+        : null;
+      const aiMistake = isAiMistake
+        ? (meta.aiMistake || {
+            label: 'AI slip',
+            whatTheAiDid: meta.aiMistakeNote || meta.why || '',
+            howToPrevent: '',
+            recoveredBy: null,
+          })
+        : null;
+      return {
+        id: raw.id,
+        num: idx + 1,
+        raw,
+        meta,
+        p1,
+        kind,
+        runOutcome,
+        isAiMistake,
+        aiMistake,
+        headline: meta.headline || raw.target,
+        why: meta.why || '',
+      };
+    });
+
+    const stepById = new Map(steps.map(s => [s.id, s]));
+    return { effectivePass, steps, stepById, liveStatus, isStreaming };
+  }
+
+  function segWidthPx(step, totalSteps) {
+    const scale = totalSteps > 36 ? 36 / totalSteps : 1;
+    if (step.kind === 'mistake') return Math.max(9, Math.round(13 * scale));
+    if (step.kind === 'edit') {
+      const lines = step.raw.diffLines?.length || 0;
+      return Math.max(8, Math.round(Math.min(18, 10 + Math.sqrt(lines) * 0.7) * scale));
+    }
+    if (step.kind === 'deliver') return Math.max(8, Math.round(11 * scale));
+    if (step.kind === 'run') return Math.max(7, Math.round(10 * scale));
+    return Math.max(6, Math.round(8 * scale));
+  }
+
+  function buildDiffBands(diffLines, diffNotes) {
+    if (!diffLines.length) return [];
+    const notes = Array.isArray(diffNotes) ? diffNotes : [];
+    if (!notes.length) return [{ lines: diffLines, note: null }];
+    const bands = [];
+    let cursor = 0;
+    const sorted = [...notes].sort((a, b) => a.startIdx - b.startIdx || a.endIdx - b.endIdx);
+    for (const note of sorted) {
+      const s = Math.max(cursor, note.startIdx);
+      const e = Math.max(s, Math.min(diffLines.length - 1, note.endIdx));
+      if (s >= diffLines.length) continue;
+      if (s > cursor) bands.push({ lines: diffLines.slice(cursor, s), note: null });
+      bands.push({ lines: diffLines.slice(s, e + 1), note });
+      cursor = e + 1;
+    }
+    if (cursor < diffLines.length) bands.push({ lines: diffLines.slice(cursor), note: null });
+    return bands;
+  }
+
+  function renderDiff(rawStep, metaStep) {
+    if (!rawStep.diffLines || !rawStep.diffLines.length) return '';
+    const bands = buildDiffBands(rawStep.diffLines, metaStep?.diffNotes);
+    const st = rawStep.diffStats || { add: 0, del: 0 };
+    const rows = bands.map(b => {
+      const code = b.lines.map(l => {
+        const sg = l.type === 'add' ? '+' : l.type === 'del' ? '−' : l.type === 'gap' ? '·' : ' ';
+        const ln = l.newLine ?? l.oldLine ?? '';
+        return `<div class="dl ${esc(l.type)}"><span class="n">${ln}</span><span class="s">${sg}</span><span class="t">${esc(l.text)}</span></div>`;
+      }).join('');
+      if (!b.note) return `<div class="diff-band plain"><div class="diff-code">${code}</div><div class="diff-margin"></div></div>`;
+      return `<div class="diff-band">
+        <div class="diff-code">${code}</div>
+        <div class="diff-margin" data-tag="${esc(b.note.tag)}"><span>${fmt(b.note.why)}</span></div>
+      </div>`;
+    }).join('');
+    return `<div class="diff-wrap">
+      <div class="diff-file-hdr">
+        <span class="fname">${esc(rawStep.filePath || rawStep.target)}</span>
+        <span><span class="plus">+${st.add}</span> <span class="minus">−${st.del}</span></span>
+      </div>
+      ${rows}
+    </div>`;
+  }
+
+  function renderStepEvidence(step, effectivePass) {
+    const rawStep = step.raw;
+    const metaStep = step.meta;
+    const p1Step = step.p1;
+    const activeTab = state.stepEvidence[rawStep.id] !== undefined
+      ? state.stepEvidence[rawStep.id]
+      : (rawStep.isError ? 'output' : null);
+
+    const diffHtml = rawStep.diffLines.length ? renderDiff(rawStep, metaStep) : '';
+    const cmdText = rawStep.args?.CommandLine || rawStep.args?.command || '';
+    const canCopy = Boolean(cmdText);
+
+    let paneHtml = '';
+    if (activeTab === 'args') {
+      const txt = cmdText ? cmdText : JSON.stringify(rawStep.args, null, 2);
+      paneHtml = `<div class="ev-pane"><pre>${esc(txt)}</pre></div>`;
+    } else if (activeTab === 'output') {
+      paneHtml = `<div class="ev-pane"><pre>${esc(rawStep.output || '(no output)')}</pre></div>`;
+    } else if (activeTab === 'think') {
+      paneHtml = `<div class="ev-pane"><p class="think">${esc(rawStep.thinkingBefore || '(no reasoning recorded)')}</p></div>`;
+    } else if (activeTab === 'pass1') {
+      paneHtml = `<div class="ev-pane"><p class="think"><strong>Pass 1 live note:</strong> ${esc(p1Step?.headline || '')} — ${esc(p1Step?.why || '')}</p></div>`;
+    }
+
+    const showInlineThink = state.showThinking && rawStep.thinkingBefore;
+
+    return `<div class="step-detail direct">
+      ${showInlineThink ? `<div class="think-inline"><div class="think-inline-lbl">reasoning before step ${step.num}</div>${esc(rawStep.thinkingBefore)}</div>` : ''}
+      ${diffHtml}
+      <div class="ev-links">
+        <button type="button" class="${activeTab === 'args' ? 'active' : ''}" data-ev-step="${esc(rawStep.id)}" data-ev-tab="args">${cmdText ? 'command' : 'arguments'}</button>
+        ${canCopy ? `<button type="button" data-copy-step="${esc(rawStep.id)}">${state.copiedStepId === rawStep.id ? 'copied ✓' : 'copy'}</button>` : ''}
+        ${rawStep.output ? `<button type="button" class="${activeTab === 'output' ? 'active' : ''}" data-ev-step="${esc(rawStep.id)}" data-ev-tab="output">output${rawStep.isError ? ' (error)' : ''}</button>` : ''}
+        ${rawStep.thinkingBefore && !state.showThinking ? `<button type="button" class="${activeTab === 'think' ? 'active' : ''}" data-ev-step="${esc(rawStep.id)}" data-ev-tab="think">reasoning</button>` : ''}
+        ${effectivePass === 'pass2' && p1Step?.why && p1Step.why !== metaStep?.why ? `<button type="button" class="${activeTab === 'pass1' ? 'active' : ''}" data-ev-step="${esc(rawStep.id)}" data-ev-tab="pass1">pass 1 draft</button>` : ''}
+      </div>
+      ${paneHtml}
+    </div>`;
+  }
+
+  // Minimal crisp 12x12 geometric marks replacing numbers & "Read"/"Edit"/"Run" words
+  function kindSymbolSvg(k) {
+    if (k === 'read') {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2.2 3.2h7.6M2.2 6h7.6M2.2 8.8h4.8"/></svg>';
+    }
+    if (k === 'edit') {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M6 2.2v4.4M3.8 4.4h4.4M3.8 9.2h4.4"/></svg>';
+    }
+    if (k === 'run') {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.2L5.8 6 2.5 8.8M6.6 8.8h3"/></svg>';
+    }
+    if (k === 'mistake') {
+      return '<svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="3" fill="currentColor"/></svg>';
+    }
+    if (k === 'deliver') {
+      return '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.8L8.8 3.2M4.5 3.2h4.3v4.3"/></svg>';
+    }
+    return '<svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="2" fill="currentColor"/></svg>';
+  }
+
+  function shortCmdLabel(raw) {
+    const full = String(raw.args?.CommandLine || raw.args?.command || '').trim();
+    if (!full) return '';
+    // If chained with && / ;, prefer the test/action command over leading `cd` / `ls` / `export`
+    const parts = full.split(/\s*(?:&&|;)\s*/).map(s => s.trim()).filter(Boolean);
+    let pick = parts.find(p => /(?:--test\b|pytest\b)/.test(p))
+      || parts.find(p => /(?:julia\b|python3?\b|py_compile|node\b|rg\b|git\b|nvidia-smi)/.test(p))
+      || parts.find(p => !/^(?:cd|export|set|unset|ulimit)\b/.test(p))
+      || parts[0] || '';
+    // Strip env prefixes (VAR=val, env ..., timeout N, nohup)
+    pick = pick.replace(/^(?:(?:env|nohup|timeout\s+\S+)\s+|[A-Za-z_]\w*=\S+\s+)+/g, '').trim();
+    const toks = pick.split(/\s+/);
+    const bin = (toks[0] || '').split('/').pop().replace(/^['"]|['"]$/g, '');
+    if (!bin) return '';
+    if (bin === 'git' && toks[1]) return `git ${toks[1]}`;
+    if (bin === 'node' && pick.includes('--test')) return 'node --test';
+    if (bin === 'node' && pick.includes('--check')) return 'node --check';
+    if (/^python3?$/.test(bin)) return 'python';
+    return bin.slice(0, 18);
+  }
+
+  function isVerificationCmd(raw) {
+    const full = String(raw.args?.CommandLine || raw.args?.command || '');
+    return /(--test\b|--check\b|pytest\b|py_compile|unittest|test\.|benchmark|bench|@test\b|assert\b|julia\b|python3?\b)/i.test(full)
+      && !/^\s*(?:ls|rg|grep|cat|head|tail|nvidia-smi|git\s+status|git\s+log)\b/i.test(full);
+  }
+
+  function stepSummaryRight(step) {
+    const bits = [];
+    const file = step.raw.filePath ? step.raw.filePath.split('/').pop() : '';
+    if (file) bits.push(`<span>${esc(file)}</span>`);
+    if (step.raw.diffStats && (step.raw.diffStats.add || step.raw.diffStats.del)) {
+      bits.push(`<span><span class="plus">+${step.raw.diffStats.add}</span> <span class="minus">−${step.raw.diffStats.del}</span></span>`);
+    }
+    if (step.kind === 'run') {
+      const cmd = shortCmdLabel(step.raw);
+      if (cmd && !file) bits.push(`<span>${esc(cmd)}</span>`);
+      if (step.runOutcome === 'failed') {
+        bits.push(`<span class="run-badge failed">failed</span>`);
+      } else if (step.runOutcome === 'passed' && isVerificationCmd(step.raw)) {
+        bits.push(`<span class="run-badge passed">passed</span>`);
+      }
+    }
+    if (step.kind === 'deliver' && !file) {
+      const t = String(step.raw.toolName || '').replace(/^cg_|^chattering_/, '').slice(0, 18);
+      if (t) bits.push(`<span>${esc(t)}</span>`);
+    }
+    if (step.kind === 'mistake' && step.aiMistake?.label) {
+      bits.push(`<span class="slip-lbl">${esc(step.aiMistake.label)}</span>`);
+    }
+    return bits.join('');
+  }
+
+  function renderStepList(model) {
+    return `<div class="phase-list">${model.steps.map(step => {
+      const isOpen = state.openSteps.has(step.id);
+      const isLinked = state.hoveredStepId === step.id;
+      const isFlashed = state.flashStepId === step.id;
+      const aiM = step.aiMistake;
+
+      const thinkAbove = !isOpen && state.showThinking && step.raw.thinkingBefore
+        ? `<div class="think-inline" style="margin:4px 0 4px 24px;"><div class="think-inline-lbl">reasoning</div>${esc(step.raw.thinkingBefore)}</div>`
+        : '';
+
+      let bodyHtml = '';
+      if (isOpen) {
+        const recStep = aiM?.recoveredBy ? model.stepById.get(aiM.recoveredBy) : null;
+        const snagHtml = aiM ? `<div class="snag-box">
+          <div><strong>${esc(aiM.label || 'AI slip')}:</strong> ${fmt(aiM.whatTheAiDid || step.why)}
+          ${recStep ? `<button type="button" class="jump-btn" data-jump-step="${esc(recStep.id)}" title="${esc(recStep.headline)}">see the fix ↓</button>` : ''}</div>
+          ${aiM.howToPrevent ? `<div class="snag-prevent"><em>Takeaway:</em> ${fmt(aiM.howToPrevent)}</div>` : ''}
+        </div>` : '';
+
+        bodyHtml = `<div class="phase-body">
+          ${snagHtml}
+          ${step.why ? `<p class="phase-why">${fmt(step.why)}</p>` : ''}
+          ${renderStepEvidence(step, model.effectivePass)}
+        </div>`;
+      }
+
+      return `${thinkAbove}<div class="phase ${isOpen ? 'is-open' : ''} ${isLinked ? 'is-linked' : ''} ${isFlashed ? 'is-flashed' : ''}" data-kind="${esc(step.kind)}" data-step-row="${esc(step.id)}">
+        <button type="button" class="phase-hdr" data-toggle-step="${esc(step.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+          <span class="p-sym" aria-hidden="true">${kindSymbolSvg(step.kind)}</span>
+          <span class="p-hl">${fmt(step.headline)}</span>
+          <span class="p-right">${stepSummaryRight(step)}</span>
+        </button>
+        ${bodyHtml}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function formatWhisperHtml(bundle, model, focusStepId) {
+    if (focusStepId) {
+      const s = model.stepById.get(focusStepId);
+      if (s) {
+        const cls = s.kind === 'mistake' ? 'w-mistake' : s.kind === 'edit' ? 'w-edit' : '';
+        const out = s.kind === 'run' && s.runOutcome === 'failed' ? ' <span class="run-badge failed">failed</span>' : '';
+        return `<span class="w-sym ${cls}" style="color:var(--c-${s.kind === 'mistake' ? 'mistake' : s.kind})">${kindSymbolSvg(s.kind)}</span><strong>${fmt(s.headline)}</strong>${out}`;
+      }
+    }
+    if (model.isStreaming) return `<strong>${esc(model.liveStatus || 'Working…')}</strong>`;
+    const filesN = bundle.pass2.highlights?.filesChanged?.length || 0;
+    const slipN = model.steps.filter(s => s.isAiMistake).length;
+    const bits = [];
+    if (filesN) bits.push(`${filesN} file${filesN === 1 ? '' : 's'} edited`);
+    if (slipN > 0) bits.push(`<span class="w-mistake">${slipN} AI slip${slipN === 1 ? '' : 's'}</span>`);
+    if (model.effectivePass === 'pass1') bits.push('live pass');
+    return bits.join(' · ');
+  }
+
+  function syncHoverVisuals(nextStepId) {
+    if (state.hoveredStepId === nextStepId) return;
+    state.hoveredStepId = nextStepId;
+    const bundle = curBundle();
+    if (!bundle) return;
+    const model = getModel(bundle);
+    const whisper = document.getElementById('ribbonWhisper');
+    if (whisper) whisper.innerHTML = formatWhisperHtml(bundle, model, nextStepId || state.inViewStepId);
+
+    document.querySelectorAll('.seg-hit.is-linked').forEach(el => el.classList.remove('is-linked'));
+    document.querySelectorAll('.phase.is-linked').forEach(el => el.classList.remove('is-linked'));
+    if (nextStepId) {
+      const seg = document.querySelector(`.seg-hit[data-step-id="${CSS.escape(nextStepId)}"]`);
+      if (seg) seg.classList.add('is-linked');
+      const row = document.querySelector(`.phase[data-step-row="${CSS.escape(nextStepId)}"]`);
+      if (row) row.classList.add('is-linked');
+    }
+  }
+
+  // Track which step is currently at the top of the bounded scroll viewport (live playhead!)
+  function updateInViewPlayhead() {
+    const scroller = document.getElementById('widgetScroll');
+    if (!scroller) return;
+    const sRect = scroller.getBoundingClientRect();
+    let bestId = null;
+    const rows = scroller.querySelectorAll('.phase[data-step-row]');
+    for (const el of rows) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom > sRect.top + 30) {
+        bestId = el.dataset.stepRow || null;
+        break;
+      }
+    }
+    if (bestId === state.inViewStepId) return;
+    state.inViewStepId = bestId;
+    document.querySelectorAll('.seg-hit.is-inview').forEach(el => el.classList.remove('is-inview'));
+    if (bestId) {
+      const seg = document.querySelector(`.seg-hit[data-step-id="${CSS.escape(bestId)}"]`);
+      if (seg) seg.classList.add('is-inview');
+    }
+    if (!state.hoveredStepId) {
+      const bundle = curBundle();
+      const whisper = document.getElementById('ribbonWhisper');
+      if (bundle && whisper) whisper.innerHTML = formatWhisperHtml(bundle, getModel(bundle), bestId);
+    }
+  }
+
+  // Smoothly scroll ONLY inside the bounded widget — outer chat page NEVER jumps!
+  function scrollStepIntoWidget(stepId, smooth = true) {
+    const scroller = document.getElementById('widgetScroll');
+    if (!scroller) return;
+    const target = scroller.querySelector(`.phase[data-step-row="${CSS.escape(stepId)}"]`);
+    if (!target) return;
+    const top = Math.max(0, target.offsetTop);
+    scroller.scrollTo({ top, behavior: smooth ? 'smooth' : 'instant' });
+  }
+
+  function isStepVisibleInWidget(stepId) {
+    const scroller = document.getElementById('widgetScroll');
+    if (!scroller) return false;
+    const target = scroller.querySelector(`.phase[data-step-row="${CSS.escape(stepId)}"]`);
+    if (!target) return false;
+    const sRect = scroller.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    return tRect.top >= sRect.top - 4 && tRect.top <= sRect.bottom - 48;
+  }
+
+  function openStepInsideWidget(stepId, { flash = false, scroll = true } = {}) {
+    const bundle = curBundle();
+    if (!bundle) return;
+    const model = getModel(bundle);
+    if (!model.stepById.has(stepId)) return;
+
+    const wasClosed = !state.treeOpen;
+    state.treeOpen = true;
+    state.openSteps.add(stepId);
+
+    if (flash) {
+      state.flashStepId = stepId;
+      setTimeout(() => {
+        if (state.flashStepId === stepId) {
+          state.flashStepId = null;
+          const el = document.querySelector(`.phase[data-step-row="${CSS.escape(stepId)}"]`);
+          if (el) el.classList.remove('is-flashed');
+        }
+      }, 1100);
+    }
+    render({ preserveScroll: !scroll });
+    if (scroll) scrollStepIntoWidget(stepId, !wasClosed);
+    updateInViewPlayhead();
+  }
+
+  function stopReplay() {
+    if (state.replayTimer) { clearInterval(state.replayTimer); state.replayTimer = null; }
+  }
+
+  function startReplay() {
+    const bundle = curBundle();
+    if (!bundle) return;
+    stopReplay();
+    state.replayActive = true;
+    state.replayStep = 1;
+    state.openSteps.clear();
+    state.checkupOpen = false;
+    const maxStep = bundle.trace.stats.totalSteps + 1;
+    state.replayTimer = setInterval(() => {
+      if (state.replayStep >= maxStep) {
+        stopReplay();
+        state.pass = 'pass2';
+        render();
+        return;
+      }
+      state.replayStep++;
+      render();
+      const scroller = document.getElementById('widgetScroll');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    }, 450);
+    render();
+  }
+
+  function render({ preserveScroll = true, anchorStepId = null } = {}) {
+    document.documentElement.dataset.theme = state.theme;
+    const prevScrollEl = document.getElementById('widgetScroll');
+    const savedScrollTop = preserveScroll && prevScrollEl ? prevScrollEl.scrollTop : 0;
+    let anchorBeforeTop = null;
+    if (anchorStepId && prevScrollEl) {
+      const prevRow = prevScrollEl.querySelector(`.phase[data-step-row="${CSS.escape(anchorStepId)}"]`);
+      if (prevRow) anchorBeforeTop = prevRow.getBoundingClientRect().top;
+    }
+
+    const bundle = curBundle();
+    const root = document.getElementById('app');
+    if (!bundle) return;
+    const model = getModel(bundle);
+    const raw = bundle.trace;
+    const total = model.steps.length;
+
+    const barsHtml = model.steps.map((s, idx) => {
+      const w = segWidthPx(s, total);
+      const isBreak = idx > 0 && model.steps[idx - 1].kind !== s.kind;
+      const isOpen = state.treeOpen && state.openSteps.has(s.id);
+      const isInView = state.treeOpen && state.inViewStepId === s.id;
+      const isLinked = state.hoveredStepId === s.id;
+      const entering = state.replayActive && idx === total - 1 ? 'is-entering' : '';
+      return `<button type="button" class="seg-hit ${isBreak ? 'is-break' : ''} ${isOpen ? 'is-open' : ''} ${isInView ? 'is-inview' : ''} ${isLinked ? 'is-linked' : ''} ${entering}"
+        style="width:${w}px"
+        data-kind="${esc(s.kind)}"
+        ${s.runOutcome ? `data-outcome="${esc(s.runOutcome)}"` : ''}
+        data-step-id="${esc(s.id)}"
+        aria-label="${esc(kindName(s.kind))}: ${esc(s.headline)}">
+        <span class="seg-bar"></span>
+      </button>`;
+    }).join('');
+
+    const pendingHtml = model.isStreaming ? `<span class="seg-pending"></span>` : '';
+    const priorLine = raw.priorTurns && raw.priorTurns.length
+      ? `<div class="msg-user-prior">After: ${esc(raw.priorTurns[raw.priorTurns.length - 1].text.replace(/\s+/g, ' ').slice(0, 90))}…</div>`
+      : '';
+
+    const replayStrip = state.replayActive ? `<div class="replay-strip">
+      <button type="button" class="proto-link" data-action="replay-toggle">${state.replayTimer ? 'Pause' : 'Resume'}</button>
+      <input type="range" min="1" max="${raw.stats.totalSteps + 1}" value="${state.replayStep}" data-action="replay-scrub" />
+      <span>${state.replayStep <= raw.stats.totalSteps ? `Live step ${state.replayStep}/${raw.stats.totalSteps}` : 'Pass 2 repass complete'}</span>
+      <button type="button" class="proto-link" data-action="replay-exit">done</button>
+    </div>` : '';
+
+    const openCount = state.openSteps.size;
+    const allOpen = total > 0 && openCount >= total;
+    const canCollapse = openCount > 0 || state.checkupOpen;
+
+    const aiRev = model.effectivePass === 'pass2' ? bundle.pass2.aiReview : null;
+    const hasCheckup = Boolean(aiRev && (aiRev.verdict || (aiRev.lessons && aiRev.lessons.length)));
+    const healthLabel = aiRev?.health || 'smooth';
+
+    const healthTagHtml = hasCheckup ? `<button type="button" class="health-tag ${state.checkupOpen ? 'is-open' : ''}" data-action="toggle-checkup" data-health="${esc(healthLabel)}" title="How the AI handled this turn (click for notes)">
+      <span class="health-dot"></span><span>${esc(healthLabel)}</span>${state.treeOpen ? `<span class="h-caret">${state.checkupOpen ? '▾' : '▸'}</span>` : ''}
+    </button>` : '';
+
+    // Constant-width static controls so opening/closing any row NEVER causes button/toolbar reflow jitter!
+    const dockSubHtml = state.treeOpen ? `<div class="dock-sub">
+      <div class="dock-sub-grp">
+        ${healthTagHtml}
+      </div>
+      <div class="dock-sub-grp">
+        <button type="button" class="t-link ${state.showThinking ? 'active' : ''}" data-action="toggle-think">thinking</button>
+        <span class="proto-sep">·</span>
+        <button type="button" class="t-link ${allOpen ? 'is-disabled' : ''}" data-action="expand-all">expand all</button>
+        <span class="proto-sep">·</span>
+        <button type="button" class="t-link ${canCollapse ? 'active' : 'is-disabled'}" data-action="collapse-all">collapse all</button>
+      </div>
+    </div>` : '';
+
+    const lessonOrder = { context: 0, prompt: 1, system: 2 };
+    const lessonNames = { context: 'Missing context', prompt: 'Next prompt', system: 'How it works' };
+    const sortedLessons = (aiRev?.lessons || []).slice().sort((a, b) => (lessonOrder[a.kind] ?? 9) - (lessonOrder[b.kind] ?? 9));
+    let prevLk = null;
+    const lessonsHtml = sortedLessons.length ? `<div class="lesson-list">
+      ${sortedLessons.map(l => {
+        const lbl = l.kind === prevLk ? '' : (lessonNames[l.kind] || 'Note');
+        prevLk = l.kind;
+        return `<div class="lesson-row">
+          <span class="lesson-k" data-lk="${esc(l.kind)}">${esc(lbl)}</span>
+          <span>${fmt(l.text)}</span>
+        </div>`;
+      }).join('')}
+    </div>` : '';
+
+    // Grows directly out of the dock right under the smooth/bumpy button!
+    const aiCheckupHtml = (state.treeOpen && state.checkupOpen && hasCheckup) ? `<div class="ai-checkup">
+      ${aiRev.verdict ? `<p class="ai-checkup-verdict">${fmt(aiRev.verdict)}</p>` : ''}
+      ${lessonsHtml}
+    </div>` : '';
+
+    const scrollBodyHtml = state.treeOpen ? `<div class="widget-scroll" id="widgetScroll">
+      ${model.effectivePass === 'pass2' && bundle.pass2.turnStory ? `<p class="widget-story">${fmt(bundle.pass2.turnStory)}</p>` : ''}
+      ${renderStepList(model)}
+    </div>` : '';
+
+    root.innerHTML = `
+      <div class="proto-bar">
+        <div class="proto-group">
+          ${DATA.map((b, i) => `<button type="button" class="proto-link ${i === state.traceIdx ? 'active' : ''}" data-trace="${i}">${esc(b.trace.project)} (${b.trace.stats.totalSteps})</button>`).join('<span class="proto-sep">·</span>')}
+        </div>
+        <div class="proto-group">
+          <button type="button" class="proto-link ${state.replayActive ? 'active' : ''}" data-action="replay">▶ Replay</button>
+          <span class="proto-sep">·</span>
+          <button type="button" class="proto-link ${model.effectivePass === 'pass1' ? 'active' : ''}" data-pass="pass1">Pass 1</button>
+          <button type="button" class="proto-link ${model.effectivePass === 'pass2' ? 'active' : ''}" data-pass="pass2">Pass 2</button>
+          <span class="proto-sep">·</span>
+          <button type="button" class="proto-link ${state.theme === 'rockfrog' ? 'active' : ''}" data-theme="rockfrog">Light</button>
+          <button type="button" class="proto-link ${state.theme === 'dark' ? 'active' : ''}" data-theme="dark">Dark</button>
+          <button type="button" class="proto-link ${state.theme === 'eink' ? 'active' : ''}" data-theme="eink">E-ink</button>
+        </div>
+      </div>
+
+      <main class="chat-col">
+        <div class="msg-user">
+          <div class="msg-user-box">${priorLine}<div class="msg-user-text">${esc(raw.userPrompt.slice(0, 340))}${raw.userPrompt.length > 340 ? '…' : ''}</div></div>
+        </div>
+
+        <div class="trace-block ${state.treeOpen ? 'is-widget' : ''}">
+          <div class="widget-dock">
+            <div class="ribbon-line">
+              <button type="button" class="ribbon-toggle" data-action="toggle-tree" title="${state.treeOpen ? 'Collapse step widget' : 'Open step widget'}">
+                <span class="caret ${state.treeOpen ? 'open' : ''}">▸</span>
+                ${model.isStreaming ? '<span class="live-dot"></span>' : ''}
+                <span>${total} steps</span>
+              </button>
+              <div class="ribbon-bars">${barsHtml}${pendingHtml}</div>
+              <div class="ribbon-whisper" id="ribbonWhisper">${formatWhisperHtml(bundle, model, state.hoveredStepId || (state.treeOpen ? state.inViewStepId : null))}</div>
+              ${state.treeOpen ? `<div class="dock-actions">
+                <button type="button" data-action="toggle-tree" title="Collapse (Esc)">close</button>
+              </div>` : healthTagHtml}
+            </div>
+            ${replayStrip}
+            ${dockSubHtml}
+            ${aiCheckupHtml}
+          </div>
+          ${scrollBodyHtml}
+        </div>
+
+        <div class="msg-asst">${esc(raw.finalAnswer.slice(0, 1400))}${raw.finalAnswer.length > 1400 ? '…' : ''}</div>
+        <div class="msg-asst-tail">${esc(raw.agentId)} · ${esc(raw.modelLabel)}</div>
+      </main>
+    `;
+
+    const scroller = document.getElementById('widgetScroll');
+    if (scroller) {
+      if (preserveScroll && savedScrollTop > 0) scroller.scrollTop = savedScrollTop;
+      if (anchorStepId && anchorBeforeTop !== null) {
+        const nextRow = scroller.querySelector(`.phase[data-step-row="${CSS.escape(anchorStepId)}"]`);
+        if (nextRow) {
+          const delta = nextRow.getBoundingClientRect().top - anchorBeforeTop;
+          if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
+        }
+      }
+      scroller.addEventListener('scroll', updateInViewPlayhead, { passive: true });
+    }
+  }
+
+  document.addEventListener('mouseover', e => {
+    const seg = e.target.closest('.seg-hit[data-step-id]');
+    if (seg) { syncHoverVisuals(seg.dataset.stepId); return; }
+    const row = e.target.closest('.phase[data-step-row]');
+    if (row && row.dataset.stepRow) { syncHoverVisuals(row.dataset.stepRow); return; }
+    if (state.hoveredStepId && !e.target.closest('.ribbon-bars') && !e.target.closest('.phase-list')) {
+      syncHoverVisuals(null);
+    }
+  });
+  document.addEventListener('mouseleave', () => syncHoverVisuals(null));
+
+  document.addEventListener('click', e => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+
+    if (btn.dataset.trace != null) {
+      stopReplay();
+      state.traceIdx = Number(btn.dataset.trace);
+      state.replayActive = false;
+      state.treeOpen = false;
+      state.checkupOpen = false;
+      state.openSteps.clear();
+      state.stepEvidence = {};
+      state.hoveredStepId = null;
+      state.inViewStepId = null;
+      render({ preserveScroll: false });
+      return;
+    }
+    if (btn.dataset.theme) { state.theme = btn.dataset.theme; render(); return; }
+    if (btn.dataset.pass) {
+      stopReplay();
+      state.replayActive = false;
+      state.pass = btn.dataset.pass;
+      state.checkupOpen = false;
+      state.openSteps.clear();
+      render({ preserveScroll: false });
+      return;
+    }
+    if (btn.dataset.action === 'toggle-tree') {
+      state.treeOpen = !state.treeOpen;
+      if (!state.treeOpen) {
+        state.inViewStepId = null;
+        state.checkupOpen = false;
+      }
+      render({ preserveScroll: false });
+      if (state.treeOpen) updateInViewPlayhead();
+      return;
+    }
+    if (btn.dataset.action === 'toggle-checkup') {
+      if (!state.treeOpen) {
+        state.treeOpen = true;
+        state.checkupOpen = true;
+        render({ preserveScroll: false });
+      } else {
+        state.checkupOpen = !state.checkupOpen;
+        render({ preserveScroll: true });
+      }
+      updateInViewPlayhead();
+      return;
+    }
+    // Click ANY individual step tick on the sticky ribbon: open & scroll straight to it inside the widget!
+    if (btn.dataset.stepId) {
+      const sid = btn.dataset.stepId;
+      if (state.treeOpen && state.openSteps.has(sid)) {
+        if (isStepVisibleInWidget(sid)) {
+          state.openSteps.delete(sid);
+          render({ anchorStepId: sid });
+        } else {
+          scrollStepIntoWidget(sid, true);
+        }
+      } else {
+        openStepInsideWidget(sid, { flash: true, scroll: true });
+      }
+      return;
+    }
+    if (btn.dataset.toggleStep) {
+      const sid = btn.dataset.toggleStep;
+      if (state.openSteps.has(sid)) state.openSteps.delete(sid);
+      else state.openSteps.add(sid);
+      render({ anchorStepId: sid });
+      return;
+    }
+    if (btn.dataset.evStep && btn.dataset.evTab) {
+      const sid = btn.dataset.evStep;
+      const tab = btn.dataset.evTab;
+      state.stepEvidence[sid] = state.stepEvidence[sid] === tab ? null : tab;
+      render({ anchorStepId: sid });
+      return;
+    }
+    if (btn.dataset.copyStep) {
+      const model = getModel(curBundle());
+      const st = model.stepById.get(btn.dataset.copyStep);
+      const txt = st?.raw?.args?.CommandLine || st?.raw?.args?.command || JSON.stringify(st?.raw?.args || {});
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+      state.copiedStepId = btn.dataset.copyStep;
+      render();
+      setTimeout(() => { if (state.copiedStepId === btn.dataset.copyStep) { state.copiedStepId = null; render(); } }, 1200);
+      return;
+    }
+    if (btn.dataset.jumpStep) {
+      openStepInsideWidget(btn.dataset.jumpStep, { flash: true, scroll: true });
+      return;
+    }
+    if (btn.dataset.action === 'toggle-think') {
+      state.showThinking = !state.showThinking;
+      render();
+      return;
+    }
+    if (btn.dataset.action === 'expand-all') {
+      const model = getModel(curBundle());
+      for (const s of model.steps) state.openSteps.add(s.id);
+      render();
+      return;
+    }
+    if (btn.dataset.action === 'collapse-all') {
+      state.openSteps.clear();
+      state.checkupOpen = false;
+      render({ preserveScroll: false });
+      updateInViewPlayhead();
+      return;
+    }
+    if (btn.dataset.action === 'replay') { startReplay(); return; }
+    if (btn.dataset.action === 'replay-toggle') {
+      if (state.replayTimer) { stopReplay(); render(); }
+      else startReplay();
+      return;
+    }
+    if (btn.dataset.action === 'replay-exit') {
+      stopReplay();
+      state.replayActive = false;
+      render();
+      return;
+    }
+  });
+
+  document.addEventListener('input', e => {
+    if (e.target.dataset.action === 'replay-scrub') {
+      stopReplay();
+      state.replayStep = Number(e.target.value);
+      render();
+    }
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if (e.key === 'Escape' && state.treeOpen) {
+      if (state.openSteps.size || state.checkupOpen) {
+        state.openSteps.clear();
+        state.checkupOpen = false;
+      } else {
+        state.treeOpen = false;
+        state.inViewStepId = null;
+      }
+      render({ preserveScroll: false });
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

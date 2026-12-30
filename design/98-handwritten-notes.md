@@ -92,6 +92,150 @@ agent in the project find without being told. Without a project:
 the person's clock: `2026-10-10-1405.ink.svg`, created exclusively, so two
 pens in the same minute make `-2`, never one note over the other.
 
+**Colour, texture and pen input (Android 0.3.24).** Tap the active favourite
+again for the six instrument families. Names stay under the swatches, and
+also under the favourites on monochrome devices. Custom colours show the
+nearest palette name with ≈; the hex entry is exact. The tablet maps the
+colour to a grey only at paint time. Other screens and exports use RGB.
+The three slots, recent colours and named presets live on this device;
+each stroke carries its recipe overrides so another device needs no presets.
+
+- `ink-format.js` is the shared catalogue. Keep `InkOverlay.penFactor` and
+  `tiltGain` aligned with it. A fast nib approximates the wet line. Settled
+  grain is a deterministic paper pattern; wash accumulates on successive
+  strokes, not a fluid simulation. Brush pressure adjusts the response, not
+  the measured pressure. Stability affects new input only.
+- The ordinary path remains the editable centre line. `data-brush` holds
+  optional tuning; `data-samples` stores accepted stylus samples as integer
+  tuples `[dx10,dy10,pressure1000,ms,tilt,azimuth,twist]`, relative to the
+  first point. Angles are degrees, tilt from upright, azimuth clockwise from
+  right; −1 means unavailable. Android reports orientation, not barrel twist.
+  Browser zeros cannot distinguish an absent sensor from an upright pen.
+  Actual samples add space and reveal timing; treat the SVG as handwriting,
+  not an anonymous picture. Use PNG to share just pixels. Tilt shading follows
+  distance along the path, so simplifying the centre line retains its dynamics.
+- Select → Adjust operates on a pen-only selection. Scaling and rotating
+  transform both the centre line and relative sample vectors. Use pen takes
+  the active favourite's width, colour and instrument. Like a move, this
+  replaces the selected marks on top, as one undoable operation. Typed text
+  remains separate and editable. It does not yet rotate with pen selections.
+- **Graphite (Android 0.3.25).** Pencil, graded graphite, colour pencil and
+  charcoal use a fixed soft pressure curve. They neither read nor teach the
+  rolling handwriting calibration. Replay uses pressure and tilt interpolated
+  by distance from the original `data-samples`, not the simplified ten-level
+  pressure path. Without samples, use the path. Inclination sets contact
+  spread, and azimuth projects its long axis across the stroke. Width, local
+  pigment density and the darker working edge change along the line. This
+  also changes how existing sampled pencil marks look without rewriting them.
+  A handful of translucent contours and seeded flecks make up one editable
+  stroke. The native live nib approximates its density per motion batch; the
+  final contours, texture and edge appear on lift. This is not a simulation
+  of lead wear or paper deformation.
+- **Pen lab & natural media (Android 0.3.26).** Tap the current favourite
+  again → Pen lab, or lasso one pen stroke → Pen lab. The lab starts with
+  the current pen over a copy of the recorded gesture. Step between strokes,
+  draw a temporary test, scrub or replay it, adjust the tip, or use Match
+  original. Scratch gestures are never edits. Save preset stores a local
+  recipe. Use this pen changes the active favourite. Apply to stroke replaces
+  just that original in its stacking position as one undoable operation; a
+  remote move or deletion invalidates the target instead of resurrecting it.
+- `ink-format.js` projects the measured contact onto the path normal and
+  estimates velocity from sensor times, not the number of paint frames.
+  `ink-media.js` converts the samples to translucent SVG contours and paper
+  flecks for all 27 instruments. The editor caches these paths per immutable
+  mark and reduces detail at small scales. Graphite, pastel, crayon and
+  charcoal sample the same world-coordinate paper field. Ink pools, changing
+  nib angle, brush loading and flexible tufts are approximations, not a
+  fluid or wear simulation. The Android panel shades historical segments
+  separately within one update; final texture arrives at lift. Pen lab uses
+  browser input, not the native overlay over the note.
+- Page → **Download vector SVG** bakes the full-resolution ink into SVG
+  paths for other viewers. Its hidden editable paths are the source on
+  re-open. More detailed and larger than the regular note. This does not
+  turn unrelated imported images into vectors. Page → **Download mixed SVG**
+  makes a separate single-page `.ink.svg`. Each
+  textured mark becomes a transparent PNG at up to 2× (2048 px long edge),
+  in its original stacking order alongside vector lines and text. Its hidden
+  source path remains in the file. Reopening uses those paths; a normal save
+  drops the disposable rendered images. Ordinary synchronized notes never
+  carry these bitmaps. The 24 MiB note limit also applies to art exports.
+  Reload clients after updating the server; older editors do not preserve
+  the new per-stroke attributes. `test/ink-art.test.js` exercises both paths.
+
+**Pressure (Android 0.3.27).** Pen lab → Calibrate records one light,
+normal and comfortably firm pass. A finger, mouse, short tap, constant sensor
+or indistinguishable pressures cannot install a profile. Drop the first and
+last tenth, take each median, require ≥2 percentage points separation. Try
+again or cancel without changing the active pen. Saving keeps only the three
+numbers in device storage; the pad never becomes a note. A personal curve
+replaces automatic handwriting normalization for pressure-responsive tools;
+technical pen and highlighter remain independent. Without calibration the
+art instruments use the studio curve (6%, 32%, 70% input); writing keeps
+its existing calibration. The meter reports response before tilt, opacity,
+grain, load and flow, not pixel darkness.
+
+The curve maps the three anchors to 3.5%, 43% and 90%, reserving the rest
+for the sensor extremes. Monotone cubic interpolation runs on both the
+native overlay and page. Sensitivity changes the shared curve; Width and
+Darkness set separate pressure gains, 0% holding a channel steady. Tilt and
+speed remain independent. The low-end tone floor is reduced for dry media;
+new grain on the native panel uses 256 coverage levels instead of 16. This
+is spatial dithering, not 256 physical grey levels. A faint stroke may be
+hard to see in binary mode. Each new stroke snapshots its curve; unmarked
+strokes retain the older response. A hub returning `inkPressure:1` is
+required to activate the new fields. Restart and reload every editing client
+before using them. Tests: `test/ink-pressure.test.js`.
+
+**Drawing with an agent.** In the note, lasso ink → Ask. The picture now
+travels with the box in note coordinates and, for a short list, the stroke
+numbers. Treat those as hints, not permission to erase a particular index:
+the page might have changed on another screen. The existing note stays open.
+
+- `ink_view({path,page:1})` returns a PNG plus a revision, numbered spatial/
+  temporal groups, their `[left,top,width,height]` boxes (y down, including
+  negative canvas coordinates), and selection tickets. A group is a guess,
+  not an object. Use a smaller `box` to inspect crowded areas.
+- `ink_select({path,box})` highlights all pen lines completely inside that
+  box. For exact lines, use `strokes:"1-3,7"` and the `revision` from view.
+  Selecting does not edit anything. A ticket is tied to the original lines,
+  page and note; the hub checks the full marks again before committing.
+- `ink_draw({path,selection,shapes:[{d:"M10 20Q50 0 90 20",width:3},
+  {circle:[50,40,12],fill:"#e53935"}]})` proposes replacing the selection.
+  Omit selection to add. `shapes:[]` with a ticket proposes erasure. The
+  result includes an image unless `quick:true`. To continue a live draft,
+  include the **latest** returned `draft`; use `revise:true` to replace its
+  geometry rather than append. Stop if interrupted. The tool also accepts
+  ellipse, rect, freehand pressure points, SVG arcs and compound paths with
+  even-odd holes. An optional transform is `[dx,dy,scale,rotationDegrees]`.
+- `ink_preview({path,draft})` shows the proposal on today's page without
+  saving. `ink_apply({path,draft})` saves it once. `cancel:true` discards it.
+  `ink_apply({path,undo})` reverses a saved edit if its marks are still there.
+- On the writer's screens, **Draft** finds the proposal, **Original** compares,
+  **Stop** invalidates it, **Keep** commits. Page → **Undo last agent drawing**
+  is independent of normal pen undo. Pending sketches are private to that
+  person, not exported, and expire after 10 minutes (90s for partial calls).
+  Only one proposal per file. A collaborator sees the normal saved edit.
+
+`extensions/ink.ts` and `harness/terminal/chattering-mcp.js` share
+`ink-tools.js`. In full Pi sessions `ink-stream.js` listens for complete
+shape objects as arguments arrive (path first). A partial proposal cannot
+be committed. Ask-mode Pi waits for tool approval. MCP bridges send one
+finished batch at a time; only full access offers mutations there. No raw
+SVG elements, files or programs are accepted by the drawing endpoint.
+`ink-geometry.js` compiles to ordinary pen marks, not a new file format:
+curves are sampled, fills and two-colour vertical gradients use marker rows.
+They cost more strokes than a filled SVG object but still move and erase
+with the same tools on every device. `ink-picture.js` renders the same material
+paths and typed text locally with resvg WASM. Page rulings and custom
+SVG extras aren't reproduced in that preview. Extras remain in the file.
+
+`POST /api/ink/drawing` shares the ink peer's actor and ordered write queue.
+Non-target strokes survive, conflicting moves/erasures fail, and a successful
+save is published as one ordinary edit. Recovery inverses in the hub's
+`ink-undo.sqlite` are restricted to the same person, path and note identity;
+up to 20 per note for 30 days, pruned on writes. No undo record means no
+write. See `test/ink-drawing{,-browser}.test.js` and `test/accounts-e2e.test.js`.
+
 **Two devices, one note (live since 2026-12-25).** Open the same `.ink.svg`
 on two screens of one Chattering server. A finished line goes to the other
 screen on pen-up, before autosave. Both the native overlay and a browser
@@ -108,13 +252,46 @@ undo stack.
   contact, up to every 8 ms as samples arrive, and on lift. Each segment
   overlaps the last one by one point, bounded to 128 points. The server
   validates each batch, supplies its own socket id and relays to the other
-  viewers only, skipping congested recipients. Each moving pen has its own
-  temporary canvas on the receiving page. Its final edit replaces it; `dry`
-  (cancel), disconnect, leaving the page or two seconds of silence clear it.
-  Motion never enters the note, undo, drafts or history. The Android bridge
-  (`setInkPreview`, `fileInkPreview`) only sends for this note's session,
-  after drawing on the fast layer. Old apps keep the local fast layer by
-  default; the in-visit option for the browser pen is slower on e-ink.
+  viewers only, skipping congested recipients. On pages each moving pen
+  has its own temporary layer. On the infinite canvas they share a layer:
+  paint each segment once, retaining batches to reproject when the camera
+  moves or another pen lifts. Never draw a straight line across a missing
+  batch. Bound the replay cache per pen (trim the oldest half at 65,536
+  samples or 8,192 batches); the full final edit arrives separately. It
+  replaces the preview; `dry` (cancel), disconnect, leaving the page or
+  two seconds of silence clear it. Motion never enters the note, undo,
+  drafts or history.
+- Receiving screens present incoming motion and the tip together on the
+  next `requestAnimationFrame`, never on a timer or once per packet. A
+  stroke keeps its ordered batches and a count of those already painted;
+  reprojection only replays that prefix. Pages discard batches after
+  painting. A finished edit or `dry` retires pending motion immediately,
+  so the next frame cannot resurrect it. Hiding the tab drops previews,
+  not edits. Only the large **incoming preview** canvases request software
+  drawing (`willReadFrequently`, a hint, not a guaranteed backend). On the
+  Spark, Chromium stalled in `CanvasRenderingContext2D::FinalizeFrame`
+  waiting for GPU work even though the socket handler took under a
+  millisecond. Frame batching alone didn't fix that. Test with a visible
+  high-DPI board and real GPU acceleration, not just a socket listener.
+  The local pen, pointer overlay, saved ink and camera keep their own paths.
+- The Android bridge (`setInkPreview`, `fileInkPreview`) only sends for
+  this note's session, after drawing on the fast layer. Old apps keep the
+  local fast layer by default; the in-visit option for the browser pen is
+  slower on e-ink. From 0.3.23, during live pointing Android 11+ asks for
+  unbuffered pointer events **only while hovering over the writing area**.
+  The touch overload does not cover hover; the source-class overload also
+  affects fingers, so reset it on exit, down, focus loss and teardown.
+  Keep one call in flight per stream, sending the latest hover position or
+  a batch of ink as soon as the bridge is free (8 ms minimum interval for
+  moves). Do not throttle native hover again in the browser. A pause must
+  deliver the last position without requiring another move.
+- With `screens.cursor`, `cursor` / `cursorOff` carry pointing, not edits.
+  During writing the tip comes from the last `wet` point instead. A small
+  separate canvas follows the tip and hover trail; fading the trail must
+  not clear the board or replay a line. The e-ink writer's local ring is
+  off by default and independent of the audience. Measure input-to-receipt
+  and preview cadence separately from edit acknowledgements: neither is
+  the physical pen-to-display time.
 - `ink-changes.js`: diff only the affected page. Sets of immutable lines and
   typed blocks, keyed as in `ink-format.js` (a move removes and adds). Never
   merge arbitrary text ranges inside SVG, or send the entire file per line.

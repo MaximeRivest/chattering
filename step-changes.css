@@ -89,11 +89,14 @@
 .sc-page.sc-capped { max-height: 420px; overflow: hidden; position: relative; }
 .sc-page.sc-capped::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 72px; background: linear-gradient(transparent, var(--bg)); pointer-events: none; }
 
-/* Pictures: before and after side by side. */
+/* Pictures and audio: before and after side by side. */
 .sc-pics { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px; }
 .sc-pic { margin: 0; flex: 1 1 220px; max-width: 100%; }
 .sc-pic img { display: block; max-width: 100%; max-height: 320px; object-fit: contain; background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--r-sm); }
 .sc-pic figcaption { margin-top: 4px; font-size: var(--fs-micro); color: var(--text-faint); }
+.sc-audio { margin: 0; flex: 1 1 260px; max-width: 100%; }
+.sc-audio audio { display: block; width: 100%; max-width: 420px; }
+.sc-audio figcaption { margin-top: 4px; font-size: var(--fs-micro); color: var(--text-faint); }
 
 /* Inside the box: a step's own files, and cards under that step. */
 .sc-chips { display: inline; }

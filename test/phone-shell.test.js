@@ -42,7 +42,7 @@ test('phone shell: bottom bar, sheets, one-row head, back hook, desktop untouche
   await size(390, 844, true);
   await until(`document.body.classList.contains('phone-shell') && !document.body.classList.contains('side-layout')`, 'the shell replaces the column on a phone');
   assert.equal(await ev(`$('agentsPop').hidden && $('agentsPop').parentElement.tagName==='BODY'`), true, 'the sheet starts closed');
-  assert.deepEqual(await ev(`[...document.querySelectorAll('#phoneBar [data-phone-tab]')].map(b=>b.dataset.phoneTab)`), ['agents', 'gantt', 'new', 'files', 'reading']);
+  assert.deepEqual(await ev(`[...document.querySelectorAll('#phoneBar [data-phone-tab]')].map(b=>b.dataset.phoneTab)`), ['agents', 'gantt', 'new', 'files']);
   assert.equal(await ev(`$('settingsBtn').closest('#phoneBar')!==null && $('settingsBtn').checkVisibility()`), true, 'You is the fifth tab');
   const fits = `(()=>{const r=$('phoneBar').getBoundingClientRect();return r.left>=0 && r.right<=innerWidth && Math.abs(r.bottom-innerHeight)<1 && r.height>=50})()`;
   assert.equal(await ev(fits), true, 'the bar sits on the bottom edge');

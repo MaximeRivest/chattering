@@ -117,6 +117,7 @@ function createHelper({ desk, readLink = () => readJson(linkFile()) }) {
   let bindings = [];
   let spells = [];
   let frogSettings = null;
+  let meetingsSettings = null;
   let person = null;
   let busy = false;
   let reported = null;
@@ -207,6 +208,7 @@ function createHelper({ desk, readLink = () => readJson(linkFile()) }) {
           bindings = r.bindings;
           spells = r.spells || [];
           frogSettings = r.frog || null;
+          meetingsSettings = r.meetings || null;
           await applyAll();
           for (const f of listeners) f('changed');
           log(`${bindings.length} hotkey(s) for ${person.name}: ${reported.filter(x => x.state === 'on').length} live`);
@@ -273,6 +275,7 @@ function createHelper({ desk, readLink = () => readJson(linkFile()) }) {
   return {
     press, follow, followNotifications, applyAll, reportStatus,
     get bindings() { return bindings; }, get spells() { return spells; }, get frog() { return frogSettings; },
+    get meetings() { return meetingsSettings; },
     get link() { return link; }, get person() { return person; },
     get busy() { return busy; }, set busy(v) { busy = v; },
     set frogStatus(v) { frogStatus = v; reportStatus(); },
@@ -663,8 +666,24 @@ async function runHelper() {
   }
   const server = net.createServer(c => {
     let buf = '';
-    c.on('data', d => { buf += d; if (buf.length > 200) c.destroy(); });
-    c.on('end', () => { const id = buf.trim(); c.end(); if (id === 'frog' || /^[a-z0-9]{6,32}$/.test(id)) helper.press(id); });
+    c.on('data', d => { buf += d; if (buf.length > 400) c.destroy(); });
+    c.on('end', () => {
+      const msg = buf.trim();
+      if (msg.startsWith('meeting:')) {
+        const action = msg.slice('meeting:'.length);
+        if (action === 'status') {
+          c.end(JSON.stringify(meetingCapture ? meetingCapture.status() : { supported: false, mode: 'off' }) + '\n');
+          return;
+        }
+        if (meetingCapture && ['start', 'stop', 'discard'].includes(action)) {
+          meetingCapture.handleRemoteCommand({ action }).catch(e => log('meeting cmd: ' + e.message));
+        }
+        c.end('ok\n');
+        return;
+      }
+      c.end();
+      if (msg === 'frog' || /^[a-z0-9]{6,32}$/.test(msg)) helper.press(msg);
+    });
     c.on('error', () => {});
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(sock, resolve); });
@@ -673,6 +692,55 @@ async function runHelper() {
   const frog = desk.supported && desk.watchSelection ? createFrog({ desk, helper }) : null;
   const stopSelection = frog ? desk.watchSelection(t => frog.onSelection(t)) : () => {};
   if (!frog) helper.frogStatus = { available: false, reason: desk.reason || 'The frog is not built for this desktop yet.' };
+  // PipeWire dual-track meeting recorder (design/117): auto-records browser & native calls on Linux desktops (DGX Spark, lambda, XPSwhite).
+  let meetingCapture = null;
+  if (process.platform === 'linux') {
+    try {
+      const { createMeetingCapture } = require('./meeting-capture.js');
+      meetingCapture = createMeetingCapture({
+        desk,
+        getLink: () => helper.link || readLink(),
+        callApi: call,
+        spoolDir: path.join(dirs().cache, 'meeting-spool'),
+        getSettings: () => helper.meetings || { autoRecord: true, keepAudio: true, preBufferSec: 60 },
+        log: (...a) => console.error('[meetings]', ...a),
+      });
+      meetingCapture.start().catch(e => log('meetings capture: ' + e.message));
+    } catch (e) { log('meetings capture unavailable: ' + e.message); }
+  }
+  // Opt-in Linux D-Bus desktop notification collector (design/118): captures
+  // Chromium web alerts (Slack, Prolific, Shopify, Gmail, X) & native desktop alerts.
+  let desktopNotifWatch = null;
+  let desktopFilterTimer = null;
+  if (process.platform === 'linux') {
+    try {
+      const { startDesktopNotifWatch } = require('./desktop-notif-watch.js');
+      let desktopFilter = { enabled: false };
+      const refreshFilter = async () => {
+        const cur = helper.link || readLink();
+        if (!cur) return;
+        try {
+          const r = await call(cur, 'GET', '/api/hotkeys/device/signals/config');
+          if (r && r.desktopFilter) {
+            desktopFilter = r.desktopFilter;
+            if (desktopNotifWatch) desktopNotifWatch.refresh();
+          }
+        } catch {}
+      };
+      desktopNotifWatch = startDesktopNotifWatch({
+        getFilter: () => desktopFilter,
+        onSignal: sig => {
+          const cur = helper.link || readLink();
+          if (!cur) return;
+          call(cur, 'POST', '/api/hotkeys/device/signals/ingest', { signal: sig }).catch(e => log('desktop signal: ' + e.message));
+        },
+        log: (...a) => console.error('[signals-desktop]', ...a),
+      });
+      refreshFilter().catch(() => {});
+      desktopFilterTimer = setInterval(() => { refreshFilter().catch(() => {}); }, 60000);
+      if (desktopFilterTimer.unref) desktopFilterTimer.unref();
+    } catch (e) { log('desktop notif watcher unavailable: ' + e.message); }
+  }
   // The frog leaves when the person moves to another window or workspace.
   const onEvent = (name, data) => { if (frog) frog.onDesktop(name, data).catch(() => {}); };
   const stopWatch = desk.supported ? desk.watch(() => { log('the desktop reloaded its configuration: binding again'); setTimeout(() => helper.applyAll(), 300); }, onEvent) : () => {};
@@ -680,6 +748,9 @@ async function runHelper() {
     stop.stopped = true;
     stopWatch();
     stopSelection();
+    if (meetingCapture) meetingCapture.stop();
+    if (desktopFilterTimer) clearInterval(desktopFilterTimer);
+    if (desktopNotifWatch) desktopNotifWatch.stop();
     if (frog) frog.stop();
     server.close();
     if (desk.supported) await desk.clear();
@@ -740,11 +811,23 @@ const USAGE = `chattering-app hotkeys: run your AI programs from hotkeys anywher
 
 Hotkeys are made in Chattering: settings → hotkeys.`;
 
+async function meetingCommand(sub = 'status') {
+  const action = ['start', 'stop', 'discard', 'status'].includes(sub) ? sub : 'status';
+  await new Promise((resolve, reject) => {
+    let out = '';
+    const c = net.connect(socketPath(), () => c.end('meeting:' + action));
+    c.on('data', d => { out += d; });
+    c.on('close', () => { if (out.trim()) console.log(out.trim()); resolve(); });
+    c.on('error', () => reject(new Error('The Chattering desktop helper is not running. Start it with `chattering-app hotkeys run` or `systemctl --user start chattering-hotkeys`.')));
+  });
+}
+
 async function main(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === 'connect') return connect(rest);
   if (cmd === 'run') return runHelper();
   if (cmd === 'press') return pressCommand(rest[0]);
+  if (cmd === 'meeting') return meetingCommand(rest[0]);
   if (cmd === 'status' || !cmd) return status();
   if (cmd === 'forget') return forget();
   console.log(USAGE);

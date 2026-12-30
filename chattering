@@ -73,9 +73,9 @@ function plan(positional, opts) {
       return { op: 'search', params };
     }
     case 'show': {
-      if (!rest[0]) fail('usage: chattering show <id> [--at N] [--context K] [--from A --to B] [--last N] [--roles all]');
+      if (!rest[0]) fail('usage: chattering show <id> [--at N] [--context K] [--from A --to B] [--last N] [--roles all] [--full] [--offset CHARS]');
       params.id = rest[0];
-      pass(['at', 'context', 'from', 'to', 'last', 'roles', 'max']);
+      pass(['at', 'context', 'from', 'to', 'last', 'roles', 'max', 'full', 'offset']);
       return { op: 'show', params };
     }
     case 'conversations': case 'convs': case 'ls':
@@ -86,7 +86,7 @@ function plan(positional, opts) {
     case 'projects': return { op: 'projects', params };
     case 'memory': case 'map': {
       // chattering memory [PROJECT] [KIND] | chattering memory --epic ID [KIND]
-      const kinds = new Set(['overview', 'intent', 'environment', 'status']);
+      const kinds = new Set(['overview', 'intent', 'environment', 'status', 'work']);
       for (const r of rest) { if (kinds.has(r)) params.kind = r; else params.project = r; }
       pass(['project', 'area', 'epic', 'kind', 'max']);
       return { op: 'memory', params };
@@ -317,8 +317,144 @@ async function readingCommand(rest, opts) {
   for (const it of items) console.log(line(it));
 }
 
+// ---- chattering meetings / meeting / voices (design/117) ----
+async function meetingsCommand(cmd, rest, opts) {
+  const ok = r => { if (r.status !== 200) fail('error: ' + ((r.data && r.data.error) || r.text.slice(0, 300) || r.status), 1); return r.data; };
+  if (cmd === 'voices') {
+    const d = ok(await request('GET', '/api/meetings/voices'));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    if (!d.voices || !d.voices.length) return console.log('No voice clusters recorded yet.');
+    for (const v of d.voices) {
+      const tag = v.isSelf ? 'you' : v.name ? 'named' : 'unnamed';
+      console.log(`${v.id}  [${tag}]  ${v.displayName}  · ${v.meetingCount} meeting(s)  · ${Math.round(v.totalTalkSec || 0)}s`);
+    }
+    return;
+  }
+  const [sub, arg] = rest;
+  if (sub === 'show') {
+    const id = arg || (cmd === 'meeting' && rest[0] !== 'show' ? rest[0] : null);
+    if (!id) fail('usage: chattering meeting show ID [--transcript]');
+    const d = ok(await request('GET', '/api/meetings/item?id=' + encodeURIComponent(id)));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    const m = d.meeting;
+    const spks = [...new Set(Object.values(m.speakers || {}).map(s => s && s.name).filter(Boolean))].join(', ');
+    console.log(`${m.id}  [${m.status}]  ${m.title}`);
+    console.log(`  when: ${m.startedAt || '?'} · duration: ${Math.round(m.durationSec || 0)}s${spks ? ' · speakers: ' + spks : ''}${m.projects.length ? ' · projects: ' + m.projects.join(', ') : ''}`);
+    console.log(`  folder: ${m.dir}`);
+    if (d.rawNotes && d.rawNotes.trim()) console.log('\n## My notes\n\n' + d.rawNotes.trim());
+    if (d.enhancedMd && d.enhancedMd.trim()) console.log('\n## Enhanced notes\n\n' + d.enhancedMd.trim());
+    if (opts.transcript || (!d.enhancedMd && !d.rawNotes)) {
+      console.log('\n## Transcript\n');
+      for (const t of (d.transcript || [])) {
+        const mm = String(Math.floor((t.t0 || 0) / 60)).padStart(2, '0');
+        const ss = String(Math.floor((t.t0 || 0) % 60)).padStart(2, '0');
+        console.log(`[${mm}:${ss}] ${t.speakerName}: ${t.text}`);
+      }
+    }
+    return;
+  }
+  const d = ok(await request('GET', '/api/meetings'));
+  const project = (sub && sub !== 'list' ? sub : null) || opts.project || null;
+  const speaker = opts.speaker ? String(opts.speaker).toLowerCase() : null;
+  const items = (d.items || []).filter(m =>
+    (!project || (m.projects || []).includes(project)) &&
+    (!speaker || Object.values(m.speakers || {}).some(s => String(s && s.name || '').toLowerCase().includes(speaker))));
+  if (opts.json) return console.log(JSON.stringify(items, null, 2));
+  if (!items.length) return console.log(project ? `No meetings linked to ${project}.` : 'No meetings recorded yet.');
+  for (const m of items) {
+    const spks = [...new Set(Object.values(m.speakers || {}).map(s => s && s.name).filter(Boolean))].join(', ');
+    console.log(`${m.id}  [${m.status}]  ${m.title}  · ${Math.round(m.durationSec || 0)}s${spks ? ' · ' + spks : ''}${m.projects.length ? ' · ' + m.projects.join(', ') : ''}`);
+  }
+}
+
+// ---- chattering signals / signal / systems / system (design/118) ----
+async function signalsCommand(cmd, rest, opts) {
+  const ok = r => { if (r.status !== 200) fail('error: ' + ((r.data && r.data.error) || r.text.slice(0, 300) || r.status), 1); return r.data; };
+  const [sub, arg] = rest;
+  if (sub === 'show' || (cmd === 'signal' && sub && sub !== 'list')) {
+    const id = sub === 'show' ? arg : sub;
+    if (!id) fail('usage: chattering signal show ID');
+    const d = ok(await request('GET', '/api/signals/item?id=' + encodeURIComponent(id)));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    const s = d.item;
+    console.log(`${s.id}  [${s.source}${s.account ? '/' + s.account : ''} · ${s.trust}]  ${s.title}`);
+    console.log(`  when: ${s.ts} · from: ${s.sender || '?'} · channel: ${s.channel || '?'}${s.projects.length ? ' · projects: ' + s.projects.join(', ') : ''}`);
+    if (s.url) console.log(`  url: ${s.url}`);
+    if (s.body) console.log('\n' + s.body);
+    return;
+  }
+  const qs = new URLSearchParams();
+  if (opts.source) qs.set('source', opts.source);
+  if (opts.project) qs.set('project', opts.project);
+  if (opts.limit) qs.set('limit', opts.limit);
+  const d = ok(await request('GET', '/api/signals' + (qs.toString() ? '?' + qs.toString() : '')));
+  if (opts.json) return console.log(JSON.stringify(d, null, 2));
+  const items = d.items || [];
+  if (!items.length) return console.log('No signals captured yet.');
+  for (const s of items) {
+    const cls = s.classification && s.classification.kind && s.classification.kind !== 'unclassified' ? ` (${s.classification.kind})` : '';
+    console.log(`${s.id}  [${s.source}${s.account ? '/' + s.account : ''}]${cls}  ${s.title}${s.projects.length ? ' · ' + s.projects.join(', ') : ''}`);
+  }
+}
+
+async function systemsCommand(cmd, rest, opts) {
+  const ok = r => { if (r.status !== 200) fail('error: ' + ((r.data && r.data.error) || r.text.slice(0, 300) || r.status), 1); return r.data; };
+  const [sub, ...more] = rest;
+  if (sub === 'run') {
+    const slug = more[0];
+    if (!slug) fail('usage: chattering system run SLUG');
+    const d = ok(await request('POST', '/api/systems/run', { slug }));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Started ${slug} · run ${d.run && d.run.id}${d.run && d.run.conversationId ? ' · v2:' + d.run.conversationId : ''}`);
+    return;
+  }
+  if (sub === 'draft') {
+    const prompt = more.join(' ').trim();
+    if (!prompt) fail('usage: chattering system draft "<description>"');
+    const d = ok(await request('POST', '/api/systems/draft', { prompt }));
+    console.log(JSON.stringify(d.draft, null, 2));
+    return;
+  }
+  if (sub === 'show' || (cmd === 'system' && sub && sub !== 'list')) {
+    const slug = sub === 'show' ? more[0] : sub;
+    if (!slug) fail('usage: chattering system show SLUG');
+    const d = ok(await request('GET', '/api/systems/item?slug=' + encodeURIComponent(slug)));
+    if (opts.json) return console.log(JSON.stringify(d, null, 2));
+    const s = d.system;
+    console.log(`${s.slug}  [${s.enabled ? 'ON' : 'off'}]  ${s.name}`);
+    console.log(`  summary: ${s.summary}`);
+    console.log(`  folder: ${s.folderPath}`);
+    console.log(`  harness: ${s.execution.agentId} · access: ${s.execution.accessMode} · session: ${s.execution.sessionPolicy} · notify: ${s.notify.policy}`);
+    if (s.prompt) console.log('\n' + s.prompt);
+    return;
+  }
+  const d = ok(await request('GET', '/api/systems'));
+  if (opts.json) return console.log(JSON.stringify(d, null, 2));
+  const items = d.systems || [];
+  if (!items.length) return console.log('No autonomous systems yet. Open #systems or run `chattering system draft "..."`.');
+  for (const s of items) {
+    const last = s.lastRun ? ` · last: ${s.lastRun.status}` : '';
+    console.log(`${s.slug}  [${s.enabled ? 'ON' : 'off'}]  ${s.name} — ${s.summary}${last}`);
+  }
+}
+
 async function main() {
   const { positional, opts } = parse(process.argv.slice(2));
+  if (positional[0] === 'signals' || positional[0] === 'signal') {
+    try { await signalsCommand(positional[0], positional.slice(1), opts); }
+    catch (e) { fail(`chattering server is not answering on port ${PORT} (${e.code || e.message}).`, 3); }
+    return;
+  }
+  if (positional[0] === 'systems' || positional[0] === 'system') {
+    try { await systemsCommand(positional[0], positional.slice(1), opts); }
+    catch (e) { fail(`chattering server is not answering on port ${PORT} (${e.code || e.message}).`, 3); }
+    return;
+  }
+  if (positional[0] === 'meetings' || positional[0] === 'meeting' || positional[0] === 'voices') {
+    try { await meetingsCommand(positional[0], positional.slice(1), opts); }
+    catch (e) { fail(`chattering server is not answering on port ${PORT} (${e.code || e.message}).`, 3); }
+    return;
+  }
   if (positional[0] === 'reading') {
     try { await readingCommand(positional.slice(1), opts); }
     catch (e) { fail(`chattering server is not answering on port ${PORT} (${e.code || e.message}).`, 3); }

@@ -104,7 +104,8 @@ function createSearchService({ dbPath, writer, log = console.log, onUnrepairable
   }
 
   // Check once, at start. Writes wait the few seconds it takes (the check
-  // takes the write lock).
+  // takes the write lock). If corruption is found, keep writes held straight
+  // into repair() instead of replaying them onto a broken FTS5 table first.
   async function check() {
     if (!worker || checking || repairing) return checking;
     checking = (async () => {
@@ -113,9 +114,13 @@ function createSearchService({ dbPath, writer, log = console.log, onUnrepairable
       let r;
       try { r = await call('check', {}); }
       catch (e) { r = { ok: false, error: e.message, corrupt: isCorruptionText(e.message) }; }
-      finally { writer.release(); }
+      const handToRepair = !r.ok && r.corrupt && !!worker && !repairing;
+      if (!handToRepair && writer && writer.held) writer.release();
       if (r.ok) log(`search index checked in ${Date.now() - t0} ms: sound`);
-      else if (r.corrupt) { log('search index damaged (' + r.error + '); repairing'); repair('the start check: ' + r.error); }
+      else if (r.corrupt) {
+        log('search index damaged (' + r.error + '); repairing');
+        if (handToRepair) repair('the start check: ' + r.error);
+      }
       else log('search index check failed: ' + r.error);
       return r;
     })().finally(() => { checking = null; });
@@ -152,10 +157,22 @@ function createSearchService({ dbPath, writer, log = console.log, onUnrepairable
     start();
   }
 
-  function close() {
+  async function close() {
     closed = true;
-    if (worker) worker.terminate().catch(() => {});
+    const w = worker;
     worker = null;
+    if (!w) return;
+    try {
+      const id = ++seq;
+      await Promise.race([
+        new Promise(resolve => {
+          pending.set(id, { resolve, reject: resolve });
+          try { w.postMessage({ id, op: 'close' }); } catch { pending.delete(id); resolve(); }
+        }),
+        new Promise(resolve => setTimeout(resolve, 1500)),
+      ]);
+    } catch {}
+    try { await w.terminate(); } catch {}
   }
 
   start();

@@ -14,6 +14,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { providerErrorText } = require('../protocol/schema.js');
+const { CG_MIGRATION_SQL } = require('../../compute-graph/store.js');
 
 function makeId(prefix = '') {
   return (prefix ? prefix + '_' : '') + crypto.randomBytes(8).toString('hex');
@@ -109,6 +110,10 @@ class MasterNotebook {
     this._migrate();
     this._listeners = new Set();
     this._lastStreamingSeq = new Map();
+    this._lastDelegationSeq = new Map();
+    this._lastGraphSeq = new Map();
+    this._liveActivity = new Map(); // nodeId -> ephemeral live activity (memory-only, zero SQLite writes)
+    this._liveNodes = new Map(); // nodeId -> { conversationId, snapshot() } for answers being streamed now
     this._eventsSincePrune = 0;
     this._prunedUpToSeq = 0;
     this._pruneTimer = null;
@@ -136,6 +141,109 @@ class MasterNotebook {
     for (const fn of this._listeners) {
       try { fn(evt); } catch {}
     }
+  }
+
+  // An event for screens only: never stored, never numbered (seq 0), never
+  // replayed. Used for things that are only true right now (live patches of a
+  // streaming answer, provider activity hints).
+  emitTransient(conversationId, type, payload) {
+    if (!conversationId || !type) return;
+    this._emit({
+      seq: 0,
+      transient: true,
+      conversationId,
+      type,
+      payload: payload || {},
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  // Answers being streamed right now. Their freshest state lives in the
+  // coordinator (SQLite follows every second or so); `snapshot()` first sends
+  // pending live patches, then returns { text, blocks, usage, liveSeq } exactly
+  // as of patch `liveSeq`, so a screen given it can apply patch liveSeq + 1.
+  registerLiveNode(nodeId, conversationId, controller) {
+    if (!nodeId || !conversationId || !controller || typeof controller.snapshot !== 'function') return;
+    this._liveNodes.set(nodeId, { conversationId, controller });
+  }
+
+  unregisterLiveNode(nodeId) {
+    if (nodeId) this._liveNodes.delete(nodeId);
+  }
+
+  _liveSnapshot(nodeId) {
+    const entry = this._liveNodes.get(nodeId);
+    if (!entry) return null;
+    try {
+      const snap = entry.controller.snapshot();
+      return snap && Array.isArray(snap.blocks) && Number.isInteger(snap.liveSeq) ? snap : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _overlayLive(node) {
+    if (!node || !this._liveNodes.has(node.id)) return node;
+    const snap = this._liveSnapshot(node.id);
+    if (!snap) return node;
+    return { ...node, text: snap.text, blocks: snap.blocks, usage: snap.usage, liveSeq: snap.liveSeq };
+  }
+
+  // Shutting down: store every running answer's current state, so nothing
+  // streamed since the last durable snapshot is lost even if its run has not
+  // settled in time. Returns how many were stored.
+  persistLiveNodes() {
+    let stored = 0;
+    for (const nodeId of [...this._liveNodes.keys()]) {
+      const snap = this._liveSnapshot(nodeId);
+      if (!snap) continue;
+      try {
+        this.updateNode(nodeId, { text: snap.text, blocks: snap.blocks, usage: snap.usage }, { emitEvent: false });
+        stored++;
+      } catch {}
+    }
+    return stored;
+  }
+
+  // Running answers of a conversation as of now, each with its `liveSeq`.
+  getLiveNodesForConversation(conversationId) {
+    const out = [];
+    if (!conversationId) return out;
+    for (const [nodeId, entry] of this._liveNodes) {
+      if (entry.conversationId !== conversationId) continue;
+      const node = this._overlayLive(this.getNode(nodeId));
+      if (node && Number.isInteger(node.liveSeq)) out.push(node);
+    }
+    return out;
+  }
+
+  // Ephemeral in-memory live activity per running node (zero SQLite writes).
+  // Carries transient provider/wire hints (e.g., request in flight, SSE buffering
+  // keepalives, last real delta timestamp) so the UI can show honest liveness
+  // during long silent provider gaps without polluting timeline_events.
+  setLiveActivity(conversationId, nodeId, activity) {
+    if (!conversationId || !nodeId) return;
+    const entry = { ...(activity || {}), conversationId, nodeId };
+    this._liveActivity.set(nodeId, entry);
+    this.emitTransient(conversationId, 'node_activity', { nodeId, activity: entry });
+  }
+
+  clearLiveActivity(nodeId) {
+    if (!nodeId || !this._liveActivity.has(nodeId)) return;
+    const prev = this._liveActivity.get(nodeId);
+    this._liveActivity.delete(nodeId);
+    this.emitTransient(prev.conversationId, 'node_activity', { nodeId, activity: null });
+  }
+
+  getLiveActivityForConversation(conversationId) {
+    const out = {};
+    if (!conversationId) return out;
+    for (const [nodeId, entry] of this._liveActivity) {
+      if (entry && entry.conversationId === conversationId) {
+        out[nodeId] = entry;
+      }
+    }
+    return out;
   }
 
   _migrate() {
@@ -311,6 +419,111 @@ class MasterNotebook {
       CREATE INDEX IF NOT EXISTS idx_deleg_parent ON delegations(parent_conversation_id, created_at ASC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_deleg_child ON delegations(child_conversation_id);
       CREATE INDEX IF NOT EXISTS idx_deleg_parent_del ON delegations(parent_delegation_id);
+
+      CREATE TABLE IF NOT EXISTS goals (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,
+        objective TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'goal',
+        strategy TEXT NOT NULL DEFAULT 'cross_pollinate',
+        status TEXT NOT NULL DEFAULT 'active',
+        metric_name TEXT NOT NULL DEFAULT '',
+        metric_direction TEXT NOT NULL DEFAULT 'maximize',
+        metric_regex TEXT NOT NULL DEFAULT '',
+        metric_target REAL,
+        verify_cmd TEXT NOT NULL DEFAULT '',
+        verify_timeout_sec INTEGER NOT NULL DEFAULT 120,
+        roster_json TEXT NOT NULL DEFAULT '[]',
+        judge_json TEXT,
+        access_mode TEXT NOT NULL DEFAULT 'full',
+        max_rounds INTEGER NOT NULL DEFAULT 12,
+        max_tokens INTEGER,
+        max_minutes INTEGER,
+        plateau_rounds INTEGER NOT NULL DEFAULT 0,
+        auto_apply INTEGER NOT NULL DEFAULT 0,
+        current_round INTEGER NOT NULL DEFAULT 0,
+        no_improve_rounds INTEGER NOT NULL DEFAULT 0,
+        blocked_streak INTEGER NOT NULL DEFAULT 0,
+        percent_complete INTEGER NOT NULL DEFAULT 0,
+        current_work TEXT NOT NULL DEFAULT '',
+        next_work TEXT NOT NULL DEFAULT '',
+        best_attempt_id TEXT,
+        best_metric REAL,
+        champion_commit TEXT,
+        champion_branch TEXT,
+        champion_worktree TEXT,
+        base_commit TEXT,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        time_used_seconds INTEGER NOT NULL DEFAULT 0,
+        active_seat_index INTEGER NOT NULL DEFAULT 0,
+        wait_until_ms INTEGER,
+        last_digest TEXT NOT NULL DEFAULT '',
+        error_text TEXT,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS goal_attempts (
+        id TEXT PRIMARY KEY,
+        goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        round_num INTEGER NOT NULL,
+        seat_index INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'candidate',
+        delegation_id TEXT,
+        child_conversation_id TEXT,
+        agent_id TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        model_id TEXT,
+        model_label TEXT,
+        effort TEXT NOT NULL DEFAULT 'normal',
+        parent_attempt_ids_json TEXT NOT NULL DEFAULT '[]',
+        worktree_path TEXT,
+        branch_name TEXT,
+        base_commit TEXT,
+        head_commit TEXT,
+        status TEXT NOT NULL DEFAULT 'running',
+        passed INTEGER,
+        metric_value REAL,
+        judge_score REAL,
+        judge_verdict TEXT,
+        judge_notes TEXT,
+        hypothesis TEXT NOT NULL DEFAULT '',
+        key_insight TEXT NOT NULL DEFAULT '',
+        verify_exit_code INTEGER,
+        verify_output TEXT,
+        diff_stat TEXT,
+        diff_preview TEXT,
+        summary TEXT,
+        error_text TEXT,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        duration_sec INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_goal_attempts_goal ON goal_attempts(goal_id, round_num ASC, seat_index ASC);
+      CREATE INDEX IF NOT EXISTS idx_goal_attempts_child ON goal_attempts(child_conversation_id);
+
+      CREATE TABLE IF NOT EXISTS step_narrations (
+        node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        pass TEXT NOT NULL DEFAULT 'pass1',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        fingerprint TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ready',
+        model TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_step_narrations_conv ON step_narrations(conversation_id);
     `);
 
     // Additive multi-user + prompt-mode columns (idempotent on existing DBs).
@@ -326,6 +539,14 @@ class MasterNotebook {
 
     const bindCols = new Set(this.db.prepare('PRAGMA table_info(native_bindings)').all().map(r => r.name));
     if (!bindCols.has('os_account')) this.db.exec("ALTER TABLE native_bindings ADD COLUMN os_account TEXT NOT NULL DEFAULT ''");
+
+    // Covering & partial indexes so boot sync summaries and crash recovery never
+    // scan multi-GB `nodes` payloads.
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_nodes_conv_updated ON nodes(conversation_id, updated_at)');
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_active_status ON nodes(status) WHERE status IN ('running', 'waiting_approval')");
+
+    // Chattering Compute Graph tables (`cg_runs`, `cg_nodes`, `cg_artifacts`, `cg_cas`)
+    this.db.exec(CG_MIGRATION_SQL);
   }
 
   repairEmptyOwnerAccounts(resolveAccountForOwnerId) {
@@ -383,6 +604,36 @@ class MasterNotebook {
         try { this.db.prepare('DELETE FROM timeline_events WHERE seq = ?').run(prevSeq); } catch {}
       }
       this._lastStreamingSeq.delete(nodeId);
+    }
+
+    // Coalesce repeated `delegation_updated` snapshots per (conversationId, delegationId)
+    // so long streaming delegations never bloat `timeline_events` with thousands of redundant rows.
+    const delId = wirePayload && wirePayload.delegation && wirePayload.delegation.id ? wirePayload.delegation.id : null;
+    if (delId && type === 'delegation_updated') {
+      const delKey = `${conversationId}:${delId}`;
+      const prevSeq = this._lastDelegationSeq.get(delKey);
+      if (prevSeq && prevSeq < seq) {
+        try { this.db.prepare('DELETE FROM timeline_events WHERE seq = ?').run(prevSeq); } catch {}
+      }
+      this._lastDelegationSeq.set(delKey, seq);
+    }
+
+    // Coalesce repeated `graph_run_updated` / `graph_node_updated` snapshots per key
+    // so parallel compute-graph progress stays lightweight in `timeline_events`.
+    if (type === 'graph_run_updated' && wirePayload && wirePayload.runId) {
+      const gKey = `run:${wirePayload.runId}`;
+      const prevSeq = this._lastGraphSeq.get(gKey);
+      if (prevSeq && prevSeq < seq) {
+        try { this.db.prepare('DELETE FROM timeline_events WHERE seq = ?').run(prevSeq); } catch {}
+      }
+      this._lastGraphSeq.set(gKey, seq);
+    } else if (type === 'graph_node_updated' && wirePayload && wirePayload.runId && wirePayload.nodeId) {
+      const gKey = `node:${wirePayload.runId}:${wirePayload.nodeId}`;
+      const prevSeq = this._lastGraphSeq.get(gKey);
+      if (prevSeq && prevSeq < seq) {
+        try { this.db.prepare('DELETE FROM timeline_events WHERE seq = ?').run(prevSeq); } catch {}
+      }
+      this._lastGraphSeq.set(gKey, seq);
     }
 
     this._eventsSincePrune += 1;
@@ -555,9 +806,18 @@ class MasterNotebook {
   }
 
   deleteConversation(id) {
+    const prev = this.getConversation(id);
     this.db.prepare('DELETE FROM search_fts WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
-    this.appendEvent(id, 'conversation_deleted', { id });
+    this.appendEvent(id, 'conversation_deleted', {
+      id,
+      ...(prev ? {
+        ownerId: prev.ownerId || 'owner',
+        ownerAccount: prev.ownerAccount || '',
+        projectId: prev.projectId || '',
+        cwd: prev.cwd || '',
+      } : {}),
+    });
   }
 
   // Duplicate a conversation up to `nodeId` (or its current head) into a new,
@@ -759,9 +1019,14 @@ class MasterNotebook {
         d.status AS delegation_status,
         (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id) AS delegation_count,
         (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id AND cd.status IN ('running', 'waiting_approval')) AS active_delegations,
-        (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id AND cd.status = 'waiting_approval') AS waiting_delegation_approvals
+        (SELECT COUNT(*) FROM delegations cd WHERE cd.root_conversation_id = c.id AND cd.status = 'waiting_approval') AS waiting_delegation_approvals,
+        g.id AS goal_id,
+        g.status AS goal_status,
+        g.mode AS goal_mode,
+        g.current_round AS goal_round
       FROM conversations c
       LEFT JOIN delegations d ON d.child_conversation_id = c.id
+      LEFT JOIN goals g ON g.conversation_id = c.id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY c.pinned DESC, c.updated_at DESC
       LIMIT ?
@@ -782,7 +1047,77 @@ class MasterNotebook {
       delegationCount: Number(row.delegation_count || 0),
       activeDelegations: Number(row.active_delegations || 0),
       waitingDelegationApprovals: Number(row.waiting_delegation_approvals || 0),
+      goalId: row.goal_id || null,
+      goalStatus: row.goal_status || null,
+      goalMode: row.goal_mode || null,
+      goalRound: Number(row.goal_round || 0),
     }));
+  }
+
+  // Lightweight sync summary for every conversation without reading multi-MB
+  // node JSON payloads (`parts_json`, `blocks_json`, `text`). Used at boot to
+  // reconcile the v1 index incrementally in milliseconds instead of reparsing
+  // the entire database synchronously.
+  listConversationSyncSummaries() {
+    const convRows = this.db.prepare(`
+      SELECT id, title, cwd, project_id, head_node_id, archived, updated_at, owner_id,
+             CASE WHEN json_valid(meta_json) THEN json_extract(meta_json, '$.computeGraph.runId') ELSE NULL END AS cg_run_id
+      FROM conversations
+      ORDER BY updated_at DESC
+    `).all();
+    const nodeStats = new Map();
+    for (const r of this.db.prepare(`
+      SELECT conversation_id, COUNT(*) AS cnt, MAX(updated_at) AS max_u
+      FROM nodes
+      GROUP BY conversation_id
+    `).all()) {
+      nodeStats.set(r.conversation_id, {
+        nodeCount: Number(r.cnt || 0),
+        maxNodeUpdatedAt: r.max_u || '',
+      });
+    }
+    const pendingApprovals = new Map();
+    for (const r of this.db.prepare(`
+      SELECT conversation_id, id
+      FROM approvals
+      WHERE state = 'pending'
+      ORDER BY created_at ASC
+    `).all()) {
+      if (!pendingApprovals.has(r.conversation_id)) pendingApprovals.set(r.conversation_id, r.id);
+    }
+    const latestCgByConv = new Map();
+    const cgById = new Map();
+    for (const r of this.db.prepare(`
+      SELECT id, conversation_id, status, updated_at
+      FROM cg_runs
+      ORDER BY updated_at DESC
+    `).all()) {
+      if (!cgById.has(r.id)) cgById.set(r.id, r);
+      if (r.conversation_id && !latestCgByConv.has(r.conversation_id)) latestCgByConv.set(r.conversation_id, r);
+    }
+    return convRows.map(r => {
+      const ns = nodeStats.get(r.id) || { nodeCount: 0, maxNodeUpdatedAt: '' };
+      const pendingApprovalId = pendingApprovals.get(r.id) || '';
+      const cgA = latestCgByConv.get(r.id) || null;
+      const cgB = r.cg_run_id ? (cgById.get(String(r.cg_run_id)) || null) : null;
+      let latestCg = cgA;
+      if (cgB && (!latestCg || String(cgB.updated_at || '') > String(latestCg.updated_at || ''))) latestCg = cgB;
+      const latestCgSig = latestCg ? `${latestCg.id}:${latestCg.status || ''}:${latestCg.updated_at || ''}` : '';
+      return {
+        id: r.id,
+        title: r.title || '',
+        cwd: r.cwd || '',
+        projectId: r.project_id || '',
+        headNodeId: r.head_node_id || '',
+        archived: !!r.archived,
+        updatedAt: r.updated_at || '',
+        nodeCount: ns.nodeCount,
+        maxNodeUpdatedAt: ns.maxNodeUpdatedAt,
+        pendingApprovalId,
+        latestCgSig,
+        syncSig: `${r.updated_at || ''}|${r.head_node_id || ''}|${ns.nodeCount}|${ns.maxNodeUpdatedAt}|${r.title || ''}|${r.cwd || ''}|${r.project_id || ''}|${r.owner_id || ''}|${pendingApprovalId}|${latestCgSig}`,
+      };
+    });
   }
 
   // ---- Nodes (the branching tree) ----
@@ -883,14 +1218,28 @@ class MasterNotebook {
     return this._hydrateNode(row);
   }
 
-  updateNode(id, patch = {}, { emitEvent = true, eventType = 'node_updated', eventDelta = null } = {}) {
+  // `liveSeq` (from the coordinator's own snapshots) marks the event as a live
+  // snapshot including patches up to that number; `blocksJson` is `blocks`
+  // already serialized, to avoid doing it twice for large answers.
+  updateNode(id, patch = {}, { emitEvent = true, eventType = 'node_updated', eventDelta = null, liveSeq = null, blocksJson = null } = {}) {
     const cur = this.getNode(id);
     if (!cur) return null;
+    // Someone else (an approval answer, a stop button) updates a node that is
+    // still streaming: build on its live state, not the slightly older copy in
+    // SQLite, so screens never step back to stale text.
+    let live = null;
+    if (liveSeq == null && patch.blocks === undefined && patch.text === undefined && this._liveNodes.has(id)) {
+      live = this._liveSnapshot(id);
+      if (live) {
+        liveSeq = live.liveSeq;
+        blocksJson = null;
+      }
+    }
     const ts = nowIso();
     const status = patch.status !== undefined ? patch.status : cur.status;
-    const text = patch.text !== undefined ? String(patch.text) : cur.text;
-    const blocks = patch.blocks !== undefined ? patch.blocks : cur.blocks;
-    const usage = patch.usage !== undefined ? patch.usage : cur.usage;
+    const text = patch.text !== undefined ? String(patch.text) : (live ? live.text : cur.text);
+    const blocks = patch.blocks !== undefined ? patch.blocks : (live ? live.blocks : cur.blocks);
+    const usage = patch.usage !== undefined ? patch.usage : (live ? live.usage : cur.usage);
     const handoffReceipt = patch.handoffReceipt !== undefined ? patch.handoffReceipt : cur.handoffReceipt;
     const nativeBookmark = patch.nativeBookmark !== undefined ? patch.nativeBookmark : cur.nativeBookmark;
     const errorText = patch.errorText !== undefined ? patch.errorText : cur.errorText;
@@ -907,7 +1256,7 @@ class MasterNotebook {
         model_id = ?, model_label = ?, updated_at = ?, finished_at = ?
       WHERE id = ?
     `).run(
-      status, text, JSON.stringify(blocks || []),
+      status, text, (patch.blocks !== undefined && typeof blocksJson === 'string') ? blocksJson : JSON.stringify(blocks || []),
       usage ? JSON.stringify(usage) : null,
       handoffReceipt ? JSON.stringify(handoffReceipt) : null,
       nativeBookmark ? JSON.stringify(nativeBookmark) : null,
@@ -923,11 +1272,15 @@ class MasterNotebook {
     }
 
     const updated = this.getNode(id);
+    if (updated && updated.status !== 'running' && this._liveActivity.has(id)) {
+      this.clearLiveActivity(id);
+    }
     if (emitEvent) {
       if (eventDelta) {
         this.appendEvent(cur.conversationId, eventType, { nodeId: id, ...eventDelta });
       } else {
-        this.appendEvent(cur.conversationId, eventType, { node: updated });
+        const eventNode = Number.isInteger(liveSeq) && updated ? { ...updated, liveSeq } : updated;
+        this.appendEvent(cur.conversationId, eventType, { node: eventNode });
       }
     }
     return updated;
@@ -970,7 +1323,7 @@ class MasterNotebook {
     `).run(conversationId, agentId, accountId || 'default', String(osAccount || ''), syncedNodeId, nativeSessionId, nativeSessionPath, JSON.stringify(meta || {}), ts);
   }
 
-  getNativeBinding(conversationId, agentId, accountId = 'default', syncedNodeId, { osAccount = null, onlyIfTip = false } = {}) {
+  getNativeBinding(conversationId, agentId, accountId = 'default', syncedNodeId, { osAccount = null, onlyIfTip = false, excludeFailed = onlyIfTip } = {}) {
     if (!syncedNodeId) return null;
     const acct = accountId || 'default';
     const row = this.db.prepare(`
@@ -982,6 +1335,7 @@ class MasterNotebook {
       // before `setNativeBinding` completed (e.g. pre-existing incomplete turns).
       const n = this.getNode(syncedNodeId);
       if (!n || n.conversationId !== conversationId || n.agentId !== agentId || (n.accountId || 'default') !== acct) return null;
+      if (excludeFailed && n.status === 'failed') return null;
       const bm = n.nativeBookmark || null;
       const bmSessionId = bm && (bm.sessionId || (bm.entryId && bm.sessionPath ? path.basename(bm.sessionPath, '.jsonl') : null));
       if (!bm || !bmSessionId) return null;
@@ -1022,6 +1376,14 @@ class MasterNotebook {
       return null;
     }
     const rowMeta = safeParse(row.meta_json, {});
+    if (excludeFailed) {
+      if (rowMeta && rowMeta.failed) return null;
+      // Also guard pre-existing failed nodes whose bindings predate `meta.failed`:
+      // never silently resume a native session whose last turn failed (it may be
+      // poisoned with malformed media or an unrecoverable provider error).
+      const targetNode = this.getNode(syncedNodeId);
+      if (targetNode && targetNode.status === 'failed') return null;
+    }
     if (onlyIfTip) {
       if (rowMeta && rowMeta.forkOnly) {
         // Forked conversations must never mutate their source conversation's
@@ -1858,15 +2220,25 @@ class MasterNotebook {
     };
   }
 
-  _emitDelegationEvent(type, delegation) {
+  _emitDelegationEvent(type, delegation, { progressOnly = false } = {}) {
     if (!delegation) return;
     const targets = new Set([
       delegation.rootConversationId,
       delegation.parentConversationId,
       delegation.childConversationId,
     ].filter(Boolean));
+    // Omit multi-KB `prompt` on `delegation_updated` events — it is immutable in the
+    // `delegations` table and already sent on `delegation_created`.
+    let eventDelegation = delegation;
+    if (type === 'delegation_updated') {
+      const { prompt: _omitPrompt, ...slim } = delegation;
+      eventDelegation = slim;
+    }
+    const payload = progressOnly
+      ? { delegation: eventDelegation, progressOnly: true }
+      : { delegation: eventDelegation };
     for (const cid of targets) {
-      this.appendEvent(cid, type, { delegation });
+      this.appendEvent(cid, type, payload);
     }
   }
 
@@ -1945,7 +2317,7 @@ class MasterNotebook {
     return this._hydrateDelegation(row);
   }
 
-  updateDelegation(id, patch = {}, { emitEvent = true } = {}) {
+  updateDelegation(id, patch = {}, { emitEvent = true, progressOnly = false } = {}) {
     const cur = this.getDelegation(id);
     if (!cur) return null;
     const ts = nowIso();
@@ -1977,7 +2349,7 @@ class MasterNotebook {
       resultSummary, errorText, JSON.stringify(meta), ts, finishedAt, id
     );
     const updated = this.getDelegation(id);
-    if (emitEvent) this._emitDelegationEvent('delegation_updated', updated);
+    if (emitEvent) this._emitDelegationEvent('delegation_updated', updated, { progressOnly });
     return updated;
   }
 
@@ -2058,16 +2430,25 @@ class MasterNotebook {
     const pendingApprovals = approvals.filter(a => a && a.state === 'pending');
     let toolCount = 0;
     let thinkingChars = 0;
+    let totalOutputChars = 0;
     const filesTouched = new Set();
     const recentSteps = [];
     let latestSnippet = '';
+    let lastAsst = null;
+    let lastActivityAt = d.updatedAt || d.createdAt || null;
     let contextTokens = 0;
     let outputTokens = 0;
     let totalCost = 0;
 
     for (const n of nodes) {
-      if (!n || (n.kind !== 'assistant' && n.kind !== 'merge')) continue;
-      if (n.text && n.text.trim()) latestSnippet = n.text.trim();
+      if (!n) continue;
+      const nTs = n.updatedAt || n.finishedAt || n.createdAt || null;
+      if (nTs && (!lastActivityAt || nTs > lastActivityAt)) lastActivityAt = nTs;
+      if (n.kind !== 'assistant' && n.kind !== 'merge') continue;
+      lastAsst = n;
+      const nText = String(n.text || '');
+      totalOutputChars += nText.length;
+      if (nText.trim()) latestSnippet = nText.trim();
       if (n.usage && typeof n.usage === 'object') {
         const ctxTok = Number(n.usage.contextTokens || n.usage.input || 0);
         if (ctxTok > contextTokens) contextTokens = ctxTok;
@@ -2102,6 +2483,37 @@ class MasterNotebook {
       }
     }
 
+    const lastAsstText = lastAsst ? String(lastAsst.text || '').trim() : '';
+    const outputChars = lastAsst ? String(lastAsst.text || '').length : 0;
+    let latestTail = '';
+    if (lastAsstText) {
+      if (lastAsstText.length <= 420) {
+        latestTail = lastAsstText;
+      } else {
+        let tailSlice = lastAsstText.slice(-420);
+        const nl = tailSlice.indexOf('\n');
+        if (nl >= 0 && nl < 80) tailSlice = tailSlice.slice(nl + 1);
+        latestTail = '…' + tailSlice.trimStart();
+      }
+    }
+    let activeTool = null;
+    if (lastAsst && lastAsst.status === 'running' && Array.isArray(lastAsst.blocks)) {
+      for (let i = lastAsst.blocks.length - 1; i >= 0; i--) {
+        const b = lastAsst.blocks[i];
+        if (b && b.kind === 'tool' && !b.done) {
+          activeTool = {
+            name: String(b.name || 'tool').replace(/^mcp__chattering__/, ''),
+            summary: String(b.summary || '').slice(0, 140),
+          };
+          break;
+        }
+      }
+    }
+
+    const computedSnippet = (d.status === 'running' && lastAsstText.length > 220)
+      ? ('…' + lastAsstText.slice(-219)).replace(/\s+/g, ' ').trim()
+      : String(d.resultSummary || latestSnippet || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+
     return {
       ...d,
       stats: {
@@ -2109,6 +2521,11 @@ class MasterNotebook {
         nodeCount: nodes.length,
         toolCount,
         thinkingChars,
+        outputChars,
+        totalOutputChars,
+        lastActivityAt,
+        activeTool,
+        latestTail,
         filesTouched: [...filesTouched].slice(0, 40),
         filesTouchedCount: filesTouched.size,
         recentSteps: recentSteps.slice(-8),
@@ -2122,7 +2539,7 @@ class MasterNotebook {
         contextTokens,
         outputTokens,
         totalCost,
-        latestSnippet: String(d.resultSummary || latestSnippet || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+        latestSnippet: computedSnippet,
       },
     };
   }
@@ -2236,6 +2653,392 @@ class MasterNotebook {
     return null;
   }
 
+  // ---- Universal Goals & Cross-Pollinating Autoresearch ----
+  _hydrateGoal(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      conversationId: row.conversation_id,
+      objective: row.objective,
+      mode: row.mode || 'goal',
+      strategy: row.strategy || 'cross_pollinate',
+      status: row.status || 'active',
+      metricName: row.metric_name || '',
+      metricDirection: row.metric_direction || 'maximize',
+      metricRegex: row.metric_regex || '',
+      metricTarget: row.metric_target != null ? Number(row.metric_target) : null,
+      verifyCmd: row.verify_cmd || '',
+      verifyTimeoutSec: Number(row.verify_timeout_sec || 120),
+      roster: safeParse(row.roster_json, []),
+      judge: safeParse(row.judge_json, null),
+      accessMode: row.access_mode || 'full',
+      maxRounds: Number(row.max_rounds || 12),
+      maxTokens: row.max_tokens != null ? Number(row.max_tokens) : null,
+      maxMinutes: row.max_minutes != null ? Number(row.max_minutes) : null,
+      plateauRounds: Number(row.plateau_rounds || 0),
+      autoApply: !!row.auto_apply,
+      currentRound: Number(row.current_round || 0),
+      noImproveRounds: Number(row.no_improve_rounds || 0),
+      blockedStreak: Number(row.blocked_streak || 0),
+      percentComplete: Number(row.percent_complete || 0),
+      currentWork: row.current_work || '',
+      nextWork: row.next_work || '',
+      bestAttemptId: row.best_attempt_id || null,
+      bestMetric: row.best_metric != null ? Number(row.best_metric) : null,
+      championCommit: row.champion_commit || null,
+      championBranch: row.champion_branch || null,
+      championWorktree: row.champion_worktree || null,
+      baseCommit: row.base_commit || null,
+      tokensUsed: Number(row.tokens_used || 0),
+      timeUsedSeconds: Number(row.time_used_seconds || 0),
+      activeSeatIndex: Number(row.active_seat_index || 0),
+      waitUntilMs: row.wait_until_ms != null ? Number(row.wait_until_ms) : null,
+      lastDigest: row.last_digest || '',
+      errorText: providerErrorText(row.error_text) || null,
+      meta: safeParse(row.meta_json, {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      finishedAt: row.finished_at || null,
+    };
+  }
+
+  _hydrateGoalAttempt(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      goalId: row.goal_id,
+      conversationId: row.conversation_id,
+      roundNum: Number(row.round_num || 1),
+      seatIndex: Number(row.seat_index || 0),
+      kind: row.kind || 'candidate',
+      delegationId: row.delegation_id || null,
+      childConversationId: row.child_conversation_id || null,
+      agentId: row.agent_id,
+      accountId: row.account_id || 'default',
+      modelId: row.model_id || null,
+      modelLabel: row.model_label || null,
+      effort: row.effort || 'normal',
+      parentAttemptIds: safeParse(row.parent_attempt_ids_json, []),
+      worktreePath: row.worktree_path || null,
+      branchName: row.branch_name || null,
+      baseCommit: row.base_commit || null,
+      headCommit: row.head_commit || null,
+      status: row.status || 'running',
+      passed: row.passed == null ? null : Boolean(row.passed),
+      metricValue: row.metric_value != null ? Number(row.metric_value) : null,
+      judgeScore: row.judge_score != null ? Number(row.judge_score) : null,
+      judgeVerdict: row.judge_verdict || null,
+      judgeNotes: row.judge_notes || null,
+      hypothesis: row.hypothesis || '',
+      keyInsight: row.key_insight || '',
+      verifyExitCode: row.verify_exit_code != null ? Number(row.verify_exit_code) : null,
+      verifyOutput: row.verify_output || null,
+      diffStat: row.diff_stat || null,
+      diffPreview: row.diff_preview || null,
+      summary: row.summary || null,
+      errorText: providerErrorText(row.error_text) || null,
+      tokensUsed: Number(row.tokens_used || 0),
+      durationSec: Number(row.duration_sec || 0),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      finishedAt: row.finished_at || null,
+    };
+  }
+
+  createGoal({
+    id = null,
+    conversationId,
+    objective,
+    mode = 'goal',
+    strategy = 'cross_pollinate',
+    status = 'active',
+    metricName = '',
+    metricDirection = 'maximize',
+    metricRegex = '',
+    metricTarget = null,
+    verifyCmd = '',
+    verifyTimeoutSec = 120,
+    roster = [],
+    judge = null,
+    accessMode = 'full',
+    maxRounds = 12,
+    maxTokens = null,
+    maxMinutes = null,
+    plateauRounds = 0,
+    autoApply = false,
+    baseCommit = null,
+    meta = {},
+  }) {
+    const goalId = id || makeId('goal');
+    const ts = nowIso();
+    // Replace any existing goal on this conversation cleanly
+    this.db.prepare('DELETE FROM goals WHERE conversation_id = ?').run(conversationId);
+    this.db.prepare(`
+      INSERT INTO goals (
+        id, conversation_id, objective, mode, strategy, status,
+        metric_name, metric_direction, metric_regex, metric_target,
+        verify_cmd, verify_timeout_sec, roster_json, judge_json, access_mode,
+        max_rounds, max_tokens, max_minutes, plateau_rounds, auto_apply,
+        base_commit, meta_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      goalId,
+      conversationId,
+      String(objective || '').trim(),
+      mode === 'autoresearch' ? 'autoresearch' : 'goal',
+      ['failover', 'compete', 'cross_pollinate'].includes(strategy) ? strategy : 'cross_pollinate',
+      String(status || 'active'),
+      String(metricName || '').slice(0, 80),
+      metricDirection === 'minimize' ? 'minimize' : 'maximize',
+      String(metricRegex || '').slice(0, 300),
+      metricTarget != null && Number.isFinite(Number(metricTarget)) ? Number(metricTarget) : null,
+      String(verifyCmd || '').slice(0, 2000),
+      Math.max(5, Math.min(3600, Number(verifyTimeoutSec) || 120)),
+      JSON.stringify(Array.isArray(roster) ? roster : []),
+      judge ? JSON.stringify(judge) : null,
+      String(accessMode || 'full'),
+      Math.max(1, Math.min(200, Number(maxRounds) || 12)),
+      maxTokens != null && Number(maxTokens) > 0 ? Math.round(Number(maxTokens)) : null,
+      maxMinutes != null && Number(maxMinutes) > 0 ? Math.round(Number(maxMinutes)) : null,
+      Math.max(0, Math.min(50, Number(plateauRounds) || 0)),
+      autoApply ? 1 : 0,
+      baseCommit || null,
+      JSON.stringify(meta || {}),
+      ts,
+      ts
+    );
+    const created = this.getGoal(goalId);
+    this.appendEvent(conversationId, 'goal_updated', { goal: created, attempts: [] });
+    return created;
+  }
+
+  getGoal(id) {
+    const row = this.db.prepare('SELECT * FROM goals WHERE id = ?').get(id);
+    return this._hydrateGoal(row);
+  }
+
+  getGoalByConversation(conversationId) {
+    if (!conversationId) return null;
+    const direct = this.db.prepare('SELECT * FROM goals WHERE conversation_id = ?').get(conversationId);
+    if (direct) return this._hydrateGoal(direct);
+    const byAttempt = this.db.prepare(
+      'SELECT g.* FROM goal_attempts a JOIN goals g ON g.id = a.goal_id WHERE a.child_conversation_id = ? ORDER BY a.created_at DESC LIMIT 1'
+    ).get(conversationId);
+    return this._hydrateGoal(byAttempt);
+  }
+
+  getDirectGoalForConversation(conversationId) {
+    if (!conversationId) return null;
+    const row = this.db.prepare('SELECT * FROM goals WHERE conversation_id = ?').get(conversationId);
+    return this._hydrateGoal(row);
+  }
+
+  updateGoal(id, patch = {}, { emitEvent = true } = {}) {
+    const cur = this.getGoal(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    const status = patch.status !== undefined ? String(patch.status) : cur.status;
+    const isTerminal = ['achieved', 'failed', 'cancelled', 'budget_limited'].includes(status);
+    const finishedAt = patch.finishedAt !== undefined
+      ? patch.finishedAt
+      : (isTerminal ? (cur.finishedAt || ts) : (status === 'active' ? null : cur.finishedAt));
+    const meta = patch.meta !== undefined ? { ...cur.meta, ...patch.meta } : cur.meta;
+    this.db.prepare(`
+      UPDATE goals SET
+        objective = ?, mode = ?, strategy = ?, status = ?,
+        metric_name = ?, metric_direction = ?, metric_regex = ?, metric_target = ?,
+        verify_cmd = ?, verify_timeout_sec = ?, roster_json = ?, judge_json = ?,
+        access_mode = ?, max_rounds = ?, max_tokens = ?, max_minutes = ?, plateau_rounds = ?, auto_apply = ?,
+        current_round = ?, no_improve_rounds = ?, blocked_streak = ?,
+        percent_complete = ?, current_work = ?, next_work = ?,
+        best_attempt_id = ?, best_metric = ?, champion_commit = ?, champion_branch = ?, champion_worktree = ?, base_commit = ?,
+        tokens_used = ?, time_used_seconds = ?, active_seat_index = ?, wait_until_ms = ?,
+        last_digest = ?, error_text = ?, meta_json = ?, updated_at = ?, finished_at = ?
+      WHERE id = ?
+    `).run(
+      patch.objective !== undefined ? String(patch.objective) : cur.objective,
+      patch.mode !== undefined ? String(patch.mode) : cur.mode,
+      patch.strategy !== undefined ? String(patch.strategy) : cur.strategy,
+      status,
+      patch.metricName !== undefined ? String(patch.metricName) : cur.metricName,
+      patch.metricDirection !== undefined ? String(patch.metricDirection) : cur.metricDirection,
+      patch.metricRegex !== undefined ? String(patch.metricRegex) : cur.metricRegex,
+      patch.metricTarget !== undefined ? (patch.metricTarget != null ? Number(patch.metricTarget) : null) : cur.metricTarget,
+      patch.verifyCmd !== undefined ? String(patch.verifyCmd) : cur.verifyCmd,
+      patch.verifyTimeoutSec !== undefined ? Number(patch.verifyTimeoutSec) : cur.verifyTimeoutSec,
+      JSON.stringify(patch.roster !== undefined ? patch.roster : cur.roster),
+      (patch.judge !== undefined ? patch.judge : cur.judge) ? JSON.stringify(patch.judge !== undefined ? patch.judge : cur.judge) : null,
+      patch.accessMode !== undefined ? String(patch.accessMode) : cur.accessMode,
+      patch.maxRounds !== undefined ? Number(patch.maxRounds) : cur.maxRounds,
+      patch.maxTokens !== undefined ? (patch.maxTokens != null ? Number(patch.maxTokens) : null) : cur.maxTokens,
+      patch.maxMinutes !== undefined ? (patch.maxMinutes != null ? Number(patch.maxMinutes) : null) : cur.maxMinutes,
+      patch.plateauRounds !== undefined ? Number(patch.plateauRounds) : cur.plateauRounds,
+      (patch.autoApply !== undefined ? patch.autoApply : cur.autoApply) ? 1 : 0,
+      patch.currentRound !== undefined ? Number(patch.currentRound) : cur.currentRound,
+      patch.noImproveRounds !== undefined ? Number(patch.noImproveRounds) : cur.noImproveRounds,
+      patch.blockedStreak !== undefined ? Number(patch.blockedStreak) : cur.blockedStreak,
+      patch.percentComplete !== undefined ? Math.max(0, Math.min(100, Math.round(Number(patch.percentComplete) || 0))) : cur.percentComplete,
+      patch.currentWork !== undefined ? String(patch.currentWork || '').slice(0, 600) : cur.currentWork,
+      patch.nextWork !== undefined ? String(patch.nextWork || '').slice(0, 600) : cur.nextWork,
+      patch.bestAttemptId !== undefined ? patch.bestAttemptId : cur.bestAttemptId,
+      patch.bestMetric !== undefined ? (patch.bestMetric != null ? Number(patch.bestMetric) : null) : cur.bestMetric,
+      patch.championCommit !== undefined ? patch.championCommit : cur.championCommit,
+      patch.championBranch !== undefined ? patch.championBranch : cur.championBranch,
+      patch.championWorktree !== undefined ? patch.championWorktree : cur.championWorktree,
+      patch.baseCommit !== undefined ? patch.baseCommit : cur.baseCommit,
+      patch.tokensUsed !== undefined ? Math.max(0, Math.round(Number(patch.tokensUsed) || 0)) : cur.tokensUsed,
+      patch.timeUsedSeconds !== undefined ? Math.max(0, Math.round(Number(patch.timeUsedSeconds) || 0)) : cur.timeUsedSeconds,
+      patch.activeSeatIndex !== undefined ? Number(patch.activeSeatIndex) : cur.activeSeatIndex,
+      patch.waitUntilMs !== undefined ? (patch.waitUntilMs != null ? Number(patch.waitUntilMs) : null) : cur.waitUntilMs,
+      patch.lastDigest !== undefined ? String(patch.lastDigest || '') : cur.lastDigest,
+      patch.errorText !== undefined ? patch.errorText : cur.errorText,
+      JSON.stringify(meta),
+      ts,
+      finishedAt,
+      id
+    );
+    const updated = this.getGoal(id);
+    if (emitEvent) {
+      this.appendEvent(updated.conversationId, 'goal_updated', { goal: updated });
+    }
+    return updated;
+  }
+
+  deleteGoal(id) {
+    const cur = this.getGoal(id);
+    if (!cur) return false;
+    this.db.prepare('DELETE FROM goals WHERE id = ?').run(id);
+    this.appendEvent(cur.conversationId, 'goal_cleared', { goalId: id, conversationId: cur.conversationId });
+    return true;
+  }
+
+  createGoalAttempt({
+    id = null,
+    goalId,
+    conversationId,
+    roundNum,
+    seatIndex = 0,
+    kind = 'candidate',
+    delegationId = null,
+    childConversationId = null,
+    agentId,
+    accountId = 'default',
+    modelId = null,
+    modelLabel = null,
+    effort = 'normal',
+    parentAttemptIds = [],
+    worktreePath = null,
+    branchName = null,
+    baseCommit = null,
+    status = 'running',
+    hypothesis = '',
+  }) {
+    const attId = id || makeId('att');
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO goal_attempts (
+        id, goal_id, conversation_id, round_num, seat_index, kind,
+        delegation_id, child_conversation_id, agent_id, account_id, model_id, model_label, effort,
+        parent_attempt_ids_json, worktree_path, branch_name, base_commit, status, hypothesis,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      attId,
+      goalId,
+      conversationId,
+      Math.max(1, Number(roundNum) || 1),
+      Number(seatIndex || 0),
+      String(kind || 'candidate'),
+      delegationId || null,
+      childConversationId || null,
+      String(agentId || ''),
+      String(accountId || 'default'),
+      modelId || null,
+      modelLabel || null,
+      String(effort || 'normal'),
+      JSON.stringify(Array.isArray(parentAttemptIds) ? parentAttemptIds : []),
+      worktreePath || null,
+      branchName || null,
+      baseCommit || null,
+      String(status || 'running'),
+      String(hypothesis || '').slice(0, 1000),
+      ts,
+      ts
+    );
+    const created = this.getGoalAttempt(attId);
+    this.appendEvent(conversationId, 'goal_attempt_updated', { goalId, attempt: created });
+    return created;
+  }
+
+  getGoalAttempt(id) {
+    const row = this.db.prepare('SELECT * FROM goal_attempts WHERE id = ?').get(id);
+    return this._hydrateGoalAttempt(row);
+  }
+
+  getGoalAttemptByChild(childConversationId) {
+    const row = this.db.prepare('SELECT * FROM goal_attempts WHERE child_conversation_id = ? ORDER BY created_at DESC LIMIT 1').get(childConversationId);
+    return this._hydrateGoalAttempt(row);
+  }
+
+  updateGoalAttempt(id, patch = {}, { emitEvent = true } = {}) {
+    const cur = this.getGoalAttempt(id);
+    if (!cur) return null;
+    const ts = nowIso();
+    const status = patch.status !== undefined ? String(patch.status) : cur.status;
+    const isTerminal = ['champion', 'improved', 'passed', 'discarded', 'failed', 'cancelled', 'rate_limited'].includes(status);
+    const finishedAt = patch.finishedAt !== undefined
+      ? patch.finishedAt
+      : (isTerminal ? (cur.finishedAt || ts) : cur.finishedAt);
+    this.db.prepare(`
+      UPDATE goal_attempts SET
+        delegation_id = ?, child_conversation_id = ?,
+        worktree_path = ?, branch_name = ?, base_commit = ?, head_commit = ?,
+        status = ?, passed = ?, metric_value = ?, judge_score = ?, judge_verdict = ?, judge_notes = ?,
+        hypothesis = ?, key_insight = ?, verify_exit_code = ?, verify_output = ?,
+        diff_stat = ?, diff_preview = ?, summary = ?, error_text = ?,
+        tokens_used = ?, duration_sec = ?, updated_at = ?, finished_at = ?
+      WHERE id = ?
+    `).run(
+      patch.delegationId !== undefined ? patch.delegationId : cur.delegationId,
+      patch.childConversationId !== undefined ? patch.childConversationId : cur.childConversationId,
+      patch.worktreePath !== undefined ? patch.worktreePath : cur.worktreePath,
+      patch.branchName !== undefined ? patch.branchName : cur.branchName,
+      patch.baseCommit !== undefined ? patch.baseCommit : cur.baseCommit,
+      patch.headCommit !== undefined ? patch.headCommit : cur.headCommit,
+      status,
+      patch.passed !== undefined ? (patch.passed == null ? null : (patch.passed ? 1 : 0)) : (cur.passed == null ? null : (cur.passed ? 1 : 0)),
+      patch.metricValue !== undefined ? (patch.metricValue != null && Number.isFinite(Number(patch.metricValue)) ? Number(patch.metricValue) : null) : cur.metricValue,
+      patch.judgeScore !== undefined ? (patch.judgeScore != null && Number.isFinite(Number(patch.judgeScore)) ? Number(patch.judgeScore) : null) : cur.judgeScore,
+      patch.judgeVerdict !== undefined ? patch.judgeVerdict : cur.judgeVerdict,
+      patch.judgeNotes !== undefined ? (patch.judgeNotes ? String(patch.judgeNotes).slice(0, 4000) : null) : cur.judgeNotes,
+      patch.hypothesis !== undefined ? String(patch.hypothesis || '').slice(0, 1000) : cur.hypothesis,
+      patch.keyInsight !== undefined ? String(patch.keyInsight || '').slice(0, 2000) : cur.keyInsight,
+      patch.verifyExitCode !== undefined ? (patch.verifyExitCode != null ? Number(patch.verifyExitCode) : null) : cur.verifyExitCode,
+      patch.verifyOutput !== undefined ? (patch.verifyOutput ? String(patch.verifyOutput).slice(0, 16000) : null) : cur.verifyOutput,
+      patch.diffStat !== undefined ? (patch.diffStat ? String(patch.diffStat).slice(0, 4000) : null) : cur.diffStat,
+      patch.diffPreview !== undefined ? (patch.diffPreview ? String(patch.diffPreview).slice(0, 24000) : null) : cur.diffPreview,
+      patch.summary !== undefined ? (patch.summary ? String(patch.summary).slice(0, 6000) : null) : cur.summary,
+      patch.errorText !== undefined ? patch.errorText : cur.errorText,
+      patch.tokensUsed !== undefined ? Math.max(0, Math.round(Number(patch.tokensUsed) || 0)) : cur.tokensUsed,
+      patch.durationSec !== undefined ? Math.max(0, Math.round(Number(patch.durationSec) || 0)) : cur.durationSec,
+      ts,
+      finishedAt,
+      id
+    );
+    const updated = this.getGoalAttempt(id);
+    if (emitEvent) {
+      this.appendEvent(updated.conversationId, 'goal_attempt_updated', { goalId: updated.goalId, attempt: updated });
+    }
+    return updated;
+  }
+
+  listGoalAttempts(goalId) {
+    const rows = this.db.prepare(
+      'SELECT * FROM goal_attempts WHERE goal_id = ? ORDER BY round_num ASC, seat_index ASC, created_at ASC'
+    ).all(goalId);
+    return rows.map(r => this._hydrateGoalAttempt(r));
+  }
+
   // ---- Crash recovery on server startup ----
   recoverInterruptedRuns() {
     const running = this.db.prepare("SELECT id, conversation_id FROM nodes WHERE status IN ('running', 'waiting_approval')").all();
@@ -2256,7 +3059,128 @@ class MasterNotebook {
         errorText: 'Server restarted while this delegated run was in progress.',
       });
     }
+    const staleGoalAtt = this.db.prepare("SELECT id FROM goal_attempts WHERE status IN ('running', 'verifying')").all();
+    for (const a of staleGoalAtt) {
+      this.updateGoalAttempt(a.id, {
+        status: 'failed',
+        errorText: 'Interrupted by server restart.',
+      });
+    }
+    const staleGoals = this.db.prepare("SELECT id FROM goals WHERE status IN ('active', 'verifying', 'waiting_reset')").all();
+    for (const g of staleGoals) {
+      this.updateGoal(g.id, {
+        status: 'paused',
+        waitUntilMs: null,
+        errorText: 'Paused after server restart — resume when ready.',
+      });
+    }
+    const ts = nowIso();
+    this.db.prepare(`
+      UPDATE cg_runs
+      SET status = 'interrupted',
+          error_text = COALESCE(error_text, 'Interrupted by server restart — resume to continue from last committed checkpoint.'),
+          updated_at = ?
+      WHERE status = 'running'
+    `).run(ts);
+    this.db.prepare(`
+      UPDATE cg_nodes
+      SET status = 'interrupted',
+          error_text = COALESCE(error_text, 'Interrupted by server restart.'),
+          updated_at = ?
+      WHERE status IN ('running', 'ready')
+    `).run(ts);
     return running.length;
+  }
+
+  // ---- Step Ribbon Narrations (AI-narrated step stories & diff annotations) ----
+  _hydrateStepNarration(row) {
+    if (!row) return null;
+    const payload = safeParse(row.payload_json, {});
+    return {
+      nodeId: row.node_id,
+      conversationId: row.conversation_id,
+      pass: row.pass || 'pass1',
+      stepCount: Number(row.step_count || 0),
+      fingerprint: row.fingerprint || '',
+      status: row.status || 'ready',
+      model: row.model || '',
+      pass1: payload && payload.pass1 ? payload.pass1 : null,
+      pass2: payload && payload.pass2 ? payload.pass2 : null,
+      stats: payload && payload.stats ? payload.stats : null,
+      error: payload && payload.error ? String(payload.error) : null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  getStepNarration(nodeId) {
+    if (!nodeId) return null;
+    const row = this.db.prepare('SELECT * FROM step_narrations WHERE node_id = ?').get(String(nodeId));
+    return this._hydrateStepNarration(row);
+  }
+
+  getStepNarrationsForConversation(conversationId) {
+    const out = {};
+    if (!conversationId) return out;
+    const rows = this.db.prepare('SELECT * FROM step_narrations WHERE conversation_id = ?').all(String(conversationId));
+    for (const r of rows) {
+      const h = this._hydrateStepNarration(r);
+      if (h) out[h.nodeId] = h;
+    }
+    return out;
+  }
+
+  upsertStepNarration({
+    nodeId,
+    conversationId,
+    pass = 'pass1',
+    stepCount = 0,
+    fingerprint = '',
+    status = 'ready',
+    model = '',
+    pass1 = null,
+    pass2 = null,
+    stats = null,
+    error = null,
+  }) {
+    if (!nodeId || !conversationId) return null;
+    const ts = nowIso();
+    const payloadJson = JSON.stringify({
+      ...(pass1 ? { pass1 } : {}),
+      ...(pass2 ? { pass2 } : {}),
+      ...(stats ? { stats } : {}),
+      ...(error ? { error: String(error) } : {}),
+    });
+    this.db.prepare(`
+      INSERT INTO step_narrations (node_id, conversation_id, pass, step_count, fingerprint, status, model, payload_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(node_id) DO UPDATE SET
+        conversation_id = excluded.conversation_id,
+        pass = excluded.pass,
+        step_count = excluded.step_count,
+        fingerprint = excluded.fingerprint,
+        status = excluded.status,
+        model = excluded.model,
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at
+    `).run(
+      String(nodeId),
+      String(conversationId),
+      String(pass || 'pass1'),
+      Math.max(0, Number(stepCount) || 0),
+      String(fingerprint || ''),
+      String(status || 'ready'),
+      String(model || ''),
+      payloadJson,
+      ts,
+      ts
+    );
+    return this.getStepNarration(nodeId);
+  }
+
+  deleteStepNarration(nodeId) {
+    if (!nodeId) return;
+    this.db.prepare('DELETE FROM step_narrations WHERE node_id = ?').run(String(nodeId));
   }
 
   // Full snapshot of a conversation for initial load or resync.
@@ -2264,14 +3188,55 @@ class MasterNotebook {
     const conversation = this.getConversation(conversationId);
     if (!conversation) return null;
     const delegationGraph = this.getDelegationGraphForConversation(conversationId);
+    const goal = this.getGoalByConversation(conversationId);
+    const goalAttempts = goal ? this.listGoalAttempts(goal.id) : [];
+    const parentCgRunId = conversation && conversation.meta && conversation.meta.computeGraph && conversation.meta.computeGraph.runId
+      ? String(conversation.meta.computeGraph.runId)
+      : null;
+    const cgRows = this.db.prepare(`
+      SELECT id, conversation_id, project_id, goal, sizing, status, pause_at_gate, auto_apply, applied_at, applied_commit,
+             spent_usd, budget_json, vision_json, delivery_json, merge_json, error_text,
+             created_at, updated_at, started_at, finished_at
+      FROM cg_runs
+      WHERE conversation_id = ? OR id = ?
+      ORDER BY updated_at DESC
+      LIMIT 10
+    `).all(conversationId, parentCgRunId || '');
+    const computeGraphs = cgRows.map(r => ({
+      id: r.id,
+      conversationId: r.conversation_id || conversationId,
+      projectId: r.project_id || '',
+      goal: r.goal,
+      sizing: r.sizing,
+      status: r.status,
+      pauseAtGate: Boolean(r.pause_at_gate),
+      autoApply: Boolean(r.auto_apply),
+      appliedAt: r.applied_at || null,
+      appliedCommit: r.applied_commit || null,
+      spentUsd: Number(r.spent_usd || 0),
+      budget: safeParse(r.budget_json, {}),
+      vision: safeParse(r.vision_json, null),
+      delivery: safeParse(r.delivery_json, null),
+      merge: safeParse(r.merge_json, null),
+      errorText: r.error_text || null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      startedAt: r.started_at || null,
+      finishedAt: r.finished_at || null,
+    }));
     const snap = {
       conversation,
-      nodes: this.getConversationNodes(conversationId),
+      nodes: this.getConversationNodes(conversationId).map(n => this._overlayLive(n)),
       approvals: this.listApprovals(conversationId),
       queue: this.listQueue(conversationId),
       latestSeq: this.latestSeq(conversationId),
       delegation: delegationGraph ? delegationGraph.currentDelegation : null,
       delegationGraph,
+      goal,
+      goalAttempts,
+      computeGraphs,
+      liveActivity: this.getLiveActivityForConversation(conversationId),
+      stepNarrations: this.getStepNarrationsForConversation(conversationId),
     };
     return externalizeImages ? externalizeSnapshotImages(snap) : snap;
   }

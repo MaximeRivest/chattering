@@ -1542,8 +1542,11 @@ function renderLiveReplyLedger(host, jobId, L, saved = new Map(), expanded = fal
       if (work.open) renderLsBlocks(work._ledger, work.querySelector(':scope > .ls-flow'));
       // What the box's finished steps changed, file by file, growing as each
       // step finishes (design/88): the same list the saved box will have.
-      const finished = [...new Set(blocks.filter(b => b.kind === 'tool' && b.callId && b.phase === 'done').map(b => b.callId))];
-      if (finished.length && window.StepChanges) {
+      // In the conversation only; the bottom live stream stays focused on live steps.
+      const finished = !expanded
+        ? [...new Set(blocks.filter(b => b.kind === 'tool' && b.callId && b.phase === 'done').map(b => b.callId))]
+        : [];
+      if (!expanded && finished.length && window.StepChanges) {
         work._strip = StepChanges.liveStrip(work._strip, L.key, finished);
         work._strip.dataset.liveStrip = token;
         place(work._strip);

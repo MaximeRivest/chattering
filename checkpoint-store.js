@@ -7,12 +7,16 @@ const { deflateSync, deflateRawSync, inflateRawSync } = require('node:zlib');
 const { spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { sensitive, permittedLocal } = require('./task-locations');
-const SKIP = new Set(['.git', 'node_modules', '.venv', '.direnv', 'target', '__pycache__']);
+const SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', '.direnv', 'target', '__pycache__', '.next', 'dist', 'build', '.cache', '.turbo', 'coverage', '.mypy_cache', '.pytest_cache']);
+const GENERATED_MIRROR_RE = /(?:^|\/)[^/]*-automated-do-not-edit(?:\.[^/]+)?(?:\/|$)/i;
 const READ_ONLY = new Set(['read', 'ls', 'find', 'grep']);
 const ARTIFACT_FILE_MAX = 25 * 1024 * 1024;
 // What one capture may hold (design/36, design/101): files considered, and
 // bytes of the files it saves. Checked before anything is read.
 const FILES_MAX = 20000, BYTES_MAX = 200 * 1024 * 1024, TEXT_MAX = 2 * 1024 * 1024;
+// Large committed git repos (> DELTA_FILES_THRESHOLD files) use delta-from-HEAD
+// snapshots: O(dirty files) instead of re-reading thousands of clean tracked files.
+const DELTA_FILES_THRESHOLD = 2000;
 // An artifact folder is saved whole while it stays this small; past it,
 // only its page and the files the page uses. A page brings at most this.
 const FOLDER_FILES_MAX = 1000, FOLDER_BYTES_MAX = 50 * 1024 * 1024, FOLDER_RECHECK_MS = 5 * 60000;
@@ -26,7 +30,7 @@ const ARTIFACT_DAYS = 30;
 const PAGE_ENTRIES = ['index.html', 'index.htm', 'deck.json', 'index.md', 'README.md'];
 const READS_REFS = /\.(?:html?|svg|css|md|markdown|m?js)$/i;
 // Outside artifacts only text is saved: these are known not to be.
-const BINARY = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|tiff?|wav|mp3|ogg|flac|m4a|mp4|webm|mov|mkv|pdf|zip|gz|tgz|bz2|xz|zst|7z|tar|sqlite3?|db|(?:sqlite3?|db)-(?:journal|wal|shm)|pyc|woff2?|ttf|otf|so|dylib|dll|exe|bin|npy|npz|pt|pth|ckpt|safetensors|onnx|parquet|arrow|feather|pkl|pickle|h5|hdf5)$/i;
+const BINARY = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|tiff?|wav|mp3|ogg|oga|opus|flac|m4a|aac|weba|mp4|webm|mov|mkv|pdf|zip|gz|tgz|bz2|xz|zst|7z|tar|sqlite3?|db|(?:sqlite3?|db)-(?:journal|wal|shm)|pyc|woff2?|ttf|otf|so|dylib|dll|exe|bin|npy|npz|pt|pth|ckpt|safetensors|onnx|parquet|arrow|feather|pkl|pickle|h5|hdf5)$/i;
 const LOG = /\.log(?:\.\d+)?$/i;
 const hash = s => crypto.createHash('sha256').update(s).digest('hex');
 const blobId = b => crypto.createHash('sha1').update(Buffer.from(`blob ${b.length}\0`)).update(b).digest('hex');
@@ -163,7 +167,7 @@ class CheckpointStore {
     this.snapshots = new Map(); this.readers = new Map();
     this.roots = new Map(); this.folderVerdicts = new Map(); this.references = new Map();
     // Tests lower these; nothing else should.
-    this.limits = { files: FILES_MAX, bytes: BYTES_MAX, artifactBytes: ARTIFACTS_BYTES_MAX, ...options.limits };
+    this.limits = { files: FILES_MAX, bytes: BYTES_MAX, artifactBytes: ARTIFACTS_BYTES_MAX, deltaThreshold: DELTA_FILES_THRESHOLD, ...options.limits };
     this.workTrees = new Map(); this.lastSnapshot = new Map(); this.gate = Promise.resolve();
     // The server maintains; a Pi worker only saves (and says when it cannot).
     this.autoMaintain = (options.autoMaintain ?? !!options.owner) && process.env.CHATTERING_CHECKPOINT_MAINTENANCE !== '0';
@@ -314,18 +318,59 @@ class CheckpointStore {
   // before anything is read: the Git listing, the approved scopes, and for
   // each artifact either its small folder or its page and what the page uses
   // (design/101). notes: what was left out on purpose, for the person.
+  // Parse `git status --porcelain=v1 -z --untracked-files=all` into dirty/untracked
+  // paths and deleted paths relative to `root`.
+  async deltaFromHead(root) {
+    let headSha = '';
+    try { headSha = (await git(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root })).toString('utf8').trim(); } catch { return null; }
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) return null;
+    const raw = (await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: root })).toString('utf8');
+    const tokens = raw.split('\0');
+    const dirty = new Set(), deleted = new Set();
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (!t || t.length < 4) continue;
+      const x = t[0], y = t[1], rel = t.slice(3);
+      if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+        const orig = tokens[++i];
+        if (orig) deleted.add(orig);
+        if (rel) dirty.add(rel);
+      } else if (x === 'D' || y === 'D') {
+        if (rel) deleted.add(rel);
+      } else if (rel) {
+        dirty.add(rel);
+      }
+    }
+    return { headSha, dirty, deleted: [...deleted].sort() };
+  }
   async enumerate(root, { artifactsOnly = false, check = () => {} } = {}) {
     const listed = new Map(), notes = [];
+    let deltaBase = null, deleted = [];
     const add = (full, artifact) => {
       const rel = path.relative(root, full).split(path.sep).join('/');
       listed.set(rel, !!listed.get(rel) || artifact);
     };
     if (!artifactsOnly) {
-      const args = (await this.isWorkTree(root)) ? ['ls-files', '-z', '--cached', '--others', '--exclude-standard']
+      const isWt = await this.isWorkTree(root);
+      const args = isWt ? ['ls-files', '-z', '--cached', '--others', '--exclude-standard']
         : ['--git-dir=' + this.repo(root), '--work-tree=' + root, 'ls-files', '-z', '--others', '--exclude-standard'];
       // Never fall back to an unfiltered filesystem walk after an enumeration
       // failure: that could silently capture ignored secrets or build output.
-      for (const rel of (await git(args, { cwd: root })).toString('utf8').split('\0')) if (rel) listed.set(rel, false);
+      const rawListed = (await git(args, { cwd: root })).toString('utf8').split('\0').filter(Boolean);
+      const filtered = rawListed.filter(rel => !GENERATED_MIRROR_RE.test(rel) && !rel.split('/').some(p => SKIP.has(p)));
+      if (isWt && filtered.length > this.limits.deltaThreshold) {
+        const delta = await this.deltaFromHead(root).catch(() => null);
+        if (delta) {
+          deltaBase = delta.headSha;
+          deleted = delta.deleted;
+          for (const rel of delta.dirty) {
+            if (!GENERATED_MIRROR_RE.test(rel) && !rel.split('/').some(p => SKIP.has(p))) listed.set(rel, false);
+          }
+        }
+      }
+      if (!deltaBase) {
+        for (const rel of filtered) listed.set(rel, false);
+      }
       if (listed.size > this.limits.files) throw Error(tooManyFiles([...listed.keys()], this.limits.files));
     }
     check();
@@ -366,7 +411,7 @@ class CheckpointStore {
       if (page.cut) notes.push({ path: rel, text: page.cut });
     }
     if (listed.size > this.limits.files) throw Error(tooManyFiles([...listed.keys()], this.limits.files));
-    return { listed, notes };
+    return { listed, notes, deltaBase, deleted };
   }
   // Whether the folder is a Git work tree, remembered for a minute.
   async isWorkTree(root) {
@@ -546,7 +591,7 @@ class CheckpointStore {
     // walk skips the store itself.
     if (!artifactsOnly && inside(root, this.dir)) throw Error('Checkpoint storage must be outside the captured workspace');
     const repo = await this.init(root), manifest = [], todo = [];
-    const { listed, notes } = await this.enumerate(root, { artifactsOnly, check });
+    const { listed, notes, deltaBase = null, deleted = [] } = await this.enumerate(root, { artifactsOnly, check });
     const u = this.usage();
     if (!(u.limit > 0) || u.total >= u.limit) throw Error(this.fullMessage(u));
     let total = 0, n = 0;
@@ -614,7 +659,7 @@ class CheckpointStore {
     // Nothing changed since this process last saved the folder (a step's
     // end and the next step's start, usually): the same snapshot, without
     // building the same tree again. Maintenance may have removed it since.
-    const json = JSON.stringify(manifest), last = this.lastSnapshot.get(root);
+    const json = JSON.stringify(deltaBase ? { deltaBase, deleted, manifest } : manifest), last = this.lastSnapshot.get(root);
     if (last && last.json === json) {
       const same = this.db.prepare('SELECT id, root, commit_hash, tree FROM checkpoint_snapshots WHERE id=?').get(last.id);
       if (same) return { snapshot: same, notes };
@@ -636,11 +681,13 @@ class CheckpointStore {
       // One commit per snapshot, without a parent: nothing but the metadata
       // row keeps a snapshot, so removing old history is removing rows.
       const commit = (await git([...args, 'commit-tree', tree], { input: 'Workspace checkpoint\n', env: { GIT_AUTHOR_NAME: 'Workspace', GIT_AUTHOR_EMAIL: 'workspace@localhost', GIT_COMMITTER_NAME: 'Workspace', GIT_COMMITTER_EMAIL: 'workspace@localhost' } })).toString().trim();
-      // Stored: only what the tree cannot say (files that were not saved).
-      const extra = packList(manifest.filter(f => !f.oid));
+      // Stored: only what the tree cannot say (files that were not saved), or
+      // for format=3 delta-from-HEAD snapshots, { deltaBase, deleted, extra }.
+      const format = deltaBase ? 3 : 2;
+      const extra = packList(deltaBase ? { deltaBase, deleted, extra: manifest.filter(f => !f.oid) } : manifest.filter(f => !f.oid));
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        if (this.db.prepare('INSERT OR IGNORE INTO checkpoint_snapshots(id,root,commit_hash,tree,manifest,format) VALUES (?,?,?,?,?,2)').run(id, root, commit, tree, extra).changes)
+        if (this.db.prepare('INSERT OR IGNORE INTO checkpoint_snapshots(id,root,commit_hash,tree,manifest,format) VALUES (?,?,?,?,?,?)').run(id, root, commit, tree, extra, format).changes)
           this.db.prepare('INSERT INTO checkpoint_roots(root,pending_snapshots) VALUES (?,1) ON CONFLICT(root) DO UPDATE SET pending_snapshots=pending_snapshots+1').run(root);
         this.db.exec('COMMIT');
       } catch (e) { this.db.exec('ROLLBACK'); throw e; }
@@ -664,6 +711,16 @@ class CheckpointStore {
       throw Error(gone ? removedMessage(gone.before) : 'Checkpoint not found');
     }
     const { format, manifest, ...rest } = row;
+    if (format === 3) {
+      const unpacked = unpackList(manifest);
+      const files = await this.reader(row.root).files(row.tree);
+      return {
+        ...rest,
+        deltaBase: unpacked.deltaBase || null,
+        deleted: Array.isArray(unpacked.deleted) ? unpacked.deleted : [],
+        manifest: files.concat(Array.isArray(unpacked.extra) ? unpacked.extra : []).sort(byPath),
+      };
+    }
     if (format !== 2) return { ...rest, manifest: JSON.parse(manifest) };
     const stored = unpackList(manifest);
     const files = await this.reader(row.root).files(row.tree);
@@ -671,13 +728,30 @@ class CheckpointStore {
   }
   boundaries(session, calls) {
     if (!calls.length) return [];
-    return this.db.prepare(`SELECT * FROM checkpoint_boundaries WHERE session=? AND call IN (${calls.map(() => '?').join(',')}) ORDER BY id`).all(session, ...calls);
+    const sessions = Array.isArray(session) ? [...new Set(session.filter(Boolean))] : (session ? [session] : []);
+    if (!sessions.length) return [];
+    const sPlace = sessions.map(() => '?').join(',');
+    const cPlace = calls.map(() => '?').join(',');
+    return this.db.prepare(`SELECT * FROM checkpoint_boundaries WHERE session IN (${sPlace}) AND call IN (${cPlace}) ORDER BY id`).all(...sessions, ...calls);
   }
   async content(snapshot, rel) {
     const s = await this.snapshot(snapshot), item = s.manifest.find(f => f.path === rel);
-    if (!item) return { text: '', absent: true, oid: null };
-    if (item.unavailable) return { unavailable: item.unavailable, oid: null };
-    return { text: (await git(['--git-dir=' + this.repo(s.root), 'cat-file', 'blob', item.oid], { max: 2 * 1024 * 1024 })).toString('utf8'), oid: item.oid };
+    if (item) {
+      if (item.unavailable) return { unavailable: item.unavailable, oid: null };
+      return { text: (await git(['--git-dir=' + this.repo(s.root), 'cat-file', 'blob', item.oid], { max: 2 * 1024 * 1024 })).toString('utf8'), oid: item.oid };
+    }
+    if (s.deltaBase) {
+      if (Array.isArray(s.deleted) && s.deleted.includes(rel)) return { text: '', absent: true, oid: null };
+      try {
+        const oid = (await git(['rev-parse', '--verify', '--quiet', `${s.deltaBase}:${rel}`], { cwd: s.root })).toString('utf8').trim();
+        if (!oid) return { text: '', absent: true, oid: null };
+        const text = (await git(['cat-file', 'blob', oid], { cwd: s.root, max: 2 * 1024 * 1024 })).toString('utf8');
+        return { text, oid };
+      } catch {
+        return { text: '', absent: true, oid: null };
+      }
+    }
+    return { text: '', absent: true, oid: null };
   }
   // Steps of any conversation in one folder during a stretch of time, for
   // telling what a step changed from what ran beside it (design/88).
@@ -691,8 +765,13 @@ class CheckpointStore {
     for (let i = 0; i < list.length; i += 400) {
       const part = list.slice(i, i + 400);
       for (const row of this.db.prepare(`SELECT id, root, tree, manifest, format FROM checkpoint_snapshots WHERE id IN (${part.map(() => '?').join(',')})`).all(...part)) {
-        const listed = row.format === 2 ? unpackList(row.manifest) : JSON.parse(row.manifest);
-        out.set(row.id, { id: row.id, root: row.root, tree: row.tree, unsaved: new Map(listed.filter(f => f.unavailable).map(f => [f.path, f.unavailable])) });
+        const unpacked = row.format === 2 || row.format === 3 ? unpackList(row.manifest) : JSON.parse(row.manifest);
+        const listed = row.format === 3 ? (Array.isArray(unpacked.extra) ? unpacked.extra : []) : unpacked;
+        out.set(row.id, {
+          id: row.id, root: row.root, tree: row.tree,
+          ...(row.format === 3 ? { deltaBase: unpacked.deltaBase || null, deleted: unpacked.deleted || [] } : {}),
+          unsaved: new Map(listed.filter(f => f.unavailable).map(f => [f.path, f.unavailable])),
+        });
       }
     }
     return out;
@@ -742,6 +821,33 @@ class CheckpointStore {
     const [a, b] = await Promise.all([this.snapshot(base), this.snapshot(head)]);
     if (a.root !== b.root) throw Error('Cannot compare different workspaces');
     const old = new Map(a.manifest.map(f => [f.path, f])), next = new Map(b.manifest.map(f => [f.path, f]));
+    if (a.deltaBase || b.deltaBase) {
+      const delA = new Set(a.deleted || []), delB = new Set(b.deleted || []);
+      const paths = new Set([...old.keys(), ...next.keys(), ...delA, ...delB]);
+      if (a.deltaBase && b.deltaBase && a.deltaBase !== b.deltaBase) {
+        try {
+          const raw = (await git(['diff-tree', '-r', '-z', '--name-only', '--no-renames', a.deltaBase, b.deltaBase], { cwd: a.root })).toString('utf8');
+          for (const p of raw.split('\0')) if (p) paths.add(p);
+        } catch {}
+      }
+      const entryFor = async (snap, map, delSet, p) => {
+        if (map.has(p)) return map.get(p);
+        if (delSet.has(p) || !snap.deltaBase) return null;
+        try {
+          const oid = (await git(['rev-parse', '--verify', '--quiet', `${snap.deltaBase}:${p}`], { cwd: snap.root })).toString('utf8').trim();
+          return oid ? { path: p, oid, mode: '100644' } : null;
+        } catch { return null; }
+      };
+      const out = [];
+      for (const p of [...paths].sort()) {
+        const o = await entryFor(a, old, delA, p);
+        const n = await entryFor(b, next, delB, p);
+        if (JSON.stringify(o) !== JSON.stringify(n)) {
+          out.push({ path: p, old: o, next: n, unavailable: o?.unavailable || n?.unavailable || null });
+        }
+      }
+      return out;
+    }
     return [...new Set([...old.keys(), ...next.keys()])].sort().filter(p => JSON.stringify(old.get(p)) !== JSON.stringify(next.get(p))).map(p => ({ path: p, old: old.get(p) || null, next: next.get(p) || null, unavailable: old.get(p)?.unavailable || next.get(p)?.unavailable || null }));
   }
   // Invariant (design/81): an object row exists only for an object that is

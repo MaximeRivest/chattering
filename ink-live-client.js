@@ -8,13 +8,13 @@
   const url = '/api/ink/live';
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 
-  function start({ path, note, sha, created, writable, show, status, busy, wet, dry }) {
+  function start({ path, note, sha, created, writable, show, status, busy, wet, dry, onView, onViewOff, onCursor, onCursorOff, onDrawing }) {
     const client = newId(), prefix = 'chattering.ink.pending:' + path + ':', draftKey = prefix + client;
     let rev = 0, seen = 0, pending = [];
     let disk = C.copy(note), ordered = disk, shown = disk;
     let socket, ready = false, closed = false, retry, delay = 300, beat, last, backup, saving, checkTimer;
     let queue = [], waiting, unsaved = false, draftError = '';
-    let screens = 0, previews = 0, legacy = false, lastAckMs = null, fastRetry, retryAfter = 0;
+    let screens = 0, previews = 0, cursorCap = false, legacy = false, lastAckMs = null, fastRetry, retryAfter = 0;
     const sentAt = new Map();
     const report = error => status({ ready, writable, screens, previews, legacy, lastAckMs,
       dirty: !!pending.length, unsaved, error: error || draftError });
@@ -47,8 +47,9 @@
       unsaved = true;
     }
     function receive(m) {
+      if (['drawing','drawingOff','drawingSaved'].includes(m.type)) { onDrawing?.(m); return; }
       if (m.type === 'screens') {
-        screens = m.count; previews = m.previews;
+        screens = m.count; previews = m.previews; cursorCap = !!m.cursor;
         if (screens > 1) legacy = false;
       } else if (m.type === 'sync') {
         if (m.via === 'legacy-pen') legacy = true;
@@ -99,8 +100,8 @@
     }
     function disconnect() {
       const s = socket;
-      socket = null; ready = false; queue = [];
-      previews = screens = 0; sentAt.clear(); dry();
+      socket = null; ready = false; queue = []; onDrawing?.(null);
+      previews = screens = 0; cursorCap = false; sentAt.clear(); dry(); onViewOff?.(); onCursorOff?.();
       clearInterval(beat); clearTimeout(waiting); clearTimeout(retry);
       try { s?.close(); } catch {}
       if (closed) return;
@@ -125,6 +126,10 @@
         // Never replay old motion after a long gesture or a sleeping tab.
         if (m.type === 'wet') { if (!document.hidden && !queue.length) wet(m); return; }
         if (m.type === 'dry') { dry(m.source); return; }
+        if (m.type === 'view') { if (!document.hidden) onView?.(m); return; }
+        if (m.type === 'viewOff') { onViewOff?.(m.source); return; }
+        if (m.type === 'cursor') { if (!document.hidden) onCursor?.(m); return; }
+        if (m.type === 'cursorOff') { onCursorOff?.(m.source); return; }
         if (m.type !== 'pong') { queue.push(m); drain(); }
       };
       s.onclose = s.onerror = () => { if (socket === s) disconnect(); };
@@ -192,6 +197,11 @@
     }
     function local(current, page = 0) {
       if (!writable || closed) return;
+      if (page === 'all') {
+        const n = Math.max(shown.pages.length, current.pages.length);
+        for (let i = 0; i < n; i++) local(current, i);
+        return;
+      }
       const delta = C.diff(shown, current, page);
       if (!delta) return report();
       const edit = { rev: ++rev, delta };
@@ -199,8 +209,8 @@
       // The editor already made this change; snapshot only this page.
       const pages = shown.pages.slice();
       while (pages.length <= page) pages.push(F.blankPage());
-      pages[page] = C.copyPage(current.pages[page]);
-      shown = { ...shown, pages, title: current.title, paper: current.paper };
+      pages[page] = C.copyPage(current.pages[page] || F.blankPage());
+      shown = { ...shown, pages, title: current.title, paper: current.paper, layout: current.layout };
       if (!transmit({ type: 'edit', ...edit })) scheduleRetry();
       report(); scheduleBackup();
     }
@@ -241,7 +251,11 @@
     // it when alone or add to a backlog the final edit would wait behind.
     return { local, flush, wake, diskChanged, close,
       get streaming() { return ready && writable && previews > 0 && socket.bufferedAmount < 32768; },
+      get cursorEnabled() { return ready && cursorCap && previews > 0; },
+      get cursorReady() { return ready && cursorCap && previews > 0 && socket.bufferedAmount < 32768; },
       preview: data => transmit(data ? { type: 'wet', ...data } : { type: 'dry' }),
+      sendView: data => ready && previews > 0 && socket.bufferedAmount < 32768 ? transmit({ type: 'view', ...data }) : false,
+      sendCursor: data => ready && cursorCap && previews > 0 && socket.bufferedAmount < 32768 ? transmit(data ? { type: 'cursor', ...data } : { type: 'cursorOff' }) : false,
       get ready() { return ready; }, get socket() { return socket; } };
   }
   window.InkLive = { start };

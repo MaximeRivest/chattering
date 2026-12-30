@@ -101,6 +101,7 @@ test('Branch-preserving Pi JSONL import preserves sibling edits and parallel bra
 test('Coordinator: prompt modes, regenerate sibling, ask-again, and /compact handoff slicing', async () => {
   const nb = new MasterNotebook(':memory:');
   const promptsSeen = [];
+  const specsSeen = [];
   const fakeHands = {
     async call(op) {
       if (op === 'discover') {
@@ -124,6 +125,7 @@ test('Coordinator: prompt modes, regenerate sibling, ask-again, and /compact han
     },
     async startRun(spec, handlers) {
       promptsSeen.push(spec.promptText);
+      specsSeen.push(spec);
       if (spec.promptText.includes('STUCK_TURN') && promptsSeen.length === 1) {
         // Stay stuck with 0 output until aborted
         this._stuck = { runId: spec.runId, handlers };
@@ -158,15 +160,17 @@ test('Coordinator: prompt modes, regenerate sibling, ask-again, and /compact han
   try {
     const conv = nb.createConversation({ title: 'Power test', cwd: '/tmp', ownerId: 'owner' });
 
-    // 1. Prompt mode injected on first turn + stuck run recovered by askAgain
+    // 1. Prompt mode passed via spec.modeStep (for system-prompt delivery, keeping user prompt clean)
     const r1 = await coord.sendMessage(conv.id, {
       text: 'STUCK_TURN hello',
       modeKey: 'coding',
       accessMode: 'full',
       targets: [{ agentId: 'agy', accountId: 'default', modelId: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', effort: 'normal' }],
     });
-    assert.match(promptsSeen[0], /Current prompt mode: Coding/);
-    assert.match(promptsSeen[0], /Be concise and practical/);
+    assert.ok(specsSeen[0].modeStep, 'modeStep passed to adapter for system prompt');
+    assert.match(specsSeen[0].modeStep.text, /Current prompt mode: Coding/);
+    assert.match(specsSeen[0].modeStep.text, /Be concise and practical/);
+    assert.doesNotMatch(promptsSeen[0], /chattering-mode/, 'user prompt stays clean without mode wrapper');
 
     const retry = await coord.askAgain(conv.id, r1.assistantNodes[0].id);
     await until(() => nb.getNode(retry.assistantNode.id).status === 'completed', 5000, 'askAgain completion');
@@ -648,7 +652,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const v1Font = getComputedStyle(document.documentElement).getPropertyValue('--font').trim();
     const a1HasMdClass = Boolean(turn1ElAfter && turn1ElAfter.querySelector('.md.md-body'));
     const a2HasToolgroup = Boolean(detAfter);
-    const a2HasStepChanges = Boolean(document.querySelector('[data-node-id="a2"] .v2-sc-strip .v2-sc-row'));
+    const a2HasStepChanges = Boolean(
+      document.querySelector('[data-node-id="a2"] .sc-strip .sc-row[data-file-diff="/tmp/demo/app.js"][data-sc-calls]')
+      || document.querySelector('[data-node-id="a2"] .v2-sc-strip .v2-sc-row')
+    );
     const a2HasDelegateCard = Boolean(document.querySelector('[data-node-id="a2"] .dg-cards .dg-card[data-dg-id="11111111-1111-4111-8111-111111111111"]'));
     const a2SubPopoutEl = document.querySelector('[data-node-id="a2"] .v2-sub-popouts .v2-sub-popout');
     const a2HasSubagentPopout = Boolean(a2SubPopoutEl && a2SubPopoutEl.dataset.tone === 'live' && a2SubPopoutEl.querySelector('[data-open-subagent-id="3373bc87-46a8-46a0-b48c-b656e70ca4e3"]') && a2SubPopoutEl.textContent.includes('52 steps'));
@@ -720,14 +727,93 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.deepEqual(streamCheck.overlapsOpen, [], 'Floating corner buttons do not cover v2 controls (sidebar open)');
   assert.deepEqual(streamCheck.overlapsFolded, [], 'Floating corner buttons do not cover v2 controls (sidebar folded)');
 
-  // Verify Context Finder API bridge works for v2!
+  // Verify clicking the subagent popout "Open ↗" button actually invokes /api/v2/open-subagent
+  // without toggling the enclosing <details> card.
+  const openSubClick = await evalJs(`(async () => {
+    const origFetch = window.fetch;
+    let captured = null;
+    window.fetch = async (url, opts) => {
+      if (String(url).includes('/api/v2/open-subagent')) {
+        captured = { url: String(url), method: opts && opts.method, body: opts && opts.body ? JSON.parse(opts.body) : null };
+        return new Response(JSON.stringify({ conversation: null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(url, opts);
+    };
+    try {
+      const pop = document.querySelector('[data-node-id="a2"] .v2-sub-popouts .v2-sub-popout');
+      const btn = pop && pop.querySelector('[data-open-subagent-id="3373bc87-46a8-46a0-b48c-b656e70ca4e3"]');
+      const wasOpen = Boolean(pop && pop.open);
+      if (btn) btn.click();
+      await new Promise(r => setTimeout(r, 30));
+      return {
+        captured,
+        stayedClosed: Boolean(pop && pop.open === wasOpen),
+        hasDelegGraphHandler: Boolean(document.querySelector('[data-v2="timelineList"]')?._handlers?.onOpenDelegationGraph),
+      };
+    } finally {
+      window.fetch = origFetch;
+    }
+  })()`);
+  assert.equal(openSubClick.captured && openSubClick.captured.method, 'POST', 'Clicking Open ↗ dispatches POST /api/v2/open-subagent');
+  assert.equal(openSubClick.captured && openSubClick.captured.body && openSubClick.captured.body.sessionId, '3373bc87-46a8-46a0-b48c-b656e70ca4e3', 'POST /api/v2/open-subagent receives the subagent sessionId');
+  assert.equal(openSubClick.captured && openSubClick.captured.body && openSubClick.captured.body.agentId, 'agy', 'POST /api/v2/open-subagent receives agentId=agy');
+  assert.equal(openSubClick.stayedClosed, true, 'Clicking Open ↗ inside <summary> does not toggle the <details> card');
+  assert.equal(openSubClick.hasDelegGraphHandler, true, 'timeline list handlers retain onOpenDelegationGraph');
+
+  // Verify Context Finder API bridge works for v2: preserves full descriptors, doesn't clobber project-memory,
+  // persists to /api/conversation/attached-context, allows v2:draft & v2:<id> preview, and @ hotkey opens finder!
   const ctxBridgeOk = await evalJs(`(() => {
+    const h = window.__chatteringV2;
+    h.mainComposer.setProjectMemory({ id: 'pm_demo', kind: 'project-memory', label: 'Project Memory · demo', text: 'Keep me intact' });
     const api = window.contextFinderApi('v2:sim_conv');
     api.add({ type: 'note', label: 'Architecture Note', text: 'Key decision' });
     const items = api.items();
-    return items.some(x => x.label === 'Architecture Note');
+    const stillHasMem = h.mainComposer.getParts().some(p => p.kind === 'project-memory' && p.text === 'Keep me intact');
+    const hasDraftEl = Boolean(typeof api.draftElement === 'function' && api.draftElement());
+    return items.some(x => x.label === 'Architecture Note') && stillHasMem && hasDraftEl;
   })()`);
-  assert.equal(ctxBridgeOk, true, 'Context Finder bridge attaches chips to v2 composer');
+  assert.equal(ctxBridgeOk, true, 'Context Finder bridge attaches chips to v2 composer without clobbering project-memory');
+
+  // Verify GET/PUT /api/conversation/attached-context and POST /api/conversation/context-preview work for v2:draft and v2:<id>!
+  const draftPut = await put('/api/conversation/attached-context', {
+    id: 'v2:draft',
+    context: [{ type: 'note', text: 'Draft context rule' }],
+  });
+  assert.equal(draftPut.status, 200, 'PUT /api/conversation/attached-context succeeds for v2:draft');
+  const draftGet = await get('/api/conversation/attached-context?id=v2:draft');
+  assert.equal(draftGet.status, 200, 'GET /api/conversation/attached-context succeeds for v2:draft');
+  const draftGetBody = await draftGet.json();
+  assert.equal(draftGetBody.context[0].text, 'Draft context rule');
+  const prevRes = await post('/api/conversation/context-preview', {
+    id: 'v2:' + ownerConv.id,
+    context: [{ type: 'note', text: 'Preview rule for v2' }],
+  });
+  assert.equal(prevRes.status, 200, 'POST /api/conversation/context-preview accepts v2: ids');
+  const prevBody = await prevRes.json();
+  assert.match(prevBody.text, /Preview rule for v2/);
+
+  // Verify pressing '@' outside composer in v2 opens Context Finder beside!
+  await evalJs(`(() => {
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '@', bubbles: true, cancelable: true }));
+  })()`);
+  await until(() => evalJs(`Beside.shown() && Beside.active()?.spec?.kind === 'context'`), 5000, '@ hotkey outside v2 composer opens Context Finder');
+  await evalJs(`Beside.close()`);
+
+  // Verify typing '@' inside v2 composer opens mention popover with Context Finder bridge!
+  await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root .composer-textarea');
+    ta.focus();
+    ta.value = '@';
+    ta.selectionStart = ta.selectionEnd = 1;
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await until(() => evalJs(`Boolean(document.querySelector('.v2-chat-root [data-mention-cf]'))`), 5000, 'Inline @ in v2 composer shows Context Finder bridge row');
+  await evalJs(`(() => {
+    const ta = document.querySelector('.v2-chat-root .composer-textarea');
+    ta.value = '';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
 
   // Verify v1 mdRender lazy-loads vendored KaTeX and typesets $...$ / $$...$$ inside embedded v2!
   await evalJs(`(() => {

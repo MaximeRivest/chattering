@@ -1,4 +1,11 @@
 .live-file-view { height:calc(100dvh - 90px); min-height:300px; display:flex; flex-direction:column; margin:0; }
+/* In side-layout there is no top bar: fill #view edge-to-edge instead of
+   keeping the legacy top-bar 90px deduction and #view's outer padding.
+   Keep the head tall enough for the floating corner buttons (top: 12px,
+   38px tall) so they never hang over the writing area or editor below. */
+body.side-layout:not(.phone-shell) #view:has(> .live-file-view) { padding:0; overflow:hidden; display:flex; flex-direction:column; }
+body.side-layout:not(.phone-shell) #view > .live-file-view { flex:1; height:auto; min-height:0; }
+body.side-layout:not(.phone-shell) #view > .live-file-view .live-file-head { min-height:60px; padding-top:max(10px, var(--sai-top)); padding-bottom:10px; }
 .live-file-body { flex:1; min-height:0; }
 .live-file-view .doc-view { height:100%; margin:0; min-height:0; }
 .live-file-head { display:flex; align-items:center; flex-wrap:wrap; gap:9px; min-height:38px; height:auto; padding:5px 8px; border-bottom:1px solid var(--border); background:var(--bg); }

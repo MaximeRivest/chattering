@@ -18,8 +18,16 @@ const { URL } = require('node:url');
 const { EventBus } = require('./event-bus.js');
 const { extractNodeImage } = require('./notebook.js');
 const { DelegationManager } = require('./delegation-manager.js');
+const { GoalManager } = require('./goal-manager.js');
+const { ComputeGraphManager } = require('../../compute-graph/manager.js');
+const { createStepRibbonManager } = require('./step-ribbon.js');
 const { scanExternalSessions, importExternalConversation } = require('./importer.js');
 const { ACCESS_MODES, EFFORT_LEVELS } = require('../protocol/schema.js');
+const {
+  DEFAULT_MEMORY_BUDGET_CHARS,
+  clampBudget,
+  normalizeProjectMemoryMode,
+} = require('../protocol/project-memory.js');
 
 function requestAbortSignal(req, res) {
   const ac = new AbortController();
@@ -123,10 +131,44 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body);
 }
 
-function createV2Server({ notebook, hands, coordinator, authToken = null, requireTokenOnLocalhost = false, env = process.env } = {}) {
+function createV2Server({ notebook, hands, coordinator, delegations: customDelegations = null, goals: customGoals = null, graphs: customGraphs = null, authToken = null, requireTokenOnLocalhost = false, env = process.env, getPlanLimits = null, runAiProgram = null, getStepRibbonConfig = null } = {}) {
   const token = authToken || crypto.randomBytes(24).toString('hex');
   const eventBus = new EventBus(notebook);
-  const delegations = new DelegationManager({ notebook });
+  const stepRibbonCfg = typeof getStepRibbonConfig === 'function'
+    ? getStepRibbonConfig
+    : () => ({ on: false, model: null, modelLabel: '', thinking: 'low', health: null });
+  const stepRibbon = createStepRibbonManager({
+    notebook,
+    runAiProgram,
+    getConfig: stepRibbonCfg,
+  });
+  const loadProjectMemoryPart = async ({
+    cwd = '',
+    memoryCwd = '',
+    projectId = '',
+    budgetChars = DEFAULT_MEMORY_BUDGET_CHARS,
+    includeEvidence = true,
+  } = {}) => {
+    const effectiveCwd = String(cwd || memoryCwd || '').trim();
+    if (!effectiveCwd || !hands || typeof hands.call !== 'function') return null;
+    const opts = {
+      budgetChars: clampBudget(budgetChars, DEFAULT_MEMORY_BUDGET_CHARS),
+      includeEvidence: includeEvidence !== false,
+      ...(projectId ? { projectName: String(projectId).trim() } : {}),
+    };
+    return hands.call('projectMemory', [effectiveCwd, opts]).catch(() => null);
+  };
+  const delegations = customDelegations || new DelegationManager({ notebook, loadProjectMemory: loadProjectMemoryPart });
+  const goals = customGoals || new GoalManager({ notebook, delegations });
+  const graphs = customGraphs || new ComputeGraphManager({ notebook });
+  const goalRuntimeCtx = () => ({
+    coordinator,
+    hands,
+    getPlanLimits: typeof getPlanLimits === 'function' ? () => Promise.resolve(getPlanLimits()).catch(() => null) : null,
+    stopConversation: cid => coordinator.stopConversation(cid),
+    loadProjectMemory: loadProjectMemoryPart,
+    runAiProgram: typeof runAiProgram === 'function' ? runAiProgram : null,
+  });
 
   function checkAuth(req, urlObj) {
     if (!requireTokenOnLocalhost && isLoopbackReq(req)) return { ok: true, setCookie: false };
@@ -250,49 +292,100 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         return sendJson(res, 200, { projects }, cookieHeaders);
       }
 
+      if (method === 'GET' && pathname === '/api/v2/projects/resolve') {
+        const cwd = urlObj.searchParams.get('cwd') || '';
+        return sendJson(res, 200, {
+          cwd, project: cwd ? path.basename(cwd) : '', projectRoot: cwd,
+          area: '', areas: [], repoRoot: cwd, mainRoot: cwd, repoId: '', branch: null, worktrees: [], worktreeBaseDir: '',
+        }, cookieHeaders);
+      }
+
       if (method === 'GET' && pathname === '/api/v2/projects/memory') {
         const cwd = urlObj.searchParams.get('cwd') || '';
+        const projectId = urlObj.searchParams.get('projectId') || '';
         const rawBudget = urlObj.searchParams.get('budgetChars');
-        const callArgs = rawBudget ? [cwd, { budgetChars: Number(rawBudget) }] : [cwd];
-        const memory = cwd ? await hands.call('projectMemory', callArgs) : null;
+        const rawProfile = urlObj.searchParams.get('profile') || '';
+        const rawIncludeEv = urlObj.searchParams.get('includeEvidence');
+        const includeEvidence = rawIncludeEv === '0' || rawIncludeEv === 'false'
+          ? false
+          : (rawProfile ? normalizeProjectMemoryMode(rawProfile, 'full') !== 'core' : true);
+        const memory = await loadProjectMemoryPart({
+          cwd,
+          projectId,
+          budgetChars: rawBudget ? Number(rawBudget) : DEFAULT_MEMORY_BUDGET_CHARS,
+          includeEvidence,
+        });
         return sendJson(res, 200, { memory }, cookieHeaders);
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/list') {
         const cwd = urlObj.searchParams.get('cwd') || '';
         const relPath = urlObj.searchParams.get('path') || '';
-        const entries = await hands.call('filesList', [cwd, relPath]);
+        const scope = urlObj.searchParams.get('scope') === 'repo' ? 'repo' : 'cwd';
+        const rich = urlObj.searchParams.get('rich') === '1';
+        const result = await hands.call('filesList', [cwd, relPath, { scope, rich }]);
+        if (rich && result && !Array.isArray(result)) return sendJson(res, 200, result, cookieHeaders);
+        const entries = Array.isArray(result) ? result : (result && result.entries) || [];
         return sendJson(res, 200, { entries }, cookieHeaders);
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/search') {
         const cwd = urlObj.searchParams.get('cwd') || '';
         const q = urlObj.searchParams.get('q') || '';
-        const files = await hands.call('filesSearch', [cwd, q, { limit: 40 }]);
+        const scope = urlObj.searchParams.get('scope') === 'cwd' ? 'cwd' : 'repo';
+        const area = urlObj.searchParams.get('area') || '';
+        const rich = urlObj.searchParams.get('rich') === '1';
+        const dir = urlObj.searchParams.has('dir') ? (urlObj.searchParams.get('dir') || '') : undefined;
+        const filter = urlObj.searchParams.get('filter') || '';
+        const rawLimit = Number(urlObj.searchParams.get('limit') || 0);
+        const limit = rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : (rich ? 60 : 40);
+        const result = await hands.call('filesSearch', [cwd, q, { limit, scope, area, rich, dir, filter }]);
+        if (rich && result && !Array.isArray(result)) return sendJson(res, 200, result, cookieHeaders);
+        const files = Array.isArray(result) ? result : (result && result.files) || [];
         return sendJson(res, 200, { files }, cookieHeaders);
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/read') {
         const cwd = urlObj.searchParams.get('cwd') || '';
         const relPath = urlObj.searchParams.get('path') || '';
+        const scope = urlObj.searchParams.get('scope') === 'repo' ? 'repo' : 'cwd';
         const startLine = urlObj.searchParams.get('startLine');
         const endLine = urlObj.searchParams.get('endLine');
         const file = await hands.call('filesRead', [cwd, relPath, {
+          scope,
           startLine: startLine ? Number(startLine) : null,
           endLine: endLine ? Number(endLine) : null,
         }]);
         return sendJson(res, 200, { file }, cookieHeaders);
       }
 
+      if (method === 'POST' && pathname === '/api/v2/files/read-batch') {
+        const body = await readJsonBody(req);
+        const cwd = String((body && body.cwd) || '');
+        const scope = body && body.scope === 'cwd' ? 'cwd' : 'repo';
+        const result = await hands.call('filesReadBatch', [cwd, {
+          paths: Array.isArray(body && body.paths) ? body.paths : undefined,
+          dir: body && typeof body.dir === 'string' ? body.dir : undefined,
+          recursive: Boolean(body && body.recursive),
+          modified: Boolean(body && body.modified),
+          maxFiles: body && body.maxFiles ? Number(body.maxFiles) : undefined,
+        }, { scope }]);
+        return sendJson(res, 200, result, cookieHeaders);
+      }
+
       if (method === 'PUT' && pathname === '/api/v2/files/write') {
         const body = await readJsonBody(req);
-        const result = await hands.call('filesWrite', [body.cwd, body.path, body.content]);
+        const scope = body.scope === 'repo' ? 'repo' : 'cwd';
+        const result = await hands.call('filesWrite', [body.cwd, body.path, body.content, { scope }]);
         return sendJson(res, 200, result, cookieHeaders);
       }
 
       if (method === 'GET' && pathname === '/api/v2/files/diff') {
         const cwd = urlObj.searchParams.get('cwd') || '';
-        const diff = await hands.call('gitDiff', [cwd]);
+        const mode = urlObj.searchParams.get('mode') === 'branch' ? 'branch' : 'working';
+        const area = urlObj.searchParams.get('area') || '';
+        const file = urlObj.searchParams.get('file') || '';
+        const diff = await hands.call('gitDiff', [cwd, { mode, area, file }]);
         return sendJson(res, 200, diff, cookieHeaders);
       }
 
@@ -338,7 +431,9 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
       if (method === 'GET' && pathname === '/api/v2/delegations/agents') {
         const cwd = urlObj.searchParams.get('cwd') || null;
         const refresh = urlObj.searchParams.get('refresh') === '1';
-        const agents = await delegations.listAvailableAgents(coordinator, { cwd, refresh });
+        const provider = urlObj.searchParams.get('provider') || '';
+        const filter = urlObj.searchParams.get('filter') || '';
+        const agents = await delegations.listAvailableAgents(coordinator, { cwd, refresh, provider, filter });
         return sendJson(res, 200, { agents }, cookieHeaders);
       }
 
@@ -352,6 +447,13 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         if (!parentConv) {
           return sendJson(res, 404, { error: 'Parent conversation not found.' }, cookieHeaders);
         }
+        const explicitCwd = body.cwd ? String(body.cwd).trim() : '';
+        const childCwd = explicitCwd || parentConv.cwd || '';
+        const cwdChanged = Boolean(explicitCwd && explicitCwd !== String(parentConv.cwd || '').trim());
+        const resolvedProjectId = body.projectId
+          ? String(body.projectId).trim()
+          : (cwdChanged ? (path.basename(childCwd) || parentConv.projectId || '') : (parentConv.projectId || ''));
+        const reqProjectMemory = body.projectMemory !== undefined ? body.projectMemory : body.project_memory;
         const out = await delegations.spawnDelegation({
           parentConversationId: parentConv.id,
           parentNodeId: body.parentNodeId || null,
@@ -362,17 +464,21 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           role: body.role || '',
           prompt: body.prompt || '',
           agentId: body.agentId || body.agent || '',
-          accountId: body.accountId || body.account || 'default',
+          accountId: body.accountId || body.account || '',
           modelId: body.modelId || body.model || null,
           effort: body.effort || 'normal',
           accessMode: body.accessMode || body.access_mode || '',
-          cwd: body.cwd || parentConv.cwd || '',
-          projectId: body.projectId || parentConv.projectId || '',
+          cwd: childCwd,
+          memoryCwd: cwdChanged ? childCwd : (parentConv.cwd || childCwd),
+          projectId: resolvedProjectId,
+          area: body.area || '',
+          ...(reqProjectMemory !== undefined ? { projectMemory: reqProjectMemory } : {}),
           modeKey: body.modeKey || '',
           wait: Boolean(body.wait),
           timeoutMs: body.timeoutMs != null ? Number(body.timeoutMs) : (body.timeoutSec != null ? Number(body.timeoutSec) * 1000 : undefined),
           signal: requestAbortSignal(req, res),
           coordinator,
+          loadProjectMemory: loadProjectMemoryPart,
         });
         return sendJson(res, 201, out, cookieHeaders);
       }
@@ -426,7 +532,9 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         if (dsub === 'transcript' && method === 'GET') {
           const includeTools = urlObj.searchParams.get('includeTools') !== '0';
           const tail = urlObj.searchParams.get('tail') ? Number(urlObj.searchParams.get('tail')) : 20;
-          return sendJson(res, 200, delegations.readDelegationTranscript(del.id, { includeTools, tail }), cookieHeaders);
+          const offset = urlObj.searchParams.get('offset') ? Number(urlObj.searchParams.get('offset')) : 0;
+          const maxChars = urlObj.searchParams.get('maxChars') ? Number(urlObj.searchParams.get('maxChars')) : undefined;
+          return sendJson(res, 200, delegations.readDelegationTranscript(del.id, { includeTools, tail, offset, maxChars }), cookieHeaders);
         }
         if (dsub === 'send' && method === 'POST') {
           const body = await readJsonBody(req);
@@ -461,6 +569,201 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         }
       }
 
+      // Universal Goal & Cross-Pollinating Autoresearch routes (/api/v2/goals/*)
+      if (method === 'GET' && pathname === '/api/v2/goals/context') {
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: urlObj.searchParams.get('conversationId') || urlObj.searchParams.get('parentConversationId') || null,
+          session: urlObj.searchParams.get('session') || null,
+          nativeSessionId: urlObj.searchParams.get('nativeSessionId') || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' }, cookieHeaders);
+        const goal = notebook.getGoalByConversation(conv.id);
+        const attempts = goal ? notebook.listGoalAttempts(goal.id) : [];
+        return sendJson(res, 200, { goal, attempts, text: goals.getGoalContextText(conv.id) }, cookieHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/goals/progress') {
+        const body = await readJsonBody(req);
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: body.conversationId || body.parentConversationId || null,
+          session: body.session || null,
+          nativeSessionId: body.nativeSessionId || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' }, cookieHeaders);
+        const out = goals.reportProgress({
+          conversationId: conv.id,
+          currentWork: body.currentWork ?? body.current_work ?? '',
+          nextWork: body.nextWork ?? body.next_work ?? '',
+          percentComplete: body.percentComplete ?? body.percent_complete ?? null,
+          hypothesis: body.hypothesis ?? '',
+          keyInsight: body.keyInsight ?? body.key_insight ?? '',
+          snoozeMinutes: body.snoozeMinutes ?? body.snooze_minutes ?? null,
+        });
+        return sendJson(res, 200, out, cookieHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/goals/complete') {
+        const body = await readJsonBody(req);
+        const conv = delegations.resolveParentConversation({
+          parentConversationId: body.conversationId || body.parentConversationId || null,
+          session: body.session || null,
+          nativeSessionId: body.nativeSessionId || null,
+        });
+        if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' }, cookieHeaders);
+        const out = goals.declareOutcome({
+          conversationId: conv.id,
+          status: body.status || 'complete',
+          summary: body.summary || '',
+          evidence: body.evidence || '',
+        });
+        return sendJson(res, 200, out, cookieHeaders);
+      }
+
+      const gm = /^\/api\/v2\/goals\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (gm) {
+        const goalId = decodeURIComponent(gm[1]);
+        const gsub = gm[2] || '';
+        const goal = notebook.getGoal(goalId);
+        if (!goal) return sendJson(res, 404, { error: 'Goal not found.' }, cookieHeaders);
+
+        if (!gsub && method === 'GET') {
+          const attempts = notebook.listGoalAttempts(goal.id);
+          return sendJson(res, 200, { goal, attempts, text: goals.getGoalContextText(goal.conversationId) }, cookieHeaders);
+        }
+        if (!gsub && method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const out = await goals.editGoal(goal.id, body, { coordinator });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (gsub === 'pause' && method === 'POST') {
+          const out = await goals.pauseGoal(goal.id, { stopConversation: cid => coordinator.stopConversation(cid) });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (gsub === 'resume' && method === 'POST') {
+          const out = await goals.resumeGoal(goal.id, goalRuntimeCtx());
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (gsub === 'crossover' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await goals.triggerCrossover(goal.id, {
+            attemptIds: Array.isArray(body.attemptIds) ? body.attemptIds.map(String) : [],
+            target: body.target || null,
+            ...goalRuntimeCtx(),
+          });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (gsub === 'apply' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await goals.applyChampion(goal.id, { hands, attemptId: body.attemptId || null });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (!gsub && method === 'DELETE') {
+          const out = await goals.clearGoal(goal.id, { hands, stopConversation: cid => coordinator.stopConversation(cid) });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+      }
+
+      // Compute Graph Orchestration routes (/api/v2/graphs/*)
+      if (method === 'GET' && pathname === '/api/v2/graphs/seats') {
+        const cwd = String(urlObj.searchParams.get('cwd') || '').trim();
+        const seats = await graphs.getRecommendedSeats(goalRuntimeCtx(), cwd);
+        return sendJson(res, 200, seats, cookieHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/api/v2/graphs/runs') {
+        const conversationId = urlObj.searchParams.get('conversationId') || null;
+        const projectId = urlObj.searchParams.get('projectId') || null;
+        const limit = Number(urlObj.searchParams.get('limit') || 30);
+        const runs = graphs.listRuns({ conversationId, projectId, limit });
+        return sendJson(res, 200, { runs }, cookieHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/api/v2/graphs/runs') {
+        const body = await readJsonBody(req);
+        const parentConv = body.conversationId ? notebook.getConversation(String(body.conversationId)) : null;
+        const cwd = String(body.cwd || (parentConv && parentConv.cwd) || '').trim();
+        const projectId = String(body.projectId || (parentConv && parentConv.projectId) || '').trim();
+        const out = await graphs.startRun({
+          goal: body.goal,
+          cwd,
+          projectId,
+          conversationId: parentConv ? parentConv.id : null,
+          sizing: body.sizing || 'auto',
+          pauseAtGate: Boolean(body.pauseAtGate),
+          autoApply: Boolean(body.autoApply),
+          webSearch: body.webSearch,
+          offline: Boolean(body.offline),
+          maxBudgetUsd: body.maxBudgetUsd,
+          maxConcurrency: body.maxConcurrency,
+          freshHarvest: Boolean(body.freshHarvest),
+          planHarness: body.planHarness || null,
+          planModel: body.planModel || null,
+          planAccountId: body.planAccountId || null,
+          implementHarness: body.implementHarness || null,
+          implementModel: body.implementModel || null,
+          implementAccountId: body.implementAccountId || null,
+          simplifyHarness: body.simplifyHarness || null,
+          simplifyModel: body.simplifyModel || null,
+          presentModel: body.presentModel || null,
+          skipSimplify: Boolean(body.skipSimplify),
+          skipAudit: Boolean(body.skipAudit),
+          multiModelVision: body.multiModelVision === true || body.multiModelVision === false ? body.multiModelVision : 'auto',
+          maxRepairRounds: body.maxRepairRounds,
+          roster: Array.isArray(body.roster) ? body.roster : [],
+          ...goalRuntimeCtx(),
+        });
+        return sendJson(res, 201, out, cookieHeaders);
+      }
+
+      const cgm = /^\/api\/v2\/graphs\/runs\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+      if (cgm) {
+        const runId = decodeURIComponent(cgm[1]);
+        const cgsub = cgm[2] || '';
+        const run = graphs.getRun(runId);
+        if (!run) return sendJson(res, 404, { error: 'Compute graph run not found.' }, cookieHeaders);
+
+        if (!cgsub && method === 'GET') {
+          const includePayloads = urlObj.searchParams.get('includePayloads') === '1';
+          const detail = graphs.getRunDetail(runId, { includeOutputs: true, includeArtifactPayloads: includePayloads });
+          return sendJson(res, 200, detail, cookieHeaders);
+        }
+        if (cgsub === 'artifacts' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = graphs.submitArtifact({
+            runId: run.id,
+            nodeId: body.nodeId || body.node_id || '',
+            name: body.name,
+            payload: body.payload,
+            conversationId: body.conversationId || null,
+          });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (cgsub === 'approve' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await graphs.approveGate(run.id, { patch: body.patch || (body.visionPlan ? { visionPlan: body.visionPlan } : null) }, goalRuntimeCtx());
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (cgsub === 'cancel' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await graphs.cancelRun(run.id, { reason: body.reason || 'Cancelled by user' });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (cgsub === 'resume' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await graphs.resumeRun(run.id, goalRuntimeCtx(), {
+            retryFailed: body.retryFailed !== false,
+            ...('maxBudgetUsd' in body ? { maxBudgetUsd: body.maxBudgetUsd } : {}),
+            ...('roster' in body && Array.isArray(body.roster) ? { roster: body.roster } : {}),
+          });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+        if (cgsub === 'apply' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await graphs.applyRun(run.id, { hands, allowDirty: Boolean(body.allowDirty) });
+          return sendJson(res, 200, out, cookieHeaders);
+        }
+      }
+
       // Approvals
       let m = /^\/api\/v2\/approvals\/([^/]+)\/respond$/.exec(pathname);
       if (m && method === 'POST') {
@@ -478,7 +781,15 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         if (!sub && method === 'GET') {
           const snap = notebook.getConversationSnapshot(convId, { externalizeImages: true });
           if (!snap) return sendJson(res, 404, { error: 'Conversation not found.' });
-          return sendJson(res, 200, snap, cookieHeaders);
+          const srCfg = stepRibbonCfg() || {};
+          return sendJson(res, 200, {
+            ...snap,
+            stepRibbonConfig: {
+              enabled: Boolean(srCfg.on),
+              modelLabel: String(srCfg.modelLabel || ''),
+              available: typeof runAiProgram === 'function',
+            },
+          }, cookieHeaders);
         }
         const imgMatch = method === 'GET' ? /^nodes\/([^/]+)\/images\/(\d+)$/.exec(sub) : null;
         if (imgMatch) {
@@ -505,9 +816,46 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           return sendJson(res, 200, { conversation: updated }, cookieHeaders);
         }
         if (!sub && method === 'DELETE') {
+          const activeGoal = notebook.getDirectGoalForConversation(convId);
+          if (activeGoal) {
+            await goals.clearGoal(activeGoal.id, { hands, stopConversation: cid => coordinator.stopConversation(cid) }).catch(() => {});
+          }
+          await delegations.cancelChildrenOfConversation(convId, {
+            stopConversation: cid => coordinator.stopConversation(cid),
+          }).catch(() => {});
           await coordinator.stopConversation(convId);
           notebook.deleteConversation(convId);
           return sendJson(res, 200, { ok: true }, cookieHeaders);
+        }
+        if (sub === 'goal' && method === 'GET') {
+          const goal = notebook.getGoalByConversation(convId);
+          const attempts = goal ? notebook.listGoalAttempts(goal.id) : [];
+          return sendJson(res, 200, { goal, attempts, text: goals.getGoalContextText(convId) }, cookieHeaders);
+        }
+        if (sub === 'goal' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const out = await goals.startGoal({
+            conversationId: convId,
+            objective: body.objective || body.prompt || '',
+            mode: body.mode || 'goal',
+            strategy: body.strategy || '',
+            metricName: body.metricName || '',
+            metricDirection: body.metricDirection || 'maximize',
+            metricRegex: body.metricRegex || '',
+            metricTarget: body.metricTarget != null && body.metricTarget !== '' ? Number(body.metricTarget) : null,
+            verifyCmd: body.verifyCmd || '',
+            verifyTimeoutSec: body.verifyTimeoutSec != null ? Number(body.verifyTimeoutSec) : 120,
+            roster: Array.isArray(body.roster) ? body.roster : (Array.isArray(body.targets) ? body.targets : []),
+            judge: body.judge || null,
+            accessMode: body.accessMode || body.access_mode || 'full',
+            maxRounds: body.maxRounds != null ? Number(body.maxRounds) : 12,
+            maxTokens: body.maxTokens != null && body.maxTokens !== '' ? Number(body.maxTokens) : null,
+            maxMinutes: body.maxMinutes != null && body.maxMinutes !== '' ? Number(body.maxMinutes) : null,
+            plateauRounds: body.plateauRounds != null ? Number(body.plateauRounds) : 0,
+            autoApply: Boolean(body.autoApply),
+            ...goalRuntimeCtx(),
+          });
+          return sendJson(res, 201, out, cookieHeaders);
         }
         if (sub === 'send' && method === 'POST') {
           const body = await readJsonBody(req);
@@ -516,8 +864,16 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
         }
         if ((sub === 'stop' || sub === 'cancel') && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = await coordinator.stopConversation(convId, body.nodeId || null);
-          return sendJson(res, 200, result, cookieHeaders);
+          const targetNodeId = body.nodeId || null;
+          const result = await coordinator.stopConversation(convId, targetNodeId);
+          const childCancel = await delegations.cancelChildrenOfConversation(convId, {
+            stopConversation: cid => coordinator.stopConversation(cid),
+            parentNodeId: targetNodeId,
+          }).catch(() => ({ cancelledIds: [] }));
+          return sendJson(res, 200, {
+            ...result,
+            cancelledDelegations: (childCancel && childCancel.cancelledIds) || [],
+          }, cookieHeaders);
         }
         if (sub === 'head' && method === 'POST') {
           const body = await readJsonBody(req);
@@ -634,15 +990,44 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
           const body = await readJsonBody(req);
           const conv = notebook.getConversation(convId);
           if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+          const rawAgentId = body.agentId || 'agy';
+          const rawAccountId = body.accountId || 'default';
           const binding = conv.headNodeId
-            ? notebook.getNativeBinding(convId, body.agentId || 'agy', body.accountId || 'default', conv.headNodeId)
+            ? notebook.getNativeBinding(convId, rawAgentId, rawAccountId, conv.headNodeId)
             : null;
           const cmd = await hands.call('rawTerminalCommand', [{
-            agentId: body.agentId || 'agy',
+            agentId: rawAgentId,
+            accountId: rawAccountId,
             cwd: conv.cwd,
             nativeSessionId: binding ? binding.nativeSessionId : null,
           }]);
           return sendJson(res, 200, cmd, cookieHeaders);
+        }
+        if (sub === 'step-ribbon' && method === 'GET') {
+          const conv = notebook.getConversation(convId);
+          if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+          const srCfg = stepRibbonCfg() || {};
+          return sendJson(res, 200, {
+            narrations: notebook.getStepNarrationsForConversation(convId),
+            config: {
+              enabled: Boolean(srCfg.on),
+              modelLabel: String(srCfg.modelLabel || ''),
+              available: typeof runAiProgram === 'function',
+            },
+          }, cookieHeaders);
+        }
+        if (sub === 'step-ribbon' && method === 'POST') {
+          const conv = notebook.getConversation(convId);
+          if (!conv) return sendJson(res, 404, { error: 'Conversation not found.' });
+          const body = await readJsonBody(req);
+          const nodeId = String(body.nodeId || '').trim();
+          if (!nodeId) return sendJson(res, 400, { error: 'nodeId is required.' });
+          const result = await stepRibbon.generateForNode(null, convId, nodeId, {
+            force: Boolean(body.force),
+            pass: body.pass === 'pass1' || body.pass === 'pass2' ? body.pass : 'auto',
+            automatic: false,
+          });
+          return sendJson(res, 200, result || { narration: null }, cookieHeaders);
         }
         const qm = /^queue\/([^/]+)$/.exec(sub);
         if (qm && method === 'DELETE') {
@@ -679,8 +1064,14 @@ function createV2Server({ notebook, hands, coordinator, authToken = null, requir
     server,
     eventBus,
     delegations,
+    goals,
+    graphs,
+    stepRibbon,
     token,
     close() {
+      stepRibbon.close();
+      graphs.close();
+      goals.close();
       delegations.close();
       eventBus.close();
       return new Promise(resolve => {

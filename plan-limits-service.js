@@ -34,17 +34,20 @@ const REFUSED_HOLD_MS = 30 * MIN;     // a refusal that names no end holds this 
 const ESTIMATE_TTL_MS = 10 * MIN;
 const CALIBRATION_DAYS = 60;
 // The reader behind each credential, for the reader check (the canary).
-const READER_OF = cred => cred.startsWith('claude:') || cred === 'pi:anthropic' ? 'claude' : cred === 'pi:openai-codex' ? 'chatgpt' : cred === 'pi:openrouter' ? 'openrouter' : cred === 'agy' ? 'antigravity' : cred === 'codex' ? 'codex' : null;
+const READER_OF = cred => cred.startsWith('claude:') || cred === 'pi:anthropic' ? 'claude' : cred === 'pi:openai-codex' ? 'chatgpt' : cred === 'pi:openrouter' ? 'openrouter' : (cred === 'agy' || cred.startsWith('agy:')) ? 'antigravity' : (cred === 'codex' || cred.startsWith('codex:')) ? 'codex' : null;
 const READER_LABEL = { claude: 'Claude', chatgpt: 'ChatGPT', openrouter: 'OpenRouter', antigravity: 'Antigravity', codex: 'Codex' };
 // Errors that say the reader itself is broken (the reply changed), not the sign-in or the network.
 const READER_FAULT = new Set(['shape', 'http']);
 
-// The credential a route reaches. `claudeAccount` names which Claude Code
-// login a Claude Code conversation runs with.
-function credOfRoute({ provider = '', harness = '', claudeAccount = '' } = {}) {
-  if (harness === 'codex' || provider === 'codex') return 'codex';
-  if (harness === 'agy' || provider === 'agy') return 'agy';
-  if (harness === 'claude') return 'claude:' + (claudeAccount || 'default');
+// The credential a route reaches. `claudeAccount` / `accountId` names which
+// subscription login a harness conversation runs with.
+function credOfRoute({ provider = '', harness = '', claudeAccount = '', accountId = '' } = {}) {
+  const acct = String(claudeAccount || accountId || '').trim();
+  const named = acct && acct !== 'default' ? acct : '';
+  if (harness === 'codex' || provider === 'codex') return named ? 'codex:' + named : 'codex';
+  if (harness === 'agy' || provider === 'agy') return named ? 'agy:' + named : 'agy';
+  if (harness === 'muse' || provider === 'muse') return named ? 'muse:' + named : 'muse';
+  if (harness === 'claude') return 'claude:' + (named || 'default');
   if (provider === 'claude-code') return 'claude:default';
   const m = /^claude-code-([a-z0-9][a-z0-9-]*)$/.exec(provider);
   if (m) return 'claude:' + m[1];
@@ -52,7 +55,8 @@ function credOfRoute({ provider = '', harness = '', claudeAccount = '' } = {}) {
 }
 // The model-picker providers a credential serves.
 function providersOfCred(cred) {
-  if (cred === 'codex' || cred === 'agy') return [cred];
+  if (cred === 'codex' || cred === 'agy' || cred === 'muse') return [cred];
+  if (cred.startsWith('codex:') || cred.startsWith('agy:') || cred.startsWith('muse:')) return [cred];
   if (cred.startsWith('claude:')) return [cred === 'claude:default' ? 'claude-code' : 'claude-code-' + cred.slice(7)];
   if (cred.startsWith('pi:')) return [cred.slice(3)];
   return [];
@@ -268,7 +272,7 @@ function createPlanLimits({ store, now = Date.now, readAs, codexRead = null, acc
       const h = live.fromHeaders(obs.headers, { at });
       // Headers of the wrong provider for the route are not believed (a
       // proxy in between, an extension that mislabels its replies).
-      const want = cred.startsWith('claude:') || cred === 'pi:anthropic' ? 'claude' : cred === 'pi:openai-codex' || cred === 'codex' ? 'chatgpt' : null;
+      const want = cred.startsWith('claude:') || cred === 'pi:anthropic' ? 'claude' : cred === 'pi:openai-codex' || cred === 'codex' || cred.startsWith('codex:') ? 'chatgpt' : null;
       if (h && h.family === want) partial = { ...h, pool: pool ? { key: pool, ...(h.plan ? { plan: h.plan, planLabel: R.chatgptPlanLabel(h.plan) } : {}) } : null };
     }
     if (obs.claudeEvent) { const r = live.claudeEvent(obs.claudeEvent, { at }); if (r) partial = { ...r, pool: pool ? { key: pool } : null }; }
@@ -282,12 +286,25 @@ function createPlanLimits({ store, now = Date.now, readAs, codexRead = null, acc
             windows: [{ id: 'refused' + (model ? ':' + model : ''), label: 'refused', usedPercent: null, limited: true, resetsAt: e.resetsAt,
               expiresAt: e.resetsAt ? null : at + REFUSED_HOLD_MS, scope: model ? { models: [model] } : null }] };
         }
-        // A refusal (or a throttle) asks for the truth at once.
-        readAccount(account, { maxAgeMs: 0, force: [cred] }).catch(() => {});
+        // A refusal (or a throttle) asks for the truth at once (only for creds with a background reader).
+        if (!cred.startsWith('muse') && !cred.startsWith('agy:') && !cred.startsWith('codex:')) {
+          readAccount(account, { maxAgeMs: 0, force: [cred] }).catch(() => {});
+        }
       }
     }
     if (!partial) return { ok: true, pool: pool || null };
     if (!pool) {
+      // Live-only routes (Muse, named Codex/Agy accounts) have no background reader
+      // in plan-limits-worker.js, so bind a deterministic pool key immediately so
+      // refusals and live updates are visible to GoalManager and the UI right away.
+      if (cred === 'muse' || cred.startsWith('muse:') || cred.startsWith('agy:') || cred.startsWith('codex:')) {
+        const liveKey = `${cred}:${account || 'owner'}`;
+        const kind = cred.startsWith('codex') ? 'codex' : cred.startsWith('agy') ? 'antigravity' : 'muse';
+        const label = cred.includes(':') ? `${kind} (${cred.slice(cred.indexOf(':') + 1)})` : kind;
+        setRoute(account, cred, { poolKey: liveKey, plan: null, planLabel: label }, at);
+        apply({ ...partial, pool: { key: liveKey, kind, planLabel: label } });
+        return { ok: true, pool: liveKey };
+      }
       const k = routeKey(account, cred);
       const q = (waiting.get(k) || []).filter(x => at - x.at < 10 * MIN).slice(-19);
       q.push(partial); waiting.set(k, q);
@@ -295,7 +312,9 @@ function createPlanLimits({ store, now = Date.now, readAs, codexRead = null, acc
       return { ok: true, pool: null, waiting: true };
     }
     apply(partial);
-    if (partial.windows.some(w => w.limited)) readAccount(account, { maxAgeMs: MIN, force: [cred] }).catch(() => {});
+    if (partial.windows.some(w => w.limited) && !cred.startsWith('muse') && !cred.startsWith('agy:') && !cred.startsWith('codex:')) {
+      readAccount(account, { maxAgeMs: MIN, force: [cred] }).catch(() => {});
+    }
     return { ok: true, pool };
   }
   function flushWaiting(account, cred) {
@@ -312,9 +331,17 @@ function createPlanLimits({ store, now = Date.now, readAs, codexRead = null, acc
     try { r = R.codexRateLimits(raw, { at, partial: source !== 'read', pool: (routes.get(routeKey(account, cred)) || {}).pool ? { key: routes.get(routeKey(account, cred)).pool } : null }); }
     catch (e) { if (source === 'read') { failed(account, cred, { code: 'shape', message: e.message }); } return { ok: false }; }
     if (!r.pool) {
-      const known = routes.get(routeKey(account, 'pi:openai-codex'));
-      if (!known || !known.pool) return { ok: false, reason: 'no account' };
-      r.pool = { key: known.pool };
+      if (cred === 'codex') {
+        const known = routes.get(routeKey(account, 'pi:openai-codex'));
+        if (known && known.pool) {
+          r.pool = { key: known.pool };
+        } else {
+          r.pool = { key: `codex:${account || 'owner'}`, kind: 'chatgpt', planLabel: 'Codex' };
+        }
+      } else {
+        const acctSuffix = cred.startsWith('codex:') ? cred.slice(6) : cred;
+        r.pool = { key: `${cred}:${account || 'owner'}`, kind: 'chatgpt', planLabel: `Codex (${acctSuffix})` };
+      }
     }
     if (source === 'read') {
       const s = credStateOf(account, cred);

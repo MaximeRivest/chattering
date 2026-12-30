@@ -22,7 +22,9 @@
 const path = require('path');
 const convIds = require('./conversation-ids.js');
 
-const MEMORY_KINDS = ['overview', 'intent', 'environment', 'status'];
+const MEMORY_KINDS = ['overview', 'intent', 'environment', 'status', 'work'];
+const OPTIONAL_MEMORY_KINDS = ['intent-atoms'];
+const ALL_MEMORY_KINDS = [...MEMORY_KINDS, ...OPTIONAL_MEMORY_KINDS];
 const CHAT_ROLES = new Set(['user', 'assistant']);
 const DEFAULT_MAX = { search: 9000, show: 12000, list: 6000, doc: 14000 };
 
@@ -34,18 +36,19 @@ const HELP = `chattering — query the conversation records of Chattering (all p
 
   chattering                              where was I? (last session in this folder)
   chattering search "<query>" [opts]      ranked passages across conversations, notes, memory
-      --project NAME   only this project      --since 30d|2w|2026-08-01
-      --role user|assistant|tool             --type conversation|note|epic|memory
-      --limit N (10)   --offset N             --no-semantic   --no-prefix   --exclude ID
-      Query grammar: bare words AND; "quoted phrase"; project: role: after: before: path:
+      --project NAME   only this project      --area REL   only this area
+      --since 30d|2w|2026-08-01               --role user|assistant|tool
+      --type conversation|note|epic|memory    --limit N (10)   --offset N
+      --no-semantic   --no-prefix   --exclude ID
+      Query grammar: bare words AND; "quoted phrase"; project: area: role: type: after: before: path:
   chattering show <id> [opts]             one conversation (id = short id, full key, or file path)
       (no option)      header + outline of every user turn
-      --at N [--context K]   messages around #N (default K=3), all roles
+      --at N [--context K]   messages around #N (default K=3, or 0 with --full), all roles
       --from A --to B  a range              --last N   last N chat messages
-      --roles chat|all (chat = user+assistant)   --max CHARS
+      --roles chat|all (chat = user+assistant)   --full [--offset CHARS]   --max CHARS
   chattering conversations [PROJECT] [--since 30d] [--limit 20]
   chattering projects                     every project with memory state
-  chattering memory [PROJECT] [KIND] [--area REL]      project map (overview intent environment status)
+  chattering memory [PROJECT] [KIND] [--area REL]      project map (overview intent environment status work; optional: intent-atoms)
   chattering memory --epic ID [KIND]
   chattering notes [PROJECT]              distilled notes, newest first
   chattering note <id|file>               one note (conversation id, or path under the notes tree)
@@ -75,6 +78,18 @@ const HELP = `chattering — query the conversation records of Chattering (all p
   chattering reading show ID              one: what it is, its files (paper.pdf, article.md),
                                           and the person's highlights and notes (notes.md)
   chattering reading add URL [--project NAME]      save a page or a PDF by its address
+
+  Meetings & voice clusters: locally recorded calls & spoken notes (design/117):
+  chattering meetings [PROJECT] [--speaker NAME]   recorded meetings, newest first
+  chattering meeting show ID [--transcript]        one meeting's human notes, AI-enhanced notes & transcript
+  chattering voices                                persistent cross-meeting voice clusters (named & unnamed)
+
+  Signals & Autonomous Persistent Systems (design/118):
+  chattering signals [--source S] [--project P]    recent personal signals (GitHub, email, Slack, web, Android)
+  chattering signal show ID                        one signal and its full thread
+  chattering systems                               list saved autonomous systems & last runs
+  chattering system run SLUG                       trigger an autonomous system now
+  chattering system draft "<prompt>"               draft a system from plain English
 
   PROJECT defaults to the project of the current folder. --json prints raw JSON.
   Records are AI transcripts and AI-written notes: a map of what was said, not verified truth.
@@ -113,9 +128,9 @@ function oneLine(s, n) {
   const t = String(s || '').replace(/\s+/g, ' ').trim();
   return t.length > n ? t.slice(0, n - 1) + '…' : t;
 }
-function clipText(s, n) {
+function clipText(s, n, more = '') {
   const t = String(s || '').replace(/\r/g, '').trimEnd();
-  return t.length > n ? t.slice(0, n) + `\n… [+${t.length - n} chars]` : t;
+  return t.length > n ? t.slice(0, n) + `\n… [+${t.length - n} chars${more ? '; ' + more : ''}]` : t;
 }
 function num(v, dflt, lo = 0, hi = Infinity) {
   const n = Number(v);
@@ -268,6 +283,8 @@ function createRecords(deps) {
     let q = q0;
     const project = String(params.project || '').trim();
     if (project) q += ` project:${/\s/.test(project) ? JSON.stringify(project) : project}`;
+    const area = String(params.area || '').trim();
+    if (area) q += ` area:${/\s/.test(area) ? JSON.stringify(area) : area}`;
     if (params.role) q += ` role:${String(params.role).trim()}`;
     if (params.type) q += ` type:${String(params.type).trim()}`;
     const since = sinceToIso(params.since, now());
@@ -290,7 +307,10 @@ function createRecords(deps) {
     if (lex.error) throw new Error(`bad query: ${q0} (check quotes and field: operators)`);
     const vis = visibleIdx();
     let groups = lex.groups.filter(g => {
-      if (!g.key) return !currentIdentity || !deps.canSeeProject || !g.project || deps.canSeeProject(currentIdentity, g.project);
+      if (!g.key) {
+        if (currentIdentity && g.file && typeof deps.canSeeFile === 'function' && !deps.canSeeFile(currentIdentity, g.file)) return false;
+        return !currentIdentity || !deps.canSeeProject || !g.project || deps.canSeeProject(currentIdentity, g.project);
+      }
       if (exclude.has(g.key)) return false;
       return !!vis[g.key];
     });
@@ -303,6 +323,7 @@ function createRecords(deps) {
         const extra = [];
         for (const g of semanticGroups(r.hits || [], project || boost)) {
           if (g.key && (exclude.has(g.key) || !vis[g.key])) continue;
+          if (!g.key && currentIdentity && g.file && typeof deps.canSeeFile === 'function' && !deps.canSeeFile(currentIdentity, g.file)) continue;
           // A record (note, epic, memory) can be in several projects.
           if (project && !(g.projects || (g.project ? [g.project] : [])).includes(project)) continue;
           const gid = g.key ? 'c:' + g.key : 'f:' + g.file;
@@ -378,15 +399,24 @@ function createRecords(deps) {
     return out;
   }
 
-  function renderMessage(m, i, allRoles) {
+  function renderMessage(m, i, allRoles, { full = false, id = '' } = {}) {
     const t = hm(m.ts);
-    if (m.role === 'user') return `#${i} ${t} user\n${clipText(m.text, CLIP.user)}`;
-    if (m.role === 'assistant') return `#${i} ${t} assistant\n${clipText(m.text, CLIP.assistant)}`;
+    const fmt = (hdr, text, limit, roleFlag = allRoles) => {
+      const clean = String(text || '').replace(/\r/g, '').trimEnd();
+      if (full) return `${hdr}\n${clean}`;
+      const exactOffset = hdr.length + 1 + limit;
+      const hint = id
+        ? `full: ${cli} show ${id} --from ${i} --to ${i}${roleFlag ? ' --roles all' : ''} --full --offset ${exactOffset}`
+        : '';
+      return `${hdr}\n${clipText(clean, limit, hint)}`;
+    };
+    if (m.role === 'user') return fmt(`#${i} ${t} user`, m.text, CLIP.user, false);
+    if (m.role === 'assistant') return fmt(`#${i} ${t} assistant`, m.text, CLIP.assistant, false);
     if (!allRoles) return null;
-    if (m.role === 'thinking') return `#${i} ${t} thinking\n${clipText(m.text, CLIP.thinking)}`;
-    if (m.role === 'tool') return `#${i} ${t} tool ${m.name || ''}${m.path ? ' ' + m.path : ''}\n${clipText(m.text, CLIP.tool)}`;
-    if (m.role === 'toolresult') return `#${i} ${t} result\n${clipText(m.text, CLIP.toolresult)}`;
-    return `#${i} ${t} ${m.role}${m.text ? '\n' + clipText(m.text, CLIP.other) : ''}`;
+    if (m.role === 'thinking') return fmt(`#${i} ${t} thinking`, m.text, CLIP.thinking, true);
+    if (m.role === 'tool') return fmt(`#${i} ${t} tool ${m.name || ''}${m.path ? ' ' + m.path : ''}`, m.text, CLIP.tool, true);
+    if (m.role === 'toolresult') return fmt(`#${i} ${t} result`, m.text, CLIP.toolresult, true);
+    return m.text ? fmt(`#${i} ${t} ${m.role}`, m.text, CLIP.other, true) : `#${i} ${t} ${m.role}`;
   }
 
   async function show(params) {
@@ -394,7 +424,10 @@ function createRecords(deps) {
     const e = index()[key];
     const data = await readCache(key);
     const msgs = data.messages || [];
-    const max = num(params.max, DEFAULT_MAX.show, 500);
+    const full = flag(params.full);
+    const offset = num(params.offset, 0, 0);
+    const unclipped = full || offset > 0;
+    const max = num(params.max, unclipped ? 30000 : DEFAULT_MAX.show, 500);
     const allRoles = String(params.roles || '').toLowerCase() === 'all';
     const id = sid(key);
     const lines = showHeader(key, data, e);
@@ -407,9 +440,11 @@ function createRecords(deps) {
     if (at >= 0 || hasRange || last) {
       let from, to, all = allRoles;
       if (at >= 0) {
-        const ctx = num(params.context, 3, 0, 50);
+        const ctx = num(params.context, unclipped ? 0 : 3, 0, 50);
         from = Math.max(0, at - ctx); to = Math.min(msgs.length - 1, at + ctx);
-        all = params.roles === undefined ? true : allRoles; // zooming in shows the tools too
+        if (params.roles === undefined) {
+          all = unclipped ? !CHAT_ROLES.has(msgs[at]?.role) : true;
+        }
       } else if (hasRange) {
         from = num(params.from, 0, 0, msgs.length - 1);
         to = num(params.to, msgs.length - 1, from, msgs.length - 1);
@@ -418,21 +453,66 @@ function createRecords(deps) {
         for (let i = msgs.length - 1; i >= 0 && chat.length < last; i--) if (CHAT_ROLES.has(msgs[i].role)) chat.push(i);
         from = chat.length ? chat[chat.length - 1] : 0; to = msgs.length - 1;
       }
-      lines.push(`messages #${from}–#${to} of 0–${msgs.length - 1}${all ? ' (all roles)' : ' (user + assistant; add --roles all for tools)'}`);
-      lines.push('');
-      let shown = 0;
-      for (let i = from; i <= to; i++) {
-        const r = renderMessage(msgs[i], i, all);
-        if (r === null) continue;
-        lines.push(r, '');
-        shown++;
-      }
-      if (!shown) lines.push('(no user or assistant messages in this range; add --roles all)');
+      const rangeLine = `messages #${from}–#${to} of 0–${msgs.length - 1}${all ? ' (all roles)' : ' (user + assistant; add --roles all for tools)'}`;
       const nav = [];
       if (from > 0) nav.push(`earlier: ${cli} show ${id} --from ${Math.max(0, from - 10)} --to ${from - 1}${all ? ' --roles all' : ''}`);
       if (to < msgs.length - 1) nav.push(`later: ${cli} show ${id} --from ${to + 1} --to ${Math.min(msgs.length - 1, to + 10)}${all ? ' --roles all' : ''}`);
-      if (nav.length) lines.push(nav.join('   '));
-      return { text: bound(lines.join('\n').trimEnd(), max, `Narrow with --from/--to or --context.`), key, id, from, to };
+
+      if (!unclipped) {
+        lines.push(rangeLine, '');
+        let shown = 0;
+        for (let i = from; i <= to; i++) {
+          const r = renderMessage(msgs[i], i, all, { full: false, id });
+          if (r === null) continue;
+          lines.push(r, '');
+          shown++;
+        }
+        if (!shown) lines.push('(no user or assistant messages in this range; add --roles all)');
+        if (nav.length) lines.push(nav.join('   '));
+        return { text: bound(lines.join('\n').trimEnd(), max, `Narrow with --from/--to or --context.`), key, id, from, to };
+      }
+
+      const bodyLines = [];
+      let shown = 0;
+      for (let i = from; i <= to; i++) {
+        const r = renderMessage(msgs[i], i, all, { full: true, id });
+        if (r === null) continue;
+        bodyLines.push(r, '');
+        shown++;
+      }
+      if (!shown) bodyLines.push('(no user or assistant messages in this range; add --roles all)');
+      const bodyText = bodyLines.join('\n').trimEnd();
+      const totalChars = bodyText.length;
+
+      if (offset >= totalChars) {
+        const out = [
+          `${data.timelineTitle || data.title || e.title || '(untitled)'}`,
+          `id ${id} · messages #${from}–#${to} · offset ${offset} is at/past end (${totalChars} chars total)`,
+        ].join('\n');
+        return { text: out, key, id, from, to, totalChars, offset, endOffset: totalChars, nextOffset: null };
+      }
+
+      let end = Math.min(totalChars, offset + max);
+      if (end < totalChars) {
+        const nl = bodyText.lastIndexOf('\n', end);
+        if (nl >= offset + Math.floor(max * 0.75)) end = nl + 1;
+      }
+      const chunk = bodyText.slice(offset, end);
+      const out = offset === 0
+        ? [...lines, rangeLine, '', chunk]
+        : [
+            `${data.timelineTitle || data.title || e.title || '(untitled)'}`,
+            `id ${id} · messages #${from}–#${to} · chars ${offset}–${end} of ${totalChars}`,
+            '',
+            chunk,
+          ];
+      const nextOffset = end < totalChars ? end : null;
+      if (nextOffset !== null) {
+        out.push('', `[chars ${offset}–${end} of ${totalChars}; ${totalChars - end} more] Next: ${cli} show ${id} --from ${from} --to ${to}${all ? ' --roles all' : ''} --full --offset ${nextOffset}`);
+      } else if (nav.length) {
+        out.push('', nav.join('   '));
+      }
+      return { text: out.join('\n').trimEnd(), key, id, from, to, totalChars, offset, endOffset: end, nextOffset };
     }
 
     // Outline: every user turn is a waypoint; the last assistant message
@@ -484,7 +564,7 @@ function createRecords(deps) {
   async function memory(params) {
     const max = num(params.max, DEFAULT_MAX.doc, 500);
     const kinds = params.kind ? [String(params.kind)] : MEMORY_KINDS;
-    for (const k of kinds) if (!MEMORY_KINDS.includes(k)) throw new Error(`unknown memory kind "${k}" (use ${MEMORY_KINDS.join(', ')})`);
+    for (const k of kinds) if (!ALL_MEMORY_KINDS.includes(k)) throw new Error(`unknown memory kind "${k}" (use ${ALL_MEMORY_KINDS.join(', ')})`);
     const blocks = [];
     let head;
     if (params.epic) {

@@ -389,8 +389,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const back2 = window.chatteringBack();
     const detClosed = !det.open;
 
-    // Right panel (Files)
-    window.__chatteringV2.openRightPanel('files');
+    // Right panel (Tree — embedded Files routes into unified Beside)
+    window.__chatteringV2.openRightPanel('tree');
     const rpOpen = !document.querySelector('.v2-chat-root [data-v2="rightPanel"]').hidden;
     const back3 = window.chatteringBack();
     const rpClosed = document.querySelector('.v2-chat-root [data-v2="rightPanel"]').hidden;

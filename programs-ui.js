@@ -188,6 +188,12 @@
       </button>`).join('')}</section>`).join('');
     const canEdit = typeof settingsState === 'undefined' || !settingsState || settingsState.canEditSettings !== false;
     view().innerHTML = `<div class="pg-view pg-list">
+      <div class="pg-tabs" role="tablist" aria-label="Automations sections" style="margin-top:0">
+        <button type="button" data-auto-go="#systems">Systems</button>
+        <button type="button" data-auto-go="#systems=sources">Sources</button>
+        <button type="button" class="on" aria-selected="true">AI Programs</button>
+        <button type="button" data-auto-go="#systems=graphs">Compute Graphs</button>
+      </div>
       <div class="pg-title pg-title-row"><div><h1>AI programs</h1>
         <p class="pg-lede">Functions whose body is a model call. See what each one really answers, and say when it is wrong.</p></div>
         ${window.ProgramsMake && canMake() ? '<button type="button" class="primary" data-pg-new>New program</button>' : ''}</div>
@@ -200,6 +206,7 @@
           Also record the programs that agents run from Chattering <span class="pg-dim">(new agent runs only)</span></label></details>
     </div>`;
     const root = view();
+    root.querySelectorAll('[data-auto-go]').forEach(b => { b.onclick = () => { location.hash = b.dataset.autoGo; }; });
     root.querySelectorAll('.pg-card[data-program]').forEach(b => { b.onclick = () => { const [name, module] = JSON.parse(b.dataset.program); showProgram(name, module); }; });
     wireLiveList(root);
     tickerSync();

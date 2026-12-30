@@ -24,7 +24,7 @@ const MARK_CLOSE = '\u0002';
 
 // Relevance: what a human wrote outranks what a tool printed.
 const ROLE_WEIGHT = { user: 2.0, assistant: 1.5, thinking: 1.0, tool: 0.9, toolresult: 0.6 };
-const KIND_WEIGHT = { title: 5.0, note: 3.0, epic: 3.0, memory: 3.0 };
+const KIND_WEIGHT = { title: 5.0, note: 3.0, epic: 3.0, memory: 3.0, meeting: 3.2, signal: 3.1 };
 
 // Cap one unit's indexed text. Pasted briefings can reach hundreds of KB;
 // the head carries the meaning and the cap keeps the index bounded.
@@ -32,7 +32,7 @@ const UNIT_TEXT_CAP = 16000;
 
 const PREFIX_MIN = 3;
 
-const FILTER_FIELDS = new Set(['project', 'role', 'source', 'type', 'kind', 'after', 'before', 'path']);
+const FILTER_FIELDS = new Set(['project', 'area', 'role', 'source', 'type', 'kind', 'after', 'before', 'path', 'speaker']);
 
 // Split a raw query into { terms, phrases, filters }.
 // Grammar: bare words AND together; "quoted phrases" match exactly;
@@ -107,6 +107,7 @@ class SearchIndex {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode=WAL');
     this.db.exec('PRAGMA synchronous=NORMAL');
+    this.db.exec('PRAGMA busy_timeout=5000');
     const v = this.db.prepare('PRAGMA user_version').get().user_version;
     if (v !== SCHEMA_VERSION) {
       this.db.exec('DROP TABLE IF EXISTS units_fts; DROP TABLE IF EXISTS units; DROP TABLE IF EXISTS srcs;');
@@ -140,12 +141,21 @@ class SearchIndex {
       `INSERT INTO units (src, kind, key, file, idx, role, ts, off, project, source, path, title, text)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this._insFts = this.db.prepare('INSERT INTO units_fts(rowid, text) VALUES (?, ?)');
-    this._delFts = this.db.prepare("INSERT INTO units_fts(units_fts, rowid, text) VALUES ('delete', ?, ?)");
+    // Delete FTS5 rows directly inside SQLite from the authoritative `units` table
+    // instead of round-tripping text through JS: avoids Node 22 node:sqlite NUL-byte
+    // truncation corrupting external-content FTS5 tables on delete, and skips N FFI calls.
+    this._delSrcFts = this.db.prepare("INSERT INTO units_fts(units_fts, rowid, text) SELECT 'delete', id, text FROM units WHERE src = ?");
+    this._delSrcUnits = this.db.prepare('DELETE FROM units WHERE src = ?');
+    this._hasUnit = this.db.prepare('SELECT 1 FROM units WHERE src = ? LIMIT 1');
     this._sigOf = this.db.prepare('SELECT sig FROM srcs WHERE src = ?');
+    this._delSig = this.db.prepare('DELETE FROM srcs WHERE src = ?');
     this._putSig = this.db.prepare('INSERT INTO srcs (src, sig) VALUES (?, ?) ON CONFLICT(src) DO UPDATE SET sig = excluded.sig');
   }
 
-  close() { try { this.db.close(); } catch {} }
+  close() {
+    try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
+    try { this.db.close(); } catch {}
+  }
 
   // Writes wait while the full-text index is checked or rebuilt by another
   // connection (search-worker.js): a write in the middle of a rebuild would
@@ -167,13 +177,14 @@ class SearchIndex {
   }
 
   _removeSrc(src) {
-    const rows = this.db.prepare('SELECT id, text FROM units WHERE src = ?').all(src);
-    for (const r of rows) this._delFts.run(r.id, r.text);
-    this.db.prepare('DELETE FROM units WHERE src = ?').run(src);
+    this._delSrcFts.run(src);
+    this._delSrcUnits.run(src);
   }
 
   _add(unit) {
-    const text = String(unit.text || '').slice(0, UNIT_TEXT_CAP);
+    // Strip embedded NUL bytes (preserving word boundaries) so external-content FTS5
+    // stays consistent across Node 22/24 SQLite bindings.
+    const text = String(unit.text || '').replace(/\0/g, ' ').slice(0, UNIT_TEXT_CAP);
     if (!text.trim()) return;
     const info = this._insUnit.run(
       unit.src, unit.kind, unit.key || null, unit.file || null,
@@ -222,10 +233,11 @@ class SearchIndex {
 
   removeSrc(src) {
     if (this.held) { this.held.push(['removeSrc', [...arguments]]); return false; }
+    if (!this._sigOf.get(src) && !this._hasUnit.get(src)) return;
     this.db.exec('BEGIN');
     try {
       this._removeSrc(src);
-      this.db.prepare('DELETE FROM srcs WHERE src = ?').run(src);
+      this._delSig.run(src);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
@@ -251,6 +263,134 @@ class SearchIndex {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
     return true;
   }
+
+  // Replace every unit of one meeting (design/117): title + human notes +
+  // enhanced notes + speaker-attributed transcript chunks. Scoped by personId
+  // (`meetings/<personId>/<id>`) so recordVisibleTo strictly isolates each person.
+  putMeeting(personId, id, meeting, { rawNotes = '', enhancedMd = '', turns = [] } = {}) {
+    if (this.held) { this.held.push(['putMeeting', [...arguments]]); return false; }
+    const owner = String(personId || 'owner');
+    const src = `meeting:${owner}:${id}`;
+    const sig = `${SCHEMA_VERSION}:${meeting.updatedAt || meeting.startedAt || ''}:${meeting.turnCount || 0}:${rawNotes.length}:${enhancedMd.length}`;
+    if (this.hasCurrent(src, sig)) return false;
+    const speakers = [...new Set(Object.values(meeting.speakers || {}).map(s => s && s.name).filter(Boolean))];
+    const speakerTag = speakers.join(', ');
+    const project = (Array.isArray(meeting.projects) && meeting.projects[0]) || null;
+    const ts = meeting.startedAt || null;
+    const title = meeting.title || id;
+    const file = `meetings/${owner}/${id}`;
+    this.db.exec('BEGIN');
+    try {
+      this._removeSrc(src);
+      this._add({ src, kind: 'meeting', file, ts, project, source: speakerTag || null, title, text: `${title}${speakerTag ? ' · ' + speakerTag : ''}${meeting.summary ? '\n' + meeting.summary : ''}` });
+      if (rawNotes && rawNotes.trim()) {
+        this._add({ src, kind: 'meeting', file, role: 'user', ts, project, source: speakerTag || null, title: title + ' › My notes', text: rawNotes.trim() });
+      }
+      if (enhancedMd && enhancedMd.trim()) {
+        for (const sec of mdSections(enhancedMd)) {
+          const secTitle = sec.heading && sec.heading !== title ? title + ' › ' + sec.heading : title;
+          this._add({ src, kind: 'meeting', file, role: 'assistant', ts, project, source: speakerTag || null, title: secTitle, text: sec.text });
+        }
+      }
+      // Group transcript turns into ~3500-char searchable chunks so long meetings index cleanly
+      let chunk = '', chunkIdx = 0;
+      const flushChunk = () => {
+        if (!chunk.trim()) return;
+        this._add({ src, kind: 'meeting', file, idx: chunkIdx++, role: 'transcript', ts, project, source: speakerTag || null, title: title + ' › Transcript', text: chunk.trim() });
+        chunk = '';
+      };
+      for (const t of (Array.isArray(turns) ? turns : [])) {
+        if (!t || !t.text) continue;
+        const line = `${t.speakerName || 'Speaker'}: ${String(t.text).trim()}`;
+        if (chunk.length + line.length + 1 > 3500) flushChunk();
+        chunk += (chunk ? '\n' : '') + line;
+      }
+      flushChunk();
+      this._putSig.run(src, sig);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return true;
+  }
+
+  removeMeeting(personId, id) { this.removeSrc(`meeting:${String(personId || 'owner')}:${id}`); }
+
+  // Index one personal Signal (design/118): email, Slack, GitHub, Android/desktop notif,
+  // Web Watcher event, etc. Scoped by personId (`signals/<personId>/<id>`) so
+  // recordVisibleTo strictly isolates each person's private context.
+  putSignal(personId, signal) {
+    if (this.held) { this.held.push(['putSignal', [...arguments]]); return false; }
+    if (!signal || !signal.id) return false;
+    const owner = String(personId || 'owner');
+    const src = `signal:${owner}:${signal.id}`;
+    const cls = signal.classification || {};
+    const project = (Array.isArray(signal.projects) && signal.projects[0]) || cls.project || null;
+    const stamp = `${SCHEMA_VERSION}:${signal.ts || ''}:${project || ''}:${cls.kind || ''}:${(signal.body || '').length}`;
+    if (this.hasCurrent(src, stamp)) return false;
+    const file = `signals/${owner}/${signal.id}`;
+    const header = [
+      `[${signal.source}${signal.account ? ' · ' + signal.account : ''}]`,
+      signal.channel || '',
+      signal.sender ? 'from ' + signal.sender : '',
+      cls.kind && cls.kind !== 'unclassified' ? `(${cls.kind})` : '',
+    ].filter(Boolean).join(' ');
+    const text = [
+      signal.title || '',
+      header,
+      cls.summary ? 'Summary: ' + cls.summary : '',
+      signal.body || '',
+    ].filter(Boolean).join('\n').slice(0, UNIT_TEXT_CAP);
+    this.db.exec('BEGIN');
+    try {
+      this._removeSrc(src);
+      this._add({
+        src,
+        kind: 'signal',
+        file,
+        role: signal.trust === 'self' ? 'user' : 'assistant',
+        ts: signal.ts || null,
+        project,
+        source: signal.source || null,
+        title: `${signal.source}: ${signal.title || signal.id}`,
+        text,
+      });
+      this._putSig.run(src, stamp);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return true;
+  }
+
+  removeSignal(personId, id) { this.removeSrc(`signal:${String(personId || 'owner')}:${id}`); }
+
+  // Index a handwritten (.ink.svg) note's recognized text and typed blocks.
+  // Scoped by personId (`ink/<personId>/<absPath>`) so recordVisibleTo enforces privacy.
+  putInkNote(personId, absPath, { title = '', text = '', project = null, updatedAt = null, sig = '' } = {}) {
+    if (this.held) { this.held.push(['putInkNote', [...arguments]]); return false; }
+    const owner = String(personId || 'owner');
+    const cleanText = String(text || '').trim();
+    const src = `ink:${owner}:${absPath}`;
+    if (!cleanText) {
+      this.removeSrc(src);
+      return false;
+    }
+    const stamp = sig || `${SCHEMA_VERSION}:${updatedAt || ''}:${cleanText.length}:${title.length}`;
+    if (this.hasCurrent(src, stamp)) return false;
+    const file = `ink/${owner}/${absPath}`;
+    const docTitle = String(title || '').trim() || path.basename(absPath, '.ink.svg');
+    const ts = updatedAt ? (typeof updatedAt === 'number' ? tsFromMs(updatedAt) : String(updatedAt)) : null;
+    this.db.exec('BEGIN');
+    try {
+      this._removeSrc(src);
+      for (const sec of mdSections(cleanText)) {
+        const secTitle = sec.heading && sec.heading !== docTitle ? docTitle + ' › ' + sec.heading : docTitle;
+        this._add({ src, kind: 'ink', file, ts, project: project || null, title: secTitle, text: sec.text });
+      }
+      this._putSig.run(src, stamp);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return true;
+  }
+
+  removeInkNote(personId, absPath) { this.removeSrc(`ink:${String(personId || 'owner')}:${absPath}`); }
 
   // All stored source signatures with a prefix ('conv:' or 'md:').
   listSrcs(prefix) {
@@ -338,6 +478,19 @@ class SearchIndex {
   // and the tests' way in.
   search(rawQ, opts = {}) { return searchDb(this.db, rawQ, opts); }
   sizes(srcs) { return sourceSizes(this.db, srcs); }
+  touchedPathsByProject(project) { return touchedPathsByProjectDb(this.db, project); }
+}
+
+function touchedPathsByProjectDb(db, project) {
+  const out = new Map();
+  if (!db || !project) return out;
+  const rows = db.prepare("SELECT DISTINCT key, path FROM units WHERE project = ? AND key IS NOT NULL AND path IS NOT NULL AND path != ''").all(project);
+  for (const r of rows) {
+    let list = out.get(r.key);
+    if (!list) { list = []; out.set(r.key, list); }
+    list.push(r.path);
+  }
+  return out;
 }
 
 
@@ -414,8 +567,38 @@ function searchDb(db, rawQ, opts = {}) {
     where.push('(u.project = ?' + (docs ? ' OR ' + docs.sql : '') + ')');
     args.push(f.project, ...(docs ? docs.args : []));
   }
+  // Area scope (either from `area:...` in query or explicit `opts.areaScope`).
+  if (opts.areaScope) {
+    const areaParts = [];
+    const areaArgs = [];
+    const keys = Array.isArray(opts.areaScope.keys) ? opts.areaScope.keys.filter(Boolean) : [];
+    if (keys.length) {
+      areaParts.push('u.key IN (SELECT value FROM json_each(?))');
+      areaArgs.push(JSON.stringify(keys));
+    }
+    const docs = docsMatch(opts.areaScope.docs);
+    if (docs) {
+      areaParts.push(docs.sql);
+      areaArgs.push(...docs.args);
+    }
+    const pathPrefixes = Array.isArray(opts.areaScope.pathPrefixes) ? opts.areaScope.pathPrefixes.filter(Boolean) : [];
+    for (const pp of pathPrefixes) {
+      areaParts.push("(u.path IS NOT NULL AND u.path LIKE '%' || ? || '%')");
+      areaArgs.push(pp);
+    }
+    if (areaParts.length) {
+      where.push('(' + areaParts.join(' OR ') + ')');
+      args.push(...areaArgs);
+    } else {
+      return { total: 0, totalCapped: false, groupCount: 0, kindCounts: {}, groups: [] };
+    }
+  }
   if (f.role) { where.push('u.role = ?'); args.push(f.role); }
   if (f.source) { where.push('u.source = ?'); args.push(f.source); }
+  if (f.speaker) {
+    where.push("u.kind = 'meeting' AND (lower(coalesce(u.source, '')) LIKE '%' || lower(?) || '%' OR lower(u.text) LIKE '%' || lower(?) || '%')");
+    args.push(f.speaker, f.speaker);
+  }
   if (f.type) {
     if (f.type === 'conversation') where.push("u.kind IN ('title','message')");
     else { where.push('u.kind = ?'); args.push(f.type); }
@@ -431,7 +614,29 @@ function searchDb(db, rawQ, opts = {}) {
   }
   if (f.after) { where.push('u.ts >= ?'); args.push(f.after); }
   if (f.before) { where.push('u.ts <= ?'); args.push(f.before); }
-  if (f.path) { where.push("u.path LIKE '%' || ? || '%'"); args.push(f.path); }
+  if (f.path) {
+    const aliasSet = new Set([f.path]);
+    const wantNorm = String(f.path).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (Array.isArray(opts.pathAliases) && opts.pathAliases.length) {
+      for (const a of opts.pathAliases) {
+        if (typeof a === 'string' && a) {
+          aliasSet.add(a);
+        } else if (a && typeof a === 'object' && a.root) {
+          const root = String(a.root).replace(/\\/g, '/').replace(/\/+$/, '');
+          const mountRel = String(a.mountRel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          if (mountRel && (wantNorm === mountRel || wantNorm.startsWith(mountRel + '/'))) {
+            const tail = wantNorm === mountRel ? '' : wantNorm.slice(mountRel.length + 1);
+            aliasSet.add(tail ? root + '/' + tail : root);
+          } else if (!mountRel && wantNorm) {
+            aliasSet.add(root + '/' + wantNorm);
+          }
+        }
+      }
+    }
+    const aliases = [...aliasSet];
+    where.push('(' + aliases.map(() => "u.path LIKE '%' || ? || '%'").join(' OR ') + ')');
+    args.push(...aliases);
+  }
   const cond = where.join(' AND ');
   let rows, counted, ranking = 'relevance';
   try {
@@ -540,7 +745,7 @@ function sourceSizes(db, srcs) {
   const marks = list.map(() => '?').join(',');
   for (const r of db.prepare(
     `SELECT src, count(*) AS n, sum(length(text)) AS chars FROM units
-     WHERE src IN (${marks}) AND ((kind = 'message' AND role IN ('user','assistant') AND off = 0) OR kind IN ('memory','note','epic'))
+     WHERE src IN (${marks}) AND ((kind = 'message' AND role IN ('user','assistant') AND off = 0) OR kind IN ('memory','note','epic','meeting','signal','ink'))
      GROUP BY src`).all(...list)) out[r.src] = { units: r.n, chars: r.chars || 0 };
   return out;
 }

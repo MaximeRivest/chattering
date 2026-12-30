@@ -40,7 +40,7 @@ const inkPixels = `(()=>{const c=document.querySelector('.ink-layer'),d=c.getCon
 
 test('moving pens are drawn before lift, never saved as fragments; cancellations and disconnects leave no preview', { timeout: 35000 }, async t => {
   const b = await viewerBrowser(t), pen = b.evaluate, desk = await otherScreen(b);
-  const file = await pen(`InkNotes.create('')`);
+  const file = await pen(`InkNotes.create('', { layout: 'pages' })`);
   await until(() => pen(`$('inkConnection').textContent==='Live · 1'`), 'first window joined');
   assert.equal(await pen(`InkNotes.current.live.streaming`), false, 'no motion sent when alone');
   await desk(`openLiveFile(${JSON.stringify(file)}, {})`);
@@ -72,10 +72,62 @@ test('moving pens are drawn before lift, never saved as fragments; cancellations
   assert.deepEqual(b.exceptions, []);
 });
 
+// Deliver a whole burst in one browser task. Real sockets above test the
+// transport; here no timer or network timing can split the burst across frames.
+for (const layout of ['canvas', 'pages']) test(`${layout}: preview paints at display cadence and a final edit supersedes queued motion`, async t => {
+  const b = await viewerBrowser(t), run = b.evaluate;
+  await run(`InkNotes.create('', { layout: '${layout}' })`);
+  await b.until(`${ready} && InkNotes.current.pages[0].backed`, 'drawing surface ready');
+  const result = await run(`(async () => {
+    const v = InkNotes.current, page = v.pages[0];
+    if (!v.remoteBoard) document.documentElement.dataset.themeMode = 'binary';
+    const receive = m => v.live.socket.onmessage({ data: JSON.stringify(m) });
+    const wet = (source, x, start = false) => receive({ type: 'wet', source, start, page: 0,
+      pts: [x, 100, .4, x + 10, 110, .6, x + 20, 100, .5], w: 4, pen: 'ballpoint', color: '' });
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const proto = CanvasRenderingContext2D.prototype, stroke = proto.stroke;
+    let segments = 0;
+    proto.stroke = function (...args) {
+      if (this.canvas.matches('.ink-remote-board, .ink-remote')) segments++;
+      return stroke.apply(this, args);
+    };
+    try {
+      wet(1, 100, true);
+      const ticket = v.remoteRaf;
+      const layer = v.remoteBoard || page.el.querySelector('.ink-remote');
+      const hint = c => c.getContext('2d').getContextAttributes().willReadFrequently;
+      const software = [hint(layer), hint(page.canvas), hint(v.canvas)];
+      wet(1, 120); wet(2, 300, true); wet(1, 140);
+      receive({ type: 'dry', source: 2 });
+      const before = { segments, oneFrame: !!ticket && ticket === v.remoteRaf };
+      await frame();
+      const first = [segments, v.remoteCursors.get(1)?.x, v.remoteCursors.has(2)];
+      // A new down replaces the unpainted end of the previous preview.
+      wet(1, 160); wet(1, 400, true); wet(1, 420);
+      await frame();
+      const next = segments;
+      wet(1, 440);
+      receive({ type: 'edit', source: 1, delta: { page: 0, add: [{ value: {
+        pts: [400,100,.4,460,100,.5], w: 4, pen: 'ballpoint', color: '', t0: 123, dur: 50 } }] } });
+      await frame();
+      return { software, before, first, next, final: segments, finishedLines: v.note.pages[0].strokes.length,
+        stale: !!v.root.querySelector('.ink-remote-board[data-wet], .ink-remote:not([hidden]), .ink-cursor-layer') };
+    } finally { proto.stroke = stroke; }
+  })()`);
+  assert.deepEqual(result.software, [true, false, false], 'only incoming preview requests software drawing');
+  assert.deepEqual(result.before, { segments: 0, oneFrame: true });
+  assert.deepEqual(result.first, [6, 160, false], 'all three batches and their last tip, but not the cancelled pen');
+  assert.equal(result.next, 10, 'only the two batches of the replacement stroke');
+  assert.equal(result.final, 10, 'no stale preview replay after the finished line');
+  assert.equal(result.finishedLines, 1);
+  assert.equal(result.stale, false);
+  assert.deepEqual(b.exceptions, []);
+});
+
 test('finished lines reach an already visible note before saving; late joins, undo, two pens, erasure and reconnect', { timeout: 60000 }, async t => {
   const b = await viewerBrowser(t, { env: { CHATTERING_NO_LEDGER: '1' } });
   const pen = b.evaluate, desk = await otherScreen(b);
-  const file = await pen(`InkNotes.create('')`);
+  const file = await pen(`InkNotes.create('', { layout: 'pages' })`);
   const disk = () => F.parse(fs.readFileSync(file, 'utf8'));
   const open = `openLiveFile(${JSON.stringify(file)}, {})`;
   await desk(open);
@@ -134,7 +186,7 @@ test('finished lines reach an already visible note before saving; late joins, un
   assert.equal(await desk(`InkFormat.serialize(InkNotes.current.note)`), fs.readFileSync(file, 'utf8'));
   await desk(`$('inkUndo').click()`);
   await until(() => pen(`!document.querySelector('.ink-typed text') && ${count}===5`), 'the desk can undo its own text after rejoining, not the other pen');
-  await desk(`window.old=InkNotes.current.live.socket;InkNotes.create('')`);
+  await desk(`window.old=InkNotes.current.live.socket;InkNotes.create('', { layout: 'pages' })`);
   await until(() => desk(`${ready} && old.readyState===3`), 'old connection closed');
   await pen(line(.30));
   await wait(150);
@@ -145,7 +197,7 @@ test('finished lines reach an already visible note before saving; late joins, un
 test('a stale page recovers missing scripts; a legacy tablet can opt into the browser pen; an old save-only writer is identified', { timeout: 30000 }, async t => {
   const b = await viewerBrowser(t), pen = b.evaluate, desk = await otherScreen(b);
   await pen(`delete window.InkLive; delete window.InkChanges; window.ChatteringInk={setRegion(){},setHoles(){},setErase(){},setEnabled(x){this.on=x}};true`);
-  const file = await pen(`InkNotes.create('')`);
+  const file = await pen(`InkNotes.create('', { layout: 'pages' })`);
   await until(() => pen(`${ready} && ChatteringInk.on`), 'the missing stream scripts loaded and the tablet keeps fast ink by default');
   await desk(`openLiveFile(${JSON.stringify(file)}, {})`);
   await until(() => pen(`$('inkConnection').textContent==='Live · 2'`), 'connected');
@@ -170,7 +222,7 @@ test('a stale page recovers missing scripts; a legacy tablet can opt into the br
 test('local drafts replay an offline erase and add after closing, preserving new work on the other screen', { timeout: 30000 }, async t => {
   const b = await viewerBrowser(t);
   const pen = b.evaluate, desk = await otherScreen(b);
-  const file = await pen(`InkNotes.create('')`);
+  const file = await pen(`InkNotes.create('', { layout: 'pages' })`);
   const open = `openLiveFile(${JSON.stringify(file)}, {})`;
   await desk(open);
   await until(async () => await pen(ready) && await desk(ready), 'connected');
@@ -229,7 +281,7 @@ test('guest streams follow the same project permissions as reading and saving th
 test('edits made without a socket use the same ordered save; old deliveries never resurrect erased strokes', { timeout: 45000 }, async t => {
   const b = await viewerBrowser(t);
   const pen = b.evaluate, desk = await otherScreen(b);
-  const file = await pen(`InkNotes.create('')`);
+  const file = await pen(`InkNotes.create('', { layout: 'pages' })`);
   await desk(`openLiveFile(${JSON.stringify(file)}, {})`);
   await until(async () => (await pen(ready)) && await desk(ready), 'both connected');
   await pen(`window.realSocket=WebSocket;window.WebSocket=class{constructor(){throw Error('offline')}};InkNotes.current.live.socket.close()`);

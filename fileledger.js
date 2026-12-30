@@ -43,6 +43,27 @@ const CHARS_PER_LINE = 40;
 const DOC_EXT = /\.(md|markdown|qmd|rmd|mdx|txt|rst|org|tex|ipynb)$/i;
 function fileKind(p) { return DOC_EXT.test(String(p || '')) ? 'docs' : 'code'; }
 
+// Default high-volume generated/log noise filter for file ledger & watcher.
+// Extra per-repo glob/prefix patterns may be supplied via `extraPatterns`.
+const DEFAULT_NOISE_RE = /(?:^|\/)(?:[^/]+\.log(?:\.\d+)?$|[^/]*-automated-do-not-edit(?:\.[^/]+)?(?:\/|$)|(?:\.next|node_modules|__pycache__|\.turbo|\.cache)(?:\/|$)|(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|next-env\.d\.ts|\.tsbuildinfo)$)/i;
+function globMatchSimple(rel, pat) {
+  const s = String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const p = String(pat || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!p) return false;
+  const esc = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*');
+  try { return new RegExp('^' + esc + '(?:$|/)', 'i').test(s); } catch { return false; }
+}
+function isNoisePath(absOrRel, extraPatterns = []) {
+  const s = String(absOrRel || '').replace(/\\/g, '/');
+  if (DEFAULT_NOISE_RE.test(s)) return true;
+  if (Array.isArray(extraPatterns) && extraPatterns.length) {
+    for (const pat of extraPatterns) {
+      if (globMatchSimple(s, pat)) return true;
+    }
+  }
+  return false;
+}
+
 function magnitudeOf(ev) {
   if (Number.isFinite(ev.chars) && ev.chars !== null) return { value: Math.max(1, Math.abs(ev.chars)), approx: false };
   const lines = (Number(ev.added) || 0) + (Number(ev.removed) || 0);
@@ -166,15 +187,25 @@ class FileLedger {
     }
     // Who made a human edit (users.js id). Added as a nullable column so
     // an existing ledger keeps its rows: editor saves are not rebuildable.
-    if (!this.db.prepare('PRAGMA table_info(file_events)').all().some(c => c.name === 'user_id')) {
+    const cols = new Set(this.db.prepare('PRAGMA table_info(file_events)').all().map(c => c.name));
+    if (!cols.has('user_id')) {
       this.db.exec('ALTER TABLE file_events ADD COLUMN user_id TEXT');
     }
+    // Worktree-unified repo identity: (repo_id, repo_rel) joins edits made to
+    // the same logical file across linked worktrees of one repository.
+    if (!cols.has('repo_id')) {
+      this.db.exec("ALTER TABLE file_events ADD COLUMN repo_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.has('repo_rel')) {
+      this.db.exec("ALTER TABLE file_events ADD COLUMN repo_rel TEXT NOT NULL DEFAULT ''");
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS file_events_repo_rel_ts ON file_events(repo_id, repo_rel, ts)');
     this._groupCache = new Map();
     this._projectVersion = new Map();
     this.stmts = {
-      put: this.db.prepare(`INSERT INTO file_events (id, ts, path, repo_root, project, producer, actor, outcome, added, removed, chars, sha_after, conv_key, call_id, commit_hash, input, src_version, user_id)
-        VALUES (@id, @ts, @path, @repo_root, @project, @producer, @actor, @outcome, @added, @removed, @chars, @sha_after, @conv_key, @call_id, @commit_hash, @input, @src_version, @user_id)
-        ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, path=excluded.path, repo_root=excluded.repo_root, project=excluded.project, producer=excluded.producer, actor=excluded.actor, outcome=excluded.outcome, added=excluded.added, removed=excluded.removed, chars=excluded.chars, sha_after=excluded.sha_after, conv_key=excluded.conv_key, call_id=excluded.call_id, commit_hash=excluded.commit_hash, input=excluded.input, src_version=excluded.src_version, user_id=excluded.user_id`),
+      put: this.db.prepare(`INSERT INTO file_events (id, ts, path, repo_root, repo_id, repo_rel, project, producer, actor, outcome, added, removed, chars, sha_after, conv_key, call_id, commit_hash, input, src_version, user_id)
+        VALUES (@id, @ts, @path, @repo_root, @repo_id, @repo_rel, @project, @producer, @actor, @outcome, @added, @removed, @chars, @sha_after, @conv_key, @call_id, @commit_hash, @input, @src_version, @user_id)
+        ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, path=excluded.path, repo_root=excluded.repo_root, repo_id=CASE WHEN excluded.repo_id != '' THEN excluded.repo_id ELSE file_events.repo_id END, repo_rel=CASE WHEN excluded.repo_rel != '' THEN excluded.repo_rel ELSE file_events.repo_rel END, project=excluded.project, producer=excluded.producer, actor=excluded.actor, outcome=excluded.outcome, added=excluded.added, removed=excluded.removed, chars=excluded.chars, sha_after=excluded.sha_after, conv_key=excluded.conv_key, call_id=excluded.call_id, commit_hash=excluded.commit_hash, input=excluded.input, src_version=excluded.src_version, user_id=excluded.user_id`),
       near: this.db.prepare(`SELECT id FROM file_events WHERE path = ? AND ts BETWEEN ? AND ? AND actor IN ('ai','human') LIMIT 1`),
       dropWatchNear: this.db.prepare(`DELETE FROM file_events WHERE path = ? AND producer = 'watch' AND ts BETWEEN ? AND ?`),
       convVersion: this.db.prepare('SELECT src_version FROM file_events WHERE conv_key = ? LIMIT 1'),
@@ -186,14 +217,17 @@ class FileLedger {
       projectsIn: this.db.prepare(`SELECT project, MAX(ts) AS ts FROM file_events WHERE ts BETWEEN ? AND ? GROUP BY project`),
       windowProject: this.db.prepare(`SELECT * FROM file_events WHERE project = ? AND ts BETWEEN ? AND ? ORDER BY ts`),
       byPath: this.db.prepare('SELECT * FROM file_events WHERE path = ? ORDER BY ts'),
+      byRepoRel: this.db.prepare('SELECT * FROM file_events WHERE (repo_id = ? AND repo_rel = ?) OR path = ? ORDER BY ts'),
       byProject: this.db.prepare('SELECT * FROM file_events WHERE project = ? ORDER BY ts'),
       recentPath: this.db.prepare('SELECT * FROM file_events WHERE path = ? AND ts >= ? ORDER BY ts'),
+      recentRepoRel: this.db.prepare('SELECT * FROM file_events WHERE ((repo_id = ? AND repo_rel = ?) OR path = ?) AND ts >= ? ORDER BY ts'),
       projects: this.db.prepare('SELECT DISTINCT project FROM file_events'),
       remap: this.db.prepare('UPDATE file_events SET project = ? WHERE project = ?'),
       count: this.db.prepare('SELECT COUNT(*) AS n FROM file_events'),
       latestByProject: this.db.prepare('SELECT project, MAX(ts) AS ts FROM file_events GROUP BY project'),
       paths: this.db.prepare('SELECT DISTINCT path FROM file_events WHERE project = ?'),
       convPaths: this.db.prepare('SELECT DISTINCT path FROM file_events WHERE conv_key = ?'),
+      convPathsByProject: this.db.prepare("SELECT DISTINCT conv_key, path FROM file_events WHERE project = ? AND conv_key IS NOT NULL AND conv_key != '' AND outcome <> 'failed'"),
     };
   }
 
@@ -318,17 +352,39 @@ class FileLedger {
     return { project: name, latest, rows: list.slice(0, capPerProject), more: Math.max(0, list.length - capPerProject), files: list.length, outside: dropped };
   }
 
-  // One file: every session and commit, newest first.
-  touched(p, { limit = 200 } = {}) {
-    const rows = this.stmts.byPath.all(path.resolve(p));
+  // One file: every session and commit, newest first. When repoId + repoRel
+  // are supplied, joins edits made across all linked worktrees of that repo.
+  touched(p, { limit = 200, repoId = '', repoRel = '' } = {}) {
+    const absPath = path.resolve(p);
+    const rows = (repoId && repoRel)
+      ? this.stmts.byRepoRel.all(String(repoId), String(repoRel), absPath)
+      : this.stmts.byPath.all(absPath);
     const { sessions, commits } = groupSessions(rows);
     sessions.sort((a, b) => b.end - a.end);
     commits.sort((a, b) => b.ts - a.ts);
-    return { path: path.resolve(p), sessions: sessions.slice(0, limit), commits: commits.slice(0, limit), events: rows.length };
+    return { path: absPath, sessions: sessions.slice(0, limit), commits: commits.slice(0, limit), events: rows.length };
+  }
+
+  // All distinct touched file paths grouped by conversation key for one project
+  // (used by area membership & area suggestion queries).
+  conversationPathsByProject(project) {
+    const out = new Map();
+    if (!project) return out;
+    for (const r of this.stmts.convPathsByProject.all(project)) {
+      let list = out.get(r.conv_key);
+      if (!list) { list = []; out.set(r.conv_key, list); }
+      list.push(r.path);
+    }
+    return out;
   }
 
   // Recent raw events for one file (the composer bundle, the tree badges).
-  recent(p, sinceMs) { return this.stmts.recentPath.all(path.resolve(p), sinceMs); }
+  recent(p, sinceMs, { repoId = '', repoRel = '' } = {}) {
+    const absPath = path.resolve(p);
+    return (repoId && repoRel)
+      ? this.stmts.recentRepoRel.all(String(repoId), String(repoRel), absPath, sinceMs)
+      : this.stmts.recentPath.all(absPath, sinceMs);
+  }
 
   // Activity summary for one file since a time: the 24 h badge.
   activitySince(p, sinceMs) {
@@ -372,9 +428,17 @@ function normalizeEvent(raw) {
   if (!producer) return null;
   const actor = ACTORS.has(raw.actor) ? raw.actor
     : producer.startsWith('ai-') ? 'ai' : producer.startsWith('editor-') ? 'human' : producer === 'git-commit' ? 'git' : 'external';
+  const resolved = path.resolve(String(raw.path));
+  const repoRoot = raw.repo_root ? String(raw.repo_root) : '';
+  const repoId = raw.repo_id ? String(raw.repo_id) : '';
+  let repoRel = raw.repo_rel ? String(raw.repo_rel).replace(/\\/g, '/').replace(/^\/+/, '') : '';
+  if (!repoRel && repoRoot) {
+    const rr = path.resolve(repoRoot);
+    if (resolved.startsWith(rr + path.sep)) repoRel = path.relative(rr, resolved).split(path.sep).join('/');
+  }
   return {
-    id: String(raw.id), ts: Math.round(ts), path: path.resolve(String(raw.path)),
-    repo_root: raw.repo_root ? String(raw.repo_root) : '', project: raw.project ? String(raw.project) : '',
+    id: String(raw.id), ts: Math.round(ts), path: resolved,
+    repo_root: repoRoot, repo_id: repoId, repo_rel: repoRel, project: raw.project ? String(raw.project) : '',
     producer, actor, outcome: OUTCOMES.has(raw.outcome) ? raw.outcome : 'applied',
     added: Number(raw.added) || 0, removed: Number(raw.removed) || 0,
     chars: Number.isFinite(Number(raw.chars)) && raw.chars !== null && raw.chars !== undefined ? Math.round(Number(raw.chars)) : null,
@@ -390,7 +454,7 @@ function normalizeEvent(raw) {
 
 // Turn one mined transcript diff event (server.js makeDiffEvent shape)
 // into a ledger row. Shell mutations carry no text: lines and chars stay 0.
-function fromDiffEvent(ev, { repoRoot = '', project = '' } = {}) {
+function fromDiffEvent(ev, { repoRoot = '', repoId = '', project = '' } = {}) {
   const ts = Date.parse(ev.ts || '');
   if (!Number.isFinite(ts)) return null;
   const producer = ev.kind === 'write' ? 'ai-write' : ev.kind === 'shell' ? 'ai-shell' : 'ai-edit';
@@ -398,7 +462,7 @@ function fromDiffEvent(ev, { repoRoot = '', project = '' } = {}) {
   const oldChars = Number(stats.oldChars) || 0, newChars = Number(stats.newChars) || 0;
   const hasText = ev.kind !== 'shell' && (ev.oldText != null || ev.newText != null);
   return {
-    id: 'ai:' + ev.id, ts, path: ev.path, repo_root: repoRoot, project: project || ev.project || '',
+    id: 'ai:' + ev.id, ts, path: ev.path, repo_root: repoRoot, repo_id: repoId, project: project || ev.project || '',
     producer, actor: 'ai',
     outcome: ev.outcome === 'failed' ? 'failed' : ev.outcome === 'applied' ? 'applied' : 'attempted',
     added: ev.kind === 'write' ? Number(stats.newLines) || 0 : Number(stats.newLines) || 0,
@@ -417,6 +481,6 @@ function openFileLedger(dbPath) {
 }
 
 module.exports = {
-  openFileLedger, FileLedger, groupSessions, fromDiffEvent, normalizeEvent, fileKind, magnitudeOf,
+  openFileLedger, FileLedger, groupSessions, fromDiffEvent, normalizeEvent, fileKind, magnitudeOf, isNoisePath,
   SESSION_GAP_MS, DEDUPE_BEFORE_MS, DEDUPE_AFTER_MS, CHARS_PER_LINE,
 };

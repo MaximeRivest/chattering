@@ -62,6 +62,289 @@ function relInArea(rel, areaRel) {
   return rel === areaRel || String(rel || '').startsWith(areaRel + '/');
 }
 
+// All normalized path prefixes owned by an area (its primary rel plus any
+// extra `paths` declared for split/multi-folder monorepo features).
+function areaPathsOf(rel, rec = null) {
+  const out = [];
+  const add = raw => {
+    const n = normalizeAreaRel(raw);
+    if (n && !out.includes(n)) out.push(n);
+  };
+  add(rel);
+  if (rec && Array.isArray(rec.paths)) {
+    for (const p of rec.paths) add(p);
+  }
+  return out;
+}
+
+// Does a project-relative path match any of the area's path prefixes?
+function relMatchesArea(rel, areaRel, rec = null) {
+  const r = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!r) return false;
+  for (const prefix of areaPathsOf(areaRel, rec)) {
+    if (relInArea(r, prefix)) return true;
+  }
+  return false;
+}
+
+// Deepest matching declared area across single-path and multi-path areas.
+// `declared` is { [areaRel]: { paths?, title?, ... } } or string[].
+function deepestAreaForRel(rel, declared) {
+  const r = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!r) return null;
+  if (Array.isArray(declared)) return deepestAreaOf(r, declared);
+  let bestArea = null;
+  let bestLen = -1;
+  for (const [areaRel, rec] of Object.entries(declared || {})) {
+    for (const prefix of areaPathsOf(areaRel, rec)) {
+      if (!relInArea(r, prefix)) continue;
+      if (prefix.length > bestLen) {
+        bestLen = prefix.length;
+        bestArea = areaRel;
+      }
+    }
+  }
+  return bestArea;
+}
+
+function cleanAbs(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+// Map any physical path (in the main project folder OR in a linked git
+// worktree mounted elsewhere, e.g. /mnt/fast/bigspin/quiver-design/quiver/a.ts)
+// to a canonical project-relative path (e.g. "bigspin-app/quiver/a.ts").
+function normalizePathInProject(absPath, { projectRoot = null, repoMounts = [] } = {}) {
+  const c = cleanAbs(absPath);
+  if (!c) return '';
+  if (Array.isArray(repoMounts) && repoMounts.length) {
+    // Check deepest matching mount root first.
+    let bestMount = null;
+    for (const m of repoMounts) {
+      if (!m || !m.root) continue;
+      const mr = cleanAbs(m.root);
+      if (!mr) continue;
+      if (c === mr || c.startsWith(mr + '/')) {
+        if (!bestMount || mr.length > bestMount.mr.length) {
+          bestMount = { mr, mountRel: normalizeAreaRel(m.mountRel || '') };
+        }
+      }
+    }
+    if (bestMount) {
+      const tail = c.length > bestMount.mr.length ? c.slice(bestMount.mr.length + 1) : '';
+      if (bestMount.mountRel && tail) return bestMount.mountRel + '/' + tail;
+      return bestMount.mountRel || tail;
+    }
+  }
+  if (projectRoot) {
+    const pr = cleanAbs(projectRoot);
+    if (pr && c === pr) return '';
+    if (pr && c.startsWith(pr + '/')) return c.slice(pr.length + 1);
+  }
+  return relOfCwd(c);
+}
+
+// Determine which declared areas a conversation belongs to, combining:
+//   1. Explicit focusArea on the conversation (always primary),
+//   2. Worktree-normalized cwd inside an area's paths,
+//   3. Touched file paths (from files.db / search.db, normalized across worktrees),
+//   4. Explicit sessionIds / linked epicIds overrides on the area record,
+//   5. Explicit excludeSessionIds on the area record.
+function classifyConversationAreas({
+  key = '',
+  cwd = '',
+  touchedPaths = [],
+  explicitArea = null,
+  declared = {},
+  projectRoot = null,
+  repoMounts = [],
+  sessionEpicIds = null,
+  minTouchedHits = 2,
+  minTouchedShare = 0.25,
+} = {}) {
+  const entries = Object.entries(declared || {});
+  if (!entries.length) return { areas: [], primary: null, reasons: {} };
+
+  const excluded = new Set();
+  const memberSet = new Set();
+  const reasons = {};
+  const epicSet = sessionEpicIds instanceof Set ? sessionEpicIds : new Set(Array.isArray(sessionEpicIds) ? sessionEpicIds : []);
+
+  for (const [areaRel, rec] of entries) {
+    const r = rec || {};
+    if (key && Array.isArray(r.excludeSessionIds) && r.excludeSessionIds.includes(key)) {
+      excluded.add(areaRel);
+      continue;
+    }
+    if (key && Array.isArray(r.sessionIds) && r.sessionIds.includes(key)) {
+      memberSet.add(areaRel);
+      reasons[areaRel] = 'pinned';
+    }
+    if (epicSet.size && Array.isArray(r.epicIds) && r.epicIds.some(eid => epicSet.has(eid))) {
+      memberSet.add(areaRel);
+      if (!reasons[areaRel]) reasons[areaRel] = 'epic';
+    }
+  }
+
+  let focusMatch = null;
+  if (explicitArea && Object.prototype.hasOwnProperty.call(declared, explicitArea) && !excluded.has(explicitArea)) {
+    focusMatch = explicitArea;
+    memberSet.add(explicitArea);
+    reasons[explicitArea] = 'focus';
+  }
+
+  let cwdMatch = null;
+  if (cwd) {
+    const normCwd = normalizePathInProject(cwd, { projectRoot, repoMounts });
+    if (normCwd) {
+      // Match all areas containing normCwd, and track deepest as cwdMatch.
+      const hit = deepestAreaForRel(normCwd, declared);
+      if (hit && !excluded.has(hit)) {
+        cwdMatch = hit;
+        memberSet.add(hit);
+        if (!reasons[hit]) reasons[hit] = 'cwd';
+      }
+      for (const [areaRel, rec] of entries) {
+        if (excluded.has(areaRel)) continue;
+        if (relMatchesArea(normCwd, areaRel, rec)) {
+          memberSet.add(areaRel);
+          if (!reasons[areaRel]) reasons[areaRel] = 'cwd';
+        }
+      }
+    }
+  }
+
+  // Count distinct normalized touched files per area.
+  const hitCounts = new Map();
+  let totalNormFiles = 0;
+  if (Array.isArray(touchedPaths) && touchedPaths.length) {
+    const uniqueNorm = new Set();
+    for (const p of touchedPaths) {
+      const norm = normalizePathInProject(p, { projectRoot, repoMounts });
+      if (norm) uniqueNorm.add(norm);
+    }
+    totalNormFiles = uniqueNorm.size;
+    for (const norm of uniqueNorm) {
+      for (const [areaRel, rec] of entries) {
+        if (excluded.has(areaRel)) continue;
+        if (relMatchesArea(norm, areaRel, rec)) {
+          hitCounts.set(areaRel, (hitCounts.get(areaRel) || 0) + 1);
+        }
+      }
+    }
+    for (const [areaRel, count] of hitCounts) {
+      const share = totalNormFiles > 0 ? count / totalNormFiles : 0;
+      if (count >= minTouchedHits || (count >= 1 && share >= minTouchedShare)) {
+        memberSet.add(areaRel);
+        if (!reasons[areaRel]) reasons[areaRel] = 'files';
+      }
+    }
+  }
+
+  let primary = focusMatch || cwdMatch || null;
+  if (!primary && hitCounts.size) {
+    let bestArea = null;
+    let bestCount = 0;
+    for (const [areaRel, count] of hitCounts) {
+      if (!memberSet.has(areaRel)) continue;
+      if (count > bestCount || (count === bestCount && bestArea && areaRel.length > bestArea.length)) {
+        bestCount = count;
+        bestArea = areaRel;
+      }
+    }
+    primary = bestArea;
+  }
+  if (!primary && memberSet.size) {
+    primary = [...memberSet][0];
+  }
+
+  const areas = [...memberSet].sort((a, b) => {
+    if (a === primary) return -1;
+    if (b === primary) return 1;
+    return (hitCounts.get(b) || 0) - (hitCounts.get(a) || 0) || a.localeCompare(b);
+  });
+  return { areas, primary, reasons };
+}
+
+const DEFAULT_AREA_SUGGEST_DENY = new Set([
+  'src', 'lib', 'app', 'public', 'static', 'assets', 'migrations', 'scripts',
+  'test', 'tests', '__tests__', 'tmp', 'temp', 'logs', 'log', 'node_modules',
+  'dist', 'build', 'coverage', 'patches', 'vendor', 'storybook', 'supabase',
+  'eslint-rules', 'artifacts',
+]);
+
+// Suggest opt-in monorepo areas from polyglot package manifests + conversation
+// edit clusters. Pure function; precision over recall.
+function suggestAreas({
+  packages = [],       // [{ rel, markers: string[], git?: boolean }]
+  touchedByRel = null, // Map<rel, Set<convKey> | number>
+  declared = {},
+  dismissed = [],
+  denylist = DEFAULT_AREA_SUGGEST_DENY,
+} = {}) {
+  const declaredRels = Object.keys(declared || {});
+  const dismissedSet = new Set(Array.isArray(dismissed) ? dismissed : []);
+  const candidates = new Map(); // rel -> { rel, markers, git, conversations, reasons }
+
+  const isDenied = rel => {
+    const clean = normalizeAreaRel(rel);
+    if (!clean) return true;
+    const parts = clean.split('/');
+    const leaf = parts[parts.length - 1].toLowerCase();
+    if (denylist.has(leaf)) return true;
+    if (leaf.includes('automated-do-not-edit') || leaf.startsWith('.')) return true;
+    if (declaredRels.includes(clean)) return true;
+    if (dismissedSet.has(clean)) return true;
+    // Skip if already covered by an existing area's extra paths.
+    for (const [aRel, rec] of Object.entries(declared || {})) {
+      if (areaPathsOf(aRel, rec).includes(clean)) return true;
+    }
+    return false;
+  };
+
+  for (const pkg of Array.isArray(packages) ? packages : []) {
+    const rel = normalizeAreaRel(pkg && pkg.rel);
+    if (!rel || isDenied(rel)) continue;
+    const markers = Array.isArray(pkg.markers) ? pkg.markers : [];
+    const reasons = [];
+    if (pkg.git) reasons.push('git repo');
+    if (markers.length) reasons.push(markers.slice(0, 3).join(', '));
+    candidates.set(rel, {
+      rel,
+      git: !!pkg.git,
+      markers,
+      conversations: 0,
+      reasons,
+    });
+  }
+
+  if (touchedByRel) {
+    const iter = touchedByRel instanceof Map ? touchedByRel.entries() : Object.entries(touchedByRel);
+    for (const [rawRel, val] of iter) {
+      const rel = normalizeAreaRel(rawRel);
+      if (!rel || isDenied(rel)) continue;
+      const count = val instanceof Set ? val.size : Number(val) || 0;
+      if (count < 2 && !candidates.has(rel)) continue;
+      const prev = candidates.get(rel) || { rel, git: false, markers: [], conversations: 0, reasons: [] };
+      prev.conversations = Math.max(prev.conversations, count);
+      if (count >= 2 && !prev.reasons.some(r => r.includes('conversation'))) {
+        prev.reasons.push(`${count} conversations`);
+      }
+      candidates.set(rel, prev);
+    }
+  }
+
+  return [...candidates.values()]
+    .filter(c => c.conversations >= 2 || c.git || c.markers.length > 0)
+    .sort((a, b) =>
+      (b.conversations - a.conversations)
+      || (Number(b.git) - Number(a.git))
+      || (b.markers.length - a.markers.length)
+      || a.rel.localeCompare(b.rel)
+    )
+    .slice(0, 24);
+}
+
 // Filesystem-safe slug for the area memory directory.
 function areaSlug(rel) {
   return String(rel || 'area').toLowerCase().replace(/[^a-z0-9]+/g, '-')
@@ -105,4 +388,18 @@ function folderRows({ found, own, declared, exists = () => false }) {
   return out;
 }
 
-module.exports = { normalizeAreaRel, projectRootOfCwd, relOfCwd, deepestAreaOf, relInArea, areaSlug, folderRows };
+module.exports = {
+  normalizeAreaRel,
+  projectRootOfCwd,
+  relOfCwd,
+  deepestAreaOf,
+  relInArea,
+  areaPathsOf,
+  relMatchesArea,
+  deepestAreaForRel,
+  normalizePathInProject,
+  classifyConversationAreas,
+  suggestAreas,
+  areaSlug,
+  folderRows,
+};

@@ -29,9 +29,13 @@ const settingsLib = require('./settings.js');
 const watchIgnore = require('./watch-ignore.js');
 const snippetsLib = require('./snippets.js');
 const memoryFingerprint = require('./memory-fingerprint.js');
+const memoryPyramid = require('./memory-pyramid.js');
 const { openSearchIndex, SearchIndex, parseQuery } = require('./searchindex.js');
 const foldsLib = require('./projectfolds.js');
 const inkNotes = require('./ink-notes.js');
+const inkFormat = require('./ink-format.js');
+const inkSemantics = require('./ink-semantics.js');
+const inkReader = require('./ink-reader.js');
 const folderIndexLib = require('./folder-index.js');
 const areasLib = require('./areas.js');
 const gitmeta = require('./gitmeta.js');
@@ -39,6 +43,7 @@ const lineDiff = require('./linediff.js');
 const fileMedia = require('./file-media.js');
 const previewAssets = new fileMedia.PreviewAssets();
 const notebookEnv = require('./notebook-env.js');
+const notebookInspector = require('./notebook-inspector.js');
 const fileAsk = require('./file-ask.js');
 const aiCommands = require('./ai-commands.js');
 const aiFeedback = require('./ai-feedback.js');
@@ -562,7 +567,16 @@ function reviewStore(account = null) {
   return out;
 }
 // The store that keeps a conversation's file history: its keeper's.
-const reviewStoreForKey = key => reviewStore(index[key] ? accountOfSource(index[key].source) : null);
+const reviewStoreForKey = key => {
+  let acct = index[key] ? accountOfSource(index[key].source) : null;
+  if (!acct && typeof key === 'string' && key.startsWith('v2:') && v2BridgeInstance) {
+    try {
+      const conv = v2BridgeInstance.notebook.getConversation(key.slice(3));
+      if (conv && conv.ownerAccount) acct = conv.ownerAccount;
+    } catch {}
+  }
+  return reviewStore(acct);
+};
 const reviewStoreForId = id => reviewStore(reviewAccounts.get(String(id || '')) || null);
 const reviewDeliveries = new Map(); // a prepared delivery's token → the account whose store holds it
 // A person on their own account reviews the conversations their account
@@ -574,11 +588,163 @@ function assertReviewAccess(identity, store, key, right = 'see') {
   const mine = ownFilesOf(identity);
   if ((mine ? mine.account : null) !== store.account) throw Object.assign(new Error(store.account ? 'This review is of work done on another person\u2019s account.' : 'Reviews are built from the file history of the account that ran the agent: review the conversations your account keeps (fork one to make it yours).'), { status: 403 });
 }
+// Read-only tool names across all harnesses (never mutate workspace files).
+const V2_READ_ONLY_TOOLS = new Set([
+  'read', 'read_file', 'view_file', 'view_file_outline', 'view_code_item',
+  'grep', 'grep_search', 'find', 'find_by_name', 'glob', 'ls', 'list_dir',
+  'web_search', 'search_web', 'read_url_content', 'web_fetch', 'fetch',
+  'records_search', 'records_show', 'goal_get', 'delegate_agents', 'delegate_status', 'delegate_read',
+  'mcp_read_resource', 'list_resources', 'read_resource', 'todo_read', 'todoread',
+]);
+function ensureV2Indexed(key) {
+  if (typeof key !== 'string' || !key.startsWith('v2:') || index[key]) return;
+  try {
+    const snap = getV2Bridge().notebook.getConversationSnapshot(key.slice(3));
+    if (snap && snap.conversation) syncV2ConversationToIndex(key.slice(3), snap);
+  } catch {}
+}
+function v2NativeSessionFiles(convId) {
+  if (!convId) return [];
+  try {
+    return getV2Bridge().notebook.listNativePathsForConversation(convId);
+  } catch { return []; }
+}
+function v2ConversationStat(key) {
+  const convId = String(key || '').startsWith('v2:') ? key.slice(3) : '';
+  const entry = index[key] || {};
+  let size = Number(entry.totalMessages || 0);
+  let mtimeMs = Number(entry.mtimeMs || 0);
+  try {
+    const b = getV2Bridge();
+    const conv = b.notebook.getConversation(convId);
+    const nodes = b.notebook.getConversationNodes(convId) || [];
+    let toolCount = 0;
+    for (const n of nodes) {
+      if (Array.isArray(n.blocks)) for (const bl of n.blocks) if (bl && bl.kind === 'tool') toolCount += bl.done ? 2 : 1;
+    }
+    size = nodes.length * 1000 + toolCount;
+    const convMs = Date.parse(conv?.updatedAt || '') || 0;
+    if (convMs > mtimeMs) mtimeMs = convMs;
+  } catch {}
+  return { size, mtimeMs };
+}
+function readV2ConversationTools(key) {
+  const convId = String(key || '').startsWith('v2:') ? key.slice(3) : '';
+  if (!convId) return { tools: new Map(), list: [], sessions: [], cwd: '', entry: null };
+  ensureV2Indexed(key);
+  const entry = index[key] || null;
+  let snap = null;
+  try { snap = getV2Bridge().notebook.getConversationSnapshot(convId); } catch {}
+  const conv = snap && snap.conversation;
+  const cwd = (conv && conv.cwd) || (entry && entry.cwd) || '';
+  const nativeFiles = v2NativeSessionFiles(convId);
+  const sessions = [...new Set([key, ...nativeFiles])];
+  const tools = new Map();
+  const list = [];
+  const nodes = Array.isArray(snap && snap.nodes) ? snap.nodes : [];
+  for (const n of nodes) {
+    if (!n || n.kind !== 'assistant') continue;
+    const turnCall = 'turn:' + n.id;
+    const nodeStart = Date.parse(n.createdAt || '') || Date.now();
+    const nodeEnd = Date.parse(n.finishedAt || n.updatedAt || n.createdAt || '') || nodeStart;
+    const blocks = Array.isArray(n.blocks) ? n.blocks : [];
+    let hasTools = false;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!b || b.kind !== 'tool') continue;
+      hasTools = true;
+      const callId = b.callId || `${n.id}:tool:${i}`;
+      const rawName = String(b.name || 'tool');
+      const args = (b.args && typeof b.args === 'object') ? b.args : {};
+      const start = Number(b.startedAt) || nodeStart;
+      const end = Number(b.finishedAt) || (b.done ? nodeEnd : start);
+      const ts = new Date(start).toISOString();
+      const endTs = new Date(end).toISOString();
+      const item = {
+        id: callId,
+        call: callId,
+        name: rawName,
+        args,
+        input: args,
+        ts,
+        endTs,
+        start,
+        end,
+        done: !!b.done || n.status !== 'running',
+        success: !b.isError,
+        isError: !!b.isError,
+        turnCall,
+      };
+      tools.set(callId, item);
+      list.push(item);
+    }
+    if (hasTools || (n.nativeBookmark && (n.nativeBookmark.turnCheckpoint || n.nativeBookmark.checkpoint))) {
+      tools.set(turnCall, {
+        id: turnCall,
+        call: turnCall,
+        name: 'turn',
+        args: {},
+        input: {},
+        ts: new Date(nodeStart).toISOString(),
+        endTs: new Date(nodeEnd).toISOString(),
+        start: nodeStart,
+        end: nodeEnd,
+        done: n.status !== 'running',
+        success: n.status !== 'error',
+        isError: n.status === 'error',
+      });
+    }
+  }
+  return { tools, list, sessions, cwd, entry };
+}
 // The tool steps a review covers, read from the conversation's own file.
 // `all`: every step that could change a file (the built-in readers are left
 // out), for a whole-conversation review (design/79); no 1000-step cap, since
 // the server chose the list.
 async function reviewInput(key, requested, { all = false, family = null, toolsOnly = false } = {}) {
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    if (!all && (!Array.isArray(requested) || !requested.length || requested.length > 1000 || requested.some(c => typeof c !== 'string'))) throw Error('Choose between 1 and 1000 tool steps');
+    const v2 = readV2ConversationTools(key);
+    const readOnly = require('./checkpoint-store.js').READ_ONLY;
+    const isReadOnly = name => {
+      const clean = String(name || '').replace(/^mcp__chattering__/, '');
+      return readOnly.has(clean) || V2_READ_ONLY_TOOLS.has(clean.toLowerCase());
+    };
+    const isShell = name => ['bash', 'shell', 'run_command', 'exec_command', 'shell_command', 'local_shell'].includes(String(name || '').replace(/^mcp__chattering__/, '').toLowerCase());
+    const wanted = new Set(all ? [] : requested);
+    const found = [];
+    const contextTools = [];
+    for (const t of v2.list) {
+      if (all && t.id && !isReadOnly(t.name) && !wanted.has(t.id)) wanted.add(t.id);
+      if (wanted.has(t.id)) found.push(t);
+      if (isShell(t.name)) contextTools.push(t);
+    }
+    // Also match requested synthetic turn:<nodeId> boundary ids cleanly.
+    if (!all) {
+      for (const reqId of requested) {
+        if (found.some(t => t.id === reqId)) continue;
+        const turnEntry = v2.tools.get(reqId);
+        if (turnEntry) found.push(turnEntry);
+      }
+    }
+    if (all && !wanted.size) return null;
+    if (new Set(found.map(c => c.id)).size !== wanted.size) throw Error('Some selected tools are not in this conversation');
+    const boundaryCalls = [...new Set([...wanted, ...found.map(t => t.turnCall).filter(Boolean)])];
+    const rows = await reviewStoreForKey(key).boundaries(v2.sessions, boundaryCalls);
+    const captured = new Set(rows.map(r => r.call));
+    const tools = [...new Map(found.filter(t => t.name !== 'turn' && (captured.has(t.id) || (t.turnCall && captured.has(t.turnCall)) || !isReadOnly(t.name))).map(t => [t.id, t])).values()];
+    if (all && !tools.length) return null;
+    const project = projectNameOf(v2.cwd, key), otherEvents = [];
+    if (toolsOnly) return { key, session: key, sessions: v2.sessions, cwd: v2.cwd, project, tools };
+    const least = xs => xs.reduce((a, b) => (b < a ? b : a), Infinity), most = xs => xs.reduce((a, b) => (b > a ? b : a), -Infinity);
+    const from = rows.length ? least(rows.map(r => r.started)) : least(tools.map(t => Date.parse(t.ts)));
+    const to = rows.length ? most(rows.map(r => r.finished)) : most(tools.map(t => Date.parse(t.endTs || t.ts)));
+    const peers = Object.entries(index).filter(([k, e]) => k !== key && !family?.has(k) && projectNameOf(e.cwd, k) === project && Date.parse(e.lastTs || '') >= from && Date.parse(e.firstTs || '') <= to).slice(0, 80);
+    for (const [k] of peers) {
+      try { otherEvents.push(...(await conversationDiffs(k)).filter(e => e.kind !== 'shell' && e.outcome !== 'failed' && e.outcome !== 'error' && Date.parse(e.ts) >= from && Date.parse(e.ts) <= to).map(e => ({ key: k, path: e.path, ts: e.ts }))); } catch {}
+    }
+    return { key, session: key, sessions: v2.sessions, cwd: v2.cwd, host: 'local', project, tools, contextTools: contextTools.slice(-2000), sourceCalls: [...wanted], calls: tools.map(t => t.id), otherEvents, title: `${tools.length} tool ${tools.length === 1 ? 'step' : 'steps'}` };
+  }
   const { sessionPath, entry } = sessionPathsFor(key);
   if (!all && (!Array.isArray(requested) || !requested.length || requested.length > 1000 || requested.some(c => typeof c !== 'string'))) throw Error('Choose between 1 and 1000 tool steps');
   const wanted = new Set(all ? [] : requested), found = [], contextTools = [], results = new Map();
@@ -620,8 +786,36 @@ async function reviewInput(key, requested, { all = false, family = null, toolsOn
 // review (design/79). Agents are listed parent first, each followed by its
 // own sub-agents in the order they started.
 async function conversationFamily(key) {
-  if (typeof key === 'string' && key.startsWith('v2:') && index[key] && index[key].v2NativeKey && index[index[key].v2NativeKey]) {
-    return conversationFamily(index[key].v2NativeKey);
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    ensureV2Indexed(key);
+    const convId = key.slice(3);
+    const entry = index[key] || {};
+    const rootSessions = [...new Set([key, ...v2NativeSessionFiles(convId)])];
+    const agents = [{ key, session: null, sessions: rootSessions, cwd: entry.cwd || '', title: entry.title || 'This conversation', depth: 0, parent: null }];
+    const warnings = [];
+    try {
+      const graph = getV2Bridge().notebook.getDelegationGraphForConversation(convId);
+      const list = Array.isArray(graph && graph.delegations) ? graph.delegations : [];
+      const idxByConv = new Map([[convId, 0]]);
+      const sorted = [...list].sort((a, b) => Date.parse(a.createdAt || 0) - Date.parse(b.createdAt || 0));
+      for (const d of sorted) {
+        if (!d || !d.childConversationId || idxByConv.has(d.childConversationId)) continue;
+        const childKey = 'v2:' + d.childConversationId;
+        const parentIdx = idxByConv.has(d.parentConversationId) ? idxByConv.get(d.parentConversationId) : 0;
+        idxByConv.set(d.childConversationId, agents.length);
+        agents.push({
+          key: childKey,
+          session: null,
+          sessions: [...new Set([childKey, ...v2NativeSessionFiles(d.childConversationId)])],
+          cwd: d.cwd || entry.cwd || '',
+          title: d.title || (index[childKey] && index[childKey].title) || 'Sub-agent',
+          depth: Number(d.depth || 1),
+          parent: parentIdx,
+          status: d.status || null,
+        });
+      }
+    } catch {}
+    return { agents, warnings, project: projectNameOf(entry.cwd || '', key) };
   }
   const { sessionPath, entry } = sessionPathsFor(key);
   if (!sessionPath) {
@@ -679,6 +873,7 @@ function madeSummaries() {
   madeService ||= require('./made.js').createMade({
     service: reviewServices, family: conversationFamily,
     input: (agent, family) => reviewInput(agent.key, null, { all: true, family }),
+    statAgent: agent => v2ConversationStat(agent.key),
     loaded: () => require('./module-stamps.js').loaded(), appRoot: __dirname, boot: BOOT_AT, delegationRoot: DELEGATION_ROOT,
   });
   return madeService;
@@ -687,21 +882,7 @@ function madeSummaries() {
 // from their file history and their disk; this server hands over the
 // agents and each one's steps.
 async function madeSummaryOf(key) {
-  if (typeof key === 'string' && key.startsWith('v2:') && index[key]) {
-    const nativeKey = index[key].v2NativeKey;
-    if (nativeKey && index[nativeKey]) return madeSummaryOf(nativeKey);
-    return {
-      key,
-      project: projectNameOf(index[key].cwd, key),
-      etag: 'v2-empty-' + (index[key].mtimeMs || 0),
-      files: [],
-      otherFiles: [],
-      commits: [],
-      outputs: [],
-      agents: [],
-      warnings: [],
-    };
-  }
+  ensureV2Indexed(key);
   const store = reviewStoreForKey(key);
   if (!store.mine) return madeSummaries().summary(key);
   const family = await conversationFamily(key);
@@ -719,6 +900,25 @@ let stepChangesService = null;
 // read as the reader (design/106). One service per pair, the hub's own
 // (both the hub) as before.
 const pairStepChanges = new Map();
+function stepChangesSessionInfo(k) {
+  if (typeof k === 'string' && k.startsWith('v2:')) {
+    ensureV2Indexed(k);
+    const convId = k.slice(3);
+    const entry = index[k] || {};
+    let cwd = entry.cwd || '';
+    if (!cwd) {
+      try { cwd = getV2Bridge().notebook.getConversation(convId)?.cwd || ''; } catch {}
+    }
+    return {
+      file: k,
+      nativeFiles: v2NativeSessionFiles(convId),
+      cwd: workFolderOf(cwd, accountOfSource(entry.source)),
+      source: 'v2',
+    };
+  }
+  const { sessionPath, entry } = sessionPathsFor(k);
+  return { file: sessionPath, cwd: entry.cwd || '', source: entry.source };
+}
 function stepChanges(identity = null, key = '') {
   const reader = ownFilesOf(identity);
   const keeper = key ? keeperOf(key) : localActor;
@@ -732,7 +932,8 @@ function stepChanges(identity = null, key = '') {
       svc = { hosts, service: require('./step-changes.js').createStepChanges({
         store: () => store, io, readSession: f => readTranscriptText(f),
         readTools: f => keeper.op('agent.tools', 'agy', f),
-        session: k => { const { sessionPath, entry } = sessionPathsFor(k); return { file: sessionPath, cwd: entry.cwd || '', source: entry.source }; },
+        readV2Tools: k => readV2ConversationTools(k).tools,
+        session: stepChangesSessionInfo,
         recorded: k => conversationDiffs(k),
       }) };
       pairStepChanges.set(id, svc);
@@ -742,7 +943,8 @@ function stepChanges(identity = null, key = '') {
   stepChangesService ||= require('./step-changes.js').createStepChanges({
     store: checkpoints, readSession: f => readTranscriptText(f),
     readTools: f => localActor.op('agent.tools', 'agy', f),
-    session: key => { const { sessionPath, entry } = sessionPathsFor(key); return { file: sessionPath, cwd: entry.cwd || '', source: entry.source }; },
+    readV2Tools: k => readV2ConversationTools(k).tools,
+    session: stepChangesSessionInfo,
     recorded: key => conversationDiffs(key),
     // Other conversations of the project that edited files in that time: a
     // file they edited is theirs, not the step's that ran beside them.
@@ -751,7 +953,7 @@ function stepChanges(identity = null, key = '') {
       const peers = Object.entries(index).filter(([k, e]) => k !== key && projectNameOf(e.cwd, k) === project
         && Date.parse(e.lastTs || '') >= from - 60000 && Date.parse(e.firstTs || '') <= to + 60000).slice(0, 40);
       for (const [k] of peers) {
-        try { out.push(...(await conversationDiffs(k)).filter(e => e.kind !== 'shell' && e.outcome !== 'failed').map(e => ({ path: e.path, ts: e.ts }))); } catch {}
+        try { out.push(...(await conversationDiffs(k)).filter(e => e.kind !== 'shell' && e.outcome !== 'failed' && e.outcome !== 'error').map(e => ({ path: e.path, ts: e.ts }))); } catch {}
       }
       return out;
     },
@@ -768,17 +970,26 @@ function conversationReview(key) {
     const family = new Set(agents.map(a => a.key)), sources = [];
     let next = 0;
     const one = async agent => {
-      const st = await statTranscript(sourceOfPath(agent.session), agent.session);
-      const stat = { size: st.size, mtimeMs: st.mtimeMs };
-      const signature = await service.agentSignature(agent.session, stat);
-      const cached = await service.cachedAgent(agent.session, signature);
+      let stat, cacheSession, sigSessions;
+      if (agent.session) {
+        const st = await statTranscript(sourceOfPath(agent.session), agent.session);
+        stat = { size: st.size, mtimeMs: st.mtimeMs };
+        cacheSession = agent.session;
+        sigSessions = agent.session;
+      } else {
+        stat = v2ConversationStat(agent.key);
+        cacheSession = agent.key;
+        sigSessions = Array.isArray(agent.sessions) && agent.sessions.length ? agent.sessions : agent.key;
+      }
+      const signature = await service.agentSignature(sigSessions, stat);
+      const cached = await service.cachedAgent(cacheSession, signature);
       // A reused review still needs the steps: commits are read afresh.
       const input = await reviewInput(agent.key, null, { all: true, family, toolsOnly: cached !== undefined });
       if (input) sources.push({ agent: agents.indexOf(agent), cwd: input.cwd, tools: input.tools });
       if (cached !== undefined) { agent.review = cached; return; }
       agent.review = input ? (await service.createTask({ ...input, title: agent.title })).id : null;
       if (agent.review) noteReviewAccount(service.account, agent.review);
-      await service.rememberAgent(agent.session, signature, agent.review);
+      await service.rememberAgent(cacheSession, signature, agent.review);
     };
     // A few agents at a time: each review reads saved versions through git.
     await Promise.all(Array.from({ length: Math.min(4, agents.length) }, async () => {
@@ -815,52 +1026,87 @@ function scheduleWorkspaceCheckpoint(cwd, phase) {
     }
   }, 750));
 }
+let lastFileHistoryErrLog = { at: 0, msg: '', suppressed: 0 };
 function observeFileHistory(file, observation) {
   if (!fileArchive) return fileArchiveError || 'File history capture is disabled';
   try {
     const version = fileArchive.observe(file, observation);
     fileArchiveError = '';
     return version.state === 'unavailable' ? version.reason : '';
+  } catch (e) {
+    fileArchiveError = e.message;
+    const now = Date.now();
+    if (e.message !== lastFileHistoryErrLog.msg || now - lastFileHistoryErrLog.at >= 60000) {
+      const extra = lastFileHistoryErrLog.suppressed > 0 ? ` (${lastFileHistoryErrLog.suppressed} similar suppressed)` : '';
+      console.error('File history capture:', e.message + extra);
+      lastFileHistoryErrLog = { at: now, msg: e.message, suppressed: 0 };
+    } else {
+      lastFileHistoryErrLog.suppressed++;
+    }
+    historyMaintenanceSoon({ checkpoints: false, fileArchive: true });
+    return e.message;
   }
-  catch (e) { fileArchiveError = e.message; console.error('File history capture:', e.message); historyMaintenanceSoon(); return e.message; }
 }
 // Saved file history stays within its disk budgets (design/81): compaction,
 // then the oldest history when still needed. Checked a minute after start,
 // every quarter hour, and right away when a store reports it is full. Each
-// check is cheap when there is nothing to do.
+// check is cheap when there is nothing to do, and backs off when protected
+// history fills the budget so a full store never enters a tight retry loop.
 let historyMaintaining = null, historySoon = null;
-function historyMaintenance() {
+let historyMaintFlags = { checkpoints: false, fileArchive: false };
+let fileArchiveOverBudgetAt = 0, checkpointsOverBudgetAt = 0;
+const FULL_HISTORY_BACKOFF_MS = 5 * 60000;
+function historyMaintenance({ checkpoints: runCheckpoints = true, fileArchive: runFileArchive = true, force = false } = {}) {
   if (historyMaintaining || process.env.CHATTERING_CHECKPOINT_MAINTENANCE === '0') return historyMaintaining;
+  const now = Date.now();
+  const doCheckpoints = runCheckpoints && process.env.CHATTERING_NO_CHECKPOINTS !== '1'
+    && (force || !checkpointsOverBudgetAt || now - checkpointsOverBudgetAt >= FULL_HISTORY_BACKOFF_MS);
+  const doFileArchive = runFileArchive && !!fileArchive
+    && (force || !fileArchiveOverBudgetAt || now - fileArchiveOverBudgetAt >= FULL_HISTORY_BACKOFF_MS);
+  if (!doCheckpoints && !doFileArchive) return null;
   historyMaintaining = (async () => {
     let pinned = null;
-    if (process.env.CHATTERING_NO_CHECKPOINTS !== '1') {
+    if (doCheckpoints) {
       try {
         const r = await checkpoints().maintain();
+        if (r && r.protectedOverBudget) checkpointsOverBudgetAt = Date.now();
+        else if (r && !r.skipped) checkpointsOverBudgetAt = 0;
         if (!r.skipped && (r.compacted.length || r.removed.snapshots || r.migrated || r.metadata || r.errors.length))
           console.log(`Saved file history: ${r.beforeMB} MB → ${r.afterMB} MB of ${r.limitMB} MB` + (r.removed.snapshots ? `; removed ${r.removed.snapshots} snapshots from before ${new Date(r.removed.before).toISOString().slice(0, 10)}` : '') + (r.errors.length ? `; ${r.errors.length} problem(s): ${r.errors[0]}` : ''));
       } catch (e) { console.error('Saved file history maintenance:', e.message); }
     }
-    // Reviews live in the checkpoint database even when capture is off.
-    try { pinned = require('./checkpoint-maintenance.js').humanReferences(checkpoints().db).archive; } catch {}
-    // Without the review database, nothing can be known to be pinned: keep
-    // the per-file history untouched rather than guess.
-    if (fileArchive && pinned) {
-      try {
-        const r = await fileArchive.retain({ protect: pinned });
-        if (r.removed) console.log(`File history: removed ${r.removed} versions from before ${new Date(r.before).toISOString().slice(0, 10)}`);
-        if (!fileArchive.error) fileArchiveError = '';
-      } catch (e) { console.error('File history maintenance:', e.message); }
+    if (doFileArchive) {
+      // Reviews live in the checkpoint database even when capture is off.
+      try { pinned = require('./checkpoint-maintenance.js').humanReferences(checkpoints().db).archive; } catch {}
+      // Without the review database, nothing can be known to be pinned: keep
+      // the per-file history untouched rather than guess.
+      if (fileArchive && pinned) {
+        try {
+          const r = await fileArchive.retain({ protect: pinned });
+          if (r && r.protectedOverBudget) fileArchiveOverBudgetAt = Date.now();
+          else fileArchiveOverBudgetAt = 0;
+          if (r.removed) console.log(`File history: removed ${r.removed} versions` + (r.passivePruned ? ` (${r.passivePruned} passive)` : '') + ` from before ${new Date(r.before).toISOString().slice(0, 10)}`);
+          if (!fileArchive.error) fileArchiveError = '';
+        } catch (e) { console.error('File history maintenance:', e.message); }
+      }
     }
   })().finally(() => { historyMaintaining = null; });
   return historyMaintaining;
 }
-function historyMaintenanceSoon() {
+function historyMaintenanceSoon({ checkpoints: runCheckpoints = true, fileArchive: runFileArchive = true } = {}) {
+  if (runCheckpoints) historyMaintFlags.checkpoints = true;
+  if (runFileArchive) historyMaintFlags.fileArchive = true;
   if (historySoon) return;
-  historySoon = setTimeout(() => { historySoon = null; historyMaintenance(); }, 2000);
+  historySoon = setTimeout(() => {
+    historySoon = null;
+    const opts = { ...historyMaintFlags };
+    historyMaintFlags = { checkpoints: false, fileArchive: false };
+    historyMaintenance(opts);
+  }, 2000);
   historySoon.unref();
 }
-setTimeout(historyMaintenance, 60000).unref();
-setInterval(historyMaintenance, 15 * 60000).unref();
+setTimeout(() => historyMaintenance({ force: true }), 60000).unref();
+setInterval(() => historyMaintenance({ force: true }), 15 * 60000).unref();
 let usagePricingCatalog = null;
 function pricingCatalog() {
   if (!usagePricingCatalog) usagePricingCatalog = usageLib.loadPricingCatalog();
@@ -951,9 +1197,30 @@ const CONVERSATION_PROJECTS_FILE = path.join(NOTES_DIR, 'projects', 'conversatio
 let conversationProjects = {};
 try { conversationProjects = JSON.parse(fs.readFileSync(CONVERSATION_PROJECTS_FILE, 'utf8')); } catch {}
 if (!conversationProjects || typeof conversationProjects !== 'object' || Array.isArray(conversationProjects)) conversationProjects = {};
+// Monotonic revision counters for O(1) memoized project/artifact indexes.
+let projectStructRevision = 0;
+let worktreeFoldsRevision = 0;
+function bumpProjectStruct() { projectStructRevision++; }
 async function saveConversationProjects() {
+  bumpProjectStruct();
   await fsp.mkdir(path.dirname(CONVERSATION_PROJECTS_FILE), { recursive: true });
   await writeFileAtomic(CONVERSATION_PROJECTS_FILE, JSON.stringify(conversationProjects, null, 2) + '\n');
+}
+let saveConversationProjectsTimer = null;
+function saveConversationProjectsSoon() {
+  bumpProjectStruct();
+  if (saveConversationProjectsTimer) return;
+  saveConversationProjectsTimer = setTimeout(() => {
+    saveConversationProjectsTimer = null;
+    saveConversationProjects().catch(() => {});
+  }, 250);
+  if (saveConversationProjectsTimer.unref) saveConversationProjectsTimer.unref();
+}
+async function flushConversationProjectsSave() {
+  if (!saveConversationProjectsTimer) return;
+  clearTimeout(saveConversationProjectsTimer);
+  saveConversationProjectsTimer = null;
+  await saveConversationProjects().catch(() => {});
 }
 
 // A stable project name from a cwd, after an explicit assignment and fold
@@ -992,10 +1259,20 @@ async function writeFileAtomic(p, data, { sync = false } = {}) {
 }
 
 function saveIndexSoon() {
+  indexRevision++;
   clearTimeout(saveIndexSoon.t);
   saveIndexSoon.t = setTimeout(() => {
+    saveIndexSoon.t = null;
+    // hub-own: the hub's derived conversation index cache
     writeFileAtomic(INDEX_FILE, JSON.stringify(index)).catch(() => {});
   }, 500);
+}
+async function flushIndexSave() {
+  if (!saveIndexSoon.t) return;
+  clearTimeout(saveIndexSoon.t);
+  saveIndexSoon.t = null;
+  // hub-own: flush the hub's derived conversation index cache before shutdown
+  await writeFileAtomic(INDEX_FILE, JSON.stringify(index)).catch(() => {});
 }
 
 // All calls made through the Settings "memory model" share one health gate.
@@ -1577,6 +1854,14 @@ function keepClaudeArtifacts(messages) {
 async function transcriptImage(key, entry, blockPath) {
   // ("media:<n>": a picture an Antigravity step looked at.)
   if (!index[key] || !entry || !/^(?:media:)?\d+(?:\.\d+)*$/.test(blockPath || '')) throw new Error('bad image reference');
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    const { extractNodeImage } = require('./v2/brain/notebook.js');
+    const node = getV2Bridge().notebook.getNode(String(entry));
+    if (!node || node.conversationId !== key.slice(3)) throw Object.assign(new Error('image not found'), { status: 404 });
+    const img = extractNodeImage(node, Number(blockPath));
+    if (!img || !img.buffer) throw Object.assign(new Error('image not found'), { status: 404 });
+    return { buffer: img.buffer, mime: img.mimeType || 'image/png' };
+  }
   if (accountOfSource(index[key].source) && ['codex', 'agy', 'muse'].includes(harnessOfSource(index[key].source))) {
     const media = await actorOfSource(index[key].source).op('agent.image', harnessOfSource(index[key].source), absPathForKey(key), entry, blockPath);
     if (!media) throw Object.assign(new Error('image not found'), { status: 404 });
@@ -2038,7 +2323,7 @@ async function artifactKindOf(abs, isDir, io = serverIo) {
   if (['.md', '.markdown'].includes(ext)) return 'markdown';
   if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp'].includes(ext)) return 'image';
   if (['.mp4', '.m4v', '.webm', '.ogv', '.mov'].includes(ext)) return 'video';
-  if (['.mp3', '.wav', '.ogg', '.m4a', '.flac'].includes(ext)) return 'audio';
+  if (['.mp3', '.wav', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac', '.weba'].includes(ext)) return 'audio';
   return 'text';
 }
 function artifactPathFor(key, value, home = os.homedir()) { return artifactPlaceFor(key, value, home).abs; }
@@ -2402,7 +2687,573 @@ async function artifactDeclare(identity, body) {
   const tailnet = tailnetName();
   if (tailnet) urls.push(`https://${tailnet}:${PREVIEW_TAILNET_PORT}${tail}`);
   if (appSettings.previewBase) urls.unshift(appSettings.previewBase.replace('{id}', site) + tail);
+  // Eagerly refresh gallery catalog and warm the thumbnail in the background.
+  artifactIndexRevision++;
+  scheduleArtifactGalleryRefresh(projectNameOf(index[key].cwd, key), { eagerPath: abs, force: true });
   return { key, path: abs, kind, isDir, versioned: !!saved, scopeError, versionNote, urls };
+}
+
+// ---- Artifact Gallery (derived catalog + multi-engine thumbnails) ----------
+const artifactIndexLib = require('./artifact-index.js');
+const artifactThumbsLib = require('./artifact-thumbs.js');
+
+let artifactGalleryInst = null;
+let artifactGalleryRefreshTimer = null;
+let artifactGalleryPendingOpts = { project: '', eagerPath: '', force: false };
+let artifactIndexRevision = 0;
+
+// Compact deterministic signature of a conversation's declared artifacts so
+// unrelated chat messages never trigger a full gallery re-sync.
+function artifactsSig(entry) {
+  const list = entry && Array.isArray(entry.artifacts) ? entry.artifacts : null;
+  if (!list || !list.length) return '';
+  let out = String(list.length);
+  for (const a of list) {
+    if (!a) continue;
+    out += '|' + (a.widget ? 'w:' : 'f:') + (a.path || '') + ':' + (a.title || '') + ':' + (a.type || '') + ':' + (a.call || '') + ':' + (a.ts || '');
+  }
+  return out;
+}
+
+function accountOfPath(absPath) {
+  const actor = actorForPath(absPath);
+  return actor && actor.mine ? actor.mine.account : 'owner';
+}
+
+function accountOfConvKey(key, entry) {
+  const srcAcc = entry && entry.source ? accountOfSource(entry.source) : null;
+  if (srcAcc) return srcAcc;
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    try {
+      const conv = getV2Bridge().notebook.getConversation(key.slice(3));
+      if (conv && conv.ownerAccount) return conv.ownerAccount;
+    } catch {}
+  }
+  return 'owner';
+}
+
+function canSeeArtifactRow(identity, row) {
+  if (!row) return false;
+  if (identity && identity.user && policy.isOwnerTier(identity)) return true;
+  if (row.conv_key && index[row.conv_key] && !keyVisible(identity, row.conv_key)) return false;
+  if (row.project && row.project !== LOOSE_PROJECT && !projectVisible(identity, row.project)) return false;
+  if (row.path) {
+    try { assertPathAccess(identity, row.path, 'see'); } catch { return false; }
+  }
+  return true;
+}
+
+// hub-own: read hub's cached transcript JSON to extract the assistant sentence introducing an artifact
+async function readArtifactAssistantIntro(convKey, callId, sessionCache = null) {
+  if (!convKey || !index[convKey]) return '';
+  try {
+    let msgs = sessionCache && sessionCache.has(convKey) ? sessionCache.get(convKey) : undefined;
+    if (msgs === undefined) {
+      const p = cachePathFor(convKey);
+      const st = await fsp.stat(p).catch(() => null);
+      if (!st || !st.isFile() || st.size > 12 * 1024 * 1024) {
+        msgs = null;
+      } else {
+        const raw = await fsp.readFile(p, 'utf8');
+        const data = JSON.parse(raw);
+        msgs = Array.isArray(data.messages) ? data.messages : null;
+      }
+      if (sessionCache) {
+        sessionCache.set(convKey, msgs);
+        if (sessionCache.size > 8) sessionCache.delete(sessionCache.keys().next().value);
+      }
+    }
+    if (!msgs) return '';
+    const idx = callId ? msgs.findIndex(m => m && m.role === 'tool' && m.id === callId) : -1;
+    if (idx < 0) return '';
+    for (let i = idx - 1; i >= Math.max(0, idx - 6); i--) {
+      const m = msgs[i];
+      if (m && m.role === 'assistant' && m.text && String(m.text).trim()) {
+        return String(m.text).replace(/\s+/g, ' ').trim().slice(0, 320);
+      }
+    }
+    for (let i = idx + 1; i < Math.min(msgs.length, idx + 5); i++) {
+      const m = msgs[i];
+      if (m && m.role === 'assistant' && m.text && String(m.text).trim()) {
+        return String(m.text).replace(/\s+/g, ' ').trim().slice(0, 320);
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function getArtifactGallery() {
+  if (artifactGalleryInst) return artifactGalleryInst;
+
+  const makeAreaResolver = () => {
+    // Per-sync memo of { projectRoot, repoMounts, declared } across only the
+    // ~40 distinct projects that actually have artifacts (O(1) per artifact).
+    const projCache = new Map();
+    const projInfo = project => {
+      let info = projCache.get(project);
+      if (info !== undefined) return info;
+      const meta = projectMetaFor(project);
+      const projectRoot = (meta && meta.cwd) || '';
+      const repoMounts = projectRoot ? projectRepoMountsFor(project, projectRoot) : [];
+      const declared = declaredAreasFor(project);
+      info = { projectRoot, repoMounts, declared };
+      projCache.set(project, info);
+      return info;
+    };
+    return (project, absPath, convKey) => {
+      if (!project || project === LOOSE_PROJECT) return { area: '', relFolder: '' };
+      const { projectRoot, repoMounts, declared } = projInfo(project);
+      const target = absPath || (convKey && index[convKey] && index[convKey].cwd) || '';
+      if (!target || !projectRoot) return { area: '', relFolder: '' };
+      const norm = areasLib.normalizePathInProject(target, { projectRoot, repoMounts });
+      if (!norm) {
+        // Fallback: if file lives in brain/tmp, still inherit its originating conversation's area.
+        const convCwd = convKey && index[convKey] && index[convKey].cwd;
+        if (convCwd && convCwd !== target) {
+          const cn = areasLib.normalizePathInProject(convCwd, { projectRoot, repoMounts });
+          return { area: cn ? (areasLib.deepestAreaForRel(cn, declared) || '') : '', relFolder: '' };
+        }
+        return { area: '', relFolder: '' };
+      }
+      const area = areasLib.deepestAreaForRel(norm, declared) || '';
+      const relFolder = path.extname(norm) ? path.posix.dirname(norm) : norm;
+      return { area, relFolder: relFolder === '.' ? '' : relFolder };
+    };
+  };
+
+  const idx = new artifactIndexLib.ArtifactIndex({
+    dbPath: path.join(CACHE_DIR, 'artifacts.db'),
+    metaPath: path.join(NOTES_DIR, 'artifacts-meta.json'),
+    getIndex: () => index,
+    getProjectName: (entry, key) => projectNameOf(entry.cwd, key),
+    movedFolder,
+    isShadowed: (key, entry) => Boolean(v2OwnerKeyFor(key, entry) || entry.importCopyOf || entry.v2Empty),
+    accountOfKey: accountOfConvKey,
+    beginSyncAreaResolver: makeAreaResolver,
+    areaForPath: (project, absPath, convKey) => makeAreaResolver()(project, absPath, convKey),
+    listShares: () => {
+      try { return shareStore.list(s => !s.revokedAt).map(s => shareView(s)); }
+      catch { return []; }
+    },
+    hasCheckpointBatch: async items => {
+      // Single batched SQL query per underlying checkpoint store instead of
+      // per-item full table scans on checkpoint_target_versions.
+      const found = new Set();
+      const byStore = new Map();
+      for (const it of items) {
+        if (!it || !it.convKey || !index[it.convKey] || !it.path) continue;
+        try {
+          const history = storeOfConversation(it.convKey);
+          const db = history && history.store && history.store.db;
+          if (!db) continue;
+          let arr = byStore.get(db);
+          if (!arr) { arr = []; byStore.set(db, arr); }
+          arr.push(it);
+        } catch {}
+      }
+      for (const [db, list] of byStore.entries()) {
+        const pathToIds = new Map();
+        for (const it of list) {
+          let ids = pathToIds.get(it.path);
+          if (!ids) { ids = []; pathToIds.set(it.path, ids); }
+          ids.push(it.id);
+        }
+        const uniquePaths = [...pathToIds.keys()];
+        for (let i = 0; i < uniquePaths.length; i += 200) {
+          const chunk = uniquePaths.slice(i, i + 200);
+          const marks = chunk.map(() => '?').join(',');
+          const matchedPaths = new Set();
+          try {
+            for (const r of db.prepare(`SELECT DISTINCT path FROM artifact_entries WHERE path IN (${marks})`).all(...chunk)) {
+              matchedPaths.add(r.path);
+            }
+          } catch {}
+          const remaining = chunk.filter(p => !matchedPaths.has(p));
+          if (remaining.length) {
+            const rMarks = remaining.map(() => '?').join(',');
+            try {
+              for (const r of db.prepare(`SELECT DISTINCT path FROM checkpoint_target_versions WHERE oid IS NOT NULL AND path IN (${rMarks})`).all(...remaining)) {
+                matchedPaths.add(r.path);
+              }
+            } catch {}
+          }
+          for (const p of matchedPaths) {
+            for (const id of pathToIds.get(p) || []) found.add(id);
+          }
+        }
+      }
+      return found;
+    },
+    hasCheckpoint: async (convKey, absPath) => {
+      if (!convKey || !index[convKey] || !absPath) return false;
+      try {
+        const history = storeOfConversation(convKey);
+        if (!history || !history.store || !history.store.db) return false;
+        const row = history.store.db.prepare('SELECT 1 FROM artifact_entries WHERE path = ? LIMIT 1').get(absPath);
+        if (row) return true;
+        const ver = history.store.db.prepare('SELECT 1 FROM checkpoint_target_versions WHERE path = ? AND oid IS NOT NULL LIMIT 1').get(absPath);
+        return !!ver;
+      } catch { return false; }
+    },
+    statBatchByPath: async paths => {
+      // Group paths by owning OS account name (not object identity, since actorOfMine
+      // returns a new wrapper per call) so each account runs one batched IPC call (design/106).
+      const byAccount = new Map();
+      for (const p of paths) {
+        const actor = actorForPath(p);
+        const acctKey = (actor && actor.account) || 'local';
+        let slot = byAccount.get(acctKey);
+        if (!slot) { slot = { actor, paths: [] }; byAccount.set(acctKey, slot); }
+        slot.paths.push(p);
+      }
+      const merged = {};
+      await Promise.all([...byAccount.values()].map(async ({ actor, paths: group }) => {
+        for (let i = 0; i < group.length; i += 400) {
+          try {
+            const part = await actor.op('artifact.statBatch', group.slice(i, i + 400));
+            Object.assign(merged, part || {});
+          } catch {}
+        }
+      }));
+      return merged;
+    },
+    inspectPath: async (absPath, declaredType) => {
+      const actor = actorForPath(absPath);
+      return actor.op('artifact.inspect', absPath, { declaredType });
+    },
+    readAssistantContext: readArtifactAssistantIntro,
+    semanticEnabled,
+    semanticFetch: semFetch,
+    semanticNs: semNs,
+  });
+
+  const thumbs = new artifactThumbsLib.ArtifactThumbs({
+    cacheDir: path.join(CACHE_DIR, 'artifact-thumbs'),
+    previewUrlFor: async job => {
+      if (!job.path) return null;
+      const who = identityOfUserId(job.userId) || { user: { id: job.userId || 'owner' }, tier: 'owner', via: 'console' };
+      const io = viewerIo(who);
+      let stat = null;
+      try { stat = await io.stat(job.path); } catch {}
+      const isDir = stat ? stat.isDirectory() : !path.extname(job.path);
+      const root = isDir ? job.path : path.dirname(job.path);
+      const entry = isDir ? '' : path.basename(job.path);
+      const cap = previewCaps.sign({
+        u: who.user.id,
+        k: job.convKey || '',
+        r: root,
+        e: entry,
+        t: job.kind === 'slides' ? 'slides' : undefined,
+      }, 120_000);
+      const site = previewLib.siteId(job.convKey || 'gallery', root);
+      const version = job.version || 'live';
+      return `http://${site}.localhost:${PREVIEW_PORT}/a/${cap}/${version}/${entry ? encodeURIComponent(entry) : ''}`;
+    },
+    widgetHtmlFor: async job => {
+      if (!job.convKey || !job.call) return null;
+      const who = identityOfUserId(job.userId) || { user: { id: job.userId || 'owner' }, tier: 'owner', via: 'console' };
+      const w = await artifactWidget(who, { id: job.convKey, entry: job.eid || '', call: job.call });
+      return w && w.html ? w.html : null;
+    },
+    actorThumb: async job => {
+      const targetPath = job.kind === 'markdown' && job.heroImage ? job.heroImage : job.path;
+      if (!targetPath) throw new Error('No file to thumbnail');
+      const actor = actorForPath(targetPath);
+      return actor.op('artifact.thumb', targetPath, {
+        kind: job.kind === 'markdown' ? 'image' : job.kind,
+        durationSec: job.durationSec || 0,
+        sprite: job.kind === 'video',
+      });
+    },
+    onReady: info => {
+      if (!info || !info.id) return;
+      idx.recordThumb(info.id, info.thumbHash, info.thumbMime, info.hasSprite, info.durationSec || 0);
+      broadcast({
+        type: 'artifact-thumb',
+        id: info.id,
+        project: info.project || '',
+        key: info.key || '',
+        path: info.path || '',
+        thumbHash: info.thumbHash,
+        hasSprite: !!info.hasSprite,
+      });
+    },
+  });
+
+  artifactGalleryInst = { idx, thumbs };
+  return artifactGalleryInst;
+}
+
+function scheduleArtifactGalleryRefresh(project = '', { eagerPath = '', force = false } = {}) {
+  if (project) artifactGalleryPendingOpts.project = artifactGalleryPendingOpts.project && artifactGalleryPendingOpts.project !== project ? '' : project;
+  if (eagerPath) artifactGalleryPendingOpts.eagerPath = eagerPath;
+  if (force) artifactGalleryPendingOpts.force = true;
+  if (artifactGalleryRefreshTimer) clearTimeout(artifactGalleryRefreshTimer);
+  artifactGalleryRefreshTimer = setTimeout(async () => {
+    artifactGalleryRefreshTimer = null;
+    const opts = artifactGalleryPendingOpts;
+    artifactGalleryPendingOpts = { project: '', eagerPath: '', force: false };
+    try {
+      const { idx, thumbs } = getArtifactGallery();
+      await idx.sync(artifactIndexRevision, { force: opts.force, checkLiveness: true });
+      if (opts.eagerPath) {
+        const np = artifactIndexLib.normPath(movedFolder(opts.eagerPath));
+        const id = 'f_' + artifactIndexLib.shaId(np);
+        await idx.enrichBatch({ ids: [id], limit: 1 });
+        const row = idx.getById(id);
+        if (row && row.liveness !== 'missing') {
+          let m = {}; try { m = JSON.parse(row.meta_json || '{}'); } catch {}
+          const job = {
+            id: row.id, kind: row.kind, path: row.path, convKey: row.conv_key, call: row.widget_call,
+            eid: row.widget_eid, contentSig: row.content_sig, updatedAt: row.updated_ts, project: row.project,
+            account: row.path ? accountOfPath(row.path) : (row.source_account || 'owner'),
+            userId: (roster && roster.ownerId) || 'owner', heroImage: m.heroImage || '', durationSec: m.durationSec || 0,
+          };
+          if (thumbs.canRender({ ...job, liveness: row.liveness })) thumbs.enqueue(job, { priority: 1, force: true }).catch(() => {});
+        }
+      }
+      broadcast({ type: 'artifacts-changed', project: opts.project || '' });
+    } catch {}
+  }, 450);
+  if (artifactGalleryRefreshTimer.unref) artifactGalleryRefreshTimer.unref();
+}
+
+const UNLISTED_VISUAL_EXT = new Set(['.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.mp4', '.webm', '.mov', '.wav', '.mp3', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.flac', '.weba']);
+
+async function artifactGalleryApi(identity, params) {
+  const { idx, thumbs } = getArtifactGallery();
+  const project = String(params.project || '').trim();
+  const includeHidden = params.includeHidden === '1' || params.includeHidden === 'true';
+  const includeUnlisted = params.includeUnlisted === '1' || params.includeUnlisted === 'true';
+  const hadSynced = idx.lastSyncRev >= 0;
+  // Sync against artifactIndexRevision (not global indexRevision) so normal chatting
+  // never triggers a rebuild. On warm catalogs, verify liveness in the background
+  // when TTL expires instead of blocking the HTTP response on disk stats.
+  await idx.sync(artifactIndexRevision, { checkLiveness: !hadSynced || params.refresh === '1', forceLiveness: params.refresh === '1' });
+  if (hadSynced && idx.livenessStale() && !idx.syncing) {
+    idx.sync(artifactIndexRevision, { force: true, checkLiveness: true, forceLiveness: true }).catch(() => {});
+  }
+  const data = idx.list({
+    project,
+    userId: identity.user.id,
+    canSee: row => canSeeArtifactRow(identity, row),
+    includeHidden,
+  });
+
+  // Trigger non-blocking incremental inspection only for genuinely uninspected live
+  // artifacts (checked against content_sig), and emit lightweight in-place patches
+  // ('artifact-enriched') instead of forcing a full manifest reload loop.
+  if (!idx.enriching) {
+    const uninspectedIds = idx.listUninspectedIds({ project, limit: 16 });
+    if (uninspectedIds.length) {
+      idx.enrichBatch({
+        ids: uninspectedIds,
+        limit: 16,
+        onEnriched: items => {
+          if (items && items.length) broadcast({ type: 'artifact-enriched', project, items });
+        },
+      }).catch(() => {});
+    }
+  }
+
+  // Optional unlisted visual outputs written by agents in this project (recent files not yet declared).
+  let unlisted = [];
+  if (includeUnlisted && project) {
+    const knownPaths = new Set(data.items.filter(i => i.path).map(i => artifactIndexLib.normPath(i.path)));
+    const rawFiles = (recentFileState && Array.isArray(recentFileState.files) ? recentFileState.files : []);
+    for (const f of rawFiles) {
+      if (!f || !f.path || f.actor !== 'agent') continue;
+      const ext = path.extname(f.path).toLowerCase();
+      if (!UNLISTED_VISUAL_EXT.has(ext)) continue;
+      const fp = projectNameOf(path.dirname(f.path), f.key || '');
+      if (fp !== project) continue;
+      const np = artifactIndexLib.normPath(movedFolder(f.path));
+      if (knownPaths.has(np)) continue;
+      try { assertPathAccess(identity, np, 'see'); } catch { continue; }
+      knownPaths.add(np);
+      unlisted.push({
+        id: 'u_' + artifactIndexLib.shaId(np),
+        unlisted: true,
+        path: np,
+        kind: artifactIndexLib.inferKind('auto', np, false, null),
+        project,
+        title: path.basename(np),
+        key: f.key || '',
+        ts: f.at ? new Date(f.at).toISOString() : '',
+        liveness: 'live',
+      });
+      if (unlisted.length >= 60) break;
+    }
+  }
+
+  return {
+    project,
+    chromium: thumbs.browser.available(),
+    semantic: semanticEnabled(),
+    items: data.items,
+    facets: data.facets,
+    ...(includeUnlisted ? { unlisted } : {}),
+  };
+}
+
+async function artifactGallerySearchApi(identity, params) {
+  const { idx } = getArtifactGallery();
+  await idx.sync(artifactIndexRevision, { checkLiveness: false });
+  return idx.search({
+    query: String(params.q || ''),
+    project: String(params.project || ''),
+    userId: identity.user.id,
+    canSee: row => canSeeArtifactRow(identity, row),
+    limit: Math.max(1, Math.min(120, Number(params.limit) || 60)),
+  });
+}
+
+function buildThumbJob(identity, row) {
+  let m = {};
+  try { m = JSON.parse(row.meta_json || '{}'); } catch {}
+  return {
+    id: row.id,
+    kind: row.kind,
+    path: row.path || '',
+    convKey: row.conv_key || '',
+    call: row.widget_call || '',
+    eid: row.widget_eid || '',
+    contentSig: row.content_sig || '',
+    updatedAt: row.updated_ts || '',
+    project: row.project || '',
+    liveness: row.liveness || 'live',
+    account: row.path ? accountOfPath(row.path) : (row.source_account || 'owner'),
+    userId: identity.user.id,
+    heroImage: m.heroImage || '',
+    durationSec: m.durationSec || 0,
+  };
+}
+
+async function artifactThumbServe(identity, params, req, res) {
+  const { idx, thumbs } = getArtifactGallery();
+  const id = String(params.id || '').trim();
+  const wantSprite = params.sprite === '1' || params.sprite === 'true';
+  if (!id) return json(res, 400, { error: 'Missing artifact id' });
+  let row = idx.getById(id);
+  if (!row) {
+    await idx.sync(artifactIndexRevision, { checkLiveness: false });
+    row = idx.getById(id);
+  }
+  if (!row) return json(res, 404, { error: 'Artifact not found' });
+  if (!canSeeArtifactRow(identity, row)) return json(res, 403, { error: 'Not authorized' });
+
+  const uMeta = idx.getUserItemMeta(identity.user.id, id);
+  const job = buildThumbJob(identity, row);
+  const hash = (!wantSprite && uMeta.customThumbHash) || row.thumb_hash || thumbs.thumbHashFor(job);
+
+  const sendBytes = (bytes, mime, immutable = true) => {
+    const headers = {
+      'Content-Type': mime,
+      'Content-Length': bytes.length,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+      'Cache-Control': immutable ? 'private, max-age=31536000, immutable' : 'private, no-cache',
+      'ETag': `"${hash}${wantSprite ? '-s' : ''}"`,
+    };
+    if (req.headers['if-none-match'] === headers.ETag) { res.writeHead(304, headers); return res.end(); }
+    res.writeHead(200, headers);
+    res.end(req.method === 'HEAD' ? undefined : bytes);
+  };
+
+  let cached = await thumbs.readCached(job.account, hash, { sprite: wantSprite });
+  if (cached) return sendBytes(cached.bytes, cached.mime, true);
+
+  if (!thumbs.canRender(job)) return json(res, 404, { error: 'No visual thumbnail for this artifact type' });
+
+  // Fast local kinds (image/svg/pdf/video/markdown hero): wait briefly so the initial <img> loads in 1 round trip!
+  const p = thumbs.enqueue({ ...job, thumbHash: hash }, { priority: 0 });
+  if (!thumbs.isHtmlKind(job.kind)) {
+    const done = await Promise.race([p, new Promise(r => setTimeout(() => r(null), 4000))]);
+    if (done && done.thumbHash) {
+      cached = await thumbs.readCached(job.account, done.thumbHash, { sprite: wantSprite });
+      if (cached) return sendBytes(cached.bytes, cached.mime, true);
+    }
+  }
+  res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ pending: true, id, thumbHash: hash }));
+}
+
+async function artifactThumbRequestApi(identity, body) {
+  const { idx, thumbs } = getArtifactGallery();
+  const ids = Array.isArray(body && body.ids) ? body.ids.slice(0, 32) : [];
+  const force = !!(body && body.force);
+  const queued = [];
+  for (const id of ids) {
+    const row = idx.getById(String(id || ''));
+    if (!row || !canSeeArtifactRow(identity, row)) continue;
+    const job = buildThumbJob(identity, row);
+    if (!thumbs.canRender(job)) continue;
+    const hash = thumbs.thumbHashFor(job);
+    if (!force && row.thumb_hash === hash && await thumbs.readCached(job.account, hash)) continue;
+    thumbs.enqueue({ ...job, thumbHash: hash }, { priority: 0, force }).catch(() => {});
+    queued.push(row.id);
+  }
+  return { ok: true, queued };
+}
+
+async function artifactThumbCustomApi(identity, body) {
+  const { idx, thumbs } = getArtifactGallery();
+  const id = String(body && body.id || '').trim();
+  if (!id) throw Object.assign(new Error('Missing artifact id'), { status: 400 });
+  const row = idx.getById(id);
+  if (!row) throw Object.assign(new Error('Artifact not found'), { status: 404 });
+  if (!canSeeArtifactRow(identity, row)) throw Object.assign(new Error('Not authorized'), { status: 403 });
+  const job = buildThumbJob(identity, row);
+
+  if (body && body.clear) {
+    idx.updateUserItemMeta(identity.user.id, id, { customThumbHash: '' });
+    return { ok: true, cleared: true };
+  }
+  if (body && body.retake) {
+    if (!thumbs.canRender(job)) throw Object.assign(new Error('Cannot render a thumbnail for this artifact type'), { status: 400 });
+    const freshHash = 'r_' + artifactIndexLib.shaId(id + '|' + Date.now());
+    const out = await thumbs.enqueue({ ...job, thumbHash: freshHash, version: body.version || 'live' }, { priority: 0, force: true });
+    if (!out) throw Object.assign(new Error('Thumbnail capture failed'), { status: 500 });
+    idx.updateUserItemMeta(identity.user.id, id, { customThumbHash: '' });
+    return { ok: true, thumbHash: out.thumbHash, hasSprite: !!out.hasSprite };
+  }
+  if (body && body.dataUrl) {
+    const saved = await thumbs.saveCustom(job.account, id, body.dataUrl);
+    idx.updateUserItemMeta(identity.user.id, id, { customThumbHash: saved.thumbHash, customThumbMime: saved.thumbMime });
+    broadcast({ type: 'artifact-thumb', id, project: row.project || '', key: row.conv_key || '', path: row.path || '', thumbHash: saved.thumbHash, hasSprite: false });
+    return { ok: true, ...saved };
+  }
+  throw Object.assign(new Error('Provide retake:true, clear:true, or dataUrl'), { status: 400 });
+}
+
+async function artifactMetaApi(identity, body) {
+  const { idx } = getArtifactGallery();
+  const id = String(body && body.id || '').trim();
+  if (!id) throw Object.assign(new Error('Missing artifact id'), { status: 400 });
+  const row = idx.getById(id);
+  if (row && !canSeeArtifactRow(identity, row)) throw Object.assign(new Error('Not authorized'), { status: 403 });
+  const updated = idx.updateUserItemMeta(identity.user.id, id, body || {});
+  if (!body.recordOpen) broadcast({ type: 'artifacts-changed', project: (row && row.project) || '' });
+  return { ok: true, id, meta: updated };
+}
+
+async function artifactPromoteApi(identity, body) {
+  const { idx } = getArtifactGallery();
+  const rawPath = String(body && body.path || '').trim();
+  if (!rawPath) throw Object.assign(new Error('Missing file path'), { status: 400 });
+  const io = viewerIo(identity);
+  const abs = path.resolve(rawPath.startsWith('~/') ? path.join(io.home, rawPath.slice(2)) : rawPath);
+  assertPathAccess(identity, abs, 'see');
+  if (!body.remove) {
+    try { await io.stat(abs); } catch { throw Object.assign(new Error('File not found on disk'), { status: 404 }); }
+  }
+  const project = String(body && body.project || '').trim() || projectNameOf(path.dirname(abs), '') || '';
+  const res = idx.promoteFile(identity.user.id, { absPath: abs, project, title: body && body.title || '', remove: !!(body && body.remove) });
+  artifactIndexRevision++;
+  await idx.sync(artifactIndexRevision, { force: true, checkLiveness: true });
+  if (!body.remove) scheduleArtifactGalleryRefresh(project, { eagerPath: abs, force: true });
+  else broadcast({ type: 'artifacts-changed', project });
+  return { ok: true, ...res };
 }
 let tailnetNameCache = { at: 0, name: '' };
 function tailnetName() {
@@ -2488,6 +3339,7 @@ async function indexFile(source, relPath, stat) {
     const fullTitle = delegated ? delegated.title : firstUser ? firstUser.text.slice(0, 200).replace(/\s+/g, ' ').trim() : '(no user message)';
     const titleHash = crypto.createHash('sha256').update('v2\x00' + fullTitle).digest('hex').slice(0, 16);
     const memoryHash = memoryFingerprint.fingerprint(messages);
+    const toolsHash = memoryFingerprint.toolsFingerprint(messages);
     const savedTimelineTitle = timelineTitles[key];
     // A manual (or user-requested AI) title override wins over anything re-derived here.
     const manualTitle = savedTimelineTitle && savedTimelineTitle.manual ? savedTimelineTitle : null;
@@ -2532,6 +3384,7 @@ async function indexFile(source, relPath, stat) {
           ? savedTimelineTitle.title : timelineTitle(fullTitle),
       timelineTitleHash: titleHash,
       memoryHash,
+      toolsHash,
       firstTs: meta.firstTs,
       lastTs: meta.lastTs,
       userCount: messages.filter(m => m.role === 'user').length,
@@ -2575,6 +3428,13 @@ async function indexFile(source, relPath, stat) {
     if (live) for (const k of ['hiddenFanout', 'guestOf', 'importCopyOf', 'codexCopies', 'fanoutId', 'fanoutRootKey', 'fanoutNode', 'fanoutIndex']) entry[k] = live[k] != null ? live[k] : k === 'hiddenFanout' && guestRecordExpected(key) ? true : undefined;
     index[key] = entry;
     indexRevision++;
+    const nextArtSig = artifactsSig(entry);
+    const prevArtSig = artifactsSig(prev);
+    const artProjChanged = nextArtSig && prev && projectNameOf(prev.cwd, key) !== projectNameOf(entry.cwd, key);
+    if (nextArtSig !== prevArtSig || artProjChanged) {
+      artifactIndexRevision++;
+      if (artifactGalleryInst) scheduleArtifactGalleryRefresh(projectNameOf(entry.cwd, key));
+    }
     if (liveStates.has(key)) refreshAgentsSignal();
     // A conversation that just grew used its plan (design/109): an agent's
     // own program in a terminal says so nowhere else.
@@ -2674,9 +3534,9 @@ function transcriptOfChange(relPath, source) {
 }
 
 // A person's own notes kept under the notes folder (design/103,
-// ink-notes.js looseFolders): theirs, not the AI-written notes, epics and
-// memory around them, so search and records never label them as those.
-function isPersonNoteRel(rel) { return /^(notes|handwritten)[\\/]/.test(rel); }
+// ink-notes.js looseFolders, design/117 meetings): theirs, not the AI-written
+// notes, epics and memory around them, so search and records never label them as those.
+function isPersonNoteRel(rel) { return /^(notes|handwritten|meetings|signals|systems)[\\/]/.test(rel); }
 
 async function* walk(dir, base) {
   let entries;
@@ -2743,6 +3603,9 @@ async function fullScan() {
   let n = 0;
   for (const [source, baseDir] of Object.entries(SOURCES)) n += await scanSource(source, baseDir, seen);
   for (const key of Object.keys(index)) {
+    // Unified v2 conversations live in v2-notebook.db, not in disk SOURCES;
+    // reconcileV2Index() owns adding, updating, and pruning archived/deleted v2 keys.
+    if (key.startsWith('v2:')) continue;
     if (!seen.has(key) && listedBefore.has(key)) dropIndexed(key);
   }
   console.log(`scan done: ${Object.keys(index).length} conversations, ${n} (re)indexed`);
@@ -2753,8 +3616,14 @@ async function fullScan() {
 // A transcript left the disk: forget it everywhere (index, parse cache,
 // search). Shared by the scan, the watcher, and the drift sweep.
 function dropIndexed(key) {
-  if (!index[key]) return;
+  const prev = index[key];
+  if (!prev) return;
   delete index[key];
+  indexRevision++;
+  if (prev.artifacts && prev.artifacts.length) {
+    artifactIndexRevision++;
+    if (artifactGalleryInst) scheduleArtifactGalleryRefresh(projectNameOf(prev.cwd, key));
+  }
   fsp.unlink(cachePathFor(key)).catch(() => {});
   if (searchIdx) try { searchIdx.removeConversation(key); } catch {}
   if (fileLedger) try { fileLedger.dropConversation(key); } catch {}
@@ -2981,6 +3850,25 @@ const recordProjects = require('./record-projects.js').createRecordProjects({
 });
 // Whether this person may read a record of the notes tree (notes-relative path).
 function recordVisibleTo(identity, rel) {
+  if (String(rel || '').startsWith('meetings/') || String(rel || '').startsWith('signals/')) {
+    const [, ownerId] = String(rel).split('/');
+    if (!ownerId) return false;
+    const person = identity && identity.user ? (usersLib.findUser(roster, identity.user.id) || identity.user) : usersLib.ownerOf(roster);
+    if (!person || person.disabled || person.scope === 'guest' || person.walled) return false;
+    return person.id === ownerId;
+  }
+  if (String(rel || '').startsWith('ink/')) {
+    const rest = String(rel).slice(4);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) return false;
+    const ownerId = rest.slice(0, slash);
+    const absPath = rest.slice(slash + 1);
+    const person = identity && identity.user ? (usersLib.findUser(roster, identity.user.id) || identity.user) : usersLib.ownerOf(roster);
+    if (!person || person.disabled || person.scope === 'guest' || person.walled) return false;
+    if (person.id === ownerId) return true;
+    const proj = projectOfPath(absPath);
+    return !!(proj && projectVisible(identity, proj));
+  }
   return recordProjects.visible(rel, {
     seesAll: !identity || accessLib.seesAll(identity),
     keyVisible: key => keyVisible(identity, key),
@@ -2992,11 +3880,55 @@ function recordVisibleTo(identity, rel) {
 // and memory along, and each record found says which projects it is in.
 // Every caller of the index goes through here (the finder, the search
 // dialog, the records API).
+function resolveAreaScopeForSearch(areaWant, projectWant) {
+  const raw = String(areaWant || '').trim();
+  if (!raw) return null;
+  const normWant = areasLib.normalizeAreaRel(raw) || raw.replace(/^\/+|\/+$/g, '');
+  const wantLower = normWant.toLowerCase();
+  const candidates = projectWant ? [canonicalProjectName(projectWant)] : allProjectNames();
+  const matchedKeys = new Set();
+  const matchedDocs = new Set();
+  const pathPrefixes = [];
+  for (const project of candidates) {
+    const declared = declaredAreasFor(project);
+    for (const [rel, rec] of Object.entries(declared)) {
+      const relLower = rel.toLowerCase();
+      const baseLower = path.basename(rel).toLowerCase();
+      const titleLower = String((rec && rec.title) || '').toLowerCase();
+      if (relLower === wantLower || baseLower === wantLower || (titleLower && titleLower === wantLower)) {
+        const am = areaMetaFor(project, rel);
+        if (am) {
+          for (const { key } of am.entries) matchedKeys.add(key);
+          for (const p of areasLib.areaPathsOf(rel, rec)) pathPrefixes.push(p);
+          const slug = areasLib.areaSlug(rel);
+          const pSlug = projectMemorySlug(project);
+          for (const kind of ALL_MEMORY_DOC_KINDS) {
+            matchedDocs.add(`projects/${pSlug}/areas/${slug}/${kind}.md`);
+          }
+        }
+      }
+    }
+  }
+  if (!matchedKeys.size && !matchedDocs.size && !pathPrefixes.length) {
+    // Even if not declared as an area, allow path prefix matching on the requested area name.
+    pathPrefixes.push(normWant);
+  }
+  return { keys: [...matchedKeys], docs: [...matchedDocs], pathPrefixes: [...new Set(pathPrefixes)] };
+}
+
 function searchRecords(q, opts = {}, how = {}) {
-  const want = parseQuery(q).filters.project || '';
+  const parsed = parseQuery(q);
+  const want = parsed.filters.project || '';
+  const areaWant = parsed.filters.area || opts.area || '';
   const o = { ...opts };
   if (want) o.projectDocs = recordProjects.docsOf(want);
   if (opts.boostProject) o.boostDocs = opts.boostProject === want ? o.projectDocs : recordProjects.docsOf(opts.boostProject);
+  if (areaWant) o.areaScope = resolveAreaScopeForSearch(areaWant, want || opts.boostProject || '');
+  if (parsed.filters.path || areaWant) {
+    const scopeProj = want || opts.boostProject || '';
+    const mounts = scopeProj ? projectRepoMountsFor(canonicalProjectName(scopeProj)) : [];
+    if (mounts.length) o.pathAliases = mounts.map(m => ({ root: m.root, mountRel: m.mountRel }));
+  }
   return searchService.search(q, o, how).then(out => {
     for (const g of (out && out.groups) || []) recordProjects.place(g, want || opts.boostProject || '');
     return out;
@@ -3027,16 +3959,28 @@ async function syncSearchIndex() {
       } catch (e) { console.error('search index', key, e.message); }
       await new Promise(r => setImmediate(r));
     }
-    // Markdown memory: every .md under the notes tree (notes, epics, projects).
+    // Markdown memory: every .md under the notes tree (notes, epics, projects),
+    // plus recognized text from loose handwritten (.ink.svg) notes.
     const seenMd = new Set();
+    const seenInk = new Set();
+    const inkOwner = (usersLib.ownerOf(roster) || {}).id || 'owner';
     for await (const rel of walk(NOTES_DIR, NOTES_DIR)) {
-      if (!rel.endsWith('.md') || isPersonNoteRel(rel)) continue;
-      seenMd.add(rel);
+      const isInk = inkNotes.isInkPath(rel) && /^(notes|handwritten)[\\/]/.test(rel);
+      if (!isInk && (!rel.endsWith('.md') || isPersonNoteRel(rel))) continue;
+      if (isInk) seenInk.add(`${inkOwner}:${path.join(NOTES_DIR, rel)}`);
+      else seenMd.add(rel);
       try {
-        const stat = await fsp.stat(path.join(NOTES_DIR, rel));
-        const text = await fsp.readFile(path.join(NOTES_DIR, rel), 'utf8');
-        recordProjects.learn(rel, text);
-        if (searchIdx.putMarkdown(rel, text, stat)) docs++;
+        const abs = path.join(NOTES_DIR, rel);
+        const stat = await fsp.stat(abs);
+        const text = await fsp.readFile(abs, 'utf8');
+        if (isInk) {
+          const parsed = inkFormat.parse(text);
+          const extracted = inkSemantics.extractNoteText(parsed);
+          if (searchIdx.putInkNote(inkOwner, abs, { title: parsed.title, text: extracted, project: null, updatedAt: stat.mtimeMs, sig: `${stat.mtimeMs}:${stat.size}` })) docs++;
+        } else {
+          recordProjects.learn(rel, text);
+          if (searchIdx.putMarkdown(rel, text, stat)) docs++;
+        }
       } catch {}
       await new Promise(r => setImmediate(r));
     }
@@ -3047,6 +3991,33 @@ async function syncSearchIndex() {
     for (const rel of searchIdx.listSrcs('md:').keys()) {
       if (!seenMd.has(rel)) { recordProjects.forget(rel); try { searchIdx.removeSrc('md:' + rel); } catch {} }
     }
+    for (const k of searchIdx.listSrcs('ink:').keys()) {
+      const abs = k.slice(k.indexOf(':') + 1);
+      if (k.startsWith(inkOwner + ':') && abs.startsWith(NOTES_DIR + path.sep) && !seenInk.has(k)) {
+        try { searchIdx.removeSrc('ink:' + k); } catch {}
+      }
+    }
+    // Index meetings for the owner (and prune vanished meeting entries).
+    try {
+      const owner = usersLib.ownerOf(roster);
+      if (owner) {
+        const lib = meetingsLibraryOf({ user: owner });
+        const list = await meetingsOp(lib, 'list');
+        const seenMeet = new Set();
+        for (const m of (list || [])) {
+          if (!m || !m.id || m.status === 'discarded') continue;
+          seenMeet.add(`${owner.id}:${m.id}`);
+          await indexMeetingInSearch(lib, m.id, { skipSemanticSchedule: true });
+          docs++;
+          await new Promise(r => setImmediate(r));
+        }
+        for (const k of searchIdx.listSrcs('meeting:').keys()) {
+          if (k.startsWith(owner.id + ':') && !seenMeet.has(k)) {
+            try { searchIdx.removeSrc('meeting:' + k); } catch {}
+          }
+        }
+      }
+    } catch {}
   } finally {
     searchSyncRunning = false;
   }
@@ -3062,7 +4033,7 @@ function watchNotes() {
   let t;
   try {
     fs.watch(NOTES_DIR, { recursive: true }, (event, filename) => {
-      if (!filename || !filename.endsWith('.md')) return;
+      if (!filename || (!filename.endsWith('.md') && !inkNotes.isInkPath(filename))) return;
       clearTimeout(t);
       t = setTimeout(syncSearchIndex, 2000);
     });
@@ -5411,7 +6382,11 @@ async function guestStatuses(principal, { fresh = false } = {}) {
   pending.catch(() => { const cur = guestStatusCache.get(slot); if (cur && cur.pending === pending) guestStatusCache.set(slot, { ...cur, pending: null }); });
   return pending;
 }
-function guestStatusesChanged(principal) { guestStatusCache.delete(principalAccount(principal) || ''); }
+function guestStatusesChanged(principal) {
+  const acct = principalAccount(principal) || '';
+  guestStatusCache.delete(acct);
+  if (v2BridgeInstance) v2BridgeInstance.invalidateDiscovery(acct || null);
+}
 const tokenLabel = n => !n ? '' : n >= 1e6 ? (Math.round(n / 1e5) / 10) + 'M' : Math.round(n / 1000) + 'K';
 // The rows of the model menu: every model of every agent that is signed in.
 // Muse Code's reasoning level is part of the choice (name:level), as it
@@ -5618,6 +6593,7 @@ async function reintegrateFanout(rootKey, fanoutId) {
       fsp.unlink(cachePathFor(k)).catch(() => {});
       if (searchIdx) try { searchIdx.removeConversation(k); } catch {}
     }
+    if (forks.length) indexRevision++;
     saveIndexSoon();
     await reindexIfChanged(rootKey);
     return { bothId };
@@ -5957,6 +6933,7 @@ fs.mkdirSync(EPIC_INPUTS_DIR, { recursive: true });
 let epics = {};
 try { epics = JSON.parse(fs.readFileSync(EPICS_FILE, 'utf8')); } catch {}
 function saveEpics() {
+  bumpProjectStruct();
   fs.writeFile(EPICS_FILE, JSON.stringify(epics), () => {});
 }
 const epicPathFor = id => path.join(EPICS_DIR, id + '.md');
@@ -5976,12 +6953,110 @@ function saveTimelineTitles() {
 // worktree folds are a derived cache rebuilt from git. Logic: projectfolds.js.
 const PROJECT_ALIASES_FILE = path.join(NOTES_DIR, 'projects', 'aliases.json');
 const PROJECT_FOLDS_CACHE = path.join(CACHE_DIR, 'project-folds.json');
+const WORKTREE_FOLDS_FILE = path.join(NOTES_DIR, 'projects', 'worktree-folds.json');
+const REPO_SETTINGS_FILE = path.join(NOTES_DIR, 'projects', 'repo-settings.json');
 let foldStore = { aliases: {}, dismissed: [] };
 try { foldStore = { aliases: {}, dismissed: [], ...JSON.parse(fs.readFileSync(PROJECT_ALIASES_FILE, 'utf8')) }; } catch {}
 let autoFolds = {};
 try { autoFolds = JSON.parse(fs.readFileSync(PROJECT_FOLDS_CACHE, 'utf8')).auto || {}; } catch {}
 
+// hub-own: durable record of git worktree -> main repo folds so pruned worktrees never orphan history
+function loadWorktreeFolds() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(WORKTREE_FOLDS_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') return { byPath: raw.byPath || {}, byRaw: raw.byRaw || {} };
+  } catch {}
+  return { byPath: {}, byRaw: {} };
+}
+let worktreeFolds = loadWorktreeFolds();
+let worktreeFoldsDirty = false;
+autoFolds = { ...(worktreeFolds.byRaw || {}), ...autoFolds };
+
+// hub-own: durable record of git worktree -> main repo folds
+function saveWorktreeFolds() {
+  worktreeFoldsDirty = false;
+  fs.mkdirSync(path.dirname(WORKTREE_FOLDS_FILE), { recursive: true });
+  const temp = WORKTREE_FOLDS_FILE + '.tmp-' + crypto.randomUUID();
+  try {
+    fs.writeFileSync(temp, JSON.stringify(worktreeFolds, null, 2) + '\n', { flag: 'wx' });
+    platform.renameSyncRetry(temp, WORKTREE_FOLDS_FILE);
+  } finally { try { fs.unlinkSync(temp); } catch {} }
+}
+
+function recordWorktreeFold(wtRoot, mainRoot, repoId = '') {
+  const wt = path.resolve(String(wtRoot || ''));
+  const main = path.resolve(String(mainRoot || ''));
+  if (!wt || !main || wt === main) return false;
+  const from = foldsLib.rawProjectOf(wt);
+  const into = foldsLib.rawProjectOf(main);
+  const prev = worktreeFolds.byPath[wt];
+  let changed = false;
+  if (!prev || prev.mainRoot !== main || (repoId && prev.repoId !== repoId)) {
+    worktreeFolds.byPath[wt] = { mainRoot: main, repoId: repoId || (prev && prev.repoId) || '', rawName: from, into, seenAt: Date.now() };
+    changed = true;
+  }
+  if (from && into && from !== LOOSE_PROJECT && into !== LOOSE_PROJECT && from !== into) {
+    if (worktreeFolds.byRaw[from] !== into) {
+      worktreeFolds.byRaw[from] = into;
+      changed = true;
+    }
+    if (autoFolds[from] !== into) {
+      autoFolds[from] = into;
+      changed = true;
+    }
+  }
+  if (changed) {
+    worktreeFoldsDirty = true;
+    worktreeFoldsRevision++;
+    bumpProjectStruct();
+  }
+  return changed;
+}
+
+// hub-own: per-repo monorepo preferences (worktree base dir, noise globs, dismissed area suggestions)
+function loadRepoSettings() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(REPO_SETTINGS_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  } catch {}
+  return {};
+}
+let repoSettings = loadRepoSettings();
+// hub-own: per-repo monorepo preferences
+function saveRepoSettings() {
+  fs.mkdirSync(path.dirname(REPO_SETTINGS_FILE), { recursive: true });
+  const temp = REPO_SETTINGS_FILE + '.tmp-' + crypto.randomUUID();
+  try {
+    fs.writeFileSync(temp, JSON.stringify(repoSettings, null, 2) + '\n', { flag: 'wx' });
+    platform.renameSyncRetry(temp, REPO_SETTINGS_FILE);
+  } finally { try { fs.unlinkSync(temp); } catch {} }
+}
+function repoSettingsFor(key) {
+  return (key && repoSettings[key] && typeof repoSettings[key] === 'object') ? repoSettings[key] : {};
+}
+function updateRepoSettings(key, patch) {
+  const k = String(key || '').trim();
+  if (!k) throw new Error('repoKey is required');
+  const prev = repoSettingsFor(k);
+  const next = { ...prev };
+  if ('worktreeBaseDir' in patch) {
+    const v = String(patch.worktreeBaseDir || '').trim();
+    if (v) next.worktreeBaseDir = path.resolve(expandHomePath(v));
+    else delete next.worktreeBaseDir;
+  }
+  if ('ignoreGlobs' in patch) {
+    next.ignoreGlobs = Array.isArray(patch.ignoreGlobs) ? patch.ignoreGlobs.map(s => String(s || '').trim()).filter(Boolean).slice(0, 64) : [];
+  }
+  if ('dismissedAreaSuggestions' in patch) {
+    next.dismissedAreaSuggestions = Array.isArray(patch.dismissedAreaSuggestions) ? [...new Set(patch.dismissedAreaSuggestions.map(s => String(s || '').trim()).filter(Boolean))].slice(0, 200) : [];
+  }
+  repoSettings[k] = next;
+  saveRepoSettings();
+  return next;
+}
+
 function saveFoldStore() {
+  bumpProjectStruct();
   fs.mkdirSync(path.dirname(PROJECT_ALIASES_FILE), { recursive: true });
   fs.writeFileSync(PROJECT_ALIASES_FILE, JSON.stringify(foldStore, null, 2) + '\n');
 }
@@ -6012,6 +7087,10 @@ async function assignConversationProject(key, rawProject, { fromV2 = false } = {
   }
   await saveConversationProjects();
   const project = projectNameOf(index[key].cwd, key);
+  if (index[key] && index[key].artifacts && index[key].artifacts.length && project !== oldProject) {
+    artifactIndexRevision++;
+    if (artifactGalleryInst) scheduleArtifactGalleryRefresh(project, { force: true });
+  }
   try { if (searchIdx) searchIdx.setProject('conv:' + key, project); } catch {}
   // An existing leaf weighed this conversation's intent against the OLD
   // project's primer. Re-extract it under the new project; that job
@@ -6165,18 +7244,48 @@ function agentReadOf(who) {
 // Every person's list, for what is true of a conversation whoever reads it.
 function agentReadEveryone() { return roster.users.filter(u => !u.disabled).map(u => u.id); }
 const agentReadSaveTimers = new Map();
+// hub-own: per-person agent-read sidebar/unread state under NOTES_DIR
+async function writeAgentReadNow(id) {
+  fs.mkdirSync(AGENT_READ_DIR, { recursive: true });
+  await writeFileAtomic(agentReadFileOf(id), JSON.stringify(agentReadOf(id)) + '\n');
+}
 function saveAgentReadSoon(id) {
   clearTimeout(agentReadSaveTimers.get(id));
   agentReadSaveTimers.set(id, setTimeout(() => {
     agentReadSaveTimers.delete(id);
-    fs.mkdirSync(AGENT_READ_DIR, { recursive: true });
-    writeFileAtomic(agentReadFileOf(id), JSON.stringify(agentReadOf(id)) + '\n').catch(() => {});
+    writeAgentReadNow(id).catch(() => {});
   }, 1000));
+}
+async function flushAgentReadSaves() {
+  const pendingIds = [...agentReadSaveTimers.keys()];
+  for (const id of pendingIds) {
+    clearTimeout(agentReadSaveTimers.get(id));
+    agentReadSaveTimers.delete(id);
+  }
+  await Promise.allSettled(pendingIds.map(id => writeAgentReadNow(id).catch(() => {})));
 }
 function agentReadApply(id, delta) {
   if (!delta) return;
   saveAgentReadSoon(id);
   broadcastToPerson(id, { type: 'agent-read', ...delta });
+}
+function agentReadTargetInfo(key) {
+  if (!key) return { exists: false, mtimeMs: 0, entry: null, conv: null };
+  if (index[key]) return { exists: true, mtimeMs: liveNotify.entryActivityAt(index[key]), entry: index[key], conv: null };
+  if (typeof key === 'string' && key.startsWith('v2:') && v2BridgeInstance) {
+    try {
+      const conv = v2BridgeInstance.notebook.getConversation(key.slice(3));
+      if (conv && !conv.archived) return { exists: true, mtimeMs: Date.parse(conv.updatedAt || '') || 0, entry: null, conv };
+    } catch {}
+  }
+  return { exists: false, mtimeMs: 0, entry: null, conv: null };
+}
+function mergeAgentReadDelta(target, d) {
+  if (!d) return false;
+  for (const map of ['read', 'finished', 'opened', 'flagged', 'dismissed', 'pinned', 'groups', 'member']) {
+    if (d[map] && Object.keys(d[map]).length) Object.assign((target[map] ||= {}), d[map]);
+  }
+  return true;
 }
 // A run ended: true of the conversation, so in every list.
 function agentReadFinished(key, at) {
@@ -6195,9 +7304,10 @@ function agentReadMark(keys, who = null) {
   for (const key of keys) {
     if (!key) continue;
     liveReadAt.set(key, readNow);
-    if (!index[key]) continue;
-    const d = agentReadLib.markRead(state, key, { mtimeMs: liveNotify.entryActivityAt(index[key]) });
-    if (d) { Object.assign(merged.read, d.read); any = true; }
+    const info = agentReadTargetInfo(key);
+    if (!info.exists) continue;
+    const d = agentReadLib.markRead(state, key, { mtimeMs: info.mtimeMs });
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
   }
   if (any) agentReadApply(id, merged);
   // Reading a conversation also reads the delegated results its callback
@@ -6211,9 +7321,10 @@ function agentReadMarkUnread(keys, who = null) {
   const merged = { flagged: {}, opened: {}, dismissed: {} };
   let any = false;
   for (const key of keys) {
-    if (!key || !index[key]) continue;
+    const info = agentReadTargetInfo(key);
+    if (!info.exists) continue;
     const d = agentReadLib.markUnread(state, key);
-    if (d) { Object.assign(merged.flagged, d.flagged); Object.assign(merged.opened, d.opened || {}); Object.assign(merged.dismissed, d.dismissed || {}); any = true; }
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
   }
   if (any) agentReadApply(id, merged);
 }
@@ -6227,7 +7338,7 @@ function agentReadOpen(keys, who = null) {
   for (const key of keys) {
     if (!key) continue;
     const d = agentReadLib.open(state, key);
-    if (d) { Object.assign(merged.opened, d.opened || {}); Object.assign(merged.dismissed, d.dismissed || {}); any = true; }
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
   }
   if (any) agentReadApply(id, merged);
 }
@@ -6240,10 +7351,27 @@ function agentReadDismiss(keys, who = null) {
   const merged = { dismissed: {} };
   let any = false;
   for (const key of keys) {
-    if (!key || !index[key]) continue;
-    const others = !conversationPeople(key).includes(id);
-    const d = agentReadLib.dismiss(state, key, others ? { now: CLOSED_FOR_GOOD } : { mtimeMs: liveNotify.entryActivityAt(index[key]) });
-    if (d) { Object.assign(merged.dismissed, d.dismissed); any = true; }
+    const info = agentReadTargetInfo(key);
+    if (!info.exists) continue;
+    let others = false;
+    if (info.entry) others = !conversationPeople(key).includes(id);
+    else if (info.conv) {
+      const ownerId = (info.conv.ownerId && info.conv.ownerId !== 'owner') ? usersLib.resolveId(roster, info.conv.ownerId) : usersLib.ownerOf(roster).id;
+      others = ownerId !== id;
+    }
+    const d = agentReadLib.dismiss(state, key, others ? { now: CLOSED_FOR_GOOD } : { mtimeMs: info.mtimeMs });
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
+    // Defense in depth: retiring any lingering shadowed v1/native marks when closing a v2 chat.
+    if (info.entry && key.startsWith('v2:')) {
+      for (const oldKey of [info.entry.v1Key, info.entry.v2NativeKey]) {
+        if (!oldKey || oldKey === key) continue;
+        const md = agentReadLib.migrateKey(state, oldKey, key, {
+          fromMtimeMs: liveNotify.entryActivityAt(index[oldKey]),
+          toMtimeMs: info.mtimeMs,
+        });
+        if (md) { mergeAgentReadDelta(merged, md); any = true; }
+      }
+    }
   }
   if (any) agentReadApply(id, merged);
 }
@@ -6255,7 +7383,7 @@ function agentReadRestore(keys, who = null) {
   let any = false;
   for (const key of keys) {
     const d = agentReadLib.restore(state, key);
-    if (d) { Object.assign(merged.dismissed, d.dismissed); any = true; }
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
   }
   if (any) agentReadApply(id, merged);
 }
@@ -6265,11 +7393,40 @@ function agentReadPin(pins, who = null) {
   let any = false;
   for (const [key, on] of Object.entries(pins)) {
     // Unpinning a deleted conversation must still work; pinning needs a real one.
-    if (!key || (on && !index[key])) continue;
+    if (!key || (on && !agentReadTargetInfo(key).exists)) continue;
     const d = agentReadLib.setPinned(state, key, !!on);
-    if (d) { Object.assign(merged.pinned, d.pinned); any = true; }
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
   }
   if (any) agentReadApply(id, merged);
+}
+// Transfer marks from superseded legacy keys (v1/native) onto their unified v2
+// key and retire the legacy keys atomically, preserving closed state.
+function agentReadMigrate(pairs, who = null) {
+  const id = agentReadPerson(who), state = agentReadOf(id);
+  const merged = {};
+  let any = false;
+  for (const pair of pairs) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const fromKey = String(pair[0] || ''), toKey = String(pair[1] || '');
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+    const toInfo = agentReadTargetInfo(toKey);
+    if (!toInfo.exists) continue;
+    const d = agentReadLib.migrateKey(state, fromKey, toKey, {
+      fromMtimeMs: liveNotify.entryActivityAt(index[fromKey]),
+      toMtimeMs: toInfo.mtimeMs,
+    });
+    if (d) { mergeAgentReadDelta(merged, d); any = true; }
+  }
+  if (any) agentReadApply(id, merged);
+}
+function agentReadMigrateEveryone(fromKey, toKey) {
+  if (!fromKey || !toKey || fromKey === toKey) return;
+  const fromMtimeMs = liveNotify.entryActivityAt(index[fromKey]);
+  const toMtimeMs = agentReadTargetInfo(toKey).mtimeMs;
+  for (const id of agentReadEveryone()) {
+    const d = agentReadLib.migrateKey(agentReadOf(id), fromKey, toKey, { fromMtimeMs, toMtimeMs });
+    if (d) agentReadApply(id, d);
+  }
 }
 // The list's groups (design/96), the person's own. Only conversations they
 // may see can be put in or taken out.
@@ -6646,11 +7803,43 @@ async function frogRead({ id, last, at }, identity) {
   const key = frogKeyOf(id, identity);
   const entry = index[key];
   const n = Math.max(1, Math.min(60, Number(last) || 12));
+  if (key.startsWith('v2:')) {
+    const snap = getV2Bridge().notebook.getConversationSnapshot(key.slice(3));
+    if (!snap || !Array.isArray(snap.nodes)) throw new Error('conversation not found');
+    const byId = new Map(snap.nodes.map(x => [x.id, x]));
+    const headId = (at && byId.has(String(at))) ? String(at) : (snap.conversation && snap.conversation.headNodeId);
+    const chain = [];
+    if (headId && byId.has(headId)) {
+      let cur = byId.get(headId);
+      const seen = new Set();
+      while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        chain.push(cur);
+        cur = cur.parentId ? byId.get(cur.parentId) : null;
+      }
+      chain.reverse();
+    } else {
+      chain.push(...snap.nodes);
+    }
+    const msgs = chain
+      .filter(x => x && (x.kind === 'user' || x.kind === 'assistant' || x.kind === 'merge'))
+      .map(x => ({
+        id: x.id,
+        role: x.kind === 'user' ? 'user' : 'assistant',
+        text: String(x.text || '').trim(),
+        ts: x.createdAt || null,
+        model: x.modelLabel || x.modelId || x.agentId || null,
+      }))
+      .filter(x => x.text);
+    const slice = at ? msgs.slice(-n) : msgs.slice(-n);
+    const text = slice.map(m => `[${m.id}] ${m.role}${m.model ? ` (${m.model})` : ''}: ${m.text}`).join('\n\n');
+    return { ...frogRow(key), messages: slice, text };
+  }
   if (isPiSource(entry.source)) {
     const raw = await readTranscriptText(absPathForKey(key));
     return { ...frogRow(key), ...frogLib.piBranchMessages(raw, { last: n, at: at ? String(at) : null }) };
   }
-  if (at) throw new Error('reading around an entry works for Pi conversations only');
+  if (at) throw new Error('reading around an entry works for Pi and v2 conversations only');
   const shown = await recordsApi().run('show', { id: key, last: String(n) });
   return { ...frogRow(key), text: shown.text };
 }
@@ -6659,7 +7848,7 @@ async function frogRead({ id, last, at }, identity) {
 // Codex through Chattering's own runs (queued behind a running turn), a
 // conversation held by its agent's own program through that program, a
 // Claude Code terminal through its terminal.
-async function frogSend({ id, text }, identity) {
+async function frogSend({ id, text, harness, agent, account, model, effort }, identity) {
   const key = frogKeyOf(id, identity);
   if (key === theFrog.key) throw new Error('That is your own conversation.');
   const body = String(text || '').trim();
@@ -6667,7 +7856,19 @@ async function frogSend({ id, text }, identity) {
   assertCan(identity, 'act', targetOf(key), 'this conversation');
   const entry = index[key];
   if (key.startsWith('v2:')) {
-    const sent = await getV2Bridge().sendProgrammatic(identity, { convId: key.slice(3), text: body });
+    const hasOverride = Boolean(harness || agent || account || model || effort);
+    const sent = await getV2Bridge().sendProgrammatic(identity, {
+      convId: key.slice(3),
+      text: body,
+      ...(hasOverride ? {
+        targetSpec: {
+          agentId: String(harness || agent || '').trim(),
+          accountId: String(account || '').trim(),
+          modelId: model ? String(model).trim() : null,
+          effort: effort ? String(effort).trim() : 'normal',
+        },
+      } : {}),
+    });
     agentReadOpen([key]);
     return { sent: true, ...frogRow(key), via: 'chattering', queued: !!sent.queued };
   }
@@ -6710,17 +7911,26 @@ async function frogStart(p, identity) {
   if (!where.exists) throw Object.assign(new Error('folder not found: ' + where.display), { status: 404 });
   assertPathAccess(identity, where.path, 'act');
   if (appSettings.chatV2 !== false) {
-    let targets = null;
-    if (p.model) {
-      const mStr = String(p.model);
-      targets = [{ agentId: 'pi', accountId: 'default', modelId: mStr, modelLabel: mStr, effort: 'normal' }];
-    }
+    const wantHarness = String(p.harness || p.agent || '').trim();
+    const wantAccount = String(p.account || '').trim();
+    const wantModel = p.model ? String(p.model).trim() : null;
+    const wantEffort = p.effort ? String(p.effort).trim() : 'normal';
+    const wantAccess = p.access_mode || p.accessMode ? String(p.access_mode || p.accessMode).trim() : 'full';
+    const hasSpec = Boolean(wantHarness || wantAccount || wantModel);
     const started = await getV2Bridge().sendProgrammatic(identity, {
       cwd: where.path,
       projectId: projectNameOf(where.path, '') || path.basename(where.path),
       title: p.title ? String(p.title) : '',
       text: String(p.prompt || ''),
-      targets,
+      ...(hasSpec ? {
+        targetSpec: {
+          agentId: wantHarness,
+          accountId: wantAccount,
+          modelId: wantModel,
+          effort: wantEffort,
+        },
+      } : {}),
+      accessMode: wantAccess,
       modeKey: p.mode ? String(p.mode) : '',
     });
     agentReadOpen([started.key]);
@@ -6742,7 +7952,8 @@ async function frogStop({ id }, identity) {
   assertCan(identity, 'act', targetOf(key), 'this conversation');
   if (key.startsWith('v2:')) {
     const res = await getV2Bridge().stopProgrammatic(identity, key.slice(3));
-    if (res && res.stopped > 0) return { stopped: true, ...frogRow(key) };
+    const cancelledKids = Array.isArray(res && res.cancelledDelegations) ? res.cancelledDelegations.length : 0;
+    if ((res && res.stopped > 0) || cancelledKids > 0) return { stopped: true, cancelledDelegations: cancelledKids, ...frogRow(key) };
     throw new Error('Nothing of it is running right now.');
   }
   const abs = absPathForKey(key);
@@ -7524,6 +8735,16 @@ async function frogApi(op, method, p, identity) {
     // conversation starts, and keeps its tools only there (extensions/frog.ts).
     case 'is-frog': {
       const k = theFrog.key && index[theFrog.key] ? theFrog.key : null;
+      if (k && k.startsWith('v2:')) {
+        const frogConvId = k.slice(3);
+        if (p.convId && String(p.convId) === frogConvId) return { frog: true };
+        if (p.session && v2BridgeInstance) {
+          const target = path.resolve(String(p.session));
+          const paths = v2BridgeInstance.notebook.listNativePathsForConversation(frogConvId) || [];
+          if (paths.some(sp => sp && path.resolve(String(sp)) === target)) return { frog: true };
+        }
+        return { frog: false };
+      }
       let mine = null; try { mine = k ? path.resolve(sessionPathsFor(k).sessionPath) : null; } catch {}
       return { frog: !!(mine && p.session && path.resolve(String(p.session)) === mine) };
     }
@@ -7535,6 +8756,14 @@ async function frogApi(op, method, p, identity) {
       const out = await readingSave(identity, { url: String(p.url || ''), title: String(p.title || ''), projects: p.project ? [String(p.project)] : [] }, { savedFrom: 'the frog' });
       return { id: out.item.id, title: out.item.title, again: out.again, filed: out.filed, inbox: !out.filed.length, maybe: out.suggestions.slice(0, 3).map(x => x.project), folder: out.item.dir };
     } break;
+    // The person's meetings & voice clusters (design/117).
+    case 'meetings': return frogMeetings(p, identity);
+    case 'meetings/show': return frogMeetingShow(p, identity);
+    case 'meetings/voices': return frogMeetingVoices(identity);
+    // Signals & Autonomous Persistent Systems (design/118).
+    case 'signals': return frogSignals(p, identity);
+    case 'systems': return frogSystems(p, identity);
+    case 'systems/create': if (post) return frogSystemCreate(p, identity); break;
     case 'fresh': if (post) return frogFresh(p, identity); break;
     case 'aside': if (post) return frogAside(p); break;
     case 'asides':
@@ -7553,6 +8782,11 @@ async function frogApi(op, method, p, identity) {
     case 'fork': if (post) {
       const key = frogKeyOf(p.id, identity);
       assertCan(identity, syncLib.isMirrorKey(key) ? 'see' : 'act', targetOf(key), 'this conversation');
+      if (key.startsWith('v2:')) {
+        const out = await getV2Bridge().forkConversation(identity, key.slice(3), { nodeId: p.at ? String(p.at) : null });
+        agentReadOpen([out.key]);
+        return { forked: true, from: frogRow(key), ...frogRow(out.key) };
+      }
       const at = p.at || await lastEntryIdOf(absPathForKey(key));
       const out = await forkSession(key, at);
       agentReadOpen([out.key]);
@@ -7562,6 +8796,10 @@ async function frogApi(op, method, p, identity) {
       const key = frogKeyOf(p.id, identity);
       assertCan(identity, 'act', targetOf(key), 'this conversation');
       if (!p.at) throw new Error('branch needs the entry id of the message to continue from (read_conversation prints them)');
+      if (key.startsWith('v2:')) {
+        await getV2Bridge().selectHeadProgrammatic(identity, key.slice(3), String(p.at));
+        return { branched: true, ...frogRow(key), continuesFrom: String(p.at) };
+      }
       await branchSession(key, String(p.at));
       return { branched: true, ...frogRow(key), continuesFrom: String(p.at) };
     } break;
@@ -7897,7 +9135,13 @@ function openFilesApply(identity, body) {
   if (changed) openFilesChanged(identity);
   return { refused };
 }
-const MEMORY_DOC_KINDS = ['overview', 'intent', 'environment', 'status'];
+const MEMORY_DOC_KINDS = [...memoryPyramid.MEMORY_DOC_KINDS];
+const MEMORY_OPTIONAL_DOC_KINDS = ['intent-atoms'];
+const ALL_MEMORY_DOC_KINDS = [...MEMORY_DOC_KINDS, ...MEMORY_OPTIONAL_DOC_KINDS];
+function memoryDocPathFor(paths, kind) {
+  if (!paths) return null;
+  return kind === 'intent-atoms' ? paths.intentAtoms : paths[kind];
+}
 // An attached item's depth (context-finder.js): how much of it the model
 // gets. Absent on items attached before design/110: they render as before.
 const ITEM_DEPTHS = { chat: ['link', 'summary', 'excerpt', 'full'], memory: ['link', 'excerpt', 'full', 'auto'], doc: ['link', 'excerpt', 'full'], file: ['link', 'full'] };
@@ -7975,23 +9219,41 @@ function normalizeContextItems(raw) {
       out.push(row);
       continue;
     }
+    if (item && item.type === 'meeting') {
+      // A meeting from the requester's own Meetings library (design/117).
+      const id = String(item.id || '').trim();
+      if (!meetingsLib.ID_RE.test(id)) continue;
+      const dedup = 'meeting\0' + id;
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      const depth = depthOf('chat', item.depth) || 'summary';
+      const row = { type: 'meeting', id, depth };
+      if (depth === 'excerpt' && Array.isArray(item.pick)) {
+        row.pick = [...new Set(item.pick.filter(n => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b).slice(0, 500);
+      }
+      if (item.title) row.title = String(item.title).replace(/\s+/g, ' ').trim().slice(0, 80);
+      out.push(row);
+      continue;
+    }
     const project = String(item && item.project || '').trim();
     if (!project) continue;
+    const area = item && item.area ? (areasLib.normalizeAreaRel(item.area) || '') : '';
     const kinds = [];
     if (item.kind === 'map' || item.kind === 'all') kinds.push('map');
-    else if (typeof item.kind === 'string' && MEMORY_DOC_KINDS.includes(item.kind)) kinds.push(item.kind);
+    else if (typeof item.kind === 'string' && ALL_MEMORY_DOC_KINDS.includes(item.kind)) kinds.push(item.kind);
     if (Array.isArray(item.kinds)) {
       for (const k of item.kinds) {
-        if (k === 'map' || k === 'all' || MEMORY_DOC_KINDS.includes(k)) kinds.push(k === 'all' ? 'map' : k);
+        if (k === 'map' || k === 'all' || ALL_MEMORY_DOC_KINDS.includes(k)) kinds.push(k === 'all' ? 'map' : k);
       }
     }
     // A depth is for one document; the old "all four" stays whole.
     const depth = kinds.length === 1 && kinds[0] !== 'map' ? depthOf('memory', item.depth) : undefined;
     for (const kind of kinds) {
-      const id = project + '\0' + kind;
+      const id = project + '\0' + area + '\0' + kind;
       if (seen.has(id)) continue;
       seen.add(id);
       const row = { project, kind };
+      if (area) row.area = area;
       if (depth) row.depth = depth;
       if (depth === 'excerpt') { row.sections = sectionList(item.sections); if (!row.sections.length) row.depth = 'link'; }
       out.push(row);
@@ -8007,6 +9269,9 @@ function normalizeContextItems(raw) {
     if (item.type === 'note') return true;
     // The records' notes and epics: whoever may read what they were made from.
     if (item.type === 'doc') return recordVisibleTo(who, item.file);
+    if (item.type === 'meeting') {
+      try { meetingsLibraryOf(who); return true; } catch { return false; }
+    }
     return projectVisible(who, item.project);
   }) : out;
   return gated.slice(0, 24);
@@ -8073,23 +9338,44 @@ async function inferredConversationModels(key, cached) {
 // A linked worktree's cwd resolves to the MAIN worktree root; that is the
 // automatic fold. `--git-common-dir` points at the shared .git; for the main
 // worktree itself dirname(common) === toplevel, so nothing folds.
+function persistedWorktreeMainFor(cwd) {
+  const abs = path.resolve(String(cwd || ''));
+  if (!abs) return '';
+  const byPath = (worktreeFolds && worktreeFolds.byPath) || {};
+  let best = '';
+  let bestLen = -1;
+  for (const [wtRoot, rec] of Object.entries(byPath)) {
+    if (!rec || !rec.mainRoot) continue;
+    if (abs === wtRoot || abs.startsWith(wtRoot + path.sep)) {
+      if (wtRoot.length > bestLen) { bestLen = wtRoot.length; best = rec.mainRoot; }
+    }
+  }
+  return best;
+}
+
 const worktreeMainCache = new Map(); // cwd -> { at, main }
 async function worktreeMainRootFor(cwd) {
   const hit = worktreeMainCache.get(cwd);
   if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.main;
   let main = '';
   try {
-    const [toplevel, common] = await Promise.all([
-      gitText(cwd, ['rev-parse', '--show-toplevel']),
-      gitText(cwd, ['rev-parse', '--git-common-dir']),
-    ]);
-    const top = path.resolve(cwd, toplevel.trim());
-    const commonDir = path.resolve(cwd, common.trim());
-    if (path.basename(commonDir) === '.git') {
-      const root = path.dirname(commonDir);
-      if (root && root !== top) main = root;
+    // Spawn-free .git / commondir read via gitMeta (avoids ~10ms/spawn main-thread fork stalls across hundreds of cwds).
+    const top = await gitMeta.findGitRoot(cwd);
+    if (top) {
+      const commonDir = await gitMeta.commonDir(top);
+      if (commonDir && path.basename(commonDir) === '.git') {
+        const root = path.dirname(commonDir);
+        if (root && root !== top) {
+          main = root;
+          const repoId = crypto.createHash('sha256').update(commonDir).digest('hex').slice(0, 12);
+          recordWorktreeFold(top, main, repoId);
+        }
+      }
     }
-  } catch {}
+  } catch {
+    main = persistedWorktreeMainFor(cwd);
+  }
+  if (!main) main = persistedWorktreeMainFor(cwd);
   worktreeMainCache.set(cwd, { at: Date.now(), main });
   return main;
 }
@@ -8106,10 +9392,11 @@ function scheduleProjectFoldRefresh(cwd) {
 
 const sortedJson = obj => JSON.stringify(Object.entries(obj).sort((a, b) => a[0].localeCompare(b[0])));
 
-// Rebuild the automatic worktree folds from every conversation cwd.
+// Rebuild the automatic worktree folds from every conversation cwd,
+// preserving durable folds so deleted/pruned worktrees stay folded.
 async function refreshProjectFolds() {
   const cwds = [...new Set(Object.values(index).map(e => e && e.cwd).filter(Boolean))];
-  const auto = {};
+  const auto = { ...(worktreeFolds && worktreeFolds.byRaw ? worktreeFolds.byRaw : {}) };
   await mapLimit(cwds, 8, async cwd => {
     foldCheckedCwds.add(cwd);
     const main = await worktreeMainRootFor(cwd);
@@ -8119,6 +9406,7 @@ async function refreshProjectFolds() {
     if (from === LOOSE_PROJECT || into === LOOSE_PROJECT) return;
     if (from !== into) auto[from] = into;
   });
+  if (worktreeFoldsDirty) { try { saveWorktreeFolds(); } catch {} }
   if (sortedJson(auto) === sortedJson(autoFolds)) return false;
   autoFolds = auto;
   fsp.writeFile(PROJECT_FOLDS_CACHE, JSON.stringify({ scannedAt: Date.now(), auto })).catch(() => {});
@@ -8129,6 +9417,8 @@ async function refreshProjectFolds() {
 // After any fold change: fix the baked project column in the search index,
 // drop caches that carry project names, and tell every client to refetch.
 function applyProjectFoldChange() {
+  bumpProjectStruct();
+  artifactIndexRevision++;
   ledgerRemapProjects();
   if (searchIdx) {
     for (const [key, entry] of Object.entries(index)) {
@@ -8137,6 +9427,7 @@ function applyProjectFoldChange() {
   }
   gitRepoIndexCache.at = 0;
   foldSuggestionsCache.at = 0;
+  if (artifactGalleryInst) scheduleArtifactGalleryRefresh('', { force: true });
   broadcast({ type: 'project-folds' });
 }
 
@@ -8226,6 +9517,7 @@ const CREATED_PROJECTS_FILE = path.join(NOTES_DIR, 'projects.json');
 let createdProjects = {}; // raw project name -> { cwd, createdAt, adopted? }
 try { createdProjects = JSON.parse(fs.readFileSync(CREATED_PROJECTS_FILE, 'utf8')); } catch { createdProjects = {}; }
 function saveCreatedProjects() {
+  bumpProjectStruct();
   fs.mkdirSync(NOTES_DIR, { recursive: true });
   const temp = CREATED_PROJECTS_FILE + '.tmp-' + crypto.randomUUID();
   try {
@@ -8294,14 +9586,7 @@ function adoptProjectMarkers() {
   return changed;
 }
 function allProjectNames() {
-  const names = new Set();
-  for (const [key, entry] of Object.entries(index)) {
-    if (!entry) continue;
-    const project = projectNameOf(entry.cwd, key);
-    if (project && project !== '?' && project !== LOOSE_PROJECT) names.add(project);
-  }
-  for (const name of Object.keys(createdProjects)) if (name) names.add(canonicalProjectName(name));
-  return [...names];
+  return [...getProjectIndexCache().allNames];
 }
 
 // ---- areas (declared inner scopes) ----
@@ -8317,6 +9602,7 @@ if (!areaStore || typeof areaStore !== 'object' || Array.isArray(areaStore)) are
 function saveAreaStore() {
   fs.mkdirSync(path.dirname(PROJECT_AREAS_FILE), { recursive: true });
   fs.writeFileSync(PROJECT_AREAS_FILE, JSON.stringify(areaStore, null, 2) + '\n');
+  areaMembershipCache.clear();
 }
 // Declared areas of a canonical project. Registry keys canonicalize, so
 // areas survive project folds. Matching is rel-path based, so worktree
@@ -8329,10 +9615,152 @@ function declaredAreasFor(project) {
   }
   return out;
 }
-function areaOfCwdIn(project, cwd, declaredRels = Object.keys(declaredAreasFor(project))) {
-  if (!declaredRels.length || !cwd) return null;
-  return areasLib.deepestAreaOf(areasLib.relOfCwd(cwd), declaredRels);
+
+// Map every worktree checkout (current or previously recorded) of any repo
+// nested inside `project`'s root to its mount point relative to the project.
+// Example: `/mnt/fast/bigspin/quiver-design` -> `{ mountRel: 'bigspin-app' }`.
+function projectRepoMountsFor(project, projectRoot = null) {
+  const root = projectRoot || (projectMetaFor(project) || {}).cwd || '';
+  if (!root) return [];
+  const absRoot = path.resolve(root);
+  const mounts = new Map();
+  const consider = (wtRoot, mainRoot, repoId = '') => {
+    if (!wtRoot || !mainRoot) return;
+    const absWt = path.resolve(wtRoot);
+    const absMain = path.resolve(mainRoot);
+    if (absMain !== absRoot && !absMain.startsWith(absRoot + path.sep)) return;
+    const mountRel = absMain === absRoot ? '' : path.relative(absRoot, absMain).replace(/\\/g, '/');
+    if (!mounts.has(absWt)) mounts.set(absWt, { root: absWt, mountRel, mainRoot: absMain, repoId });
+  };
+  for (const r of (gitRepoIndexCache && gitRepoIndexCache.repos) || []) {
+    if (!r || !r.root) continue;
+    consider(r.root, r.mainRoot || r.root, r.repoId || r.id || '');
+  }
+  for (const [wtRoot, rec] of Object.entries((worktreeFolds && worktreeFolds.byPath) || {})) {
+    if (rec && rec.mainRoot) consider(wtRoot, rec.mainRoot, rec.repoId || '');
+  }
+  return [...mounts.values()].sort((a, b) => b.root.length - a.root.length);
 }
+
+let repoMountsMapCache = { stamp: '', value: null };
+function projectRepoMountsMap() {
+  const stamp = `${projectIndexStamp()}:${gitRepoIndexCache ? gitRepoIndexCache.at : 0}:${worktreeFoldsRevision}`;
+  if (repoMountsMapCache.value && repoMountsMapCache.stamp === stamp) return repoMountsMapCache.value;
+  // Collect external worktree candidates once instead of scanning every repo
+  // and worktree inside a per-project loop.
+  const candidates = new Map(); // absWt -> absMain
+  const addPair = (wtRoot, mainRoot) => {
+    if (!wtRoot || !mainRoot) return;
+    const absWt = path.resolve(wtRoot);
+    const absMain = path.resolve(mainRoot);
+    if (absWt === absMain) return;
+    if (!candidates.has(absWt)) candidates.set(absWt, absMain);
+  };
+  for (const r of (gitRepoIndexCache && gitRepoIndexCache.repos) || []) {
+    if (!r || !r.root) continue;
+    addPair(r.root, r.mainRoot || r.root);
+  }
+  for (const [wtRoot, rec] of Object.entries((worktreeFolds && worktreeFolds.byPath) || {})) {
+    if (rec && rec.mainRoot) addPair(wtRoot, rec.mainRoot);
+  }
+  const pairs = [...candidates.entries()];
+  const out = {};
+  if (pairs.length) {
+    for (const project of getProjectIndexCache().allNames) {
+      const meta = projectMetaFor(project);
+      if (!meta || !meta.cwd) continue;
+      const absRoot = path.resolve(meta.cwd);
+      const mounts = [];
+      for (const [absWt, absMain] of pairs) {
+        if (absMain !== absRoot && !absMain.startsWith(absRoot + path.sep)) continue;
+        if (absWt === absRoot || absWt.startsWith(absRoot + path.sep)) continue;
+        const mountRel = absMain === absRoot ? '' : path.relative(absRoot, absMain).replace(/\\/g, '/');
+        mounts.push({ root: absWt, mountRel });
+      }
+      if (mounts.length) {
+        mounts.sort((a, b) => b.root.length - a.root.length);
+        out[project] = mounts;
+      }
+    }
+  }
+  repoMountsMapCache = { stamp, value: out };
+  return out;
+}
+
+function areaOfCwdIn(project, cwd, declaredOrRels = declaredAreasFor(project)) {
+  if (!cwd) return null;
+  let declared = declaredOrRels;
+  if (Array.isArray(declaredOrRels)) {
+    if (!declaredOrRels.length) return null;
+    declared = Object.fromEntries(declaredOrRels.map(r => [r, {}]));
+  }
+  if (!declared || !Object.keys(declared).length) return null;
+  const meta = projectMetaFor(project);
+  const projectRoot = (meta && meta.cwd) || '';
+  const repoMounts = projectRoot ? projectRepoMountsFor(project, projectRoot) : [];
+  const norm = areasLib.normalizePathInProject(cwd, { projectRoot, repoMounts });
+  return areasLib.deepestAreaForRel(norm, declared);
+}
+
+const areaMembershipCache = new Map(); // project -> { at, ledgerVer, entryCount, data }
+function projectConversationAreas(project) {
+  const meta = projectMetaFor(project);
+  const declared = declaredAreasFor(project);
+  const rels = Object.keys(declared);
+  if (!meta || !rels.length) return { byKey: new Map(), byArea: new Map() };
+  const ledgerVer = fileLedger ? fileLedger.version : 0;
+  const hit = areaMembershipCache.get(project);
+  if (hit && hit.ledgerVer === ledgerVer && hit.entryCount === meta.entries.length && Date.now() - hit.at < 15000) {
+    return hit.data;
+  }
+  const repoMounts = meta.cwd ? projectRepoMountsFor(project, meta.cwd) : [];
+  const ledgerPaths = fileLedger ? fileLedger.conversationPathsByProject(project) : new Map();
+  const searchPaths = searchIdx ? searchIdx.touchedPathsByProject(project) : new Map();
+  const focusByV2Key = new Map();
+  if (v2BridgeInstance && v2BridgeInstance.notebook) {
+    try {
+      for (const { key } of meta.entries) {
+        if (typeof key !== 'string' || !key.startsWith('v2:')) continue;
+        const c = v2BridgeInstance.notebook.getConversation(key.slice(3));
+        if (c && c.meta && c.meta.focusArea) focusByV2Key.set(key, c.meta.focusArea);
+      }
+    } catch {}
+  }
+  const epicsByConv = new Map();
+  for (const ep of meta.epics || []) {
+    for (const sid of ep.sessionIds || []) {
+      if (!epicsByConv.has(sid)) epicsByConv.set(sid, []);
+      epicsByConv.get(sid).push(ep.id);
+    }
+  }
+  const byKey = new Map();
+  const byArea = new Map(rels.map(r => [r, []]));
+  for (const { key, entry } of meta.entries) {
+    const mergedPaths = [];
+    const lp = ledgerPaths.get(key);
+    if (lp) for (const p of lp) mergedPaths.push(p);
+    const sp = searchPaths.get(key);
+    if (sp) for (const p of sp) mergedPaths.push(p);
+    const res = areasLib.classifyConversationAreas({
+      key,
+      cwd: entry.cwd || '',
+      explicitArea: focusByV2Key.get(key) || (entry.focusArea || null),
+      touchedPaths: mergedPaths,
+      sessionEpicIds: epicsByConv.get(key) || [],
+      declared,
+      projectRoot: meta.cwd || '',
+      repoMounts,
+    });
+    byKey.set(key, res);
+    for (const rel of res.areas) {
+      if (byArea.has(rel)) byArea.get(rel).push({ key, entry, reason: (res.reasons && res.reasons[rel]) || '' });
+    }
+  }
+  const data = { byKey, byArea };
+  areaMembershipCache.set(project, { at: Date.now(), ledgerVer, entryCount: meta.entries.length, data });
+  return data;
+}
+
 function areaMemoryPaths(project, rel) {
   const dir = path.join(PROJECT_MEMORY_DIR, projectMemorySlug(project), 'areas', areasLib.areaSlug(rel));
   return {
@@ -8340,21 +9768,28 @@ function areaMemoryPaths(project, rel) {
     manifest: path.join(dir, 'manifest.json'),
     overview: path.join(dir, 'overview.md'),
     intent: path.join(dir, 'intent.md'),
+    intentAtoms: path.join(dir, 'intent-atoms.md'),
     environment: path.join(dir, 'environment.md'),
     status: path.join(dir, 'status.md'),
+    work: path.join(dir, 'work.md'),
     inputs: path.join(PROJECT_MEMORY_INPUTS_DIR, projectMemorySlug(project) + '-area-' + areasLib.areaSlug(rel) + '-pyramid.json'),
   };
 }
-// The area's slice of the project: entries whose cwd sits under the area
-// folder (inclusive), plus the resolved area folder itself.
+// The area's slice of the project: evidence-backed membership combining
+// focusArea, worktree-normalized cwd, touched files (ledger + search),
+// and optional pinned epics/sessions.
 function areaMetaFor(project, rel) {
   const meta = projectMetaFor(project);
   if (!meta) return null;
   const declared = declaredAreasFor(project);
   if (!(rel in declared)) return null;
-  const entries = meta.entries.filter(({ entry }) =>
-    entry.cwd && areasLib.relInArea(areasLib.relOfCwd(entry.cwd), rel));
-  return { project, rel, record: declared[rel], entries, cwd: meta.cwd ? path.join(meta.cwd, rel) : null, meta };
+  const classified = projectConversationAreas(project);
+  const entries = (classified.byArea.get(rel) || []).map(({ key, entry }) => ({ key, entry }));
+  return {
+    project, rel, record: declared[rel],
+    paths: areasLib.areaPathsOf(rel, declared[rel]),
+    entries, cwd: meta.cwd ? path.join(meta.cwd, rel) : null, meta,
+  };
 }
 
 // ---- project display titles (auto + manual + AI retitle) ----
@@ -8433,10 +9868,14 @@ function maybeAutoProjectTitle(project) {
 }
 
 function rawProjectNames() {
-  const names = new Set();
-  for (const entry of Object.values(index)) if (entry && entry.cwd) names.add(foldsLib.rawProjectOf(entry.cwd));
-  for (const name of Object.keys(createdProjects)) names.add(name);
-  return names;
+  const cache = getProjectIndexCache();
+  if (!cache.rawNames) {
+    const names = new Set();
+    for (const entry of Object.values(index)) if (entry && entry.cwd) names.add(foldsLib.rawProjectOf(entry.cwd));
+    for (const name of Object.keys(createdProjects)) names.add(name);
+    cache.rawNames = names;
+  }
+  return new Set(cache.rawNames);
 }
 
 async function projectFoldsResponse() {
@@ -8445,6 +9884,7 @@ async function projectFoldsResponse() {
     aliases: foldStore.aliases, auto: autoFolds, dismissed: foldStore.dismissed || [],
     created: createdProjectsList(),
     areas: clientAreasMap(),
+    repoMounts: projectRepoMountsMap(),
     suggestions: await projectFoldSuggestions(),
   };
 }
@@ -8456,7 +9896,10 @@ function clientAreasMap() {
   for (const name of Object.keys(areaStore)) {
     const project = canonicalProjectName(name);
     for (const [rel, rec] of Object.entries(areaStore[name] || {})) {
-      (out[project] = out[project] || {})[rel] = { title: (rec && rec.title) || null };
+      (out[project] = out[project] || {})[rel] = {
+        title: (rec && rec.title) || null,
+        paths: areasLib.areaPathsOf(rel, rec),
+      };
     }
   }
   return out;
@@ -8565,6 +10008,8 @@ function backgroundAllowed(kind) {
   // Plain-language steps are their own switch (settings → model): turning
   // it on is the consent, and it names the model it sends to.
   if (kind === 'steps') return !!(appSettings.plainSteps && appSettings.plainSteps.on);
+  // Step Ribbon automatic narration has its own switch (settings → model).
+  if (kind === 'step-ribbon') return !!(appSettings.stepRibbon && appSettings.stepRibbon.on);
   // The frog's memory (design/102, part 3) is the frog's own switch, on by
   // default: it reads one conversation, the frog's, on the frog's model.
   if (kind === 'frog-memory') return typeof theFrog !== 'undefined' && theFrog.memoryOn();
@@ -8572,7 +10017,7 @@ function backgroundAllowed(kind) {
   return !!b.decidedAt && b[kind] === true;
 }
 function backgroundRefusal(kind) {
-  const e = new Error(kind === 'names' ? 'automatic names are off (settings → model)' : kind === 'steps' ? 'steps in plain words are off (settings → model)' : kind === 'frog-memory' ? 'the frog\u2019s memory is off (settings → model)' : 'automatic memory is off (settings → model)');
+  const e = new Error(kind === 'names' ? 'automatic names are off (settings → model)' : kind === 'steps' ? 'steps in plain words are off (settings → model)' : kind === 'step-ribbon' ? 'step ribbon background narration is off (settings → model)' : kind === 'frog-memory' ? 'the frog\u2019s memory is off (settings → model)' : 'automatic memory is off (settings → model)');
   e.code = 'BACKGROUND_AI_OFF';
   return e;
 }
@@ -9090,9 +10535,12 @@ function recordFolderMove(from, to, by = null) {
   const tmp = FOLDER_MOVES_FILE + '.tmp-' + crypto.randomUUID();
   fs.writeFileSync(tmp, JSON.stringify({ v: 1, moves: folderMoves }, null, 2) + '\n', { flag: 'wx' });
   fs.renameSync(tmp, FOLDER_MOVES_FILE);
+  bumpProjectStruct();
+  artifactIndexRevision++;
   let projects = 0;
   for (const rec of Object.values(createdProjects)) if (rec && rec.cwd && (rec.cwd === a || rec.cwd.startsWith(a + '/'))) { rec.cwd = b + rec.cwd.slice(a.length); projects++; }
   if (projects) saveCreatedProjects();
+  if (artifactGalleryInst) scheduleArtifactGalleryRefresh('', { force: true });
   return { from: a, to: b, projects };
 }
 
@@ -9141,9 +10589,8 @@ const folderShares = require('./folder-shares.js');
 let projectSharingCache = { at: 0, byPath: new Map(), busy: null };
 function refreshProjectSharing() {
   if (projectSharingCache.busy) return projectSharingCache.busy;
-  const names = new Set(Object.keys(createdProjects).map(n => canonicalProjectName(n)));
-  for (const [key, e] of Object.entries(index)) { const n = e && projectNameOf(e.cwd, key); if (n && n !== '?' && n !== LOOSE_PROJECT) names.add(n); }
-  const folders = [...new Set([...names].map(n => (projectMetaFor(n) || {}).cwd).filter(p => typeof p === 'string' && p.startsWith('/home/')))];
+  const names = getProjectIndexCache().allNames;
+  const folders = [...new Set(names.map(n => (projectMetaFor(n) || {}).cwd).filter(p => typeof p === 'string' && p.startsWith('/home/')))];
   projectSharingCache.busy = (async () => {
     const byPath = new Map();
     for (let i = 0; i < folders.length; i += 200) {
@@ -9300,6 +10747,7 @@ function actorForPath(p) {
 }
 // Where a path named in a conversation may be, for them.
 function ownCandidates(mine, key, pathValue) {
+  if (key && typeof key === 'string' && key.startsWith('v2:') && !index[key]) ensureV2Indexed(key);
   const cwd = key && index[key] ? index[key].cwd || '' : '';
   const roots = cwd ? (gitRepoIndexCache.repos || []).filter(repo => pathInside(cwd, repo.root) && path.resolve(repo.root) !== path.resolve(cwd)).sort((a, b) => b.root.length - a.root.length).slice(0, 1).map(r => r.root) : [];
   return accountFiles.candidates({ home: mine.home, cwd, roots, pathValue, stripLocation: pathWithoutLocation });
@@ -9410,6 +10858,7 @@ function aiProvidersChanged() {
   keyProxy.reload();
   guestProxyPort = 0; // guests' sandboxes ask the new proxy for its port
   for (const u of roster.users) if (u.models === 'shared' && ownAccountOf(u)) { accountManager.forget(u.id); accountManager.refresh(u); }
+  if (v2BridgeInstance) v2BridgeInstance.invalidateDiscovery(null);
 }
 // The model a guest's run uses: theirs if the proxy can serve it, else the
 // best the proxy can, so a conversation whose model is not guest-servable
@@ -9586,6 +11035,10 @@ function stopGuestProcesses(userId) {
   }
   // Their agents' own programs (design/91), and the hold on their files.
   if (liveTerminalsLib) stopped += liveTerminalsLib.stopUser(userId);
+  // Chattering v2 pools, active runs, delegations, GoalManager loops, and WS clients.
+  if (v2BridgeInstance && typeof v2BridgeInstance.stopUser === 'function') {
+    v2BridgeInstance.stopUser(userId, own || null).catch(() => {});
+  }
   return stopped;
 }
 // Attribution for sends that cannot write into the session file (the
@@ -9623,9 +11076,18 @@ function targetOf(key) {
 }
 function canDo(identity, right, target) {
   if (target && typeof target.key === 'string' && target.key.startsWith('v2:')) {
+    const rest = target.key.slice(3);
+    if (rest === 'draft' || rest.startsWith('draft:')) {
+      if (!identity) return false;
+      if (right === 'own') return policy.isOwnerTier(identity);
+      const draftUid = rest.startsWith('draft:') ? rest.slice(6) : '';
+      const uid = identity && identity.user && identity.user.id ? String(identity.user.id) : '';
+      if (draftUid && uid && draftUid !== uid && !policy.isOwnerTier(identity)) return false;
+      return right === 'see' || right === 'act';
+    }
     try {
       const b = getV2Bridge();
-      const conv = b.notebook.getConversation(target.key.slice(3));
+      const conv = b.notebook.getConversation(rest);
       if (!conv) return false;
       if (right === 'own') {
         const uid = identity && identity.user && identity.user.id ? String(identity.user.id) : '';
@@ -9842,6 +11304,8 @@ async function joinRemoteProject({ link, name, folder }) {
 // passes it: built per path, judging Lilly's 3,258 recent files against
 // 2,563 conversations held lambda's server for 75 s.
 function projectFolders() {
+  const cache = getProjectIndexCache();
+  if (cache.folders) return cache.folders;
   const seen = new Set(), out = [];
   const add = (cwd, name) => {
     if (!cwd || seen.has(cwd)) return;
@@ -9850,6 +11314,7 @@ function projectFolders() {
   };
   for (const [name, rec] of Object.entries(createdProjects)) add(rec.cwd, () => canonicalProjectName(name));
   for (const [key, e] of Object.entries(index)) add(e.cwd, () => projectNameOf(e.cwd, key));
+  cache.folders = out;
   return out;
 }
 function projectOfPath(abs, folders = projectFolders()) {
@@ -10383,6 +11848,7 @@ function isShadowedByV2(key, entry) {
   return Boolean(v2OwnerKeyFor(key, entry));
 }
 
+let lastModelsUsageSyncAt = 0;
 function usageIndexEntries() {
   const entries = Object.entries(index)
     .filter(([key, entry]) => !isShadowedByV2(key, entry))
@@ -10744,19 +12210,35 @@ async function madeView(name, identity) {
     url: madeUrl(name), host: PUBLIC_URL || null,
   };
 }
+// Normalize an explicit single-turn harness+model override for piExec / ctx.model.
+function modelTargetOf(raw) {
+  if (!settingsLib.targetHasModel(raw)) return null;
+  const harness = settingsLib.normalizeHarness(raw.harness);
+  const account = settingsLib.normalizeAccount(raw.account);
+  const thinking = raw.thinking && settingsLib.THINKING_LEVELS.includes(raw.thinking) ? raw.thinking : '';
+  return {
+    harness,
+    account,
+    provider: harness === 'pi' ? String(raw.provider || '').trim() : '',
+    model: String(raw.model || '').trim(),
+    ...(thinking ? { thinking } : {}),
+  };
+}
 // One call of a made program, in the context Chattering's own run in: the
 // model of settings → model, the person the call is for (usage and budget),
 // a time limit, a stop signal.
-// A hotkey (design/93) may name its own model, thinking level and circuit.
+// A hotkey (design/93) may name its own harness+model, thinking level and circuit.
 function madeCall(definition, inputs, { person, caller = {}, signal = null, onEvent = null, timeoutMs = 3 * 60 * 1000, purpose, model, thinking, health, principal = null }) {
   principal = principal || ownPrincipalOfPerson(person);
   const ctx = { automatic: false, timeoutMs, signal, purpose: purpose || 'program:' + definition.name, person: person ? person.id : null, ...(principal ? { principal } : {}) };
-  if (model && model.provider && model.model) ctx.model = { provider: model.provider, model: model.model };
+  const target = modelTargetOf(model);
+  if (target) ctx.model = target;
   if (thinking) ctx.thinking = thinking;
   if (health) ctx.health = health;
   const who = { ...caller };
   for (const [k, v] of Object.entries(who)) if (v === undefined || v === null || v === '') delete who[k];
-  return modelCallContext.run(ctx, () => aiPrograms.runMade(definition, inputs, { caller: who, signal, onEvent }));
+  const lm = target ? settingsLib.targetLabel(target) : null;
+  return modelCallContext.run(ctx, () => aiPrograms.runMade(definition, inputs, { caller: who, signal, onEvent, lm }));
 }
 // Is this answer the one expected? Values as JSON; text also ignoring case
 // and the space around it (a model's "Billing" for "billing").
@@ -10841,9 +12323,26 @@ const HOTKEY_TEXT_MAX = 20000;
 // The fields the page and the helper accept, so a stored report stays small.
 const HOTKEY_STATES = new Set(['on', 'taken', 'bad', 'unsupported']);
 const hotkeyClean = (v, n) => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, n);
-// A circuit of its own: a fast model failing under a keystroke never pauses notes and memory.
-let hotkeyHealthCircuit = null;
-const hotkeyHealth = () => (hotkeyHealthCircuit ||= createModelHealth({ baseCooldownMs: 60 * 1000 }));
+// Circuits of their own per person + model target: one fast model failing
+// under a keystroke never pauses notes/memory, another harness, or another person.
+const hotkeyHealthCircuits = new Map();
+function hotkeyHealth(person, label = '') {
+  const key = `${(person && person.id) || 'owner'}|${label || 'default'}`;
+  let c = hotkeyHealthCircuits.get(key);
+  if (!c) {
+    if (hotkeyHealthCircuits.size > 64) hotkeyHealthCircuits.delete(hotkeyHealthCircuits.keys().next().value);
+    c = createModelHealth({ baseCooldownMs: 60 * 1000 });
+    hotkeyHealthCircuits.set(key, c);
+  }
+  return c;
+}
+function hotkeyDefaultModelLabel(person) {
+  const principal = ownPrincipalOfPerson(person);
+  if (!principal) return currentModelLabel();
+  const pick = personModelPick(principal);
+  return pick ? settingsLib.targetLabel(pick) : 'your Pi default';
+}
+const hotkeyModelLabel = (model, person) => (settingsLib.targetHasModel(model) ? settingsLib.targetLabel(model) : hotkeyDefaultModelLabel(person));
 // Guests and walled people: a hotkey runs on the owner's model outside their walls.
 const hotkeyRefusal = user => (!user || user.disabled ? 'This person cannot use hotkeys.' : (user.scope === 'guest' || user.walled) ? 'Hotkeys are not available to guests yet.' : null);
 const hotkeyLabel = b => b.label || (hotkeysLib.STARTERS.find(s => s.definition.name === b.program) || {}).label || b.program.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
@@ -10871,7 +12370,7 @@ function hotkeysView(identity) {
     starters: hotkeysLib.STARTERS.map(s => ({ id: s.id, label: s.label, keys: s.keys, input: s.input, output: s.output, program: s.definition.name, made: madePrograms.has(s.definition.name) })),
     computers: hotkeyStore.computers(person.id),
     inputs: hotkeysLib.INPUTS, outputs: hotkeysLib.OUTPUTS,
-    settingsModel: currentModelLabel(),
+    settingsModel: hotkeyDefaultModelLabel(person),
     version: hotkeyStore.version(person.id),
     frog: hotkeyStore.frog(person.id),
     spells: hotkeysLib.spellsOf(hotkeyStore.bindings(person.id), hotkeyLabel),
@@ -10895,7 +12394,7 @@ function hotkeyThemeFor(id) {
   return { id: 'rockfrog', css: '' };
 }
 // The model label a person's frog shows for questions typed into its book.
-const hotkeyAskModel = person => { const m = hotkeyStore.frog(person.id).model; return m ? m.provider + '/' + m.model : currentModelLabel(); };
+const hotkeyAskModel = person => hotkeyModelLabel(hotkeyStore.frog(person.id).model, person);
 // The answers each computer was given lately: only those may it judge.
 const hotkeyCalls = new Map(); // computer id → Set of call ids (the last 200)
 function hotkeyCallMade(computer, callId) {
@@ -10940,6 +12439,7 @@ function hotkeyDeviceView(person, computer) {
     bindings: hotkeyStore.bindings(person.id).filter(b => b.on && b.keys).map(b => ({ id: b.id, keys: b.keys, label: hotkeyLabel(b), program: b.program, input: b.input, output: b.output })),
     spells: hotkeysLib.spellsOf(hotkeyStore.bindings(person.id), hotkeyLabel),
     frog: { ...hotkeyStore.frog(person.id), theme: hotkeyThemeFor(hotkeyStore.frog(person.id).theme), askModel: hotkeyAskModel(person) },
+    meetings: appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings,
   };
 }
 // A question typed into the frog's book about the selected text: Chattering's
@@ -10955,14 +12455,15 @@ async function hotkeyAsk(person, computer, p) {
   if (!turn.ok) throw fail(429, 'Too many spells at once: ' + turn.why + '.');
   try {
     assertWithinBudget(person);
-    const model = hotkeyStore.frog(person.id).model;
+    const model = modelTargetOf(hotkeyStore.frog(person.id).model);
+    const label = hotkeyModelLabel(model, person);
     const { outputs, callId } = await aiProgram('selection_ask', { request, text }, {
-      automatic: false, thinking: 'off', timeoutMs: 2 * 60 * 1000, person: person.id, health: hotkeyHealth(),
-      ...(model ? { model: { provider: model.provider, model: model.model } } : {}),
+      automatic: false, thinking: (model && model.thinking) || 'off', timeoutMs: 2 * 60 * 1000, person: person.id, health: hotkeyHealth(person, label),
+      ...(model ? { model } : {}),
       caller: { kind: 'hotkey', user: programPerson(person), key: computer.name },
     });
     hotkeyCallMade(computer, callId);
-    return { kind: outputs.kind === 'replace' ? 'replace' : 'answer', text: String(outputs.result || ''), program: 'selection_ask', model: hotkeyAskModel(person), call: callId };
+    return { kind: outputs.kind === 'replace' ? 'replace' : 'answer', text: String(outputs.result || ''), program: 'selection_ask', model: label, call: callId };
   } catch (e) {
     if (e.status) throw e;
     const f2 = madeFailure(e);
@@ -10989,14 +12490,16 @@ async function hotkeyRun(person, computer, p) {
   if (!turn.ok) throw fail(429, 'Too many hotkeys at once: ' + turn.why + '.');
   try {
     assertWithinBudget(person);
+    const model = modelTargetOf(b.model);
+    const label = hotkeyModelLabel(model, person);
     const out = await madeCall(live.definition, inputs, {
-      person, model: b.model || undefined, thinking: 'off', health: hotkeyHealth(), timeoutMs: 2 * 60 * 1000,
+      person, model: model || undefined, thinking: (model && model.thinking) || 'off', health: hotkeyHealth(person, label), timeoutMs: 2 * 60 * 1000,
       caller: { kind: 'hotkey', user: programPerson(person), key: computer.name },
     });
     const n = madeVersionNames(b.program).get(live.version);
     hotkeyCallMade(computer, out.callId);
     return { text: hotkeysLib.answerText(live.definition, out.outputs), program: b.program, version: n ? 'v' + n : null, call: out.callId,
-      model: b.model ? b.model.provider + '/' + b.model.model : currentModelLabel() };
+      model: label };
   } catch (e) {
     if (e.status) throw e;
     const f2 = madeFailure(e);
@@ -11162,6 +12665,23 @@ async function readingSave(identity, capture = {}, { savedFrom = 'Chattering', p
   const selection = typeof capture.selection === 'string' ? capture.selection.trim().slice(0, 4000) : '';
   if (selection && article && !item.again) await readingOp(lib, 'mark', item.id, { add: { quote: selection, by: lib.person.id } }).catch(() => {});
   readingChanged(lib, item.id);
+  // Emit a personal Reading signal into the Signals ledger (design/118)
+  if (!item.again && typeof systemsEngine !== 'undefined' && systemsEngine) {
+    systemsEngine.ingestSignals(identity, [{
+      source: 'reading',
+      connectorId: 'native:reading',
+      account: lib.person.name || lib.person.id,
+      sender: meta.authors || savedFrom || 'Reading list',
+      channel: 'Reading',
+      threadId: 'reading:' + item.id,
+      title: item.title || meta.url || item.id,
+      body: [meta.abstract || '', article ? String(article.textContent || '').slice(0, 3000) : '', selection ? 'Highlight: ' + selection : ''].filter(Boolean).join('\n\n'),
+      url: meta.url || '',
+      trust: 'self',
+      dedupeKey: 'reading:' + item.id,
+      projects,
+    }], { skipClassify: projects.length > 0 }).catch(() => {});
+  }
   // Filed nowhere yet: asked again once its details are known (a file's name says little).
   readingEnrich(lib, item.id, { fromArticle: !!article, guessFor: !item.again && !projects.length ? identity : null }).catch(e => console.error('[reading] ' + item.id + ': ' + e.message));
   return { item, suggestions: guess.suggestions, filed: projects, sure: !explicit.length && guess.sure, again: !!item.again };
@@ -11506,6 +13026,1076 @@ async function readingRoute(u, req, res, identity) {
   return json(res, 404, { error: 'no such route' });
 }
 
+// ---- Meetings & voice clusters (design/117) --------------------------------
+const meetingsLib = require('./meetings.js');
+const voiceClustersLib = require('./voice-clusters.js');
+const { createMeetingPipeline } = require('./meeting-pipeline.js');
+
+const meetingDeviceStatus = new Map();   // computerId -> { personId, machine, mode, meetingId, title, sourceApp, startedAt, queuedChunks, at }
+const meetingDeviceCommands = new Map(); // personId -> [{ action, title, sourceApp, at }]
+const chatteringVoiceSockets = new Map(); // personId -> open voice/speech WS count
+const chatteringVoiceLastAt = new Map();  // personId -> ms timestamp of latest voice/TTS activity
+
+function noteChatteringVoice(identity, socket) {
+  const person = (identity && identity.user) || usersLib.ownerOf(roster);
+  if (!person || !person.id) return;
+  const pid = person.id;
+  chatteringVoiceLastAt.set(pid, Date.now());
+  if (socket && typeof socket.on === 'function') {
+    chatteringVoiceSockets.set(pid, (chatteringVoiceSockets.get(pid) || 0) + 1);
+    let closed = false;
+    const done = () => {
+      if (closed) return;
+      closed = true;
+      chatteringVoiceLastAt.set(pid, Date.now());
+      const left = Math.max(0, (chatteringVoiceSockets.get(pid) || 1) - 1);
+      if (left) chatteringVoiceSockets.set(pid, left); else chatteringVoiceSockets.delete(pid);
+    };
+    socket.once('close', done);
+    socket.once('error', done);
+  }
+}
+
+function isChatteringVoiceActive(personId) {
+  if (!personId) return false;
+  if ((chatteringVoiceSockets.get(personId) || 0) > 0) return true;
+  const last = chatteringVoiceLastAt.get(personId) || 0;
+  return Date.now() - last < 6000;
+}
+
+function meetingsLibraryOf(identity) {
+  const person = identity && identity.user ? (usersLib.findUser(roster, identity.user.id) || identity.user) : usersLib.ownerOf(roster);
+  const refusal = readingRefusal(person);
+  if (refusal) throw Object.assign(new Error(refusal.replace(/reading list/g, 'meetings library')), { status: 403 });
+  const mine = ownFilesOf({ ...(identity || {}), user: person });
+  if (mine) return { person, actor: actorOfMine(mine), root: path.join(mine.home, 'notes', 'chattering', 'meetings') };
+  const owner = usersLib.ownerOf(roster);
+  const root = !owner || owner.id === person.id ? path.join(NOTES_DIR, 'meetings') : path.join(NOTES_DIR, 'meetings', '.people', person.id);
+  return { person, actor: localActor, root };
+}
+const meetingsOp = (lib, method, ...args) => lib.actor.op('meetings', method, lib.root, ...args);
+const meetingsChanged = (lib, extra = {}) => broadcastToPerson(lib.person.id, { type: 'meetings', ...extra });
+
+async function indexMeetingInSearch(lib, id, { skipSemanticSchedule = false } = {}) {
+  if (!searchIdx) return;
+  try {
+    const data = await meetingsOp(lib, 'get', id, { transcript: true });
+    if (!data || !data.meeting || data.meeting.status === 'discarded') {
+      searchIdx.removeMeeting(lib.person.id, id);
+      return;
+    }
+    searchIdx.putMeeting(lib.person.id, id, data.meeting, {
+      rawNotes: data.rawNotes || '',
+      enhancedMd: data.enhancedMd || '',
+      turns: data.transcript || [],
+    });
+    if (!skipSemanticSchedule && typeof scheduleSemanticSync === 'function') scheduleSemanticSync();
+    // Emit finalized meeting as a personal Signal (design/118, idempotent by dedupeKey)
+    if (data.meeting.status === 'ready' && typeof systemsEngine !== 'undefined' && systemsEngine) {
+      const m = data.meeting;
+      const speakers = [...new Set(Object.values(m.speakers || {}).map(s => s && s.name).filter(Boolean))];
+      const idObj = identityOfUserId(lib.person.id);
+      if (idObj) {
+        systemsEngine.ingestSignals(idObj, [{
+          source: 'meeting',
+          connectorId: 'native:meetings',
+          account: lib.person.name || lib.person.id,
+          ts: m.endedAt || m.startedAt || new Date().toISOString(),
+          sender: speakers.join(', ') || 'Meeting',
+          channel: m.sourceApp || 'Meeting',
+          threadId: 'meeting:' + id,
+          title: m.title || id,
+          body: [m.summary || '', data.rawNotes || '', data.enhancedMd ? String(data.enhancedMd).slice(0, 4000) : ''].filter(Boolean).join('\n\n'),
+          url: '/#meetings?id=' + encodeURIComponent(id),
+          trust: 'self',
+          dedupeKey: 'meeting:' + id,
+          projects: Array.isArray(m.projects) ? m.projects : [],
+        }], { skipClassify: Array.isArray(m.projects) && m.projects.length > 0 }).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
+function activeMeetingDevicesFor(personId) {
+  const now = Date.now();
+  const out = [];
+  for (const [computerId, st] of meetingDeviceStatus.entries()) {
+    if (st.personId !== personId) continue;
+    if (now - st.at > 90 * 1000) continue;
+    out.push({ computerId, ...st });
+  }
+  return out;
+}
+
+const meetingPipeline = createMeetingPipeline({
+  meetingsOp,
+  getSpeechUrl: userId => {
+    try { return (speechEngines && speechEngines.resolve(userId).url) || speechUrl(); }
+    catch { return speechUrl(); }
+  },
+  getSpeakerUrl: () => speakerUrl(),
+  getSelfPrints: userId => {
+    try {
+      const e = voiceSpeaker.entryFor(voiceSpeaker.loadStore(VOICE_PRINTS_FILE), userId);
+      return (e && Array.isArray(e.prints)) ? e.prints : [];
+    } catch { return []; }
+  },
+  aiProgram,
+  backgroundAllowed,
+  programPerson,
+  broadcast: (personId, payload) => broadcastToPerson(personId, payload),
+  notifyDesktop: (personId, msg) => desktopNotifyPush(personId, msg),
+  indexMeeting: indexMeetingInSearch,
+  projectAboutList: person => {
+    const id = { user: person };
+    const now = Date.now();
+    return readingProjects(id).map(p => ({
+      name: p.name,
+      title: p.title,
+      text: readingProjectAbout(p.name),
+      recent: p.latestMs ? Math.max(0, 1 - (now - p.latestMs) / (30 * 86400000)) : 0,
+    }));
+  },
+  log: (...a) => console.error('[meetings]', ...a),
+});
+
+async function frogMeetings(p, identity) {
+  const lib = meetingsLibraryOf(identity);
+  let list = await meetingsOp(lib, 'list');
+  const proj = String(p.project || '').trim().toLowerCase();
+  const speaker = String(p.speaker || '').trim().toLowerCase();
+  const q = String(p.q || '').trim().toLowerCase();
+  if (proj) list = list.filter(m => (m.projects || []).some(x => x.toLowerCase() === proj));
+  if (speaker) list = list.filter(m => Object.values(m.speakers || {}).some(s => String(s && s.name || '').toLowerCase().includes(speaker)));
+  if (q) list = list.filter(m => (String(m.title || '') + ' ' + String(m.summary || '') + ' ' + String(m.sourceApp || '')).toLowerCase().includes(q));
+  const limit = Math.min(40, Math.max(1, Number(p.limit) || 15));
+  const items = list.slice(0, limit);
+  const lines = items.map(m => {
+    const spks = [...new Set(Object.values(m.speakers || {}).map(s => s && s.name).filter(Boolean))].join(', ');
+    return `- ${m.id} · ${m.title} (${meetingsLib.formatDuration(m.durationSec || 0)}${spks ? ' · ' + spks : ''}${m.projects.length ? ' · ' + m.projects.join(', ') : ''})${m.summary ? ' — ' + m.summary.slice(0, 140) : ''}`;
+  });
+  return { count: list.length, items, text: lines.length ? lines.join('\n') : 'No meetings recorded yet.' };
+}
+
+async function frogMeetingShow(p, identity) {
+  const lib = meetingsLibraryOf(identity);
+  const id = String(p.id || '').trim();
+  const data = await meetingsOp(lib, 'get', id, { transcript: true });
+  const depth = p.transcript ? 'full' : 'summary';
+  const rendered = meetingsLib.renderMeetingContext(data.meeting, {
+    depth, rawNotes: data.rawNotes, enhancedMd: data.enhancedMd, turns: data.transcript,
+  });
+  return { meeting: data.meeting, text: (rendered.text || rendered.link || '').slice(0, 14000) };
+}
+
+async function frogMeetingVoices(identity) {
+  const lib = meetingsLibraryOf(identity);
+  const dir = await meetingsOp(lib, 'getVoices');
+  const pub = voiceClustersLib.publicDirectory(dir);
+  const lines = pub.voices.map(v => `- ${v.displayName} (${v.id}${v.isSelf ? ', you' : v.name ? '' : ', unnamed'}) · ${v.meetingCount} meeting(s) · ${meetingsLib.formatDuration(v.totalTalkSec || 0)}`);
+  return { ...pub, text: lines.length ? lines.join('\n') : 'No voices clustered yet.' };
+}
+
+async function meetingsDeviceRoute(u, req, res, person, computer) {
+  const lib = meetingsLibraryOf({ user: person });
+  const at = u.pathname;
+  if (at === '/api/hotkeys/device/meetings/status' && req.method === 'POST') {
+    const p = await programBody(req, 64 * 1024);
+    const snap = {
+      personId: person.id,
+      machine: String(p.machine || computer.name || '').slice(0, 80),
+      mode: String(p.mode || 'idle').slice(0, 24),
+      meetingId: typeof p.meetingId === 'string' && meetingsLib.ID_RE.test(p.meetingId) ? p.meetingId : null,
+      title: typeof p.title === 'string' ? p.title.slice(0, 120) : null,
+      sourceApp: typeof p.sourceApp === 'string' ? p.sourceApp.slice(0, 80) : null,
+      startedAt: typeof p.startedAt === 'string' ? p.startedAt : null,
+      queuedChunks: Math.max(0, Number(p.queuedChunks) || 0),
+      supported: p.supported !== false,
+      at: Date.now(),
+    };
+    const prev = meetingDeviceStatus.get(computer.id);
+    meetingDeviceStatus.set(computer.id, snap);
+    if (!prev || prev.mode !== snap.mode || prev.meetingId !== snap.meetingId) {
+      meetingsChanged(lib, { action: 'device', devices: activeMeetingDevicesFor(person.id) });
+    }
+    const queue = meetingDeviceCommands.get(person.id);
+    const command = queue && queue.length ? queue.shift() : null;
+    return json(res, 200, {
+      ok: true,
+      command,
+      chatteringVoiceActive: isChatteringVoiceActive(person.id),
+      settings: appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings,
+    });
+  }
+  if (at === '/api/hotkeys/device/meetings/start' && req.method === 'POST') {
+    const p = await programBody(req, 64 * 1024);
+    const meeting = await meetingsOp(lib, 'create', {
+      title: p.title || p.sourceApp || 'Meeting',
+      sourceApp: p.sourceApp || null,
+      windowTitle: p.windowTitle || null,
+      machine: p.machine || computer.name || null,
+      captureMode: p.captureMode || 'auto',
+      startedAt: p.startedAt || null,
+      recipe: (appSettings.meetings && appSettings.meetings.defaultRecipe) || meetingsLib.DEFAULT_RECIPE,
+      by: person.name || person.id,
+    });
+    meetingsChanged(lib, { action: 'started', id: meeting.id, meeting });
+    return json(res, 200, { ok: true, meeting });
+  }
+  if (at === '/api/hotkeys/device/meetings/chunk' && req.method === 'POST') {
+    const p = await programBody(req, 12 * 1024 * 1024);
+    const id = String(p.id || '');
+    const track = p.track === 'mic' ? 'mic' : 'system';
+    const pcm = Buffer.from(String(p.pcmBase64 || ''), 'base64');
+    const out = await meetingPipeline.ingestChunk(lib, id, {
+      track,
+      pcm,
+      startSec: Number(p.startSec) || 0,
+      endSec: Number(p.endSec) || 0,
+      isSpeech: p.isSpeech !== false,
+    });
+    return json(res, 200, out);
+  }
+  if (at === '/api/hotkeys/device/meetings/finish' && req.method === 'POST') {
+    const p = await programBody(req, 64 * 1024);
+    const id = String(p.id || '');
+    const cfg = appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings;
+    const keepAudio = p.keepAudio !== undefined ? !!p.keepAudio : cfg.keepAudio !== false;
+    const autoEnhance = cfg.autoEnhance !== false;
+    const refineTranscript = cfg.refineTranscript !== false;
+    await meetingsOp(lib, 'update', id, { status: 'processing', endedAt: p.endedAt || new Date().toISOString() });
+    meetingsChanged(lib, { action: 'processing', id });
+    // Run post-meeting diarization + 2-pass ASR + Voice Directory + Enhance asynchronously
+    meetingPipeline.finalizeMeeting(lib, id, { keepAudio, autoEnhance, refineTranscript }).catch(() => {});
+    return json(res, 200, { ok: true, id, status: 'processing' });
+  }
+  if (at === '/api/hotkeys/device/meetings/discard' && req.method === 'POST') {
+    const p = await programBody(req, 64 * 1024);
+    const id = String(p.id || '');
+    await meetingsOp(lib, 'deleteAudio', id).catch(() => {});
+    await meetingsOp(lib, 'update', id, { status: 'discarded' }).catch(() => {});
+    if (searchIdx) searchIdx.removeMeeting(lib.person.id, id);
+    meetingPipeline.clearLiveState(lib, id);
+    meetingsChanged(lib, { action: 'discarded', id });
+    return json(res, 200, { ok: true, id });
+  }
+  return json(res, 404, { error: 'no such meeting device route' });
+}
+
+const staleMeetingRecovering = new Set();
+const STALE_MEETING_RECOVER_MS = 10 * 60 * 1000;
+function recoverStaleRecordings(lib, items, devices) {
+  const now = Date.now();
+  const activeIds = new Set((devices || []).filter(d => d.mode === 'recording' && d.meetingId).map(d => d.meetingId));
+  const cfg = appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings;
+  for (const m of (items || [])) {
+    if (!m || m.status !== 'recording' || activeIds.has(m.id)) continue;
+    const lastMs = Date.parse(m.updatedAt || m.startedAt || '');
+    if (!Number.isFinite(lastMs) || (now - lastMs) < STALE_MEETING_RECOVER_MS) continue;
+    const rk = `${lib.person.id}:${m.id}`;
+    if (staleMeetingRecovering.has(rk)) continue;
+    staleMeetingRecovering.add(rk);
+    meetingPipeline.finalizeMeeting(lib, m.id, {
+      keepAudio: cfg.keepAudio !== false,
+      autoEnhance: cfg.autoEnhance !== false,
+      refineTranscript: cfg.refineTranscript !== false,
+    }).catch(() => {}).finally(() => staleMeetingRecovering.delete(rk));
+  }
+}
+
+async function meetingsRoute(u, req, res, identity) {
+  const at = u.pathname;
+  const lib = meetingsLibraryOf(identity);
+  const id = u.searchParams.get('id') || '';
+
+  if (at === '/api/meetings' && req.method === 'GET') {
+    const [items, voicesDir] = await Promise.all([
+      meetingsOp(lib, 'list'),
+      meetingsOp(lib, 'getVoices').catch(() => voiceClustersLib.emptyDirectory()),
+    ]);
+    const devices = activeMeetingDevicesFor(lib.person.id);
+    recoverStaleRecordings(lib, items, devices);
+    return json(res, 200, {
+      items,
+      projects: readingProjects(identity),
+      recipes: meetingsLib.RECIPES,
+      devices,
+      settings: appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings,
+      services: { speech: !!speechUrl(), speaker: !!speakerUrl() },
+      voices: voiceClustersLib.publicDirectory(voicesDir),
+    });
+  }
+  if (at === '/api/meetings/item' && req.method === 'GET') {
+    const data = await meetingsOp(lib, 'get', id, { transcript: u.searchParams.get('transcript') !== '0' });
+    const voicesDir = await meetingsOp(lib, 'getVoices').catch(() => voiceClustersLib.emptyDirectory());
+    return json(res, 200, { ...data, recipes: meetingsLib.RECIPES, voices: voiceClustersLib.publicDirectory(voicesDir), projects: readingProjects(identity) });
+  }
+  if (at === '/api/meetings/audio' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const rawTrack = u.searchParams.get('track');
+    const track = rawTrack === 'mic' ? 'mic' : (rawTrack === 'mix' ? 'mix' : 'system');
+    const download = u.searchParams.get('download') === '1';
+    const range = String(req.headers.range || '');
+    let start = 0, end = null;
+    const rm = /^bytes=(\d+)-(\d*)$/.exec(range);
+    if (rm) { start = Number(rm[1]); if (rm[2]) end = Number(rm[2]); }
+    const out = await meetingsOp(lib, 'readAudioChunk', id, track, { start, end });
+    const actualTrack = out.track || track;
+    const headers = {
+      'Content-Type': out.mime,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'X-Audio-Track': actualTrack,
+    };
+    if (download) {
+      const ext = out.mime === 'audio/wav' ? 'wav' : 'ogg';
+      const safeName = `${id}-${actualTrack}.${ext}`.replace(/[^a-zA-Z0-9._-]/g, '_');
+      headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+    }
+    if (download && !rm && out.end < out.total - 1) {
+      headers['Content-Length'] = String(out.total);
+      res.writeHead(200, headers);
+      if (req.method === 'HEAD') return res.end();
+      res.write(out.chunk);
+      let nextStart = out.end + 1;
+      while (nextStart < out.total && !res.destroyed) {
+        const more = await meetingsOp(lib, 'readAudioChunk', id, actualTrack, { start: nextStart });
+        if (!more.chunk || !more.chunk.length) break;
+        res.write(more.chunk);
+        nextStart = more.end + 1;
+      }
+      return res.end();
+    }
+    headers['Content-Length'] = String(out.chunk.length);
+    if (rm || out.end < out.total - 1) {
+      headers['Content-Range'] = `bytes ${out.start}-${out.end}/${out.total}`;
+      res.writeHead(206, headers);
+    } else {
+      res.writeHead(200, headers);
+    }
+    return res.end(req.method === 'HEAD' ? undefined : out.chunk);
+  }
+  if (at === '/api/meetings/voices' && req.method === 'GET') {
+    const dir = await meetingsOp(lib, 'getVoices');
+    return json(res, 200, voiceClustersLib.publicDirectory(dir));
+  }
+  if (at === '/api/meetings/voices/sample' && (req.method === 'GET' || req.method === 'HEAD')) {
+    const vid = String(u.searchParams.get('id') || '');
+    const out = await meetingsOp(lib, 'readSample', vid);
+    res.writeHead(200, { 'Content-Type': out.mime, 'Content-Length': String(out.size), 'Cache-Control': 'no-cache' });
+    return res.end(req.method === 'HEAD' ? undefined : out.bytes);
+  }
+
+  // POST endpoints
+  if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+  const maxBody = at === '/api/meetings/import' ? 96 * 1024 * 1024 : (at === '/api/meetings/chunk' ? 12 * 1024 * 1024 : 512 * 1024);
+  const body = await programBody(req, maxBody);
+  const bid = String(body.id || id || '');
+
+  if (at === '/api/meetings/import') {
+    const cfg = appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings;
+    const filename = String(body.filename || 'recording.m4a');
+    const ext = path.extname(filename).toLowerCase() || '.m4a';
+    const title = String(body.title || path.basename(filename, ext) || 'Imported recording').trim();
+    const meeting = await meetingsOp(lib, 'create', {
+      title,
+      sourceApp: String(body.sourceApp || 'Imported audio').slice(0, 60),
+      machine: String(body.machine || HOST_NAME).slice(0, 80),
+      captureMode: 'import',
+      projects: Array.isArray(body.projects) ? body.projects : [],
+      recipe: body.recipe || cfg.defaultRecipe || meetingsLib.DEFAULT_RECIPE,
+      rawNotes: typeof body.rawNotes === 'string' ? body.rawNotes : '',
+      by: lib.person.name || lib.person.id,
+    });
+    const imp = await meetingsOp(lib, 'importAudio', meeting.id, body.track === 'mic' ? 'mic' : 'system', String(body.audioBase64 || ''), ext);
+    await meetingsOp(lib, 'update', meeting.id, { status: 'processing', durationSec: imp.secs, endedAt: new Date().toISOString() });
+    meetingsChanged(lib, { action: 'processing', id: meeting.id });
+    if (body.sync) {
+      const done = await meetingPipeline.finalizeMeeting(lib, meeting.id, { keepAudio: cfg.keepAudio !== false, autoEnhance: cfg.autoEnhance !== false, refineTranscript: cfg.refineTranscript !== false, waitForPass2: !!body.waitForPass2, recipe: body.recipe || null });
+      return json(res, 200, { ok: true, meeting: done });
+    }
+    meetingPipeline.finalizeMeeting(lib, meeting.id, { keepAudio: cfg.keepAudio !== false, autoEnhance: cfg.autoEnhance !== false, refineTranscript: cfg.refineTranscript !== false, recipe: body.recipe || null }).catch(() => {});
+    return json(res, 200, { ok: true, id: meeting.id, meeting, status: 'processing' });
+  }
+
+  if (at === '/api/meetings/start') {
+    const startedAt = typeof body.startedAt === 'string' && Number.isFinite(Date.parse(body.startedAt)) ? body.startedAt : undefined;
+    const meeting = await meetingsOp(lib, 'create', {
+      title: body.title || body.sourceApp || 'Meeting',
+      sourceApp: body.sourceApp || 'Browser',
+      windowTitle: body.windowTitle || null,
+      machine: body.machine || HOST_NAME,
+      captureMode: body.captureMode || 'manual',
+      startedAt,
+      projects: Array.isArray(body.projects) ? body.projects : [],
+      recipe: body.recipe || (appSettings.meetings && appSettings.meetings.defaultRecipe) || meetingsLib.DEFAULT_RECIPE,
+      rawNotes: typeof body.rawNotes === 'string' ? body.rawNotes : '',
+      by: lib.person.name || lib.person.id,
+    });
+    meetingsChanged(lib, { action: 'started', id: meeting.id, meeting });
+    return json(res, 200, { ok: true, meeting });
+  }
+  if (at === '/api/meetings/chunk') {
+    const track = body.track === 'mic' ? 'mic' : 'system';
+    const pcm = Buffer.from(String(body.pcmBase64 || ''), 'base64');
+    const out = await meetingPipeline.ingestChunk(lib, bid, {
+      track,
+      pcm,
+      startSec: Number(body.startSec) || 0,
+      endSec: Number(body.endSec) || 0,
+      isSpeech: body.isSpeech !== false,
+    });
+    return json(res, 200, out);
+  }
+  if (at === '/api/meetings/finish') {
+    const cfg = appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings;
+    const keepAudio = body.keepAudio !== undefined ? !!body.keepAudio : cfg.keepAudio !== false;
+    const autoEnhance = body.autoEnhance !== undefined ? !!body.autoEnhance : cfg.autoEnhance !== false;
+    const refineTranscript = body.refineTranscript !== undefined ? !!body.refineTranscript : cfg.refineTranscript !== false;
+    if (body.sync) {
+      const done = await meetingPipeline.finalizeMeeting(lib, bid, { keepAudio, autoEnhance, refineTranscript, waitForPass2: !!body.waitForPass2, recipe: body.recipe || null });
+      return json(res, 200, { ok: true, meeting: done });
+    }
+    await meetingsOp(lib, 'update', bid, { status: 'processing', endedAt: body.endedAt || new Date().toISOString() });
+    meetingsChanged(lib, { action: 'processing', id: bid });
+    meetingPipeline.finalizeMeeting(lib, bid, { keepAudio, autoEnhance, refineTranscript, recipe: body.recipe || null }).catch(() => {});
+    return json(res, 200, { ok: true, id: bid, status: 'processing' });
+  }
+  if (at === '/api/meetings/discard') {
+    await meetingsOp(lib, 'deleteAudio', bid).catch(() => {});
+    await meetingsOp(lib, 'update', bid, { status: 'discarded' });
+    if (searchIdx) searchIdx.removeMeeting(lib.person.id, bid);
+    meetingPipeline.clearLiveState(lib, bid);
+    meetingsChanged(lib, { action: 'discarded', id: bid });
+    return json(res, 200, { ok: true, id: bid });
+  }
+  if (at === '/api/meetings/update') {
+    const patch = {};
+    if (body.title !== undefined) patch.title = body.title;
+    if (body.recipe !== undefined) patch.recipe = body.recipe;
+    if (body.projects !== undefined) {
+      const known = new Set(readingProjects(identity).map(p => p.name));
+      patch.projects = (Array.isArray(body.projects) ? body.projects : []).filter(x => known.has(x));
+    }
+    const meeting = await meetingsOp(lib, 'update', bid, patch);
+    await indexMeetingInSearch(lib, bid);
+    meetingsChanged(lib, { action: 'updated', id: bid, meeting });
+    return json(res, 200, { ok: true, meeting });
+  }
+  if (at === '/api/meetings/notes') {
+    const out = await meetingsOp(lib, 'saveRawNotes', bid, String(body.text ?? ''));
+    await indexMeetingInSearch(lib, bid);
+    meetingsChanged(lib, { action: 'notes', id: bid });
+    return json(res, 200, out);
+  }
+  if (at === '/api/meetings/enhance') {
+    const out = await meetingPipeline.enhanceMeeting(lib, bid, {
+      recipe: body.recipe || null,
+      customPrompt: String(body.customPrompt || '').slice(0, 600),
+      automatic: false,
+    });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/meetings/reprocess') {
+    const cfg = appSettings.meetings || settingsLib.DEFAULT_SETTINGS.meetings;
+    const refineTranscript = body.refineTranscript !== undefined ? !!body.refineTranscript : cfg.refineTranscript !== false;
+    if (body.sync) {
+      const done = await meetingPipeline.finalizeMeeting(lib, bid, { keepAudio: cfg.keepAudio !== false, autoEnhance: true, refineTranscript, waitForPass2: !!body.waitForPass2, recipe: body.recipe || null, isReprocess: true });
+      return json(res, 200, { ok: true, meeting: done });
+    }
+    meetingPipeline.finalizeMeeting(lib, bid, { keepAudio: cfg.keepAudio !== false, autoEnhance: true, refineTranscript, recipe: body.recipe || null, isReprocess: true }).catch(() => {});
+    return json(res, 200, { ok: true, id: bid, status: 'processing' });
+  }
+  if (at === '/api/meetings/audio/delete') {
+    const meeting = await meetingsOp(lib, 'deleteAudio', bid);
+    meetingsChanged(lib, { action: 'updated', id: bid, meeting });
+    return json(res, 200, { ok: true, meeting });
+  }
+  if (at === '/api/meetings/remove') {
+    const out = await meetingsOp(lib, 'remove', bid);
+    if (searchIdx) searchIdx.removeMeeting(lib.person.id, bid);
+    meetingsChanged(lib, { action: 'removed', id: bid });
+    return json(res, 200, out);
+  }
+  if (at === '/api/meetings/restore') {
+    const meeting = await meetingsOp(lib, 'restore', bid);
+    await indexMeetingInSearch(lib, bid);
+    meetingsChanged(lib, { action: 'restored', id: bid, meeting });
+    return json(res, 200, { ok: true, meeting });
+  }
+  if (at === '/api/meetings/note') {
+    // Open a handwritten (.ink.svg) or typed note attached beside this meeting (design/103).
+    const folder = await meetingsOp(lib, 'notesFolder', bid);
+    const kind = body.kind === 'text' ? 'text' : 'ink';
+    const out = await lib.actor.op('notes.create', { folder, kind, when: body.when, tzOffset: body.tzOffset, title: String(body.title || '').slice(0, 200), paper: body.paper });
+    await recordDocEdit({ ts: Date.now(), path: out.path, action: 'create', actor: 'human', input: kind === 'text' ? 'keyboard' : 'pen', added: 0, removed: 0, sha: sha256Hex(out.text), user: lib.person.id });
+    meetingsChanged(lib, { action: 'updated', id: bid });
+    return json(res, 200, { path: out.path, kind });
+  }
+  if (at === '/api/meetings/speaker/reassign') {
+    const out = await meetingsOp(lib, 'reassignSpeaker', bid, {
+      localKey: body.localKey || null,
+      turnIds: Array.isArray(body.turnIds) ? body.turnIds : null,
+      targetVoiceId: body.targetVoiceId || null,
+      newName: body.newName || null,
+    });
+    await indexMeetingInSearch(lib, bid);
+    meetingsChanged(lib, { action: 'updated', id: bid });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/meetings/voices/rename') {
+    const out = await meetingsOp(lib, 'renameVoice', String(body.id || ''), body.name, body.notes);
+    for (const mid of (out.affected || [])) await indexMeetingInSearch(lib, mid);
+    meetingsChanged(lib, { action: 'voices', id: String(body.id || '') });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/meetings/voices/merge') {
+    const out = await meetingsOp(lib, 'mergeVoices', String(body.sourceId || ''), String(body.targetId || ''));
+    for (const mid of (out.affected || [])) await indexMeetingInSearch(lib, mid);
+    meetingsChanged(lib, { action: 'voices', targetId: out.targetId });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/meetings/voices/delete') {
+    const out = await meetingsOp(lib, 'deleteVoice', String(body.id || ''));
+    meetingsChanged(lib, { action: 'voices' });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/meetings/device-command') {
+    const action = ['start', 'stop', 'discard'].includes(body.action) ? body.action : null;
+    if (!action) return json(res, 400, { error: 'action must be start, stop, or discard' });
+    const q = meetingDeviceCommands.get(lib.person.id) || [];
+    q.push({ action, title: typeof body.title === 'string' ? body.title.slice(0, 120) : null, sourceApp: typeof body.sourceApp === 'string' ? body.sourceApp.slice(0, 80) : null, at: Date.now() });
+    while (q.length > 5) q.shift();
+    meetingDeviceCommands.set(lib.person.id, q);
+    return json(res, 200, { ok: true, queued: q.length, devices: activeMeetingDevicesFor(lib.person.id) });
+  }
+  return json(res, 404, { error: 'no such meetings route' });
+}
+
+// ---- Signals & Autonomous Persistent Systems (design/118) ------------------
+const signalsLib = require('./signals.js');
+const systemsLib = require('./systems.js');
+const { createSystemsEngine } = require('./systems-engine.js');
+
+function signalsLibraryOf(identity) {
+  const person = identity && identity.user ? (usersLib.findUser(roster, identity.user.id) || identity.user) : usersLib.ownerOf(roster);
+  const refusal = readingRefusal(person);
+  if (refusal) throw Object.assign(new Error(refusal.replace(/reading list/g, 'signals store')), { status: 403 });
+  const mine = ownFilesOf({ ...(identity || {}), user: person });
+  if (mine) return { person, actor: actorOfMine(mine), root: path.join(mine.home, 'notes', 'chattering', 'signals') };
+  const owner = usersLib.ownerOf(roster);
+  const root = !owner || owner.id === person.id ? path.join(NOTES_DIR, 'signals') : path.join(NOTES_DIR, 'signals', '.people', person.id);
+  return { person, actor: localActor, root };
+}
+
+function systemsLibraryOf(identity) {
+  const person = identity && identity.user ? (usersLib.findUser(roster, identity.user.id) || identity.user) : usersLib.ownerOf(roster);
+  const refusal = readingRefusal(person);
+  if (refusal) throw Object.assign(new Error(refusal.replace(/reading list/g, 'autonomous systems')), { status: 403 });
+  const mine = ownFilesOf({ ...(identity || {}), user: person });
+  if (mine) return { person, actor: actorOfMine(mine), root: path.join(mine.home, 'notes', 'chattering', 'systems') };
+  const owner = usersLib.ownerOf(roster);
+  const root = !owner || owner.id === person.id ? path.join(NOTES_DIR, 'systems') : path.join(NOTES_DIR, 'systems', '.people', person.id);
+  return { person, actor: localActor, root };
+}
+
+const signalsOp = (lib, method, ...args) => lib.actor.op('signals', method, lib.root, ...args);
+const systemsOp = (lib, method, ...args) => lib.actor.op('systems', method, lib.root, ...args);
+const connectorOp = (lib, method, ...args) => lib.actor.op('connector', method, ...args);
+
+function indexSignalInSearch(lib, signal, { skipSemantic = false } = {}) {
+  if (!searchIdx || !signal) return;
+  try {
+    searchIdx.putSignal(lib.person.id, signal);
+    if (!skipSemantic && typeof scheduleSemanticSync === 'function') scheduleSemanticSync();
+  } catch {}
+}
+
+const systemsProjectAboutCache = new Map(); // personId -> { at, list, cwdByName }
+function cachedProjectAboutList(person) {
+  const pid = (person && person.id) || 'anon';
+  const hit = systemsProjectAboutCache.get(pid);
+  if (hit && (Date.now() - hit.at) < 60000) return hit.list;
+  const id = { user: person };
+  const now = Date.now();
+  const projs = readingProjects(id);
+  const cwdByName = new Map();
+  const list = projs.map((p, i) => {
+    const dir = p.cwd || p.dir || p.path || '';
+    if (dir) cwdByName.set(p.name, dir);
+    return {
+      name: p.name,
+      title: p.title,
+      dir,
+      // Only read project overview/intent text for top 45 recent projects, clipped to 1500 chars for fast TF-IDF
+      text: i < 45 ? readingProjectAbout(p.name).slice(0, 1500) : '',
+      recent: p.latestMs ? Math.max(0, 1 - (now - p.latestMs) / (30 * 86400000)) : 0,
+    };
+  });
+  systemsProjectAboutCache.set(pid, { at: now, list, cwdByName });
+  return list;
+}
+
+function resolveSystemProjectCwd(identity, projectName) {
+  if (!projectName) return '';
+  try {
+    const person = identity && identity.user;
+    if (person) {
+      cachedProjectAboutList(person);
+      const hit = systemsProjectAboutCache.get(person.id || 'anon');
+      if (hit && hit.cwdByName.has(projectName)) return hit.cwdByName.get(projectName);
+    }
+  } catch {}
+  try {
+    for (const e of Object.values(index || {})) {
+      if (e && e.cwd && projectOfEntry(e) === projectName) return e.cwd;
+    }
+  } catch {}
+  return '';
+}
+
+const systemsEngine = createSystemsEngine({
+  signalsLibOf: signalsLibraryOf,
+  systemsLibOf: systemsLibraryOf,
+  listPeople: () => {
+    const all = (roster && Array.isArray(roster.users) ? roster.users : []).filter(u => u && !u.disabled && u.scope !== 'guest' && !u.walled);
+    if (all.length) return all;
+    const owner = usersLib.ownerOf(roster);
+    return owner ? [owner] : [];
+  },
+  identityOfPerson: person => identityOfUserId(person.id) || { tier: person.role === 'owner' ? 'owner' : 'member', user: person },
+  signalsOp,
+  systemsOp,
+  connectorOp,
+  indexSignal: indexSignalInSearch,
+  flushSemanticIndex: () => { if (typeof scheduleSemanticSync === 'function') scheduleSemanticSync(); },
+  removeSignalIndex: (personId, id) => { if (searchIdx) searchIdx.removeSignal(personId, id); },
+  projectAboutList: cachedProjectAboutList,
+  resolveProjectCwd: resolveSystemProjectCwd,
+  aiProgram,
+  backgroundAllowed,
+  programPerson,
+  launchV2Turn: async (identity, opts) => {
+    const bridge = ensureV2Bridge();
+    const res = await bridge.sendProgrammatic(identity, {
+      conversationId: opts.conversationId || null,
+      title: opts.title,
+      cwd: opts.cwd || '',
+      project: opts.projectId || '',
+      text: opts.text,
+      targets: opts.targets,
+      accessMode: opts.accessMode || 'ask',
+      projectMemory: opts.projectMemory || 'core',
+      meta: opts.meta || {},
+    });
+    const convId = res && res.conversation && res.conversation.id;
+    const targetNodeIds = new Set(
+      (Array.isArray(res && res.assistantNodes) ? res.assistantNodes : [])
+        .map(n => n && n.id).filter(Boolean)
+    );
+    let completion = null;
+    if (convId && targetNodeIds.size && bridge.notebook) {
+      completion = new Promise(resolve => {
+        let settled = false;
+        const done = out => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(guard);
+          if (unsub) try { unsub(); } catch {}
+          resolve(out);
+        };
+        const checkNode = node => {
+          if (!node || !targetNodeIds.has(node.id)) return;
+          if (node.status === 'completed') done({ text: node.text || '' });
+          else if (node.status === 'failed' || node.status === 'cancelled' || node.status === 'error') {
+            done({ error: node.errorText || node.status });
+          }
+        };
+        const unsub = bridge.notebook.onEvent(ev => {
+          if (!ev || ev.conversationId !== convId) return;
+          if (ev.type === 'node_updated' || ev.type === 'node_finished') {
+            checkNode(ev.payload && ev.payload.node);
+          }
+        });
+        for (const nid of targetNodeIds) checkNode(bridge.notebook.getNode(nid));
+        const guard = setTimeout(() => done({ error: 'System run timed out waiting for completion' }), 30 * 60 * 1000);
+        if (guard.unref) guard.unref();
+      });
+    }
+    return { ...res, completion };
+  },
+  notifyPerson: async (personId, msg) => {
+    try { desktopNotifyPush(personId, msg); } catch {}
+    try {
+      pushing().notifier.notify(msg.kind === 'attention' ? 'question' : 'plan', {
+        key: msg.key || msg.tag || ('system:' + Date.now()),
+        title: msg.title || 'Chattering System',
+        detail: msg.body || '',
+        to: [personId],
+      });
+    } catch {}
+  },
+  broadcast: (personId, payload) => broadcastToPerson(personId, payload),
+  log: (...a) => console.error('[systems]', ...a),
+});
+
+async function frogSignals(p, identity) {
+  const lib = signalsLibraryOf(identity);
+  const items = await signalsOp(lib, 'list', {
+    source: p.source || undefined,
+    project: p.project || undefined,
+    kind: p.kind || undefined,
+    q: p.q || undefined,
+    unreadOnly: p.unread === true || p.unread === '1',
+    limit: Math.min(40, Math.max(1, Number(p.limit) || 15)),
+  });
+  const lines = items.map(s => `- ${s.id} [${s.source}${s.account ? '/' + s.account : ''}] ${s.sender ? s.sender + ': ' : ''}${s.title}${s.projects.length ? ' · ' + s.projects.join(', ') : ''}`);
+  return { count: items.length, items, text: lines.length ? lines.join('\n') : 'No matching signals.' };
+}
+
+async function frogSystems(p, identity) {
+  const lib = systemsLibraryOf(identity);
+  const items = await systemsOp(lib, 'listSystems');
+  const lines = items.map(s => `- ${s.slug} (${s.enabled ? 'ON' : 'off'}) · ${s.name} — ${s.summary}${s.lastRun ? ` [last: ${s.lastRun.status}]` : ''}`);
+  return { count: items.length, items, text: lines.length ? lines.join('\n') : 'No autonomous systems configured yet.' };
+}
+
+async function frogSystemCreate(p, identity) {
+  const prompt = String(p.prompt || p.request || '').trim();
+  if (!prompt) throw signalsLib.fail('prompt is required');
+  const { draft, by } = await systemsEngine.draftSystemFromPrompt(identity, prompt);
+  const lib = systemsLibraryOf(identity);
+  const saved = await systemsOp(lib, 'saveSystem', { ...draft, enabled: Boolean(p.enable) });
+  broadcastToPerson(lib.person.id, { type: 'systems', action: 'saved', system: saved });
+  return { system: saved, draftedBy: by };
+}
+
+async function signalsDeviceRoute(u, req, res, person, computer) {
+  const identity = identityOfUserId(person.id) || { tier: 'member', user: person };
+  const sLib = signalsLibraryOf(identity);
+  const at = u.pathname;
+  if (at === '/api/hotkeys/device/signals/config' && req.method === 'GET') {
+    const rules = await signalsOp(sLib, 'getRules');
+    return json(res, 200, { desktopFilter: rules.desktopFilter || { enabled: false } });
+  }
+  if (at === '/api/hotkeys/device/signals/ingest' && req.method === 'POST') {
+    const body = await programBody(req, 2 * 1024 * 1024);
+    const items = Array.isArray(body.items) ? body.items : (body.signal ? [body.signal] : [body]);
+    const out = await systemsEngine.ingestSignals(identity, items, { sourceHint: 'desktop' });
+    return json(res, 200, { ok: true, inserted: out.insertedCount, skipped: out.skipped });
+  }
+  return json(res, 404, { error: 'no such device signals route' });
+}
+
+async function browserSignalsRoute(u, req, res, person, browser) {
+  const identity = identityOfUserId(person.id) || { tier: 'member', user: person };
+  const sLib = signalsLibraryOf(identity);
+  const at = u.pathname;
+  if (at === '/api/browser/device/signals/watchers' && req.method === 'GET') {
+    const all = await signalsOp(sLib, 'listConnectors', { redact: true });
+    const watchers = all.filter(c => c && c.enabled && (c.kind === 'web' || (c.kind === 'slack' && c.config && c.config.mode === 'web')) && c.config && c.config.browserHost === 'extension');
+    return json(res, 200, { watchers });
+  }
+  if (at === '/api/browser/device/signals/ingest' && req.method === 'POST') {
+    const body = await programBody(req, 2 * 1024 * 1024);
+    const items = Array.isArray(body.items) ? body.items : (body.signal ? [body.signal] : [body]);
+    const out = await systemsEngine.ingestSignals(identity, items, { sourceHint: 'web' });
+    return json(res, 200, { ok: true, inserted: out.insertedCount, skipped: out.skipped });
+  }
+  return json(res, 404, { error: 'no such browser signals route' });
+}
+
+async function systemWebhookRoute(u, req, res) {
+  // Path: /api/webhooks/system/<personId>/<token> (or token in Authorization: Bearer chwh_...)
+  const rest = u.pathname.slice('/api/webhooks/system/'.length).split('/').filter(Boolean);
+  const personId = decodeURIComponent(rest[0] || '');
+  const authHdr = String(req.headers.authorization || '');
+  const bearer = authHdr.startsWith('Bearer ') ? authHdr.slice(7).trim() : '';
+  const token = decodeURIComponent(rest[1] || '') || bearer;
+  if (!personId || !token) return json(res, 401, { error: 'webhook person and token required' });
+  const person = usersLib.findUser(roster, personId);
+  if (!person || person.disabled || person.scope === 'guest' || person.walled) return json(res, 404, { error: 'unknown webhook target' });
+  const identity = identityOfUserId(person.id) || { tier: 'member', user: person };
+  const sysLib = systemsLibraryOf(identity);
+  const resolved = await systemsOp(sysLib, 'resolveWebhookToken', token);
+  if (!resolved) return json(res, 401, { error: 'invalid webhook token' });
+  const sys = await systemsOp(sysLib, 'getSystem', resolved.systemSlug);
+  if (!sys) return json(res, 404, { error: 'system no longer exists' });
+  const payload = await programBody(req, 2 * 1024 * 1024).catch(() => ({}));
+  // Record incoming webhook as a Signal for complete auditability
+  const ingested = await systemsEngine.ingestSignals(identity, [{
+    source: 'webhook',
+    connectorId: 'webhook:' + sys.slug,
+    account: resolved.label || sys.name,
+    sender: String(payload.sender || payload.from || resolved.label || 'Webhook'),
+    channel: sys.name,
+    threadId: String(payload.threadId || `webhook:${sys.slug}:${Date.now()}`),
+    title: String(payload.title || payload.subject || `Webhook: ${sys.name}`),
+    body: typeof payload.body === 'string' ? payload.body : JSON.stringify(payload, null, 2).slice(0, 8000),
+    url: String(payload.url || ''),
+    trust: 'external',
+    projects: sys.project ? [sys.project] : [],
+    raw: payload,
+  }], { skipSystems: true, skipClassify: true });
+  const sig = ingested.items && ingested.items[0] ? ingested.items[0] : null;
+  if (!sys.enabled) return json(res, 202, { ok: true, queued: false, reason: 'system is paused', signalId: sig && sig.id });
+  const run = await systemsEngine.fireSystem(identity, sys, {
+    triggerKind: 'webhook',
+    signal: sig,
+    webhookPayload: payload,
+    dedupeKey: payload.dedupeKey || (sig && sig.dedupeKey) || undefined,
+    threadKey: payload.threadId || (sig && sig.threadId) || `webhook:${sys.slug}`,
+  });
+  return json(res, 200, { ok: true, system: sys.slug, signalId: sig && sig.id, run });
+}
+
+const systemsProjectsCache = new Map(); // personId -> { at, list }
+function cachedSystemsProjects(identity) {
+  const pid = (identity && identity.user && identity.user.id) || 'anon';
+  const hit = systemsProjectsCache.get(pid);
+  if (hit && (Date.now() - hit.at) < 30000) return hit.list;
+  const list = readingProjects(identity).map(p => ({ name: p.name, title: p.title }));
+  systemsProjectsCache.set(pid, { at: Date.now(), list });
+  return list;
+}
+
+async function signalsRoute(u, req, res, identity) {
+  const lib = signalsLibraryOf(identity);
+  const at = u.pathname;
+  if (at === '/api/signals' && req.method === 'GET') {
+    const compact = u.searchParams.get('compact') === '1';
+    const wantMeta = u.searchParams.get('meta') !== '0';
+    const listArgs = {
+      source: u.searchParams.get('source') || undefined,
+      connectorId: u.searchParams.get('connectorId') || undefined,
+      account: u.searchParams.get('account') || undefined,
+      project: u.searchParams.get('project') || undefined,
+      kind: u.searchParams.get('kind') || undefined,
+      q: u.searchParams.get('q') || undefined,
+      unreadOnly: u.searchParams.get('unread') === '1',
+      includeArchived: u.searchParams.get('archived') === '1',
+      compact,
+      limit: Number(u.searchParams.get('limit')) || 80,
+      offset: Number(u.searchParams.get('offset')) || 0,
+    };
+    if (!wantMeta) {
+      const [items, stats] = await Promise.all([
+        signalsOp(lib, 'list', listArgs),
+        signalsOp(lib, 'stats'),
+      ]);
+      return json(res, 200, { items, stats });
+    }
+    const [items, stats, connectors, cursors, rules, browserHosts] = await Promise.all([
+      signalsOp(lib, 'list', listArgs),
+      signalsOp(lib, 'stats'),
+      signalsOp(lib, 'listConnectors', { redact: true }),
+      signalsOp(lib, 'getCursors'),
+      signalsOp(lib, 'getRules'),
+      connectorOp(lib, 'browserHosts').catch(() => []),
+    ]);
+    return json(res, 200, {
+      items,
+      stats,
+      connectors,
+      cursors,
+      rules,
+      browserHosts,
+      presets: signalsLib.WEB_PRESETS,
+      sources: signalsLib.SOURCES,
+      projects: cachedSystemsProjects(identity),
+    });
+  }
+  if (at === '/api/signals/item' && req.method === 'GET') {
+    const id = u.searchParams.get('id') || '';
+    const item = await signalsOp(lib, 'get', id);
+    if (!item) return json(res, 404, { error: 'signal not found' });
+    const thread = item.threadId ? await signalsOp(lib, 'thread', item.threadId) : [item];
+    return json(res, 200, { item, thread });
+  }
+  if (at === '/api/signals/connectors' && req.method === 'GET') {
+    const [connectors, cursors, browserHosts] = await Promise.all([
+      signalsOp(lib, 'listConnectors', { redact: true }),
+      signalsOp(lib, 'getCursors'),
+      connectorOp(lib, 'browserHosts').catch(() => []),
+    ]);
+    return json(res, 200, { connectors, cursors, browserHosts, presets: signalsLib.WEB_PRESETS });
+  }
+  if (at === '/api/signals/rules' && req.method === 'GET') {
+    return json(res, 200, { rules: await signalsOp(lib, 'getRules') });
+  }
+  if (at === '/api/signals/browser/hosts' && req.method === 'GET') {
+    return json(res, 200, { hosts: await connectorOp(lib, 'browserHosts').catch(() => []) });
+  }
+  if (at === '/api/signals/browser/tabs' && req.method === 'GET') {
+    const host = u.searchParams.get('host') || 'spark';
+    const tabs = await connectorOp(lib, 'browserTabs', host);
+    return json(res, 200, { host, tabs: Array.isArray(tabs) ? tabs : (tabs && tabs.tabs) || [] });
+  }
+
+  if (req.method === 'PUT' && at === '/api/signals/rules') {
+    const body = await programBody(req, 256 * 1024);
+    const rules = await signalsOp(lib, 'saveRules', body);
+    broadcastToPerson(lib.person.id, { type: 'signals', action: 'rules' });
+    return json(res, 200, { ok: true, rules });
+  }
+  if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+  const body = await programBody(req, 4 * 1024 * 1024);
+
+  if (at === '/api/signals/ingest') {
+    const items = Array.isArray(body.items) ? body.items : (body.signal ? [body.signal] : [body]);
+    const out = await systemsEngine.ingestSignals(identity, items, {
+      skipClassify: body.skipClassify === true,
+      skipSystems: body.skipSystems === true,
+      sourceHint: body.sourceHint || null,
+    });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/signals/update') {
+    const item = await signalsOp(lib, 'update', String(body.id || ''), body);
+    indexSignalInSearch(lib, item);
+    broadcastToPerson(lib.person.id, { type: 'signals', action: 'updated', id: item.id, signal: item });
+    return json(res, 200, { ok: true, item });
+  }
+  if (at === '/api/signals/bulk') {
+    const out = await signalsOp(lib, 'bulkUpdate', body);
+    broadcastToPerson(lib.person.id, { type: 'signals', action: 'bulk', ...out });
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/signals/classify') {
+    const item = await signalsOp(lib, 'get', String(body.id || ''));
+    if (!item) return json(res, 404, { error: 'signal not found' });
+    const updated = await systemsEngine.classifySignalAi(identity, item);
+    return json(res, 200, { ok: true, item: updated || item });
+  }
+  if (at === '/api/signals/remove') {
+    const id = String(body.id || '');
+    const out = await signalsOp(lib, 'remove', id);
+    if (searchIdx) searchIdx.removeSignal(lib.person.id, id);
+    broadcastToPerson(lib.person.id, { type: 'signals', action: 'removed', id });
+    return json(res, 200, out);
+  }
+  if (at === '/api/signals/connectors/save') {
+    const conn = await signalsOp(lib, 'saveConnector', body);
+    broadcastToPerson(lib.person.id, { type: 'signals', action: 'connectors' });
+    return json(res, 200, { ok: true, connector: conn });
+  }
+  if (at === '/api/signals/connectors/delete') {
+    const out = await signalsOp(lib, 'deleteConnector', String(body.id || ''));
+    broadcastToPerson(lib.person.id, { type: 'signals', action: 'connectors' });
+    return json(res, 200, out);
+  }
+  if (at === '/api/signals/connectors/poll') {
+    const out = await systemsEngine.pollOneConnector(identity, String(body.id || ''));
+    return json(res, 200, out);
+  }
+  if (at === '/api/signals/connectors/test') {
+    let conn = null;
+    if (body.id) {
+      const existing = await signalsOp(lib, 'getConnector', String(body.id), { redact: false });
+      conn = signalsLib.normalizeConnector(body, existing);
+    } else {
+      conn = signalsLib.normalizeConnector(body);
+    }
+    const out = await connectorOp(lib, 'test', conn);
+    return json(res, 200, out);
+  }
+  if (at === '/api/signals/browser/draft-extractor') {
+    const out = await systemsEngine.draftWebExtractor(identity, {
+      browserHost: body.browserHost || 'spark',
+      url: String(body.url || ''),
+      goal: String(body.goal || ''),
+    });
+    return json(res, 200, { ok: true, ...out });
+  }
+  return json(res, 404, { error: 'no such signals route' });
+}
+
+async function systemsRoute(u, req, res, identity) {
+  const lib = systemsLibraryOf(identity);
+  const at = u.pathname;
+  if (at === '/api/systems' && req.method === 'GET') {
+    const [systems, recentRuns] = await Promise.all([
+      systemsOp(lib, 'listSystems'),
+      systemsOp(lib, 'listRuns', { limit: 40 }),
+    ]);
+    return json(res, 200, {
+      personId: lib.person.id,
+      systems,
+      recentRuns,
+      projects: cachedSystemsProjects(identity),
+      agents: systemsLib.AGENT_IDS,
+    });
+  }
+  if (at === '/api/systems/item' && req.method === 'GET') {
+    const slug = u.searchParams.get('slug') || u.searchParams.get('id') || '';
+    const item = await systemsOp(lib, 'getSystem', slug);
+    if (!item) return json(res, 404, { error: 'system not found' });
+    return json(res, 200, { system: item });
+  }
+  if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+  const body = await programBody(req, 1024 * 1024);
+
+  if (at === '/api/systems/save') {
+    const saved = await systemsOp(lib, 'saveSystem', body);
+    broadcastToPerson(lib.person.id, { type: 'systems', action: 'saved', system: saved });
+    return json(res, 200, { ok: true, system: saved });
+  }
+  if (at === '/api/systems/toggle') {
+    const cur = await systemsOp(lib, 'getSystem', String(body.slug || body.id || ''));
+    if (!cur) return json(res, 404, { error: 'system not found' });
+    const saved = await systemsOp(lib, 'saveSystem', { ...cur, enabled: body.enabled !== undefined ? Boolean(body.enabled) : !cur.enabled });
+    broadcastToPerson(lib.person.id, { type: 'systems', action: 'saved', system: saved });
+    return json(res, 200, { ok: true, system: saved });
+  }
+  if (at === '/api/systems/delete') {
+    const out = await systemsOp(lib, 'deleteSystem', String(body.slug || body.id || ''));
+    broadcastToPerson(lib.person.id, { type: 'systems', action: 'deleted', slug: out.slug });
+    return json(res, 200, out);
+  }
+  if (at === '/api/systems/draft') {
+    const out = await systemsEngine.draftSystemFromPrompt(identity, String(body.prompt || body.request || ''));
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/systems/run') {
+    const sys = await systemsOp(lib, 'getSystem', String(body.slug || body.id || ''));
+    if (!sys) return json(res, 404, { error: 'system not found' });
+    let signal = null;
+    if (body.signalId) {
+      const sLib = signalsLibraryOf(identity);
+      signal = await signalsOp(sLib, 'get', String(body.signalId)).catch(() => null);
+    }
+    const run = await systemsEngine.fireSystem(identity, sys, {
+      triggerKind: 'manual',
+      signal,
+    });
+    return json(res, 200, { ok: true, run });
+  }
+  if (at === '/api/systems/notify') {
+    const out = await systemsEngine.notifyFromRun(identity, {
+      runId: body.runId || null,
+      conversationId: body.conversationId || null,
+      title: String(body.title || ''),
+      body: String(body.body || body.message || ''),
+      urgency: body.urgency === 'high' ? 'high' : 'normal',
+    });
+    return json(res, 200, out);
+  }
+  if (at === '/api/systems/webhooks/create') {
+    const out = await systemsOp(lib, 'createWebhookToken', String(body.slug || body.id || ''), String(body.label || 'Webhook'));
+    const pathUrl = `/api/webhooks/system/${encodeURIComponent(lib.person.id)}/${encodeURIComponent(out.token)}`;
+    return json(res, 200, { ok: true, ...out, path: pathUrl });
+  }
+  if (at === '/api/systems/webhooks/revoke') {
+    const slug = String(body.slug || body.id || '').replace(/^sys_/, '');
+    const out = await systemsOp(lib, 'revokeWebhookToken', 'sys_' + slug, String(body.webhookId || ''));
+    return json(res, 200, { ok: true, ...out });
+  }
+  if (at === '/api/systems/tick') {
+    const out = await systemsEngine.tickPerson(identity);
+    return json(res, 200, { ok: true, ...out });
+  }
+  return json(res, 404, { error: 'no such systems route' });
+}
+
 // The model's draft (program_draft) as a definition that passes the checks:
 // names made into names, kinds into shapes, a taken name numbered. Its
 // examples come back in the program's own inputs, for the person to review.
@@ -11679,7 +14269,7 @@ function recordInternalUsage(finalMessage, ctx, runAs) {
 // (`agy`, `claude`, `codex`), executed as the caller's actor (person-ops.js
 // 'model.turn.*' -> harness/single-turn.js). Streams text and thinking deltas
 // and resolves with a Pi-compatible final assistant message.
-async function execHarnessTurn({ target, system, input, signal = null, onDelta = null, onThinking = null, runAs = null, health, automatic, ctx = {} }) {
+async function execHarnessTurn({ target, system, input, images = null, signal = null, onDelta = null, onThinking = null, runAs = null, health, automatic, ctx = {} }) {
   const actor = runAs ? actorOfPrincipal(runAs) : localActor;
   const label = settingsLib.targetLabel(target, target.harness);
   const timeoutMs = ctx.timeoutMs || 1800000;
@@ -11698,10 +14288,12 @@ async function execHarnessTurn({ target, system, input, signal = null, onDelta =
     const started = await actor.op('model.turn.start', {
       harness: target.harness,
       account: target.account || 'default',
+      ...(target.provider ? { provider: target.provider } : {}),
       model: target.model || '',
       thinking: ctx.thinking || target.thinking || appSettings.thinking || 'off',
       system: String(system || ''),
       input: String(input || ''),
+      ...(Array.isArray(images) && images.length ? { images } : {}),
     });
     runId = started && started.id ? started.id : null;
     if (!runId) throw new Error(target.harness + ' did not start');
@@ -12020,6 +14612,32 @@ function plainStepsModel() {
     account: settingsLib.normalizeAccount(p.account),
     provider: p.provider || '',
     model: p.model || '',
+  };
+}
+
+// Step Ribbon (v2/brain/step-ribbon.js, settings → model): two-pass full-context
+// plain-English step narration, AI checkup tag, and annotated diffs, on its own
+// circuit breaker so failures never pause notes or project memory.
+const stepRibbonHealth = createModelHealth({ baseCooldownMs: 5 * 60 * 1000 });
+function stepRibbonModel() {
+  const p = appSettings.stepRibbon || {};
+  if (!settingsLib.targetHasModel(p)) return null;
+  return {
+    harness: settingsLib.normalizeHarness(p.harness),
+    account: settingsLib.normalizeAccount(p.account),
+    provider: p.provider || '',
+    model: p.model || '',
+  };
+}
+function stepRibbonConfig() {
+  const p = appSettings.stepRibbon || {};
+  const model = stepRibbonModel();
+  return {
+    on: Boolean(p.on),
+    model,
+    modelLabel: model ? settingsLib.targetLabel(model) : currentModelLabel(),
+    thinking: p.thinking || 'low',
+    health: stepRibbonHealth,
   };
 }
 // The page asks again every few seconds while a group is being written: the
@@ -12522,8 +15140,10 @@ function projectMemoryPaths(project) {
     manifest: path.join(dir, 'manifest.json'),
     overview: path.join(dir, 'overview.md'),
     intent: path.join(dir, 'intent.md'),
+    intentAtoms: path.join(dir, 'intent-atoms.md'),
     environment: path.join(dir, 'environment.md'),
     status: path.join(dir, 'status.md'),
+    work: path.join(dir, 'work.md'),
     inputs: path.join(PROJECT_MEMORY_INPUTS_DIR, projectMemorySlug(project) + '.json'),
   };
 }
@@ -12643,11 +15263,16 @@ function cleanEpicCandidates(profile, meta) {
 // Documents regenerate fresh from all leaves — no synthesis pass ever reads
 // its own previous output, so the prose cannot rot.
 const MEMORY_LEAVES_DIR = path.join(CACHE_DIR, 'memory-leaves');
-const LEAF_VERSION = 2; // v2: two focused calls, force+situation on intent, narrative abstracts
+const LEAF_VERSION = memoryPyramid.LEAF_VERSION;
+const TOOLS_LEAF_VERSION = memoryPyramid.TOOLS_LEAF_VERSION;
 
 // Two focused programs per conversation (ai-programs.js): memory_dialogue
 // (judgment: abstract + intent candidates, with the project primer for
-// weighing only) and memory_tools (extraction: environment + problems).
+// weighing only) and memory_tools (extraction over the full-span compressed
+// activity spine: environment + problems + agent work/attempts/mistakes).
+// Freshness is tracked independently per half (v/memoryHash vs toolsV/toolsHash)
+// so upgrading tools/work or checkpointing marathon runs never re-runs
+// memory_dialogue unnecessarily, and delegated/goal runs feed tools/work only.
 
 function leafPathFor(key) {
   return path.join(MEMORY_LEAVES_DIR, key.replace(/[:\/\\]/g, '__') + '.json');
@@ -12676,10 +15301,7 @@ async function readLeaf(key) {
 }
 
 function leafStateFor(entry, leaf) {
-  if (!leaf) return 'missing';
-  if (leaf.partial) return 'seeded'; // intent lane only (migrated from an old build)
-  if ((leaf.v || 1) < LEAF_VERSION) return 'stale'; // older extraction quality — re-extract on the next backfill
-  return leaf.memoryHash && entry && leaf.memoryHash === entry.memoryHash ? 'fresh' : 'stale';
+  return memoryPyramid.leafStateFor(entry, leaf);
 }
 
 // A small stable primer from the current manifest. It rides along in the
@@ -12694,37 +15316,28 @@ async function projectPrimerFor(project) {
   } catch { return ''; }
 }
 
-// One conversation -> one leaf. Two focused calls: dialogue (judgment) and
-// tools (extraction). Grouped calls with merged results when too big. The
-// verbatim intent quotes are attached here from the transcript — the model
-// only returns ids.
+// One conversation -> one leaf. Two focused calls: dialogue (judgment, human
+// conversations only) and tools (extraction over the full-span compressed
+// activity spine, including delegated & goal runs). Each half reuses an
+// existing fresh extraction so tools/work upgrades and live marathon checkpoints
+// never waste calls or perturb human intent.
 async function extractLeaf(key) {
   const entry = index[key];
   if (!entry) throw new Error('unknown conversation: ' + key);
   const memoryHash = entry.memoryHash || null; // captured before the call: growth during the job leaves the leaf correctly stale
+  const existingLeaf = await readLeaf(key);
   const data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'));
   const messages = data.messages || [];
+  const toolsHash = entry.toolsHash || memoryFingerprint.toolsFingerprint(messages);
+  const toolCount = messages.filter(m => m && m.role === 'tool').length;
+  const effectiveEntry = { ...entry, toolCount, toolsHash };
+  const needDialogue = memoryPyramid.leafNeedsDialogue(effectiveEntry, existingLeaf);
+  const needTools = memoryPyramid.leafNeedsTools(effectiveEntry, existingLeaf);
+  const delegated = !(entry.realUserCount > 0);
   const project = projectNameOf(entry.cwd, key);
-  const primer = await projectPrimerFor(project);
-  const intentItems = [];
-  let prevAssistant = '';
-  messages.forEach((m, i) => {
-    if (m.role === 'assistant') prevAssistant = m.text || '';
-    if (m.role !== 'user' || m.origin === 'delegation' || !String(m.text || '').trim() || isBootstrapMessage(m.text)) return;
-    intentItems.push({ id: i, ts: m.ts || null, user: m.text || '', assistantBefore: prevAssistant });
-  });
-  const toolLines = [];
-  for (const m of messages) {
-    if (m.role === 'tool') toolLines.push(`[${m.ts || '?'}] ${m.name || 'tool'}${m.path ? ' ' + m.path : ''}: ${clipped(m.text, 500)}`);
-    else if (m.role === 'toolresult') toolLines.push(`  -> ${m.err ? 'ERROR ' : ''}${clipped(m.text, 700)}`);
-    else if (m.role === 'abort') toolLines.push(`[${m.ts || '?'}] ABORTED: ${clipped(m.text || 'aborted', 200)}`);
-  }
-  const tools = toolLines.length > 500
-    ? toolLines.slice(0, 100).concat([`… ${toolLines.length - 400} tool events omitted …`], toolLines.slice(-300))
-    : toolLines;
   const header = [
     `CONVERSATION ${key}`,
-    `Project: ${project} · Directory: ${entry.cwd || '?'}`,
+    `Project: ${project} · Directory: ${entry.cwd || '?'}${delegated ? ' · Origin: delegated/autonomous subagent' : ''}`,
     `Date: ${data.firstTs || entry.firstTs || '?'} -> ${data.lastTs || entry.lastTs || '?'}`,
     `Title: ${oneLine(data.title || entry.title, '(untitled)')}`,
   ].join('\n');
@@ -12739,62 +15352,104 @@ async function extractLeaf(key) {
   };
 
   // Call 1 — dialogue: abstract + intent candidates, with the project primer.
-  let dialogueResults = [];
-  if (intentItems.length) {
-    const dialogueHeader = header +
-      (primer ? `\nPROJECT CONTEXT (for judging importance only): ${primer}` : '') + '\n\n';
-    dialogueResults = await runGrouped(dialogueHeader, [
-      '=== USER MESSAGES (numbered, each with the assistant message immediately before it) ===',
-      ...intentItems.map(it => `[#${it.id}] ${it.ts || '?'}\nASSISTANT BEFORE: ${clipped(it.assistantBefore, 6000) || '(none)'}\nUSER: ${clipped(it.user, 12000)}`),
-    ], 'memory_dialogue', 'conversation');
-  }
-
-  // Call 2 — tools: environment + problems, plus the final exchange as context.
-  let toolResults = [];
-  if (tools.length) {
-    const lastChat = messages.filter(m => m.role === 'user' || m.role === 'assistant').slice(-2)
-      .map(m => `${m.role}: ${clipped(m.text, 2000)}`);
-    toolResults = await runGrouped(header + '\n\n', [
-      '=== TOOL ACTIVITY (chronological, clipped) ===', ...tools,
-      '=== FINAL EXCHANGE ===', ...(lastChat.length ? lastChat : ['(none)']),
-    ], 'memory_tools', 'activity');
-  }
-
-  const byId = new Map(intentItems.map(it => [it.id, it]));
-  const seen = new Set();
-  const intent = [];
-  for (const r of dialogueResults) {
-    for (const sel of Array.isArray(r.intent) ? r.intent : []) {
-      const it = byId.get(Number(sel.id));
-      if (!it || seen.has(it.id)) continue;
-      seen.add(it.id);
-      intent.push({
-        messageIndex: it.id, ts: it.ts, kind: oneLine(sel.kind, 'outcome'),
-        force: oneLine(sel.force, 'local-preference'), situation: oneLine(sel.situation, ''),
-        confidence: Number(sel.confidence) || 0, reason: oneLine(sel.reason, ''),
-        user: clipped(it.user, 24000), assistantBefore: clipped(it.assistantBefore, 10000),
-      });
+  // Skipped when existing dialogue extraction is already fresh, or for
+  // delegated/goal conversations (no human intent to extract).
+  let abstract = (!delegated && existingLeaf && typeof existingLeaf.abstract === 'string') ? existingLeaf.abstract : '';
+  let intent = (!delegated && existingLeaf && Array.isArray(existingLeaf.intent)) ? existingLeaf.intent : [];
+  let dialogueBuiltAt = (!delegated && existingLeaf && (existingLeaf.dialogueBuiltAt || existingLeaf.builtAt)) || null;
+  if (needDialogue) {
+    const primer = await projectPrimerFor(project);
+    const { intentItems, finalAssistant } = memoryPyramid.buildDialogueItems(messages, { isBootstrapMessage });
+    if (intentItems.length) {
+      const dialogueHeader = header +
+        (primer ? `\nPROJECT CONTEXT (for judging importance only): ${primer}` : '') + '\n\n';
+      const dialogueBlocks = [
+        '=== USER MESSAGES (numbered, each with the assistant message immediately before it) ===',
+        ...intentItems.map(it => `[#${it.id}] ${it.ts || '?'}\nASSISTANT BEFORE: ${clipped(it.assistantBefore, 6000) || '(none)'}\nUSER: ${clipped(it.user, 12000)}`),
+      ];
+      if (finalAssistant) {
+        dialogueBlocks.push('=== FINAL ASSISTANT REPLY (context for abstract only — not a user message; do not select as intent) ===\n' + clipped(finalAssistant, 6000));
+      }
+      const dialogueResults = await runGrouped(dialogueHeader, dialogueBlocks, 'memory_dialogue', 'conversation');
+      const byId = new Map(intentItems.map(it => [it.id, it]));
+      const seen = new Set();
+      intent = [];
+      for (const r of dialogueResults) {
+        for (const sel of Array.isArray(r.intent) ? r.intent : []) {
+          const it = byId.get(Number(sel.id));
+          if (!it || seen.has(it.id)) continue;
+          seen.add(it.id);
+          const point = oneLine(sel.point, '').slice(0, 220);
+          const rawAnchor = oneLine(sel.anchor, '').replace(/^["']|["']$/g, '').trim();
+          const anchor = rawAnchor && memoryPyramid.verifyVerbatimSubstring(rawAnchor, it.user) ? rawAnchor : '';
+          intent.push({
+            messageIndex: it.id, ts: it.ts, kind: oneLine(sel.kind, 'outcome'),
+            force: oneLine(sel.force, 'local-preference'), situation: oneLine(sel.situation, ''),
+            confidence: Number(sel.confidence) || 0, reason: oneLine(sel.reason, ''),
+            ...(point ? { point } : {}),
+            ...(anchor ? { anchor } : {}),
+            user: clipped(it.user, 24000), assistantBefore: clipped(it.assistantBefore, 10000),
+          });
+        }
+      }
+      abstract = dialogueResults.map(r => oneLine(r.abstract, '')).filter(Boolean)
+        .sort((a, b) => b.length - a.length)[0] || '';
+      dialogueBuiltAt = Date.now();
+    } else {
+      abstract = '';
+      intent = [];
+      dialogueBuiltAt = Date.now();
     }
   }
-  const dedupe = (rows, keyOf) => {
-    const out = [], have = new Set();
-    for (const row of rows) { const k = keyOf(row); if (!k || have.has(k)) continue; have.add(k); out.push(row); }
-    return out;
-  };
-  const environment = dedupe(
-    toolResults.flatMap(r => stringFactRows(r.environment, 'type')), r => r.type + '\x00' + r.fact).slice(0, 60);
-  const problems = dedupe(
-    toolResults.flatMap(r => stringFactRows(r.problems, 'state')), r => r.state + '\x00' + r.fact).slice(0, 40);
-  const abstract = dialogueResults.map(r => oneLine(r.abstract, '')).filter(Boolean)
-    .sort((a, b) => b.length - a.length)[0] || '';
+
+  // Call 2 — tools & agent work: full-span compressed activity spine (no middle
+  // amputation) -> environment, problems, workSummary, attempts, mistakes.
+  let environment = (existingLeaf && Array.isArray(existingLeaf.environment)) ? existingLeaf.environment : [];
+  let problems = (existingLeaf && Array.isArray(existingLeaf.problems)) ? existingLeaf.problems : [];
+  let work = (existingLeaf && existingLeaf.work && typeof existingLeaf.work === 'object')
+    ? existingLeaf.work
+    : { summary: '', attempts: [], mistakes: [] };
+  let toolsBuiltAt = (existingLeaf && (existingLeaf.toolsBuiltAt || existingLeaf.builtAt)) || null;
+  if (needTools) {
+    const spine = memoryPyramid.buildActivitySpine(messages, { isBootstrapMessage, clipped });
+    if (spine.length) {
+      const toolResults = await runGrouped(header + '\n\n', [
+        '=== FULL-SPAN ACTIVITY SPINE (chronological; read/poll bursts coalesced, errors/edits/commands/conclusions preserved) ===',
+        ...spine,
+      ], 'memory_tools', 'activity');
+      const dedupe = (rows, keyOf) => {
+        const out = [], have = new Set();
+        for (const row of rows) { const k = keyOf(row); if (!k || have.has(k)) continue; have.add(k); out.push(row); }
+        return out;
+      };
+      environment = dedupe(
+        toolResults.flatMap(r => stringFactRows(r.environment, 'type')), r => r.type + '\x00' + r.fact).slice(0, 60);
+      problems = dedupe(
+        toolResults.flatMap(r => stringFactRows(r.problems, 'state')), r => r.state + '\x00' + r.fact).slice(0, 40);
+      work = {
+        summary: memoryPyramid.mergeWorkSummaries(toolResults.map(r => r && r.workSummary)),
+        attempts: memoryPyramid.normalizeAttempts(toolResults.flatMap(r => Array.isArray(r && r.attempts) ? r.attempts : []), 12),
+        mistakes: memoryPyramid.normalizeMistakes(toolResults.flatMap(r => Array.isArray(r && r.mistakes) ? r.mistakes : []), 8),
+      };
+    } else {
+      environment = [];
+      problems = [];
+      work = { summary: '', attempts: [], mistakes: [] };
+    }
+    toolsBuiltAt = Date.now();
+  }
+
+  const now = Date.now();
   const leaf = {
-    v: LEAF_VERSION, key, memoryHash, builtAt: Date.now(),
+    v: LEAF_VERSION, toolsV: TOOLS_LEAF_VERSION, key, memoryHash, toolsHash, toolCount,
+    builtAt: now, dialogueBuiltAt: dialogueBuiltAt || now, toolsBuiltAt: toolsBuiltAt || now,
+    ...(delegated ? { delegated: true } : {}),
     span: { firstTs: data.firstTs || entry.firstTs || null, lastTs: data.lastTs || entry.lastTs || null },
     title: oneLine(data.title || entry.title, '(untitled)').slice(0, 200),
     // Where and by whom: environment facts are only true on the machine
     // they were seen on, and the documents say so per host.
     host: HOST_NAME, participants: (entry.participants || []).map(p => ({ id: p.id, name: p.name || '' })),
-    abstract, intent, environment, problems,
+    abstract, intent, environment, problems, work,
   };
   await fsp.mkdir(MEMORY_LEAVES_DIR, { recursive: true });
   await writeFileAtomic(leafPathFor(key), JSON.stringify(leaf));
@@ -12912,9 +15567,16 @@ async function weighIntentCandidates(project, overview, candidates, emit, step, 
     return [...byId.values()];
   };
 
-  const cachedRows = candidates.filter(q => prevTiers.has(String(q.id)))
+  const candById = new Map(candidates.map(q => [String(q.id), q]));
+  const isCacheHit = q => {
+    const prev = prevTiers.get(String(q.id));
+    if (!prev) return false;
+    if (prev.fp && q.fp && prev.fp !== q.fp) return false;
+    return true;
+  };
+  const cachedRows = candidates.filter(isCacheHit)
     .map(q => ({ id: String(q.id), ...prevTiers.get(String(q.id)) }));
-  const fresh = candidates.filter(q => !prevTiers.has(String(q.id)));
+  const fresh = candidates.filter(q => !isCacheHit(q));
   let rows;
   if (cachedRows.length && fresh.length <= cachedRows.length) {
     // Incremental rebuild: most quotes keep their tier from the last build.
@@ -12933,10 +15595,12 @@ async function weighIntentCandidates(project, overview, candidates, emit, step, 
     // the one-line assignments restores global consistency.
     rows = res.sections > 1 ? await deltaPass(res.rows) : res.rows;
   }
-  const valid = new Set(['core', 'standing', 'pattern', 'superseded', 'one-off']);
+  const valid = memoryPyramid.VALID_INTENT_TIERS;
   for (const t of rows) {
     if (!t || !valid.has(t.tier)) continue;
-    tiers.set(String(t.id), { tier: t.tier, note: oneLine(t.note, '') });
+    const id = String(t.id);
+    const cand = candById.get(id);
+    tiers.set(id, { tier: t.tier, note: oneLine(t.note, ''), ...(cand && cand.fp ? { fp: cand.fp } : {}) });
   }
   return tiers;
 }
@@ -12997,9 +15661,503 @@ function pyramidIntentBlock(item, tierInfo) {
   ].join('\n');
 }
 
-// Regenerate all four documents from the current leaves. Lanes whose input
+// Weigh all agent work/trial/mistake candidates against each other (layer 1.5),
+// mirroring weighIntentCandidates with three work-lane hardening invariants:
+//   1. Bound chunks by BOTH input tokens AND item count (WORK_WEIGH_MAX_ITEMS)
+//      so dense 100-token items never pack 170+ rows into one multi-minute call.
+//   2. Verify content fingerprints (`fp`) on cached tiers so re-extracting a
+//      growing/marathon leaf never reuses stale tiers on shifted/edited rows.
+//   3. Run `work_weigh_changes` over surviving tiers only (with dates + bounded
+//      anchor batches if huge), and skip it when new items are all noise/superseded.
+async function weighWorkCandidates(project, overview, candidates, emit, step, steps, prevTiers = new Map()) {
+  const tiers = new Map();
+  if (!candidates.length) return tiers;
+  const valid = memoryPyramid.VALID_WORK_TIERS;
+  const survivingTiers = memoryPyramid.SURVIVING_WORK_TIERS;
+  const candidateById = new Map(candidates.map(c => [String(c.id), c]));
+  const header = `PROJECT: ${project}\nCURRENT OVERVIEW: ${clipped(JSON.stringify(overview), 2000)}\n\n`;
+  const blockOf = c => memoryPyramid.formatWorkCandidateForWeigh(c);
+  const tokenBudget = Math.min(24000, Math.max(12000, piTargetTokens() - 16000));
+  const weighItems = async list => {
+    const groups = memoryPyramid.packWorkWeighChunks(list.map(blockOf), {
+      tokenBudget: Math.max(8000, tokenBudget - estimateInputTokens(header)),
+      maxItems: memoryPyramid.WORK_WEIGH_MAX_ITEMS,
+      estimateTokens: estimateInputTokens,
+    });
+    const partials = await mapLimit(groups, 2, async (items, i) => {
+      const label = groups.length > 1 ? `SECTION ${i + 1}/${groups.length}\n\n` : '';
+      return (await aiProgram('work_weigh', { items: header + label + items.join('\n') }, { caller: { project } })).outputs;
+    });
+    const rows = [];
+    for (const p of partials) {
+      for (const t of (Array.isArray(p && p.tiers) ? p.tiers : [])) {
+        if (!t || t.id == null || !valid.has(t.tier)) continue;
+        rows.push({
+          id: String(t.id),
+          tier: t.tier,
+          note: survivingTiers.has(t.tier) ? oneLine(t.note, '') : '',
+        });
+      }
+    }
+    return { rows, sections: groups.length };
+  };
+  const orderByCandidates = rows => {
+    const byId = new Map();
+    for (const r of rows) if (r && r.id != null && valid.has(r.tier)) byId.set(String(r.id), r);
+    const ordered = [];
+    for (const c of candidates) {
+      const hit = byId.get(String(c.id));
+      if (hit) ordered.push(hit);
+    }
+    return ordered;
+  };
+  const deltaPass = async rows => {
+    const ordered = orderByCandidates(rows);
+    const byId = new Map(ordered.map(t => [String(t.id), t]));
+    const active = ordered
+      .filter(t => survivingTiers.has(t.tier))
+      .map(t => {
+        const cand = candidateById.get(String(t.id));
+        return {
+          ...t,
+          date: (cand && cand.date) || '?',
+          compact: memoryPyramid.formatWorkDeltaRow(t, cand),
+        };
+      });
+    const deltaBudget = Math.max(20000, piTargetTokens() - 16000 - estimateInputTokens(header));
+    const batches = memoryPyramid.planWorkWeighDeltaBatches(active, {
+      tokenBudget: deltaBudget,
+      estimateTokens: estimateInputTokens,
+    });
+    if (!batches.length) return ordered;
+    await mapLimit(batches, 2, async batch => {
+      const merged = (await aiProgram('work_weigh_changes', {
+        tiers: header + batch.rows.map(r => r.compact).join('\n'),
+      }, { caller: { project } })).outputs;
+      const changes = Array.isArray(merged && merged.changes) ? merged.changes
+        : Array.isArray(merged && merged.tiers) ? merged.tiers : [];
+      for (const c of changes) {
+        if (!c || c.id == null || !valid.has(c.tier)) continue;
+        const id = String(c.id);
+        if (!batch.ownIds.has(id) || !byId.has(id)) continue;
+        byId.set(id, { id, tier: c.tier, note: c.tier === 'noise' ? '' : oneLine(c.note, '') });
+      }
+    });
+    return orderByCandidates([...byId.values()]);
+  };
+
+  const { cachedRows, fresh } = memoryPyramid.partitionCachedWorkCandidates(candidates, prevTiers);
+  let rows;
+  if (cachedRows.length && fresh.length <= cachedRows.length) {
+    if (!fresh.length) {
+      emit(`Reusing ${cachedRows.length} weighed agent work items…`, step, steps);
+      rows = orderByCandidates(cachedRows);
+    } else {
+      emit(`Weighing ${fresh.length} new agent work items (${cachedRows.length} cached)…`, step, steps);
+      const freshRes = await weighItems(fresh);
+      rows = orderByCandidates(cachedRows.concat(freshRes.rows));
+      const freshHasSurviving = freshRes.rows.some(t => survivingTiers.has(t.tier));
+      const cachedHasSurviving = cachedRows.some(t => survivingTiers.has(t.tier));
+      if (freshHasSurviving && (cachedHasSurviving || freshRes.sections > 1)) {
+        rows = await deltaPass(rows);
+      }
+    }
+  } else {
+    emit(`Weighing ${candidates.length} agent work items…`, step, steps);
+    const res = await weighItems(candidates);
+    rows = orderByCandidates(res.rows);
+    if (res.sections > 1) rows = await deltaPass(rows);
+  }
+  for (const t of rows) {
+    if (!t || !valid.has(t.tier)) continue;
+    const id = String(t.id);
+    const cand = candidateById.get(id);
+    const note = t.tier === 'noise' ? '' : oneLine(t.note, '');
+    tiers.set(id, { tier: t.tier, note, ...(cand && cand.fp ? { fp: cand.fp } : {}) });
+  }
+  return tiers;
+}
+
+// Build the hierarchical Intent Pyramid v3 (taxonomy -> Level-1 atoms ->
+// Level-2 thematic pillars -> Level-3 executive apex) with 5 anti-drift guards:
+//   1. Raw verbatim quotes stay on leaves; `core-drive` excerpts ride into Level 2.
+//   2. Anchored taxonomy with hysteresis avoids daily pillar churn; rediscovers
+//      fresh on forceTaxonomy, >=5 `_unfit` atoms, or >=20% (+>=25) growth.
+//   3. Untouched pillars reuse cached output by SHA-256 `pillarInputHash`; touched
+//      pillars always regenerate fresh from Day 1 -> Today (never editing prior prose).
+//   4. Layer 1.5 `tiers` (including `superseded`) + real leaf `force`/`situation`
+//      keep obsolete wishes in `Evolution`, never active commitments.
+//   5. Deterministic post-synthesis verifier strips hallucinated citations,
+//      compacts >3 inline citations, checks verbatim signature quotes, and audits
+//      `core-drive` coverage (retrying/surfacing any uncovered core drive).
+async function buildIntentPyramid({
+  project,
+  overview,
+  prepared,
+  tiers,
+  prevPyramid = null,
+  forceTaxonomy = false,
+  leafCount = 0,
+  emit = () => {},
+  step = 3,
+  steps = 7,
+}) {
+  const weighedQuotes = prepared.quotes
+    .map(q => {
+      const t = tiers.get(q.id) || { tier: 'standing', note: '' };
+      return { ...q, tier: t.tier, weighing: t.note || '' };
+    })
+    .filter(q => q.tier !== 'one-off');
+  const effectiveQuotes = weighedQuotes.length ? weighedQuotes : prepared.quotes.map(q => ({ ...q, tier: 'standing', weighing: '' }));
+
+  if (!effectiveQuotes.length) {
+    return {
+      version: memoryPyramid.INTENT_PYRAMID_VERSION,
+      taxonomy: { pillars: [], atomCountAtDiscovery: 0, builtAt: Date.now() },
+      atoms: [],
+      pillars: [],
+      pillarHashes: {},
+      apex: {
+        identity: oneLine(overview && overview.identity, ''),
+        coreIntent: oneLine(overview && (overview.purpose || overview.summary), '(not established)'),
+        currentDirection: '',
+        keyTensions: [],
+        globalNonGoals: [],
+        openQuestions: [],
+      },
+      apexHash: '',
+      macros: prepared.macros || [],
+      stats: { leaves: leafCount, ...prepared.stats, weighedQuotes: 0, substantiveAtoms: 0, trivialAtoms: 0 },
+      audit: { strippedCitations: 0, droppedQuotes: 0, uncoveredCoreRepaired: 0, taxonomyRediscovered: false },
+    };
+  }
+
+  const rawQuoteByShortId = new Map(effectiveQuotes.map(q => [q.shortId, q.cleanRaw || q.user]));
+  const quoteByShortId = new Map(effectiveQuotes.map(q => [q.shortId, q]));
+  const prevAtomsMap = new Map();
+  for (const a of (prevPyramid && Array.isArray(prevPyramid.atoms) ? prevPyramid.atoms : [])) {
+    if (!a) continue;
+    if (a.id) prevAtomsMap.set(String(a.id), a);
+    if (a.shortId) prevAtomsMap.set(String(a.shortId), a);
+  }
+  const prevTaxonomy = prevPyramid && prevPyramid.taxonomy && Array.isArray(prevPyramid.taxonomy.pillars)
+    ? prevPyramid.taxonomy
+    : null;
+  const prevUnfitCount = [...prevAtomsMap.values()].filter(a => a.pillar === memoryPyramid.INTENT_UNFIT_PILLAR_ID).length;
+
+  const discoverTaxonomy = async () => {
+    const range = memoryPyramid.targetPillarRange(effectiveQuotes.length);
+    const catalogLines = effectiveQuotes.map(q =>
+      `${q.shortId} [${q.date}|${q.tier}|${q.force || '?'}|${q.kind}] ${q.leafPoint || q.weighing || q.user.slice(0, 120)}`
+    );
+    const catalog = [
+      `PROJECT: ${project}`,
+      `OVERVIEW:\n${clipped(JSON.stringify(overview || {}), 2500)}`,
+      prepared.macros.length
+        ? `STANDING MANTRAS:\n${prepared.macros.map(m => `- (×${m.sessionCount} sessions) ${m.text}`).join('\n')}`
+        : '',
+      `QUOTE CATALOG (${catalogLines.length} deduplicated quotes, oldest first):\n${catalogLines.join('\n')}`,
+    ].filter(Boolean).join('\n\n');
+    emit(`Discovering intent pillars for ${effectiveQuotes.length} quotes…`, step, steps);
+    const out = (await aiProgram('intent_taxonomy', {
+      targetPillars: range.label,
+      catalog: clipped(catalog, Math.max(40000, (piTargetTokens() - 12000) * 3)),
+    }, { caller: { project } })).outputs;
+    const seenIds = new Set();
+    const pillars = [];
+    for (const raw of (Array.isArray(out && out.pillars) ? out.pillars : [])) {
+      if (!raw || typeof raw !== 'object') continue;
+      const title = oneLine(raw.title, '').slice(0, 80);
+      const id = oneLine(raw.id || title, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48);
+      if (!id || id === memoryPyramid.INTENT_UNFIT_PILLAR_ID || seenIds.has(id)) continue;
+      seenIds.add(id);
+      pillars.push({ id, title: title || id, scope: oneLine(raw.scope, title || id).slice(0, 220) });
+    }
+    if (!pillars.length) {
+      pillars.push({ id: 'core-intent', title: 'Core Project Intent', scope: 'Primary durable goals, principles, and constraints.' });
+    }
+    return { pillars, atomCountAtDiscovery: effectiveQuotes.length, builtAt: Date.now() };
+  };
+
+  const distillAndRouteAtoms = async (taxonomy, taxonomyChanged, seedAtomsMap) => {
+    const validPillarIds = new Set(taxonomy.pillars.map(p => p.id));
+    const fallbackPillarId = taxonomy.pillars[0].id;
+    const allowUnfit = !taxonomyChanged && taxonomy.pillars.length >= 2;
+    const part = memoryPyramid.partitionCachedIntentAtoms(effectiveQuotes, seedAtomsMap, {
+      taxonomyChanged,
+      validPillarIds,
+    });
+    const toProcess = part.needDistill.concat(part.needAssign);
+    let processed = [];
+
+    if (toProcess.length) {
+      const pillarGuide = taxonomy.pillars.map(p => `- ${p.id}: ${p.title} — ${p.scope}`).join('\n')
+        + (allowUnfit ? `\n- ${memoryPyramid.INTENT_UNFIT_PILLAR_ID}: ONLY if this quote represents a genuine new major theme that fits NONE of the pillars above.` : '');
+      const batches = memoryPyramid.packIntentAtomBatches(toProcess, {
+        format: q => JSON.stringify({
+          id: q.shortId,
+          date: q.date,
+          tier: q.tier,
+          force: q.force || null,
+          kind: q.kind,
+          ...(q.situation ? { sit: q.situation } : {}),
+          ...(q.occurrences > 1 ? { seen: q.occurrences } : {}),
+          ...(q.knownPoint ? { knownPoint: q.knownPoint } : {}),
+          ...(q.knownAnchor ? { knownAnchor: q.knownAnchor } : {}),
+          quote: clipped(q.user, q.knownPoint ? 450 : 900),
+        }),
+      });
+      emit(`Distilling ${toProcess.length} intent atoms (${batches.length} ${batches.length === 1 ? 'batch' : 'batches'})…`, step, steps);
+      const batchOut = await mapLimit(batches, 4, async (batch, bi) => {
+        const res = (await aiProgram('intent_atoms', {
+          pillars: `PROJECT: ${project}\n${pillarGuide}`,
+          quotes: `BATCH ${bi + 1}/${batches.length} (${batch.length} items):\n${batch.map(b => b.line).join('\n')}`,
+        }, { caller: { project } })).outputs;
+        const rows = Array.isArray(res && res.atoms) ? res.atoms : [];
+        const byShort = new Map(batch.map(b => [b.item.shortId, b.item]));
+        const mapped = [];
+        const got = new Set();
+        for (const a of rows) {
+          if (!a || a.id == null) continue;
+          const orig = byShort.get(String(a.id));
+          if (!orig || got.has(orig.shortId)) continue;
+          got.add(orig.shortId);
+          const rawRaw = orig.cleanRaw || orig.user;
+          let pillar = oneLine(a.pillar, '');
+          if (pillar === memoryPyramid.INTENT_UNFIT_PILLAR_ID && allowUnfit) {
+            // keep _unfit for hysteresis check
+          } else if (!validPillarIds.has(pillar)) {
+            pillar = fallbackPillarId;
+          }
+          const signal = memoryPyramid.VALID_INTENT_SIGNALS.has(a.signal)
+            ? a.signal
+            : (orig.tier === 'superseded' ? 'evolution' : (orig.knownSignal || 'standing'));
+          const point = oneLine(a.point, '') || orig.knownPoint || orig.leafPoint || orig.weighing || orig.user.slice(0, 140);
+          const candAnchor = oneLine(a.anchor, '').replace(/^["'“”]+|["'“”]+$/g, '').trim();
+          const anchor = candAnchor && memoryPyramid.verifyVerbatimSubstring(candAnchor, rawRaw)
+            ? candAnchor
+            : (orig.knownAnchor || orig.leafAnchor || '');
+          mapped.push({
+            id: orig.id,
+            shortId: orig.shortId,
+            fp: orig.fp,
+            date: orig.date,
+            kind: orig.kind,
+            force: orig.force,
+            tier: orig.tier,
+            occurrences: orig.occurrences || 1,
+            pillar,
+            signal,
+            point: point.slice(0, 240),
+            anchor: anchor.slice(0, 160),
+          });
+        }
+        // Fallback for any item omitted by the model so zero quotes vanish silently
+        for (const b of batch) {
+          const orig = b.item;
+          if (got.has(orig.shortId)) continue;
+          mapped.push({
+            id: orig.id,
+            shortId: orig.shortId,
+            fp: orig.fp,
+            date: orig.date,
+            kind: orig.kind,
+            force: orig.force,
+            tier: orig.tier,
+            occurrences: orig.occurrences || 1,
+            pillar: fallbackPillarId,
+            signal: orig.tier === 'superseded' ? 'evolution' : (orig.knownSignal || 'standing'),
+            point: (orig.knownPoint || orig.leafPoint || orig.weighing || orig.user.slice(0, 140)).slice(0, 240),
+            anchor: orig.knownAnchor || orig.leafAnchor || '',
+          });
+        }
+        return mapped;
+      });
+      processed = batchOut.flat();
+    }
+
+    const all = part.reusable.concat(processed);
+    all.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || a.shortId.localeCompare(b.shortId));
+    return all;
+  };
+
+  let taxonomyChanged = memoryPyramid.shouldRediscoverTaxonomy({
+    prevTaxonomy,
+    atomCount: effectiveQuotes.length,
+    unfitCount: prevUnfitCount,
+    forceTaxonomy,
+  });
+  let taxonomy = taxonomyChanged ? await discoverTaxonomy() : prevTaxonomy;
+  let atoms = await distillAndRouteAtoms(taxonomy, taxonomyChanged, prevAtomsMap);
+
+  // Hysteresis overflow: if anchored routing pushed >= threshold atoms into `_unfit`,
+  // rediscover a fresh clean taxonomy once (reusing every freshly distilled atom point!).
+  const unfitAtoms = atoms.filter(a => a.pillar === memoryPyramid.INTENT_UNFIT_PILLAR_ID && a.signal !== 'trivial');
+  if (!taxonomyChanged && unfitAtoms.length >= memoryPyramid.INTENT_TAXONOMY_UNFIT_THRESHOLD) {
+    taxonomyChanged = true;
+    taxonomy = await discoverTaxonomy();
+    const warmMap = new Map();
+    for (const a of atoms) { warmMap.set(a.id, a); warmMap.set(a.shortId, a); }
+    atoms = await distillAndRouteAtoms(taxonomy, true, warmMap);
+  }
+
+  // Group substantive atoms by pillar; keep sub-threshold `_unfit` visible under Emerging directions.
+  const byPillar = new Map(taxonomy.pillars.map(p => [p.id, []]));
+  const emergingAtoms = [];
+  let trivialAtoms = 0;
+  for (const a of atoms) {
+    if (a.signal === 'trivial') { trivialAtoms++; continue; }
+    if (a.pillar === memoryPyramid.INTENT_UNFIT_PILLAR_ID) {
+      emergingAtoms.push(a);
+      continue;
+    }
+    const list = byPillar.get(a.pillar);
+    if (list) list.push(a);
+    else if (taxonomy.pillars.length) byPillar.get(taxonomy.pillars[0].id).push(a);
+  }
+  const activeDefs = taxonomy.pillars.filter(p => (byPillar.get(p.id) || []).length > 0);
+  if (emergingAtoms.length) {
+    activeDefs.push({ id: memoryPyramid.INTENT_UNFIT_PILLAR_ID, title: 'Emerging Directions', scope: 'Recent themes not yet grouped into a dedicated pillar.' });
+    byPillar.set(memoryPyramid.INTENT_UNFIT_PILLAR_ID, emergingAtoms);
+  }
+
+  // Level 2: Per-pillar synthesis with per-pillar SHA-256 caching + deterministic anti-drift verification.
+  const prevPillarHashes = (prevPyramid && prevPyramid.pillarHashes) || {};
+  const prevPillarsById = new Map((prevPyramid && Array.isArray(prevPyramid.pillars) ? prevPyramid.pillars : []).map(p => [p.id, p]));
+  const pillarHashes = {};
+  const auditTotals = { strippedCitations: 0, droppedQuotes: 0, uncoveredCoreRepaired: 0, taxonomyRediscovered: taxonomyChanged };
+
+  const formatAtomsForPillar = pAtoms => pAtoms.map(a => {
+    const raw = a.force === 'core-drive' ? clipped(rawQuoteByShortId.get(a.shortId) || '', 380) : '';
+    const bits = [
+      `[${a.date} ${a.shortId} | ${a.signal}/${a.force || '?'}/${a.tier}${a.occurrences > 1 ? ` ×${a.occurrences}` : ''}]`,
+      a.point,
+    ];
+    if (a.anchor) bits.push(`| verbatim: "${a.anchor}"`);
+    if (raw) bits.push(`| raw_core_excerpt: "${oneLine(raw, '')}"`);
+    return bits.join(' ');
+  }).join('\n');
+
+  let reusedPillars = 0;
+  emit(`Synthesizing ${activeDefs.length} thematic intent pillars…`, step, steps);
+  const pillars = await mapLimit(activeDefs, 4, async pDef => {
+    const pAtoms = byPillar.get(pDef.id) || [];
+    const pHash = memoryPyramid.pillarInputHash(pDef, pAtoms);
+    pillarHashes[pDef.id] = pHash;
+    if (!taxonomyChanged && prevPillarHashes[pDef.id] === pHash && prevPillarsById.has(pDef.id)) {
+      reusedPillars++;
+      return prevPillarsById.get(pDef.id);
+    }
+    const pillarHeader = `PROJECT: ${project}\nPILLAR: ${pDef.title} (${pDef.id}) — ${pDef.scope}`;
+    const atomsBody = `ATOMS (${pAtoms.length} substantive quotes, oldest first):\n${formatAtomsForPillar(pAtoms)}`;
+    let rawOut = (await aiProgram('intent_pillar', {
+      pillar: pillarHeader,
+      atoms: clipped(atomsBody, Math.max(30000, (piTargetTokens() - 12000) * 3)),
+    }, { caller: { project } })).outputs;
+    let verified = memoryPyramid.verifyAndNormalizePillar(rawOut, pDef, pAtoms, rawQuoteByShortId);
+    auditTotals.strippedCitations += verified.audit.strippedCitations;
+    auditTotals.droppedQuotes += verified.audit.droppedQuotes;
+
+    // Anti-drift core-drive coverage safeguard: if >=2 core-drives were missed, run 1 targeted repair pass.
+    if (verified.audit.uncoveredCoreIds.length >= 2 && pAtoms.length <= 120) {
+      const missingSet = new Set(verified.audit.uncoveredCoreIds);
+      const missingLines = pAtoms.filter(a => missingSet.has(a.shortId))
+        .map(a => `- [${a.date} ${a.shortId}] ${a.point}${a.anchor ? ` ("${a.anchor}")` : ''}`).join('\n');
+      const retryOut = (await aiProgram('intent_pillar', {
+        pillar: pillarHeader,
+        atoms: `${clipped(atomsBody, Math.max(26000, (piTargetTokens() - 14000) * 3))}\n\nREQUIRED CORE DRIVES MISSING FROM DRAFT (incorporate and cite every id):\n${missingLines}`,
+      }, { caller: { project } })).outputs;
+      const retryVerified = memoryPyramid.verifyAndNormalizePillar(retryOut, pDef, pAtoms, rawQuoteByShortId);
+      if (retryVerified.audit.uncoveredCoreIds.length < verified.audit.uncoveredCoreIds.length) {
+        verified = retryVerified;
+        auditTotals.strippedCitations += retryVerified.audit.strippedCitations;
+        auditTotals.droppedQuotes += retryVerified.audit.droppedQuotes;
+      }
+    }
+
+    // Deterministic backstop: surface any still-uncovered core-drive atoms so ZERO core drive silently disappears.
+    if (verified.audit.uncoveredCoreIds.length) {
+      const byShort = new Map(pAtoms.map(a => [a.shortId, a]));
+      for (const uid of verified.audit.uncoveredCoreIds.slice(0, 4)) {
+        const a = byShort.get(uid);
+        if (!a) continue;
+        const ym = String(a.date || '?').slice(0, 7);
+        const line = `${a.signal === 'constraint' ? '[hard] ' : ''}${a.point}${a.anchor ? ` — "${a.anchor}"` : ''} [${ym} ${a.shortId}]`;
+        verified.pillar.commitments.push(line);
+        verified.pillar.coveredIds.push(a.shortId);
+        auditTotals.uncoveredCoreRepaired++;
+      }
+    }
+
+    return verified.pillar;
+  });
+
+  pillars.sort((a, b) => (b.coreCount - a.coreCount) || (b.atomCount - a.atomCount) || a.title.localeCompare(b.title));
+
+  // Level 3: Executive Apex synthesis (reused if no pillar or mantra changed).
+  const apexHash = laneHashOf([
+    pillars.map(p => [p.id, p.title, p.summary, p.drive, p.commitments, p.evolution, p.nonGoals]),
+    prepared.macros || [],
+  ]);
+  let apex = null;
+  if (prevPyramid && prevPyramid.apexHash === apexHash && prevPyramid.apex) {
+    apex = prevPyramid.apex;
+  } else {
+    const pillarBlocks = pillars.map(p => [
+      `### ${p.title} (${p.id} · ${p.atomCount} quotes, ${p.coreCount} core · ${p.firstDate}..${p.lastDate})`,
+      `Drive: ${p.drive}`,
+      ...(p.commitments || []).map(c => `- ${c}`),
+      ...(p.evolution && p.evolution.length ? ['Evolution: ' + p.evolution.join(' | ')] : []),
+      ...(p.nonGoals && p.nonGoals.length ? ['Non-goals: ' + p.nonGoals.join(' | ')] : []),
+    ].join('\n')).join('\n\n');
+    const apexInput = [
+      `PROJECT: ${project}`,
+      prepared.macros.length
+        ? `STANDING MANTRAS (verbatim across sessions):\n${prepared.macros.map(m => `- (×${m.sessionCount} sessions, ${m.firstDate}..${m.lastDate}): "${m.text}"`).join('\n')}`
+        : '',
+      `LEVEL-2 PILLARS:\n${pillarBlocks}`,
+    ].filter(Boolean).join('\n\n');
+    emit(`Synthesizing executive intent apex (${pillars.length} pillars, ${reusedPillars} cached)…`, step, steps);
+    const apexOut = (await aiProgram('intent_apex', {
+      pillars: clipped(apexInput, Math.max(30000, (piTargetTokens() - 12000) * 3)),
+    }, { caller: { project } })).outputs || {};
+    apex = {
+      identity: oneLine(apexOut.identity, overview && overview.identity || ''),
+      coreIntent: oneLine(apexOut.coreIntent, overview && (overview.purpose || overview.summary) || '(not established)'),
+      currentDirection: oneLine(apexOut.currentDirection, ''),
+      keyTensions: (Array.isArray(apexOut.keyTensions) ? apexOut.keyTensions : []).map(x => oneLine(x, '')).filter(Boolean),
+      globalNonGoals: (Array.isArray(apexOut.globalNonGoals) ? apexOut.globalNonGoals : []).map(x => oneLine(x, '')).filter(Boolean),
+      openQuestions: (Array.isArray(apexOut.openQuestions) ? apexOut.openQuestions : []).map(x => oneLine(x, '')).filter(Boolean),
+    };
+  }
+
+  return {
+    version: memoryPyramid.INTENT_PYRAMID_VERSION,
+    taxonomy,
+    atoms,
+    pillars,
+    pillarHashes,
+    apex,
+    apexHash,
+    macros: prepared.macros || [],
+    stats: {
+      leaves: leafCount,
+      ...prepared.stats,
+      weighedQuotes: effectiveQuotes.length,
+      substantiveAtoms: atoms.length - trivialAtoms,
+      trivialAtoms,
+    },
+    audit: { ...auditTotals, reusedPillars },
+  };
+}
+
+// Regenerate all five documents from the current leaves. Lanes whose input
 // set is unchanged skip their model call and keep the existing file.
-// Epics are recursive projects: the same four documents, synthesized from
+// Epics are recursive projects: the same five documents, synthesized from
 // the leaf subset of the epic's conversations.
 function epicMemoryPaths(epicId) {
   const dir = path.join(NOTES_DIR, 'epics', epicId + '-mem');
@@ -13008,8 +16166,10 @@ function epicMemoryPaths(epicId) {
     manifest: path.join(dir, 'manifest.json'),
     overview: path.join(dir, 'overview.md'),
     intent: path.join(dir, 'intent.md'),
+    intentAtoms: path.join(dir, 'intent-atoms.md'),
     environment: path.join(dir, 'environment.md'),
     status: path.join(dir, 'status.md'),
+    work: path.join(dir, 'work.md'),
   };
 }
 
@@ -13020,30 +16180,32 @@ async function epicMemoryInfo(epic) {
     return {
       builtAt: manifest.builtAt, stale: manifest.sourceHash !== projectSourceHash({ entries }),
       overview: manifest.overview || {}, coreIntent: manifest.coreIntent || null,
+      paths: manifest.paths || {}, pyramid: manifest.pyramid || null,
     };
   } catch { return null; }
 }
 
 async function epicMemoryDocument(epicId, kind) {
   const paths = epicMemoryPaths(epicId);
-  const file = ({ overview: paths.overview, intent: paths.intent, environment: paths.environment, status: paths.status })[kind];
+  const file = ({ overview: paths.overview, intent: paths.intent, 'intent-atoms': paths.intentAtoms, environment: paths.environment, status: paths.status, work: paths.work })[kind];
   if (!file) throw new Error('unknown epic memory document');
   return { epicId, kind, path: file, text: await fsp.readFile(file, 'utf8') };
 }
 
-async function regenerateProjectDocs(project, emit = () => {}) {
+async function regenerateProjectDocs(project, emit = () => {}, opts = {}) {
   const meta = projectMetaFor(project);
   if (!meta) throw new Error('project not found');
   return regenerateDocsCore({
     label: project, entries: meta.entries, paths: projectMemoryPaths(project),
     existingEpics: meta.epics, discoverCandidates: true,
     inputsPath: path.join(PROJECT_MEMORY_INPUTS_DIR, projectMemorySlug(project) + '-pyramid.json'),
+    forceTaxonomy: !!opts.forceTaxonomy,
   }, emit);
 }
 
 // An area is one more aggregation scope over the same leaves: same core,
 // scoped entries, own document directory. No new extraction happens.
-async function regenerateAreaDocs(project, rel, emit = () => {}) {
+async function regenerateAreaDocs(project, rel, emit = () => {}, opts = {}) {
   const am = areaMetaFor(project, rel);
   if (!am) throw new Error('area not found');
   if (!am.entries.length) throw new Error('this area has no conversations yet');
@@ -13052,10 +16214,11 @@ async function regenerateAreaDocs(project, rel, emit = () => {}) {
     label: `${project}/${rel}`, entries: am.entries, paths,
     existingEpics: [], discoverCandidates: false,
     inputsPath: paths.inputs,
+    forceTaxonomy: !!opts.forceTaxonomy,
   }, emit);
 }
 
-async function regenerateEpicDocs(epicId, emit = () => {}) {
+async function regenerateEpicDocs(epicId, emit = () => {}, opts = {}) {
   const epic = epics[epicId];
   if (!epic) throw new Error('epic not found');
   const entries = (epic.sessionIds || []).filter(id => index[id]).map(key => ({ key, entry: index[key] }));
@@ -13064,12 +16227,14 @@ async function regenerateEpicDocs(epicId, emit = () => {}) {
     label: `${epic.title || epicId} (epic)`, entries, paths: epicMemoryPaths(epicId),
     existingEpics: [], discoverCandidates: false,
     inputsPath: path.join(PROJECT_MEMORY_INPUTS_DIR, 'epic-' + epicId + '-pyramid.json'),
+    forceTaxonomy: !!opts.forceTaxonomy,
   }, emit);
 }
 
-async function regenerateDocsCore({ label, entries, paths, existingEpics, discoverCandidates, inputsPath }, emit = () => {}) {
+async function regenerateDocsCore({ label, entries, paths, existingEpics, discoverCandidates, inputsPath, forceTaxonomy = false }, emit = () => {}) {
   const project = label;
-  emit('Reading memory leaves…', 0, 5);
+  const STEPS = 7;
+  emit('Reading memory leaves…', 0, STEPS);
   // A conversation hidden more narrowly than its project (a rule of its
   // own) stays out of shared memory: everyone who reads the memory can
   // see the project, not necessarily that conversation (design/72).
@@ -13080,114 +16245,218 @@ async function regenerateDocsCore({ label, entries, paths, existingEpics, discov
   if (!rows.length) throw new Error('no memory leaves yet — run the leaf backfill first');
   let prev = null;
   try { prev = JSON.parse(await fsp.readFile(paths.manifest, 'utf8')); } catch {}
+  let prevInputs = null;
+  try { prevInputs = JSON.parse(await fsp.readFile(inputsPath, 'utf8')); } catch {}
   const prevHashes = (prev && prev.pyramid && prev.pyramid.laneHashes) || {};
   const dated = ts => String(ts || '?').slice(0, 10);
 
   // Lane inputs.
-  const abstractBlocks = rows.map(r => [
+  // Overview uses human-dialogue leaves (falling back to all rows if a scope
+  // has only delegated leaves) so subagent runs do not dilute project identity.
+  const dialogueRows = rows.filter(r => !r.leaf.delegated || r.leaf.abstract);
+  const overviewRows = dialogueRows.length ? dialogueRows : rows;
+  const abstractBlocks = overviewRows.map(r => [
     `=== SESSION ${r.key} ===`,
     `Date: ${dated(r.leaf.span?.firstTs)} -> ${dated(r.leaf.span?.lastTs)}`,
     `Title: ${r.leaf.title}`,
-    `Abstract: ${r.leaf.abstract || '(none)'}`,
+    `Abstract: ${r.leaf.abstract || (r.leaf.work && r.leaf.work.summary) || '(none)'}`,
     (r.leaf.problems || []).some(p => p.state === 'open') ? `Open problems: ${(r.leaf.problems || []).filter(p => p.state === 'open').map(p => p.fact).join('; ')}` : '',
   ].filter(Boolean).join('\n'));
-  const intentSelected = rows.flatMap(r => (r.leaf.intent || []).map((q, i) => ({
-    id: r.key + ':' + q.messageIndex, key: r.key, messageIndex: q.messageIndex, ts: q.ts || r.leaf.span?.lastTs || null,
-    title: r.leaf.title, kind: q.kind || 'outcome', confidence: q.confidence || 0, reason: q.reason || '',
-    user: q.user || '', assistantBefore: q.assistantBefore || '',
-  }))).sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
+  // Stage 0 deterministic intent cleaning: restores `force`, `situation`, and
+  // leaf-native `point`/`anchor`, strips wrappers, deduplicates forked sessions,
+  // and auto-factors repeated prompt macros into Standing Mantras.
+  const preparedIntent = memoryPyramid.prepareIntentQuotes(rows);
+  const intentSelected = preparedIntent.quotes;
   // A leaf without a host was extracted before hosts were recorded, on
   // this machine (sync did not exist), so this host is the right label.
   const hostOf = leaf => (leaf.mirrored && leaf.mirrored.host) || leaf.host || HOST_NAME;
   const envFacts = rows.flatMap(r => (r.leaf.environment || []).map(f => `[${dated(r.leaf.span?.lastTs)}] [host: ${hostOf(r.leaf)}] ${f.type}: ${f.fact}`));
   const problemFacts = rows.flatMap(r => (r.leaf.problems || []).map(f => `[${dated(r.leaf.span?.lastTs)}] ${f.state}: ${f.fact} (session ${r.key})`));
-  const newestAbstracts = rows.slice(-12).map(r => `[${dated(r.leaf.span?.lastTs)}] ${r.leaf.title}: ${r.leaf.abstract || '(none)'}`);
+  const newestStatusBlocks = memoryPyramid.buildNewestStatusBlocks(rows, 12);
+  const workLane = memoryPyramid.collectWorkLaneInputs(rows);
+  const workCandidates = workLane.candidates;
+  const recentWorkSummaries = workLane.recentSummaries;
+  const hasWorkData = workCandidates.length > 0 || recentWorkSummaries.length > 0;
 
   const laneHashes = {
-    overview: laneHashOf(abstractBlocks),
-    intent: laneHashOf(intentSelected.map(q => [q.id, q.force || '', q.kind])),
-    environment: laneHashOf(['env-v2:' + HOST_NAME, ...envFacts]), status: laneHashOf(problemFacts.concat(newestAbstracts)),
+    overview: laneHashOf(['overview-v3', ...abstractBlocks]),
+    intent: laneHashOf([
+      'intent-v' + memoryPyramid.INTENT_PYRAMID_VERSION,
+      ...intentSelected.map(q => [q.id, q.fp, q.force || '', q.kind, q.occurrences || 1]),
+      ...preparedIntent.macros.map(m => [m.text, m.sessionCount]),
+    ]),
+    environment: laneHashOf(['env-v2:' + HOST_NAME, ...envFacts]),
+    status: laneHashOf(['status-v2', ...problemFacts, ...newestStatusBlocks]),
+    work: laneHashOf([
+      'work-v2',
+      ...workCandidates.map(c => c.kind === 'mistake' ? [c.id, c.mistake, c.reality, c.caughtBy] : [c.id, c.outcome, c.approach, c.fact]),
+      ...recentWorkSummaries.map(s => [s.key, s.summary]),
+    ]),
   };
-  const skip = lane => prevHashes[lane] === laneHashes[lane] && fs.existsSync(paths[lane === 'status' ? 'status' : lane]);
+  const skip = lane => {
+    if (lane === 'intent' && forceTaxonomy) return false;
+    return prevHashes[lane] === laneHashes[lane] && fs.existsSync(paths[lane]);
+  };
 
   // Overview first: it is cheap and feeds the weighing and the intent
-  // synthesis as context.
+  // pyramid as context.
   const header = `PROJECT: ${project}\n` +
     (discoverCandidates ? `EXISTING EPICS (do not duplicate):\n${JSON.stringify(existingEpics.map(e => ({ title: e.title, sessionIds: e.sessionIds })))}\n` : 'This is one epic (workstream) of a larger project — describe THIS epic, not the whole project. Skip epicCandidates.\n') + '\n';
   let profile = null;
   if (skip('overview') && prev && prev.overview) {
-    emit('Overview unchanged — keeping it.', 1, 6);
+    emit('Overview unchanged — keeping it.', 1, STEPS);
     profile = { overview: prev.overview, epicCandidates: (prev.candidates || []) };
   } else {
-    profile = await synthesizeLaneJson(header, abstractBlocks, 'project_overview', emit, 'Building the project overview', 1, 6);
+    profile = await synthesizeLaneJson(header, abstractBlocks, 'project_overview', emit, 'Building the project overview', 1, STEPS);
   }
   const overview = profile.overview || {};
 
-  // Intent: weigh all candidates globally (layer 1.5), then synthesize from
-  // the surviving tiers. One-off reactions are dropped before synthesis so
-  // they cannot dilute the result.
-  let intent = null, tiers = new Map(), weighedQuotes = intentSelected;
+  // Intent Pyramid v3: Layer 1.5 global weighing (with real `force`/`situation` + `fp` cache),
+  // then thematic taxonomy -> Level-1 atoms -> Level-2 verified pillars -> Level-3 executive apex.
+  const prevTiers = new Map();
+  for (const t of (prevInputs && Array.isArray(prevInputs.tiers) ? prevInputs.tiers : [])) {
+    if (t && t.id && memoryPyramid.VALID_INTENT_TIERS.has(t.tier)) {
+      const fp = oneLine(t.fp, '');
+      prevTiers.set(String(t.id), { tier: t.tier, note: oneLine(t.note, ''), ...(fp ? { fp } : {}) });
+    }
+  }
+  const prevIntentPyramid = (prevInputs && prevInputs.intentPyramid) || null;
+  let intentPyramid = null, tiers = prevTiers, weighedQuotes = intentSelected;
+  let existingIntentSeed = null;
   if (!skip('intent')) {
-    // Tier assignments from the last build make the weighing incremental.
-    const prevTiers = new Map();
     try {
-      const validTier = new Set(['core', 'standing', 'pattern', 'superseded', 'one-off']);
-      for (const t of JSON.parse(await fsp.readFile(inputsPath, 'utf8')).tiers || [])
-        if (t && t.id && validTier.has(t.tier)) prevTiers.set(String(t.id), { tier: t.tier, note: oneLine(t.note, '') });
+      // hub-own: preserve human-written creation seed in project memory intent.md under NOTES_DIR
+      existingIntentSeed = memoryPyramid.extractHumanIntentSeed(await fsp.readFile(paths.intent, 'utf8'));
     } catch {}
-    tiers = await weighIntentCandidates(project, overview, intentSelected, emit, 2, 6, prevTiers);
+    tiers = await weighIntentCandidates(project, overview, intentSelected, emit, 2, STEPS, prevTiers);
     weighedQuotes = intentSelected.filter(q => {
       const t = tiers.get(q.id);
       return t && t.tier !== 'one-off';
     });
-    if (!weighedQuotes.length) weighedQuotes = intentSelected; // weighing failed or everything one-off: keep all rather than nothing
-    const intentBlocks = weighedQuotes.map(q => pyramidIntentBlock(q, tiers.get(q.id) || { tier: 'standing', note: '' }));
-    const intentHeader = `PROJECT: ${project}\nHIGH-LEVEL OVERVIEW:\n${clipped(JSON.stringify(overview), 2500)}\n\n`;
-    intent = await synthesizeLaneJson(intentHeader, intentBlocks, 'project_intent', emit, `Synthesizing ${weighedQuotes.length} weighed intent quotes`, 3, 6);
-  } else emit('Intent unchanged — keeping it.', 3, 6);
+    if (!weighedQuotes.length) weighedQuotes = intentSelected;
+    intentPyramid = await buildIntentPyramid({
+      project,
+      overview,
+      prepared: preparedIntent,
+      tiers,
+      prevPyramid: prevIntentPyramid,
+      forceTaxonomy,
+      leafCount: rows.length,
+      emit,
+      step: 3,
+      steps: STEPS,
+    });
+  } else emit('Intent unchanged — keeping it.', 3, STEPS);
 
-  let environment = null, status = null;
+  const prevWorkTiers = new Map();
+  for (const t of (prevInputs && Array.isArray(prevInputs.workTiers) ? prevInputs.workTiers : [])) {
+    if (t && t.id && memoryPyramid.VALID_WORK_TIERS.has(t.tier)) {
+      const fp = oneLine(t.fp, '');
+      prevWorkTiers.set(String(t.id), { tier: t.tier, note: oneLine(t.note, ''), ...(fp ? { fp } : {}) });
+    }
+  }
+  let environment = null, status = null, workDoc = null, workTiers = prevWorkTiers;
   const envHeader = `PROJECT: ${project}\n\n`;
   await Promise.all([
     (async () => {
-      if (skip('environment')) return emit('Environment unchanged — keeping it.', 4, 6);
-      environment = await synthesizeLaneJson(envHeader, envFacts.length ? envFacts : ['(no environment facts yet)'], 'project_environment', emit, 'Building the environment document', 4, 6);
+      if (skip('environment')) return emit('Environment unchanged — keeping it.', 4, STEPS);
+      environment = await synthesizeLaneJson(envHeader, envFacts.length ? envFacts : ['(no environment facts yet)'], 'project_environment', emit, 'Building the environment document', 4, STEPS);
     })(),
     (async () => {
       if (skip('status')) return;
-      const statusBlocks = ['=== PROBLEMS ===', ...(problemFacts.length ? problemFacts : ['(none)']), '=== NEWEST ABSTRACTS ===', ...newestAbstracts];
-      status = normalizeProjectStatus(await synthesizeLaneJson(envHeader, statusBlocks, 'project_status', emit, 'Building the status document', 4, 6));
+      const statusBlocks = [
+        '=== PROBLEMS ===', ...(problemFacts.length ? problemFacts : ['(none)']),
+        '=== NEWEST SESSIONS (sorted by latest activity, oldest first) ===',
+        ...(newestStatusBlocks.length ? newestStatusBlocks : ['(none)']),
+      ];
+      status = normalizeProjectStatus(await synthesizeLaneJson(envHeader, statusBlocks, 'project_status', emit, 'Building the status document', 4, STEPS));
+    })(),
+    (async () => {
+      if (!hasWorkData || skip('work')) return;
+      let surviving = workCandidates;
+      if (workCandidates.length > memoryPyramid.WORK_WEIGH_THRESHOLD) {
+        workTiers = await weighWorkCandidates(project, overview, workCandidates, emit, 5, STEPS, prevWorkTiers);
+        surviving = workCandidates.filter(c => {
+          const t = workTiers.get(c.id);
+          return t && t.tier !== 'noise' && t.tier !== 'superseded';
+        });
+        if (!surviving.length) surviving = workCandidates.slice(-40);
+      }
+      const workBlocks = [
+        '=== RECENT AGENT WORK SUMMARIES (newest conversations with work, oldest first) ===',
+        ...(recentWorkSummaries.length
+          ? recentWorkSummaries.map(s => `[${s.date}] (${s.sid}${s.delegated ? ' [subagent]' : ''}) ${s.title}: ${s.summary}`)
+          : ['(none)']),
+        '=== WEIGHED ATTEMPTS & MISTAKES (empirical scouting facts, oldest first) ===',
+        ...(surviving.length
+          ? surviving.map(c => memoryPyramid.formatWorkCandidateForSynthesis(c, workTiers.get(c.id)))
+          : ['(none)']),
+      ];
+      workDoc = await synthesizeLaneJson(envHeader, workBlocks, 'project_work', emit, 'Building the agent work & trials document', 5, STEPS);
     })(),
   ]);
 
-  emit('Writing project memory documents…', 5, 6);
+  emit('Writing project memory documents…', 6, STEPS);
   const builtAt = Date.now();
   const sourceHash = projectSourceHash({ entries });
   const candidates = discoverCandidates ? cleanEpicCandidates(profile, { entries, epics: existingEpics }) : [];
   await fsp.mkdir(paths.dir, { recursive: true });
   const writes = [];
-  if (!skip('overview')) writes.push(writeFileAtomic(paths.overview, renderPyramidOverviewDoc(project, profile, builtAt, sourceHash)));
-  if (intent) writes.push(writeFileAtomic(paths.intent, renderPyramidIntentDoc(project, intent, weighedQuotes, tiers, builtAt, sourceHash)));
+  if (!skip('overview')) writes.push(writeFileAtomic(paths.overview, memoryPyramid.renderCompactOverviewDoc(project, profile, builtAt, sourceHash)));
+  if (intentPyramid) {
+    writes.push(writeFileAtomic(paths.intent, memoryPyramid.renderIntentPyramidDoc(project, intentPyramid, builtAt, sourceHash, {
+      humanSeed: existingIntentSeed,
+      atomsPath: paths.intentAtoms || null,
+    })));
+    if (paths.intentAtoms) {
+      // hub-own: generated Zoom 3 intent atom ledger under NOTES_DIR (indexed by FTS5, excluded from default Turn 1)
+      writes.push(writeFileAtomic(paths.intentAtoms, memoryPyramid.renderIntentAtomsDoc(project, intentPyramid, intentPyramid.atoms, builtAt, sourceHash)));
+    }
+  }
   if (environment) writes.push(writeFileAtomic(paths.environment, renderProjectEnvironmentDoc(project, environment, builtAt, sourceHash)));
   if (status) writes.push(writeFileAtomic(paths.status, renderProjectStatusDoc(project, status, builtAt, sourceHash)));
+  // hub-own: generated project memory agent work log under NOTES_DIR
+  if (workDoc) writes.push(writeFileAtomic(paths.work, memoryPyramid.renderProjectWorkDoc(project, workDoc, builtAt, sourceHash)));
+  const savedIntentPyramid = intentPyramid || prevIntentPyramid;
   writes.push(writeFileAtomic(inputsPath, JSON.stringify({
     project, builtAt, sourceHash, laneHashes, leaves: rows.map(r => ({ key: r.key, state: leafStateFor(r.entry, r.leaf) })),
-    intentQuotes: intentSelected.length, weighedQuotes: weighedQuotes.length,
+    intentQuotes: preparedIntent.stats.rawQuotes, weighedQuotes: weighedQuotes.length,
     tiers: [...tiers.entries()].map(([id, t]) => ({ id, ...t })),
+    ...(savedIntentPyramid ? { intentPyramid: savedIntentPyramid } : {}),
+    workCandidates: workCandidates.length,
+    workTiers: [...workTiers.entries()].map(([id, t]) => ({ id, ...t })),
     envFacts: envFacts.length, problems: problemFacts.length,
   })));
   await Promise.all(writes);
   const manifest = {
     project, builtAt, sourceHash, conversations: rows.length,
     classifiedMessages: prev && prev.classifiedMessages || 0,
-    selectedIntentMessages: intentSelected.length,
-    coreIntent: (intent && intent.coreIntent) || (prev && prev.coreIntent) || null,
+    selectedIntentMessages: preparedIntent.stats.rawQuotes,
+    coreIntent: (intentPyramid && intentPyramid.apex && intentPyramid.apex.coreIntent) || (prev && prev.coreIntent) || null,
     overview: profile.overview || (prev && prev.overview) || {}, candidates,
-    paths: { overview: paths.overview, intent: paths.intent, environment: paths.environment, status: paths.status, inputs: inputsPath },
-    pyramid: { v: 2, builtAt, laneHashes, leafCount: rows.length, seededLeaves: rows.filter(r => r.leaf.partial).length },
+    paths: {
+      overview: paths.overview, intent: paths.intent,
+      ...(paths.intentAtoms && (intentPyramid || (prev && prev.paths && prev.paths.intentAtoms)) ? { intentAtoms: paths.intentAtoms } : {}),
+      environment: paths.environment, status: paths.status,
+      ...(hasWorkData || (prev && prev.paths && prev.paths.work) ? { work: paths.work } : {}),
+      inputs: inputsPath,
+    },
+    pyramid: {
+      v: 2,
+      intentV: memoryPyramid.INTENT_PYRAMID_VERSION,
+      toolsV: TOOLS_LEAF_VERSION,
+      builtAt,
+      laneHashes,
+      leafCount: rows.length,
+      seededLeaves: rows.filter(r => r.leaf.partial).length,
+      ...(savedIntentPyramid ? {
+        intentPillars: (savedIntentPyramid.pillars || []).length,
+        intentAtoms: (savedIntentPyramid.stats && savedIntentPyramid.stats.substantiveAtoms) || 0,
+      } : {}),
+    },
   };
   await writeFileAtomic(paths.manifest, JSON.stringify(manifest));
-  emit('Project memory saved.', 6, 6);
+  emit('Project memory saved.', STEPS, STEPS);
   return manifest;
 }
 
@@ -13209,14 +16478,14 @@ async function projectMemoryInfo(project, meta = projectMetaFor(project)) {
 
 async function projectMemoryDocument(project, kind) {
   const paths = projectMemoryPaths(project);
-  const file = ({ overview: paths.overview, intent: paths.intent, environment: paths.environment, status: paths.status })[kind];
+  const file = ({ overview: paths.overview, intent: paths.intent, 'intent-atoms': paths.intentAtoms, environment: paths.environment, status: paths.status, work: paths.work })[kind];
   if (!file) throw new Error('unknown project memory document');
   return { project, kind, path: file, text: await fsp.readFile(file, 'utf8') };
 }
 
 async function areaMemoryDocument(project, rel, kind) {
   const paths = areaMemoryPaths(project, rel);
-  const file = ({ overview: paths.overview, intent: paths.intent, environment: paths.environment, status: paths.status })[kind];
+  const file = ({ overview: paths.overview, intent: paths.intent, 'intent-atoms': paths.intentAtoms, environment: paths.environment, status: paths.status, work: paths.work })[kind];
   if (!file) throw new Error('unknown area memory document');
   return { project, area: rel, kind, path: file, text: await fsp.readFile(file, 'utf8') };
 }
@@ -13224,15 +16493,68 @@ async function areaMemoryDocument(project, rel, kind) {
 // Cheap catalog for the @ palette: every known project plus which of the
 // four map documents exist on disk. No file bodies, no projectResponse.
 // Every conversation grouped by its project, in one pass over the index.
-function projectEntriesByName() {
-  const out = new Map();
+let projectIndexCache = { stamp: '', byProject: null, epicsByProject: null, createdByProject: null, allNames: null, metaByProject: null };
+function projectIndexStamp() {
+  const v2Rev = v2BridgeInstance && typeof v2BridgeInstance.getOwnedNativeRevision === 'function'
+    ? v2BridgeInstance.getOwnedNativeRevision() : 0;
+  return `${indexRevision}:${projectStructRevision}:${v2Rev}`;
+}
+function getProjectIndexCache() {
+  const stamp = projectIndexStamp();
+  if (projectIndexCache.byProject && projectIndexCache.stamp === stamp) return projectIndexCache;
+  const byProject = new Map();
+  const allNamesSet = new Set();
   for (const [key, entry] of Object.entries(index)) {
-    if (!key || !entry || entry.hiddenFanout || entry.importCopyOf || isShadowedByV2(key, entry)) continue;
+    if (!key || !entry) continue;
     const project = projectOfEntry(entry, key);
-    if (!out.has(project)) out.set(project, []);
-    out.get(project).push({ key, entry });
+    if (project && project !== '?' && project !== LOOSE_PROJECT) allNamesSet.add(project);
+    if (entry.hiddenFanout || entry.importCopyOf || isShadowedByV2(key, entry)) continue;
+    let list = byProject.get(project);
+    if (!list) { list = []; byProject.set(project, list); }
+    list.push({ key, entry });
   }
-  return out;
+  const createdByProject = new Map();
+  for (const [name, rec] of Object.entries(createdProjects)) {
+    if (!name) continue;
+    const canon = canonicalProjectName(name);
+    if (canon) allNamesSet.add(canon);
+    if (name && !createdByProject.has(name)) createdByProject.set(name, rec);
+    if (canon && !createdByProject.has(canon)) createdByProject.set(canon, rec);
+  }
+  const epicsByProject = new Map();
+  for (const epic of Object.values(epics)) {
+    if (!epic || !Array.isArray(epic.sessionIds) || !epic.sessionIds.length) continue;
+    const grouped = new Map();
+    for (const id of epic.sessionIds) {
+      if (!index[id]) continue;
+      const p = projectOfEntry(index[id], id);
+      let ids = grouped.get(p);
+      if (!ids) { ids = []; grouped.set(p, ids); }
+      ids.push(id);
+    }
+    for (const [p, sessionIds] of grouped.entries()) {
+      let arr = epicsByProject.get(p);
+      if (!arr) { arr = []; epicsByProject.set(p, arr); }
+      arr.push({
+        id: epic.id, title: epic.title, abstract: epic.abstract || '',
+        updatedAt: epic.updatedAt || 0, notePath: epic.notePath || null,
+        sessionIds,
+      });
+    }
+  }
+  for (const arr of epicsByProject.values()) arr.sort((a, b) => b.updatedAt - a.updatedAt);
+  projectIndexCache = {
+    stamp,
+    byProject,
+    epicsByProject,
+    createdByProject,
+    allNames: [...allNamesSet],
+    metaByProject: new Map(),
+  };
+  return projectIndexCache;
+}
+function projectEntriesByName() {
+  return getProjectIndexCache().byProject;
 }
 function projectMemoryIndex() {
   // One pass, not one per project: with 150 projects and 3,000
@@ -13673,20 +16995,20 @@ function startMemoryExtractJob(ids, label = null, options = {}) {
 function startMemoryDocsJob(project, options = {}) {
   if (!projectMetaFor(project)) throw new Error('project not found');
   return startDocsJobCore(project, project + ': regenerate memory documents', project, null,
-    emit => regenerateProjectDocs(project, emit), options);
+    emit => regenerateProjectDocs(project, emit, { forceTaxonomy: !!options.forceTaxonomy }), options);
 }
 
 function startAreaDocsJob(project, rel, options = {}) {
   if (!areaMetaFor(project, rel)) throw new Error('area not found');
   return startDocsJobCore('area:' + project + '\0' + rel, `${project}/${rel}: regenerate area memory`, project, null,
-    emit => regenerateAreaDocs(project, rel, emit), options);
+    emit => regenerateAreaDocs(project, rel, emit, { forceTaxonomy: !!options.forceTaxonomy }), options);
 }
 
 function startEpicDocsJob(epicId, options = {}) {
   const epic = epics[epicId];
   if (!epic) throw new Error('epic not found');
   return startDocsJobCore('epic:' + epicId, (epic.title || epicId) + ': regenerate epic memory', null, epicId,
-    emit => regenerateEpicDocs(epicId, emit), options);
+    emit => regenerateEpicDocs(epicId, emit, { forceTaxonomy: !!options.forceTaxonomy }), options);
 }
 
 function startDocsJobCore(mapKey, title, project, epicId, run, options = {}) {
@@ -13695,7 +17017,7 @@ function startDocsJobCore(mapKey, title, project, epicId, run, options = {}) {
   const job = {
     id: 'memory-docs:' + mapKey, type: 'memory-docs', project, epicId,
     title, status: 'running', statusText: 'Reading memory leaves…',
-    done: 0, total: 5, startedAt: Date.now(), finished: false, model: currentModelLabel(),
+    done: 0, total: 7, startedAt: Date.now(), finished: false, model: currentModelLabel(),
   };
   memoryDocsJobs.set(mapKey, job);
   jobChanged(job);
@@ -13722,8 +17044,9 @@ function startDocsJobCore(mapKey, title, project, epicId, run, options = {}) {
   return job;
 }
 
-// The one-time backfill for old projects: oldest first, resumable (finished
-// leaves persist), pausable. Regenerates the documents once at the end.
+// The resumable backfill for old or upgraded projects: newest first (so pausing
+// halfway still captures recent heavy work first), resumable (finished leaves
+// persist), pausable. Regenerates the documents once at the end.
 function startMemoryBackfillJob(project) {
   const running = memoryBackfillJobs.get(project);
   if (running && !running.finished) return running;
@@ -13739,10 +17062,10 @@ function startMemoryBackfillJob(project) {
   jobChanged(job);
   job.completion = (async () => {
     try {
-      const sorted = [...meta.entries].sort((a, b) => String(a.entry.firstTs || '').localeCompare(String(b.entry.firstTs || '')));
+      const sorted = [...meta.entries].sort((a, b) => String(b.entry.lastTs || b.entry.firstTs || '').localeCompare(String(a.entry.lastTs || a.entry.firstTs || '')));
       const todo = [];
       for (const { key, entry } of sorted) {
-        if (!entry.realUserCount || activeMemoryLeafKeys.has(key)) continue;
+        if (!memoryPyramid.isLeafEligible(entry) || activeMemoryLeafKeys.has(key)) continue;
         if (syncLib.isMirrorKey(key)) continue; // its origin extracts; the leaf arrives with the next sync
         if (leafStateFor(entry, await readLeaf(key)) !== 'fresh') todo.push(key);
       }
@@ -13803,17 +17126,26 @@ function startMemoryBackfillJob(project) {
 
 // ---- pyramid triggers ----
 // Settle -> extract: a conversation whose content changed and then stayed
-// quiet for LEAF_SETTLE_MS gets its leaf re-extracted automatically.
-// Guarded against re-index floods: only a real memoryHash change marks dirty.
+// quiet for LEAF_SETTLE_MS gets its leaf re-extracted automatically. Also
+// checkpoints long-running marathon sessions once they add >=150 tool calls
+// (rate-limited to >=10 min between builds, tools/work half only).
+// Guarded against re-index floods: only a real memoryHash or toolsHash/toolCount
+// change marks dirty.
 const LEAF_SETTLE_MS = 10 * 60 * 1000;
 const LEAF_SWEEP_MS = 2 * 60 * 1000;
 const leafDirty = new Map(); // key -> last content change (ms)
 
 function markLeafDirty(key, prevEntry, entry, mtimeMs) {
-  if (!entry || !entry.realUserCount) return;
-  if (prevEntry && prevEntry.memoryHash === entry.memoryHash) return; // re-index without content change
-  if (!prevEntry && Date.now() - (mtimeMs || 0) > 24 * 60 * 60 * 1000) return; // old file first seen (cache bump / backfill territory)
-  leafDirty.set(key, Date.now());
+  if (!entry || !memoryPyramid.isLeafEligible(entry)) return;
+  const now = Date.now();
+  const memChanged = !prevEntry || prevEntry.memoryHash !== entry.memoryHash;
+  const toolsChanged = !!prevEntry && (
+    (prevEntry.toolsHash && entry.toolsHash && prevEntry.toolsHash !== entry.toolsHash) ||
+    (!prevEntry.toolsHash && (entry.toolCount || 0) !== (prevEntry.toolCount || 0))
+  );
+  if (!memChanged && !toolsChanged) return; // re-index without content change (including first-time toolsHash population)
+  if (!prevEntry && now - (mtimeMs || 0) > 24 * 60 * 60 * 1000) return; // old file first seen (cache bump / backfill territory)
+  leafDirty.set(key, now);
 }
 
 async function sweepSettledLeaves() {
@@ -13827,8 +17159,12 @@ async function sweepSettledLeaves() {
   for (const [key, at] of leafDirty) {
     const entry = index[key];
     if (!entry) { leafDirty.delete(key); memoryModelHealth.leafSuccess(key); continue; }
-    if (now - Math.max(at, entry.mtimeMs || 0) < LEAF_SETTLE_MS) continue;
-    ready.add(key);
+    const settled = now - Math.max(at, entry.mtimeMs || 0) >= LEAF_SETTLE_MS;
+    if (settled) { ready.add(key); continue; }
+    // Live marathon checkpoint: still-active run that crossed +150 tool calls.
+    if (memoryPyramid.isMarathonCheckpointDue(entry, await readLeaf(key), now)) {
+      ready.add(key);
+    }
   }
   if (!ready.size) return;
   const stale = [];
@@ -14529,6 +17865,7 @@ function personClaudeModelRows(models, holder) {
 function claudeAccountsChanged(holder, id, { signedIn = true } = {}) {
   claudeAccountEmails.delete((holder || '') + ':' + id);
   if (signedIn) pisdk.retireIdle(holder ? 'account:' + holder : null);
+  if (v2BridgeInstance) v2BridgeInstance.invalidateDiscovery(holder || null);
   const types = signedIn ? ['claude-accounts', 'ai-accounts'] : ['claude-accounts'];
   if (!holder) {
     if (signedIn) listPiModels(true).catch(() => {}).finally(() => broadcast({ type: 'ai-accounts' }));
@@ -15866,6 +19203,7 @@ function recordsApi() {
     isShadowed: (key, entry) => isShadowedByV2(key, entry),
     canSee: (identity, key) => !identity || keyVisible(identity, key),
     canSeeProject: (identity, proj) => !identity || projectVisible(identity, proj),
+    canSeeFile: (identity, file) => !identity || recordVisibleTo(identity, file),
     cachePathFor, keyForSessionPath, projectNameOf, projectMetaFor, projectMemoryIndex,
     projectMemoryDocument, areaMemoryDocument, epicMemoryDocument, declaredAreasFor,
     trustLabel, existingEvidenceFor,
@@ -16750,6 +20088,81 @@ function toolResultText(content) {
 async function conversationDiffs(key) {
   const entry = index[key];
   if (!entry) throw new Error('not found');
+  if (typeof key === 'string' && key.startsWith('v2:')) {
+    const convId = key.slice(3);
+    const snap = getV2Bridge().notebook.getConversationSnapshot(convId);
+    const nodes = Array.isArray(snap && snap.nodes) ? snap.nodes : [];
+    let toolSig = 0;
+    for (const n of nodes) {
+      if (!n || !Array.isArray(n.blocks)) continue;
+      for (const b of n.blocks) if (b && b.kind === 'tool') toolSig += b.done ? 3 : 1;
+    }
+    const cacheKey = diffVersionOf(entry) + 'v2-2:' + String(snap?.conversation?.updatedAt || entry.mtimeMs || 0) + ':' + String(nodes.length) + ':' + String(toolSig);
+    const cached = await loadDiffCacheRow(key);
+    if (cached && cached.cacheKey === cacheKey) return cached.events;
+    const events = [];
+    const effEntry = { ...entry, cwd: entry.cwd || snap?.conversation?.cwd || '' };
+    for (const n of nodes) {
+      if (!n || !Array.isArray(n.blocks)) continue;
+      const ts = n.updatedAt || n.createdAt || entry.lastTs || new Date().toISOString();
+      for (let i = 0; i < n.blocks.length; i++) {
+        const b = n.blocks[i];
+        if (!b || b.kind !== 'tool') continue;
+        const callId = b.callId || `${n.id}:tool:${i}`;
+        const rawName = String(b.name || '').replace(/^mcp__chattering__/, '').toLowerCase();
+        const args = (b.args && typeof b.args === 'object') ? b.args : {};
+        const outcome = b.isError ? 'error' : (b.done ? 'ok' : 'unknown');
+        const resultSummary = b.output ? clipped(String(b.output), 500) : null;
+        if (rawName === 'apply_patch' && Array.isArray(args.changes)) {
+          args.changes.forEach((ch, ci) => {
+            const p = ch && (ch.path || ch.file_path || ch.file || ch.new_path || ch.old_path);
+            if (!p) return;
+            const chKind = String(ch.kind || '').toLowerCase();
+            const evKind = (chKind === 'add' || chKind === 'create') ? 'write' : 'edit';
+            const ev = makeDiffEvent(key, effEntry, p, evKind, ch.oldText || '', ch.newText || ch.content || '', ts, ci, callId);
+            if (!ev) return;
+            ev.outcome = outcome;
+            if (resultSummary) ev.resultSummary = resultSummary;
+            if (typeof ch.diff === 'string' && ch.diff) ev.diff = ch.diff;
+            else if (typeof ch.patch === 'string' && ch.patch) ev.diff = ch.patch;
+            else if (typeof b.diff === 'string' && b.diff && args.changes.length === 1) ev.diff = b.diff;
+            events.push(ev);
+          });
+          continue;
+        }
+        const normName = (rawName === 'write_file' || rawName === 'write_to_file' || rawName === 'create_file') ? 'write'
+          : (rawName === 'edit_file' || rawName === 'replace' || rawName === 'replace_file_content') ? 'edit'
+          : (rawName === 'multi_replace_file_content') ? 'multiedit'
+          : (rawName === 'run_command' || rawName === 'exec_command' || rawName === 'shell_command' || rawName === 'local_shell') ? 'bash'
+          : rawName;
+        const edits = Array.isArray(args.edits) ? args.edits
+          : Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks.map(c => ({
+              oldText: c.TargetContent ?? c.Target ?? c.oldText ?? '',
+              newText: c.ReplacementContent ?? c.Replacement ?? c.newText ?? '',
+            }))
+          : undefined;
+        const normArgs = {
+          ...args,
+          file_path: args.file_path || args.path || args.Path || args.TargetFile || args.AbsolutePath || args.FilePath || args.notebook_path || null,
+          command: args.command || args.CommandLine || args.cmd || null,
+          content: args.content ?? args.Content ?? args.CodeContent ?? '',
+          oldText: args.oldText ?? args.old_string ?? args.Target ?? args.TargetContent ?? '',
+          newText: args.newText ?? args.new_string ?? args.Replacement ?? args.ReplacementContent ?? '',
+          ...(edits ? { edits } : {}),
+        };
+        const evs = diffEventsFromContent(key, effEntry, normName, normArgs, ts, callId);
+        for (const ev of evs) {
+          ev.outcome = outcome;
+          if (resultSummary) ev.resultSummary = resultSummary;
+          if (typeof b.diff === 'string' && b.diff && !ev.diff) ev.diff = b.diff;
+          if (b.diffStats && typeof b.diffStats === 'object') ev.diffStats = b.diffStats;
+          events.push(ev);
+        }
+      }
+    }
+    await saveDiffCacheRow(key, { cacheKey, events });
+    return events;
+  }
   // Use disk stats, not the index, so a missed watch event cannot serve stale diffs.
   let mtimeMs = entry.mtimeMs || 0, size = entry.size || 0;
   try {
@@ -17024,6 +20437,7 @@ const gitMeta = {
   readRemoteUrl: (root, remote) => actorForPath(root).op('git.readRemoteUrl', root, remote),
   listWorktrees: root => actorForPath(root).op('git.listWorktrees', root),
   worktreesStamp: root => actorForPath(root).op('git.worktreesStamp', root),
+  commonDir: root => actorForPath(root).op('git.commonDir', root),
 };
 
 // Every checkout that belongs to the project. Two sources: the git root of
@@ -17249,22 +20663,27 @@ async function loadGitRepository(root) {
 const GIT_SCAN_SKIP = new Set([
   'node_modules', 'target', 'dist', 'build', '.cache', '.local', '.nvm', '.npm', '.cargo',
   '.rustup', '.mozilla', '.config', '.var', 'Trash', '.Trash', 'snap', '.steam', 'proc',
+  '.next', '.venv', 'venv', '__pycache__', '.turbo', 'coverage',
 ]);
+const GIT_NESTED_SKIP = new Set(['src', 'lib', 'app', 'apps', 'test', 'tests', 'docs', 'scripts', 'public', 'assets', 'static', 'vendor']);
 let gitRepoIndexCache = { at: 0, repos: [] };
 
-async function walkGitRoots(dir, depth, maxDepth, out) {
+async function walkGitRoots(dir, depth, maxDepth, out, nestedLeft = 1) {
   if (depth > maxDepth || out.size >= 400) return;
   let ents;
   try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
-  if (ents.some(e => e.name === '.git' && (e.isDirectory() || e.isFile()))) {
+  const isRepo = ents.some(e => e.name === '.git' && (e.isDirectory() || e.isFile()));
+  if (isRepo) {
     out.add(path.resolve(dir));
-    return;
+    if (nestedLeft <= 0) return;
   }
+  const nextNested = isRepo ? nestedLeft - 1 : nestedLeft;
   for (const e of ents) {
     if (!e.isDirectory()) continue;
     if (GIT_SCAN_SKIP.has(e.name)) continue;
+    if (isRepo && GIT_NESTED_SKIP.has(e.name)) continue;
     if (e.name.startsWith('.') && e.name !== '.pi' && e.name !== '.claude') continue;
-    await walkGitRoots(path.join(dir, e.name), depth + 1, maxDepth, out);
+    await walkGitRoots(path.join(dir, e.name), depth + 1, maxDepth, out, nextNested);
   }
 }
 
@@ -17315,11 +20734,24 @@ async function refreshGitRepoCard(root, prev, known) {
   let head = '', branch = null;
   try { ({ head, branch } = await gitMeta.readHead(root)); } catch { return null; }
   if (!head) return null;
-  const project = projectNameForPath(root);
+  const absRoot = path.resolve(root);
+  let mainRoot = absRoot;
+  let commonDir = '';
+  try {
+    const gd = await gitMeta.gitDirOf(absRoot);
+    if (gd) {
+      commonDir = (await gitMeta.commonDirOf(gd)) || gd;
+      if (path.basename(commonDir) === '.git') mainRoot = path.resolve(path.dirname(commonDir));
+    }
+  } catch {}
+  const repoId = crypto.createHash('sha256').update(commonDir || absRoot).digest('hex').slice(0, 12);
+  const isWorktree = mainRoot !== absRoot;
+  if (isWorktree) recordWorktreeFold(absRoot, mainRoot, repoId);
+  const project = projectNameForPath(isWorktree ? mainRoot : absRoot);
   const hasMemory = known ? known.has(project) : !!projectMetaFor(project);
   if (prev && prev.head === head && prev.lastTs) {
-    // project recomputes every pass: a fold can re-attribute a cached card.
-    return { ...prev, head, branch, project, hasMemory };
+    // project and worktree identity recompute every pass: a fold can re-attribute a cached card.
+    return { ...prev, head, branch, project, hasMemory, repoId, mainRoot, isWorktree };
   }
   let lastTs = null, subject = '';
   try {
@@ -17329,9 +20761,216 @@ async function refreshGitRepoCard(root, prev, known) {
     subject = at >= 0 ? line.slice(at + 1) : '';
   } catch {}
   return {
-    id: crypto.createHash('sha256').update(root).digest('hex').slice(0, 12),
-    root, name: path.basename(root), project, branch, head, lastTs, subject, hasMemory,
+    id: crypto.createHash('sha256').update(absRoot).digest('hex').slice(0, 12),
+    repoId, mainRoot, isWorktree,
+    root: absRoot, name: path.basename(absRoot), project, branch, head, lastTs, subject, hasMemory,
   };
+}
+
+function groupGitRepos(repos) {
+  const byRepoId = new Map();
+  for (const r of repos || []) {
+    if (!r || !r.root) continue;
+    const key = r.repoId || r.id || r.root;
+    let group = byRepoId.get(key);
+    if (!group) {
+      group = { main: null, worktrees: [] };
+      byRepoId.set(key, group);
+    }
+    if (!r.isWorktree && !group.main) group.main = r;
+    else group.worktrees.push(r);
+  }
+  const out = [];
+  for (const group of byRepoId.values()) {
+    const main = group.main || group.worktrees.shift();
+    if (!main) continue;
+    const worktrees = [main, ...group.worktrees].map(w => ({
+      root: w.root, name: w.name, branch: w.branch, head: w.head,
+      lastTs: w.lastTs, isMain: !w.isWorktree,
+    }));
+    out.push({ ...main, worktreeCount: worktrees.length, worktrees });
+  }
+  out.sort((a, b) => String(b.lastTs || '').localeCompare(String(a.lastTs || '')) || a.root.localeCompare(b.root));
+  return out;
+}
+
+// Pure in-memory lookup from an absolute file path to its repository identity
+// (used by file ledger & worktree-unified history without extra disk I/O).
+function repoInfoForPath(absPath) {
+  const abs = path.resolve(String(absPath || ''));
+  if (!abs) return null;
+  let best = null;
+  let bestLen = -1;
+  for (const r of (gitRepoIndexCache && gitRepoIndexCache.repos) || []) {
+    if (!r || !r.root) continue;
+    if (abs === r.root || abs.startsWith(r.root + path.sep)) {
+      if (r.root.length > bestLen) {
+        bestLen = r.root.length;
+        best = { repoRoot: r.root, mainRoot: r.mainRoot || r.root, repoId: r.repoId || r.id || '', project: r.project || '' };
+      }
+    }
+  }
+  for (const [wtRoot, rec] of Object.entries((worktreeFolds && worktreeFolds.byPath) || {})) {
+    if (abs === wtRoot || abs.startsWith(wtRoot + path.sep)) {
+      if (wtRoot.length > bestLen) {
+        bestLen = wtRoot.length;
+        best = { repoRoot: wtRoot, mainRoot: rec.mainRoot || wtRoot, repoId: rec.repoId || '', project: canonicalProjectName(rec.into || '') };
+      }
+    }
+  }
+  if (!best) return null;
+  const repoRel = path.relative(best.repoRoot, abs).replace(/\\/g, '/');
+  const settings = repoSettingsFor(best.repoId) || repoSettingsFor(best.mainRoot) || {};
+  return { ...best, repoRel, ignoreGlobs: settings.ignoreGlobs || [] };
+}
+
+function inferWorktreeBaseDir(repoRoot, repoId, worktrees) {
+  const saved = repoSettingsFor(repoId).worktreeBaseDir || repoSettingsFor(repoRoot).worktreeBaseDir;
+  if (saved) return saved;
+  const linked = (worktrees || []).filter(w => !w.isMain && w.path).map(w => path.dirname(w.path));
+  if (linked.length) {
+    const counts = new Map();
+    for (const d of linked) counts.set(d, (counts.get(d) || 0) + 1);
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (top) return top[0];
+  }
+  return path.dirname(repoRoot);
+}
+
+async function resolveProjectMainGitRepos(project) {
+  const meta = projectMetaFor(project);
+  if (!meta) return [];
+  const listed = await discoverGitRepos();
+  const absRoot = meta.cwd ? path.resolve(meta.cwd) : '';
+  const mains = new Map();
+  for (const r of listed) {
+    if (!r || !r.root) continue;
+    const mainRoot = path.resolve(r.mainRoot || r.root);
+    const matchesProject = r.project === project || (absRoot && (mainRoot === absRoot || mainRoot.startsWith(absRoot + path.sep)));
+    if (!matchesProject) continue;
+    const key = r.repoId || mainRoot;
+    if (!mains.has(key) || !r.isWorktree) {
+      mains.set(key, {
+        repoId: r.repoId || r.id,
+        repoRoot: mainRoot,
+        name: path.basename(mainRoot),
+        mountRel: absRoot && mainRoot.startsWith(absRoot + path.sep) ? path.relative(absRoot, mainRoot).replace(/\\/g, '/') : '',
+        branch: r.isWorktree ? (mains.get(key)?.branch || null) : r.branch,
+      });
+    }
+  }
+  return [...mains.values()].sort((a, b) => a.mountRel.length - b.mountRel.length || a.name.localeCompare(b.name));
+}
+
+async function repoWorktreesResponse(identity, { project = '', root = '' } = {}) {
+  const canonProject = project ? canonicalProjectName(project) : '';
+  let repos = canonProject ? await resolveProjectMainGitRepos(canonProject) : [];
+  let repoRoot = root ? path.resolve(expandHomePath(root)) : '';
+  if (repoRoot) {
+    assertPathAccess(identity, repoRoot, 'see');
+    const foundRoot = await gitRootForCwd(repoRoot);
+    if (foundRoot) repoRoot = foundRoot;
+    try {
+      const gd = await gitMeta.gitDirOf(repoRoot);
+      const cd = gd ? await gitMeta.commonDirOf(gd) : null;
+      if (cd && path.basename(cd) === '.git') repoRoot = path.resolve(path.dirname(cd));
+    } catch {}
+  } else if (repos.length) {
+    // Prefer nested primary repo with worktrees if umbrella has a child repo, else first repo.
+    repoRoot = repos[0].repoRoot;
+    for (const r of repos) {
+      const cards = (gitRepoIndexCache.repos || []).filter(c => c.mainRoot === r.repoRoot && c.isWorktree);
+      if (cards.length) { repoRoot = r.repoRoot; break; }
+    }
+  }
+  if (!repoRoot) return { project: canonProject, repoRoot: '', repoId: '', worktreeBaseDir: '', worktrees: [], repos };
+  assertPathAccess(identity, repoRoot, 'see');
+  const gd = await gitMeta.gitDirOf(repoRoot).catch(() => null);
+  const cd = gd ? await gitMeta.commonDirOf(gd).catch(() => gd) : null;
+  const repoId = crypto.createHash('sha256').update(cd || repoRoot).digest('hex').slice(0, 12);
+  const rawList = await actorForPath(repoRoot).op('git.worktreeStatus', repoRoot);
+  const convCounts = new Map();
+  for (const entry of Object.values(index)) {
+    if (!entry || !entry.cwd) continue;
+    const cAbs = path.resolve(entry.cwd);
+    for (const wt of rawList) {
+      if (cAbs === wt.path || cAbs.startsWith(wt.path + path.sep)) {
+        convCounts.set(wt.path, (convCounts.get(wt.path) || 0) + 1);
+      }
+    }
+  }
+  const worktrees = rawList.map(wt => ({
+    ...wt,
+    name: path.basename(wt.path),
+    conversations: convCounts.get(wt.path) || 0,
+  }));
+  const worktreeBaseDir = inferWorktreeBaseDir(repoRoot, repoId, worktrees);
+  const proj = canonProject || projectNameForPath(repoRoot);
+  return { project: proj, repoRoot, repoId, worktreeBaseDir, worktrees, repos };
+}
+
+async function createRepoWorktree(identity, body) {
+  const repoRootRaw = String(body.repoRoot || '').trim();
+  const branch = String(body.branch || '').trim();
+  if (!repoRootRaw || !branch) throw new Error('repoRoot and branch are required');
+  if (!/^[A-Za-z0-9._/@-]+$/.test(branch) || branch.includes('..') || branch.startsWith('-')) {
+    throw new Error('invalid branch name');
+  }
+  const repoRoot = path.resolve(expandHomePath(repoRootRaw));
+  assertPathAccess(identity, repoRoot, 'act');
+  const gd = await gitMeta.gitDirOf(repoRoot).catch(() => null);
+  const cd = gd ? await gitMeta.commonDirOf(gd).catch(() => gd) : null;
+  const mainRoot = cd && path.basename(cd) === '.git' ? path.resolve(path.dirname(cd)) : repoRoot;
+  const repoId = crypto.createHash('sha256').update(cd || mainRoot).digest('hex').slice(0, 12);
+  const baseDirRaw = String(body.baseDir || '').trim() || inferWorktreeBaseDir(mainRoot, repoId, []);
+  const slug = String(body.name || branch).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+  if (!slug) throw new Error('invalid worktree name');
+  const destPath = body.destPath
+    ? path.resolve(expandHomePath(String(body.destPath)))
+    : path.join(path.resolve(expandHomePath(baseDirRaw)), slug);
+  assertPathAccess(identity, destPath, 'act');
+  const out = await actorOf(identity).op('git.worktreeCreate', {
+    repoRoot: mainRoot,
+    destPath,
+    branch,
+    baseRef: String(body.baseRef || '').trim() || 'HEAD',
+  });
+  if (body.saveBaseDir && baseDirRaw) {
+    updateRepoSettings(repoId, { worktreeBaseDir: path.resolve(expandHomePath(baseDirRaw)) });
+  }
+  const foldChanged = recordWorktreeFold(destPath, mainRoot, repoId);
+  if (worktreeFoldsDirty) { try { saveWorktreeFolds(); } catch {} }
+  worktreeCache.delete(mainRoot);
+  gitRepoIndexCache.at = 0;
+  if (foldChanged) applyProjectFoldChange();
+  return { ok: true, ...out, repoRoot: mainRoot, repoId, project: projectNameForPath(mainRoot) };
+}
+
+async function removeRepoWorktree(identity, body) {
+  const repoRoot = path.resolve(expandHomePath(String(body.repoRoot || '').trim()));
+  const worktreePath = path.resolve(expandHomePath(String(body.worktreePath || '').trim()));
+  if (!repoRoot || !worktreePath) throw new Error('repoRoot and worktreePath are required');
+  if (repoRoot === worktreePath) throw new Error('Cannot remove the main worktree');
+  assertPathAccess(identity, repoRoot, 'act');
+  assertPathAccess(identity, worktreePath, 'act');
+  const out = await actorOf(identity).op('git.worktreeRemove', {
+    repoRoot,
+    worktreePath,
+    force: !!body.force,
+  });
+  worktreeCache.delete(repoRoot);
+  gitRepoIndexCache.at = 0;
+  return out;
+}
+
+async function pruneRepoWorktrees(identity, body) {
+  const repoRoot = path.resolve(expandHomePath(String(body.repoRoot || '').trim()));
+  if (!repoRoot) throw new Error('repoRoot is required');
+  assertPathAccess(identity, repoRoot, 'act');
+  const out = await actorOf(identity).op('git.worktreePrune', repoRoot);
+  worktreeCache.delete(repoRoot);
+  gitRepoIndexCache.at = 0;
+  return out;
 }
 
 function projectNameForPath(dir) {
@@ -17386,6 +21025,7 @@ async function refreshGitRepoIndex(rescan = false) {
     });
     const prevByRoot = new Map(((disk && disk.repos) || gitRepoIndexCache.repos || []).map(repo => [repo.root, repo]));
     const known = knownProjectNames();
+    const prevAutoSig = sortedJson(autoFolds);
     // Concurrency 2: the only spawn left is `git log -1` on a moved HEAD,
     // and each spawn still blocks the loop ~10 ms. Keep them spread out.
     const repos = (await mapLimit([...expanded], 2, root => refreshGitRepoCard(root, prevByRoot.get(root), known))).filter(Boolean);
@@ -17393,6 +21033,11 @@ async function refreshGitRepoIndex(rescan = false) {
     gitRepoIndexCache = { at: now, repos };
     gitRepoDisk = { scannedAt: disk.scannedAt, roots: disk.roots || [...roots], repos, refreshedAt: now };
     fsp.writeFile(GIT_REPOS_FILE, JSON.stringify(gitRepoDisk)).catch(() => {});
+    if (worktreeFoldsDirty) { try { saveWorktreeFolds(); } catch {} }
+    if (sortedJson(autoFolds) !== prevAutoSig) {
+      fsp.writeFile(PROJECT_FOLDS_CACHE, JSON.stringify({ scannedAt: now, auto: autoFolds })).catch(() => {}); // hub-own: derived worktree fold cache
+      applyProjectFoldChange();
+    }
     return repos;
   })().finally(() => { gitRepoRefresh = null; });
   return gitRepoRefresh;
@@ -17805,8 +21450,11 @@ async function ledgerIngestConversation(key, { announce = false } = {}) {
   const project = projectOfEntry(entry, key);
   const rows = [];
   for (const ev of events) {
-    const root = await gitRootForCwd(path.dirname(ev.path)).catch(() => null);
-    const row = fileLedgerLib.fromDiffEvent(ev, { repoRoot: root || '', project });
+    const info = repoInfoForPath(ev.path);
+    const root = (info && info.repoRoot) || await gitRootForCwd(path.dirname(ev.path)).catch(() => null);
+    const repoId = (info && info.repoId) || (root ? crypto.createHash('sha256').update(root).digest('hex').slice(0, 12) : '');
+    const repoRel = (info && info.repoRel) || (root ? path.relative(root, ev.path).replace(/\\/g, '/') : '');
+    const row = fileLedgerLib.fromDiffEvent(ev, { repoRoot: root || '', repoId, repoRel, project });
     if (row) rows.push(row);
   }
   const n = fileLedger.putConversation(key, version, rows);
@@ -17827,12 +21475,14 @@ async function ledgerIngestRepo(root, repo, project = '') {
   const metaKey = 'git:' + root;
   if (sig && fileLedger.meta(metaKey) === sig) return;
   const rows = [];
+  const rootInfo = repoInfoForPath(root);
+  const repoId = (rootInfo && rootInfo.repoId) || repo.id || crypto.createHash('sha256').update(root).digest('hex').slice(0, 12);
   for (const commit of repo.commits || []) {
     const ts = Date.parse(commit.ts || '');
     if (!Number.isFinite(ts)) continue;
     for (const file of commit.files || []) {
       rows.push({
-        id: `git:${commit.hash}:${file.path}`, ts, path: path.join(root, file.path), repo_root: root, project,
+        id: `git:${commit.hash}:${file.path}`, ts, path: path.join(root, file.path), repo_root: root, repo_id: repoId, repo_rel: file.path, project,
         producer: 'git-commit', actor: 'git', outcome: 'applied', added: file.additions || 0, removed: file.deletions || 0,
         commit_hash: commit.hash, src_version: sig,
       });
@@ -17854,8 +21504,12 @@ function ledgerRecordEditorSave(abs, { added, removed, chars, sha, actor = 'huma
     try { fileArchive.link(id, abs, archiveFrom, archiveTo); } catch (e) { console.error('File history link:', e.message); }
   }
   gitRootForCwd(path.dirname(abs)).catch(() => null).then(root => {
+    const info = repoInfoForPath(abs);
+    const repoRoot = (info && info.repoRoot) || root || '';
+    const repoId = (info && info.repoId) || (repoRoot ? crypto.createHash('sha256').update(repoRoot).digest('hex').slice(0, 12) : '');
+    const repoRel = (info && info.repoRel) || (repoRoot ? path.relative(repoRoot, abs).replace(/\\/g, '/') : '');
     const row = {
-      id, ts, path: abs, repo_root: root || '', project: project || projectNameOf(root || path.dirname(abs)),
+      id, ts, path: abs, repo_root: repoRoot, repo_id: repoId, repo_rel: repoRel, project: project || projectNameOf(repoRoot || path.dirname(abs)),
       producer: commitHash ? 'editor-commit' : 'editor-save', actor: actor === 'ai' || actor === 'external-agent' ? 'ai' : actor === 'human' ? 'human' : 'external', outcome: 'applied',
       added, removed, chars, sha_after: sha || null, input, commit_hash: commitHash,
       user_id: user && user.id ? user.id : null,
@@ -17920,6 +21574,8 @@ async function readProjectFileSnapshot(file) {
 async function updateWatchedProjectFile(root, relativePath, project = '') {
   const file = path.resolve(root, relativePath);
   if (file !== root && !file.startsWith(root + path.sep)) return;
+  const info = repoInfoForPath(file);
+  if (fileLedgerLib.isNoisePath(relativePath, info && info.ignoreGlobs)) return;
   let old = projectFileSnapshots.get(file) || null;
   const archiveFrom = fileArchive?.latestId(file);
   const next = await readProjectFileSnapshot(file);
@@ -17951,8 +21607,11 @@ async function updateWatchedProjectFile(root, relativePath, project = '') {
   // A rename, copy, delete or restore made in the Files browser is the
   // person's who clicked it, not an unknown writer's.
   const by = fileOpBy(file);
+  const repoId = (info && info.repoId) || crypto.createHash('sha256').update(root).digest('hex').slice(0, 12);
+  const repoRel = (info && info.repoRel) || path.relative(root, file).replace(/\\/g, '/');
   const row = {
     id: `watch:${Date.now()}:${crypto.randomBytes(3).toString('hex')}`, ts: Date.now(), path: file, repo_root: root,
+    repo_id: repoId, repo_rel: repoRel,
     project: project || projectNameOf(root), producer: 'watch', actor: by ? 'human' : 'external', outcome: 'applied', ...delta,
     input: by ? 'files-browser' : 'filesystem', user_id: by?.userId || null,
   };
@@ -18145,15 +21804,27 @@ async function filesTouchedResponse(pathValue) {
   if (!fileLedger) throw new Error('the file ledger is unavailable');
   const abs = path.resolve(expandHomePath(pathValue || ''));
   if (!path.isAbsolute(abs)) throw new Error('missing path');
-  const out = fileLedger.touched(abs);
+  const root = await gitRootForCwd(path.dirname(abs)).catch(() => null);
+  const info = repoInfoForPath(abs);
+  let repoId = info && info.repoId ? info.repoId : '';
+  if (!repoId && root) {
+    try {
+      const gd = await gitMeta.gitDirOf(root);
+      const cd = gd ? await gitMeta.commonDirOf(gd) : gd;
+      if (cd) repoId = crypto.createHash('sha256').update(cd).digest('hex').slice(0, 12);
+    } catch {}
+  }
+  const repoRel = (info && info.repoRel) || (root ? path.relative(root, abs).replace(/\\/g, '/') : '');
+  const out = fileLedger.touched(abs, { repoId, repoRel });
   ledgerSessionTitles(out.sessions);
   for (const s of out.sessions.slice(0, 40)) {
     if (!s.convKey || !s.firstEventId) continue;
     const row = fileLedger.db.prepare('SELECT call_id FROM file_events WHERE id = ?').get(s.firstEventId);
     s.entryId = row && row.call_id ? await entryIdForCall(s.convKey, row.call_id) : null;
   }
-  const root = await gitRootForCwd(path.dirname(abs)).catch(() => null);
   out.repoRoot = root || '';
+  out.repoId = repoId || '';
+  out.repoRel = repoRel || '';
   out.project = projectNameOf(root || path.dirname(abs));
   for (const c of out.commits) {
     if (!root) break;
@@ -19468,6 +23139,7 @@ function transcriptPathCandidates(key, pathValue) {
   const expanded = expandHomePath(pathWithoutLocation(pathValue));
   if (!expanded) throw new Error('missing path');
   if (path.isAbsolute(expanded)) return [path.resolve(expanded)];
+  if (key && typeof key === 'string' && key.startsWith('v2:') && !index[key]) ensureV2Indexed(key);
   const cwd = key && index[key] ? index[key].cwd || '' : '';
   if (!cwd) throw new Error('relative path without a conversation');
   const bases = [cwd];
@@ -19932,10 +23604,11 @@ function recordFileSave(abs, body, user, saved) {
   observeFileHistory(abs, { text: saved.oldText, state: saved.oldState, source: 'before editor save' });
   const archiveFrom = fileArchive?.latestId(abs);
   collabDiskWritten(abs, text, body.fromCollab);
-  const historyWarning = observeFileHistory(abs, { text, actor: 'human', source: 'editor save' });
+  const actor = saved.drawing ? 'agent' : 'human';
+  const historyWarning = observeFileHistory(abs, { text, actor, source: saved.drawing ? 'drawing tool' : 'editor save' });
   if (saved.oldText !== text) {
     const delta = docLineDelta(saved.oldText, text);
-    ledgerRecordEditorSave(abs, { added: delta.added, removed: delta.removed, chars: docCharDelta(saved.oldText, text), sha: saved.sha, actor: 'human', input: body.input || 'keyboard', user, archiveFrom, archiveTo: historyWarning ? null : fileArchive?.latestId(abs) });
+    ledgerRecordEditorSave(abs, { added: delta.added, removed: delta.removed, chars: docCharDelta(saved.oldText, text), sha: saved.sha, actor, input: body.input || 'keyboard', user, archiveFrom, archiveTo: historyWarning ? null : fileArchive?.latestId(abs) });
     recentFilesTouch(abs, { project: String(body.project || ''), kind: 'saved', actor: 'human' });
   }
   return { ok: true, path: abs, sha: saved.sha, historyWarning };
@@ -20262,7 +23935,7 @@ async function inkNewResponse(body, identity) {
   if (mine && !project) folder = inkNotes.looseFolder(path.join(mine.home, 'notes', 'chattering'));
   assertPathAccess(identity, folder, 'act');
   const kind = body.kind === 'text' ? 'text' : 'ink';
-  const opts = { folder, kind, when: body.when, tzOffset: body.tzOffset, title: body.title, paper: body.paper };
+  const opts = { folder, kind, when: body.when, tzOffset: body.tzOffset, title: body.title, paper: body.paper, layout: body.layout };
   const out = mine ? await mine.host.call('op', 'notes.create', opts) : await inkNotes.create(opts);
   await recordDocEdit({ ts: Date.now(), path: out.path, action: 'create', actor: 'human', input: kind === 'text' ? 'keyboard' : 'pen', added: 0, removed: 0, sha: sha256Hex(out.text), user: identity && identity.user ? identity.user.id : undefined });
   recentFilesTouch(out.path, { project, kind: 'saved', actor: 'human' });
@@ -20279,7 +23952,7 @@ async function noteConvertResponse(body, identity) {
   if (!inkNotes.isNotePath(abs, mine ? path.join(mine.home, 'notes', 'chattering') : NOTES_DIR)) throw Object.assign(new Error('only a note changes kind'), { status: 400 });
   assertPathAccess(identity, abs, 'act');
   const to = body.to === 'text' ? 'text' : 'ink';
-  const opts = { path: abs, to, paper: body.paper, when: body.when, title: String(body.title || '').slice(0, 200) };
+  const opts = { path: abs, to, paper: body.paper, layout: body.layout, when: body.when, title: String(body.title || '').slice(0, 200) };
   const out = await inkLive.beforeChange(abs, () => actorOf(identity).op('notes.convert', opts));
   if (out.unchanged) return { ok: true, path: abs, kind: to };
   const user = identity && identity.user ? identity.user.id : undefined;
@@ -20318,18 +23991,47 @@ async function projectDocsResponse(project) {
   return { project, cwd: meta.cwd, docs: docs.slice(0, 400) };
 }
 
-// Serve a document-relative asset (image) for the editor's rendered view.
-async function docAssetResponse(docPath, src, actor = localActor) {
+// Resolve a document-relative (or ancestor-project-relative, or home-contained
+// absolute) asset path for a Markdown notebook's rendered media / embeds.
+async function docAssetResolve(docPath, src, actor = localActor) {
   const doc = await editableFilePath(docPath || '', '', actor);
-  const clean = String(src || '').split(/[?#]/)[0];
-  if (!clean || /^[a-z]+:/i.test(clean) || clean.startsWith('//')) throw new Error('only relative asset paths resolve here');
-  const abs = path.resolve(path.dirname(doc), clean);
-  const inside = root => root && (abs === root || abs.startsWith(root.endsWith(path.sep) ? root : root + path.sep));
-  if (!inside(actor.home)) throw new Error('asset is outside home');
-  const mime = imageMimeForPath(abs) || ({ '.svg': 'image/svg+xml', '.html': 'text/html; charset=utf-8' })[path.extname(abs).toLowerCase()];
-  if (!mime) throw new Error('not an image asset');
+  const clean = String(src || '').split(/[?#]/)[0].trim();
+  if (!clean || /^[a-z]+:/i.test(clean) || clean.startsWith('//') || clean.includes('\0')) {
+    throw new Error('only local asset paths resolve here');
+  }
+  const inside = (p, root) => root && (p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep));
+  const candidates = [];
+  if (path.isAbsolute(clean)) {
+    const abs = path.resolve(clean);
+    if (inside(abs, actor.home)) candidates.push(abs);
+  } else {
+    // Try the document's folder first, then walk up to the project root / home
+    // (covers notebooks inside subfolders whose cells run from the project root).
+    let dir = path.dirname(doc);
+    for (let depth = 0; depth < 8 && inside(dir, actor.home); depth++) {
+      const abs = path.resolve(dir, clean);
+      if (inside(abs, actor.home) && !candidates.includes(abs)) candidates.push(abs);
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  if (!candidates.length) throw new Error('asset is outside home');
+  const stats = await actor.op('fs.statMany', candidates);
+  const abs = candidates.find(c => stats[c]);
+  if (!abs) throw new Error('asset not found');
+  const ext = path.extname(abs).toLowerCase();
+  const mediaMime = fileMedia.mediaType(abs);
+  const embedMime = ({ '.svg': 'image/svg+xml', '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8' })[ext] || null;
+  const mime = mediaMime || embedMime;
+  if (!mime) throw new Error('unsupported document asset type');
+  return { abs, mime, isMedia: Boolean(mediaMime) };
+}
+
+async function docAssetResponse(docPath, src, actor = localActor) {
+  const { abs, mime } = await docAssetResolve(docPath, src, actor);
   const bytes = Buffer.from(await actor.op('files.readAsset', abs, 24 * 1024 * 1024));
-  return { mime, bytes };
+  return { mime, bytes, abs };
 }
 
 // Notes, epics, and project-memory documents are markdown under NOTES_DIR.
@@ -20705,35 +24407,34 @@ function projectRootFromEntries(project, entries) {
 }
 
 // byProject: the conversations already grouped by project (projectEntriesByName),
-// for a caller asking about every project at once; else one pass here.
+// for a caller asking about every project at once; else O(1) via revision-cached
+// projectIndexCache (single-pass per revision instead of per-project full scans).
 function projectMetaFor(project, byProject = null) {
-  const entries = byProject ? (byProject.get(project) || []) : Object.entries(index)
-    .filter(([key, entry]) => key && entry && !entry.hiddenFanout && !entry.importCopyOf && !isShadowedByV2(key, entry) && projectOfEntry(entry, key) === project)
-    .map(([key, entry]) => ({ key, entry }));
+  const cache = getProjectIndexCache();
+  if (!byProject && cache.metaByProject.has(project)) return cache.metaByProject.get(project);
+  const entries = (byProject || cache.byProject).get(project) || [];
+  let meta;
   if (!entries.length) {
     // A registered newborn: no conversations yet, but the folder is real.
-    const rec = createdRecordFor(project);
-    if (!rec) return null;
-    return { project, cwd: rec.cwd ? movedFolder(rec.cwd) : null, entries: [], epics: [], latestMs: rec.createdAt || 0, created: true };
+    const rec = cache.createdByProject.get(project) || createdRecordFor(project);
+    meta = rec
+      ? { project, cwd: rec.cwd ? movedFolder(rec.cwd) : null, entries: [], epics: [], latestMs: rec.createdAt || 0, created: true }
+      : null;
+  } else {
+    // The project root is DERIVED, not chosen among conversation cwds: any
+    // member cwd under /Projects/<name>/… yields the root by truncation. A
+    // project whose conversations ALL live in subfolders still roots at the
+    // project folder itself. Prefer roots whose own raw name IS the canonical
+    // project (the main worktree beats folded worktree checkouts).
+    // A folder that moved (to a person's account, design/105) is where it is
+    // now, whatever its old conversations say.
+    const cwd = movedFolder(projectRootFromEntries(project, entries));
+    const epicsForProject = cache.epicsByProject.get(project) || [];
+    const latestMs = entries.reduce((max, { entry }) => Math.max(max, Date.parse(entry.lastTs || '') || 0), 0);
+    meta = { project, cwd, entries, epics: epicsForProject, latestMs };
   }
-  // The project root is DERIVED, not chosen among conversation cwds: any
-  // member cwd under /Projects/<name>/… yields the root by truncation. A
-  // project whose conversations ALL live in subfolders still roots at the
-  // project folder itself. Prefer roots whose own raw name IS the canonical
-  // project (the main worktree beats folded worktree checkouts).
-  // A folder that moved (to a person's account, design/105) is where it is
-  // now, whatever its old conversations say.
-  const cwd = movedFolder(projectRootFromEntries(project, entries));
-  const epicsForProject = Object.values(epics)
-    .map(epic => ({
-      id: epic.id, title: epic.title, abstract: epic.abstract || '',
-      updatedAt: epic.updatedAt || 0, notePath: epic.notePath || null,
-      sessionIds: (epic.sessionIds || []).filter(id => index[id] && projectOfEntry(index[id], id) === project),
-    }))
-    .filter(epic => epic.sessionIds.length)
-    .sort((a, b) => b.updatedAt - a.updatedAt);
-  const latestMs = entries.reduce((max, { entry }) => Math.max(max, Date.parse(entry.lastTs || '') || 0), 0);
-  return { project, cwd, entries, epics: epicsForProject, latestMs };
+  if (!byProject) cache.metaByProject.set(project, meta);
+  return meta;
 }
 
 function noteStateForEntry(entry) {
@@ -20791,8 +24492,9 @@ async function projectResponse(project) {
     return state;
   });
   const leafMarks = await mapLimit(sorted, 16, async ({ key, entry }) =>
-    entry.realUserCount ? leafStateFor(entry, await readLeaf(key)) : 'empty');
+    memoryPyramid.isLeafEligible(entry) ? leafStateFor(entry, await readLeaf(key)) : 'empty');
   const leaves = { fresh: 0, stale: 0, seeded: 0, missing: 0, empty: 0 };
+  const classifiedAreas = declaredRels.length ? projectConversationAreas(project) : { byKey: new Map(), byArea: new Map() };
   for (let si = 0; si < sorted.length; si++) {
     const { key, entry } = sorted[si];
     const noteState = noteStateForEntry(entry);
@@ -20801,19 +24503,21 @@ async function projectResponse(project) {
     if (evidenceState !== 'missing') { evidenceCards++; if (evidenceState === 'fresh') freshEvidence++; }
     leaves[leafMarks[si]] = (leaves[leafMarks[si]] || 0) + 1;
     if (recent.length < 12) {
+      const cls = classifiedAreas.byKey.get(key);
       recent.push({
         key, title: entry.timelineTitle || entry.title || key, source: entry.source || 'claude',
         cwd: entry.cwd || null, lastTs: entry.lastTs || null, active: !!(entry.mtimeMs && now - entry.mtimeMs < 5 * 60 * 1000),
-        area: areaOfCwdIn(project, entry.cwd, declaredRels),
+        area: (cls && cls.primary) || areaOfCwdIn(project, entry.cwd, declaredAreas),
+        areas: (cls && cls.areas) || [],
         notePath: entry.notePath || null, note: noteState, evidence: evidenceState, leaf: leafMarks[si],
       });
     }
   }
-  // Areas: one card per declared inner scope, with its own conversation
-  // count, last activity, and memory freshness.
+  // Areas: one card per declared inner scope, with evidence-backed
+  // conversation count, multi-path list, last activity, and memory freshness.
   const areas = [];
   for (const [rel, rec] of Object.entries(declaredAreas)) {
-    const scoped = entries.filter(({ entry }) => entry.cwd && areasLib.relInArea(areasLib.relOfCwd(entry.cwd), rel));
+    const scoped = (classifiedAreas.byArea.get(rel) || []).map(({ key, entry }) => ({ key, entry }));
     const last = scoped.reduce((max, { entry }) => Math.max(max, Date.parse(entry.lastTs || '') || 0), 0);
     let areaMemory = null;
     try {
@@ -20821,7 +24525,7 @@ async function projectResponse(project) {
       areaMemory = { builtAt: m.builtAt, stale: m.sourceHash !== projectSourceHash({ entries: scoped }) };
     } catch {}
     areas.push({
-      rel, title: rec.title || null, createdAt: rec.createdAt || 0,
+      rel, title: rec.title || null, paths: areasLib.areaPathsOf(rel, rec), createdAt: rec.createdAt || 0,
       conversations: scoped.length, lastTs: last ? new Date(last).toISOString() : null, memory: areaMemory,
     });
   }
@@ -21041,8 +24745,15 @@ async function createArea(body, identity = null) {
   try { adopted = (await actor.io.stat(cwd)).isDirectory(); } catch {}
   if (actor.mine) await actor.mine.host.call('mkdir', cwd, { recursive: true }); else await fsp.mkdir(cwd, { recursive: true });
   const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  const extraPaths = Array.isArray(body.paths)
+    ? [...new Set(body.paths.map(p => areasLib.normalizeAreaRel(p)).filter(Boolean))]
+    : [];
   if (!areaStore[project]) areaStore[project] = {};
-  areaStore[project][rel] = { createdAt: Date.now(), ...(title ? { title } : {}) };
+  areaStore[project][rel] = {
+    createdAt: Date.now(),
+    ...(title ? { title } : {}),
+    ...(extraPaths.length ? { paths: [...new Set([rel, ...extraPaths])] } : {}),
+  };
   saveAreaStore();
   // Human-written intent seeds the area's intent.md before turn one. Human
   // origin means vouched: no [unverified] label, ever.
@@ -21096,6 +24807,102 @@ function removeArea(rawProject, rawRel) {
   return { ok: true, removed }; // folder and conversations stay; only the scope goes
 }
 
+function updateArea(body) {
+  const project = canonicalProjectName(String(body.project || '').trim());
+  const rel = areasLib.normalizeAreaRel(body.rel || '');
+  if (!project || !rel) throw new Error('project and rel are required');
+  let holderKey = null;
+  for (const [name, areas] of Object.entries(areaStore)) {
+    if (name !== project && canonicalProjectName(name) !== project) continue;
+    if (areas && rel in areas) { holderKey = name; break; }
+  }
+  if (!holderKey) throw new Error('area not found');
+  const rec = { ...(areaStore[holderKey][rel] || {}) };
+  if ('title' in body) {
+    const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (title) rec.title = title; else delete rec.title;
+  }
+  if (Array.isArray(body.paths)) {
+    const cleaned = [...new Set([rel, ...body.paths.map(p => areasLib.normalizeAreaRel(p)).filter(Boolean)])];
+    if (cleaned.length > 1) rec.paths = cleaned;
+    else delete rec.paths;
+  }
+  if (Array.isArray(body.epicIds)) {
+    const cleaned = [...new Set(body.epicIds.map(x => String(x || '').trim()).filter(Boolean))].slice(0, 50);
+    if (cleaned.length) rec.epicIds = cleaned; else delete rec.epicIds;
+  }
+  if (Array.isArray(body.sessionIds)) {
+    const cleaned = [...new Set(body.sessionIds.map(x => String(x || '').trim()).filter(Boolean))].slice(0, 500);
+    if (cleaned.length) rec.sessionIds = cleaned; else delete rec.sessionIds;
+  }
+  if (Array.isArray(body.excludeSessionIds)) {
+    const cleaned = [...new Set(body.excludeSessionIds.map(x => String(x || '').trim()).filter(Boolean))].slice(0, 500);
+    if (cleaned.length) rec.excludeSessionIds = cleaned; else delete rec.excludeSessionIds;
+  }
+  areaStore[holderKey][rel] = rec;
+  saveAreaStore();
+  broadcast({ type: 'project-folds' });
+  return { ok: true, project, rel, record: rec, paths: areasLib.areaPathsOf(rel, rec) };
+}
+
+async function areaSuggestionsResponse(rawProject) {
+  const project = canonicalProjectName(String(rawProject || '').trim());
+  const meta = projectMetaFor(project);
+  if (!meta) throw new Error('project not found');
+  const root = meta.cwd;
+  if (!root) return { project, suggestions: [] };
+  const packages = await actorForPath(root).op('project.packages', root).catch(() => []);
+  const repoMounts = projectRepoMountsFor(project, root);
+  const touchedByRel = new Map();
+  const markConv = (pfx, convKey) => {
+    let set = touchedByRel.get(pfx);
+    if (!set) { set = new Set(); touchedByRel.set(pfx, set); }
+    set.add(convKey);
+  };
+  for (const { key, entry } of meta.entries) {
+    if (!entry.cwd) continue;
+    const norm = areasLib.normalizePathInProject(entry.cwd, { projectRoot: root, repoMounts });
+    if (!norm) continue;
+    const parts = norm.split('/').filter(Boolean);
+    for (let depth = 1; depth <= Math.min(2, parts.length); depth++) {
+      markConv(parts.slice(0, depth).join('/'), key);
+    }
+  }
+  const ledgerPaths = fileLedger ? fileLedger.conversationPathsByProject(project) : new Map();
+  const searchPaths = searchIdx ? searchIdx.touchedPathsByProject(project) : new Map();
+  for (const map of [ledgerPaths, searchPaths]) {
+    for (const [convKey, paths] of map.entries()) {
+      for (const p of paths) {
+        const norm = areasLib.normalizePathInProject(p, { projectRoot: root, repoMounts });
+        if (!norm) continue;
+        const dir = norm.includes('/') ? norm.slice(0, norm.lastIndexOf('/')) : '';
+        if (!dir) continue;
+        const parts = dir.split('/').filter(Boolean);
+        for (let depth = 1; depth <= Math.min(2, parts.length); depth++) {
+          markConv(parts.slice(0, depth).join('/'), convKey);
+        }
+      }
+    }
+  }
+  const dismissed = repoSettingsFor('project:' + project).dismissedAreaSuggestions || [];
+  const suggestions = areasLib.suggestAreas({
+    packages,
+    touchedByRel,
+    declared: declaredAreasFor(project),
+    dismissed,
+  });
+  return { project, suggestions };
+}
+
+function dismissAreaSuggestion(rawProject, rawRel) {
+  const project = canonicalProjectName(String(rawProject || '').trim());
+  const rel = areasLib.normalizeAreaRel(rawRel || '');
+  if (!project || !rel) throw new Error('project and rel are required');
+  const prev = repoSettingsFor('project:' + project).dismissedAreaSuggestions || [];
+  updateRepoSettings('project:' + project, { dismissedAreaSuggestions: [...prev, rel] });
+  return { ok: true, project, rel };
+}
+
 // The area view payload: the project view shape, scoped to one area.
 async function areaResponse(rawProject, rawRel) {
   const project = canonicalProjectName(String(rawProject || '').trim());
@@ -21117,6 +24924,7 @@ async function areaResponse(rawProject, rawRel) {
     memory = {
       builtAt: m.builtAt, stale: m.sourceHash !== projectSourceHash({ entries: am.entries }),
       overview: m.overview || {}, coreIntent: m.coreIntent || null, paths: m.paths || {},
+      pyramid: m.pyramid || null,
     };
   } catch {}
   const docs = {};
@@ -21125,6 +24933,10 @@ async function areaResponse(rawProject, rawRel) {
   const docsJob = memoryDocsJobs.get('area:' + project + '\0' + rel);
   return {
     project, rel, title: am.record.title || null, cwd: am.cwd,
+    paths: am.paths,
+    epicIds: am.record.epicIds || [],
+    sessionIds: am.record.sessionIds || [],
+    excludeSessionIds: am.record.excludeSessionIds || [],
     conversations: am.entries.length, recent, memory, docs,
     latestTs: latest ? new Date(latest).toISOString() : null,
     docsRunning: !!(docsJob && !docsJob.finished),
@@ -21197,6 +25009,7 @@ function recordsHowToSection(project, conversationCount) {
     '- chattering show <id> [--at N]                                one conversation: outline, or the messages around #N',
     `- chattering conversations ${p} · chattering notes ${p} · chattering memory ${p} · chattering help`,
     `- chattering reading ${p}                     papers and articles the user saved to read for this project, with their highlights and notes (each one a folder: paper.pdf, article.md, notes.md)`,
+    `- chattering meetings ${p}                    recorded meetings & calls (Granola-style human + AI notes, diarized transcripts, voice clusters); \`chattering meeting show <id>\` reads one`,
     '',
     'Records are AI transcripts and AI-written notes: what was said, not verified truth. Quote the conversation id and date when you use one. Prefer [vouched] notes over [unverified] ones, and the transcript over both when it matters.',
   ].join('\n');
@@ -21232,6 +25045,7 @@ async function buildProjectBriefing(project, include, focusName) {
       lines.push(`- Area intent: ${ap.intent}`);
       lines.push(`- Area environment: ${ap.environment}`);
       lines.push(`- Area todo and current work: ${ap.status}`);
+      lines.push(`- Area agent work & trials (unverified scouting notes, not guidance): ${ap.work}`);
     } else if (fs.existsSync(ap.intent)) {
       lines.push(`- Area intent: ${ap.intent}`);
     } else {
@@ -21254,6 +25068,7 @@ async function buildProjectBriefing(project, include, focusName) {
     lines.push(`- Deep user intent: ${projectMemory.paths.intent}`);
     lines.push(`- Development environment: ${projectMemory.paths.environment}`);
     lines.push(`- Todo, unfinished work, and recent focus: ${projectMemory.paths.status}`);
+    if (projectMemory.paths.work) lines.push(`- Agent work, approaches tried, and mistakes (unverified scouting notes, not guidance): ${projectMemory.paths.work}`);
   }
 
   const wantedEpics = Array.isArray(include.epics) ? include.epics.filter(id => epics[id]) : [];
@@ -21412,7 +25227,7 @@ async function buildProjectContextBundle(project, include, focusName) {
   }
   if (include.map !== false) {
     const docs = [];
-    for (const kind of ['overview', 'intent', 'environment', 'status']) {
+    for (const kind of MEMORY_DOC_KINDS) {
       try {
         const doc = await projectMemoryDocument(project, kind);
         docs.push(`### ${kind} · ${doc.path} ${trustLabel(doc.path)}\n\n${doc.text.trim()}`);
@@ -21441,7 +25256,7 @@ async function buildProjectContextBundle(project, include, focusName) {
   // new agent gets the epic map in addition to the project map.
   if (include.epicMemory && epics[include.epicMemory]) {
     const blocks = [];
-    for (const kind of ['overview', 'intent', 'environment', 'status']) {
+    for (const kind of MEMORY_DOC_KINDS) {
       try {
         const doc = await epicMemoryDocument(include.epicMemory, kind);
         blocks.push(`### epic ${kind} · ${doc.path} ${trustLabel(doc.path)}\n\n${doc.text.trim()}`);
@@ -21616,15 +25431,18 @@ async function chatItemBlock(item, { preview = false } = {}) {
   const scope = omitted ? `The whole conversation would be too large: its beginning and its end, ${list.length - omitted} of ${list.length} messages.` : `The whole conversation: ${list.length} messages (user and assistant text).`;
   return { text: chatHeader(entry, key, scope) + '\n' + chatMessagesText(kept) };
 }
-// One project memory document at a depth.
+// One project (or area) memory document at a depth.
 async function memoryItemBlock(item) {
-  const doc = await projectMemoryDocument(item.project, item.kind);
+  const doc = item.area
+    ? await areaMemoryDocument(item.project, item.area, item.kind)
+    : await projectMemoryDocument(item.project, item.kind);
   let updatedAt = null;
   try { updatedAt = fs.statSync(doc.path).mtime.toISOString(); } catch {} // hub-own: project memory is this server's records
   const tokens = estimateInputTokens(doc.text);
   const depth = item.depth === 'auto' ? (tokens <= ctxFinder.RECOMMENDED_TOKENS ? 'full' : 'link') : item.depth;
-  const head = '### ' + item.project + ' · ' + item.kind + ' · ' + doc.path + ' ' + trustLabel(doc.path);
-  const link = note => ({ link: ctxFinder.docLinkText({ label: item.project + ' · ' + item.kind + ' (project memory, AI-written)' + (note ? ' · ' + note : ''), file: doc.path, tokens, updatedAt,
+  const scopeLabel = item.area ? `${item.project} / ${item.area}` : item.project;
+  const head = '### ' + scopeLabel + ' · ' + item.kind + ' · ' + doc.path + ' ' + trustLabel(doc.path);
+  const link = note => ({ link: ctxFinder.docLinkText({ label: scopeLabel + ' · ' + item.kind + (item.area ? ' (area memory, AI-written)' : ' (project memory, AI-written)') + (note ? ' · ' + note : ''), file: doc.path, tokens, updatedAt,
     outline: ctxFinder.outlineOf(doc.text), command: 'chattering memory ' + quoteArg(item.project) + ' ' + item.kind }) });
   if (depth === 'link') return link();
   if (depth === 'excerpt') {
@@ -21718,9 +25536,9 @@ async function contextSummaryFor(key, { person = null, force = false } = {}) {
 // Types (the chips): chat, memory, doc (distilled notes), epic, file. A
 // note's or an epic's row is a 'doc' either way: attached, read and sent
 // the same.
-const FIND_TYPES = ['chat', 'memory', 'doc', 'epic', 'file'];
+const FIND_TYPES = ['chat', 'memory', 'doc', 'epic', 'meeting', 'file'];
 // The search index's unit kinds for the chosen types.
-const FIND_KINDS = { chat: ['title', 'message'], memory: ['memory'], doc: ['note'], epic: ['epic'], file: [] };
+const FIND_KINDS = { chat: ['title', 'message'], memory: ['memory'], doc: ['note'], epic: ['epic'], meeting: ['meeting'], file: [] };
 let memorySlugs = { rev: -1, map: new Map() };
 // A memory file's folder → its project.
 function memoryProjectOfSlug(slug) {
@@ -21736,9 +25554,12 @@ function memoryProjectOfSlug(slug) {
 // A record file (relative to the notes tree) as a finder source, or null.
 function recordSourceOf(file) {
   const parts = String(file || '').split('/');
+  if (parts[0] === 'meetings' && parts.length === 3) {
+    return { type: 'meeting', personId: parts[1], meetingId: parts[2], file };
+  }
   if (parts[0] === 'projects' && parts.length === 3 && parts[2].endsWith('.md')) {
     const kind = parts[2].slice(0, -3), project = memoryProjectOfSlug(parts[1]);
-    return project && MEMORY_DOC_KINDS.includes(kind) ? { type: 'memory', project, kind } : null;
+    return project && ALL_MEMORY_DOC_KINDS.includes(kind) ? { type: 'memory', project, kind } : null;
   }
   if (parts[0] === 'projects') return null; // area memory and other files: not yet
   if (isPersonNoteRel(file)) return null;
@@ -21764,17 +25585,21 @@ async function docInfo(abs) {
 const sectionOfTitle = t => { const s = String(t || ''); const at = s.indexOf(' › '); return at >= 0 ? s.slice(at + 3) : s; };
 const linkTokens = 90;
 
-async function memoryRow(project, kind, { matches = [], why = null } = {}) {
-  const abs = projectMemoryPaths(project)[kind];
+async function memoryRow(project, kind, { matches = [], why = null, area = '' } = {}) {
+  const abs = memoryDocPathFor(area ? areaMemoryPaths(project, area) : projectMemoryPaths(project), kind);
+  if (!abs) return null;
   let info;
   try { info = await docInfo(abs); } catch { return null; }
   const matched = [...new Set(matches.map(m => sectionOfTitle(m.title)).filter(h => info.sections.some(x => x.heading === h)))];
   const excerpt = info.sections.filter(x => matched.includes(x.heading)).reduce((n, x) => n + x.tokens, 0);
   const depth = info.tokens <= ctxFinder.RECOMMENDED_TOKENS ? 'full' : matched.length ? 'excerpt' : 'link';
-  return { id: 'mem:' + project + ':' + kind, type: 'memory', title: project + ' · ' + kind, project, when: info.updatedAt, ai: true,
-    meta: 'project memory · ' + info.sections.length + ' sections', why, snippet: (matches[0] && matches[0].snippet) || '',
+  const id = area ? ('mem:' + project + '@' + area + ':' + kind) : ('mem:' + project + ':' + kind);
+  const title = area ? (project + ' / ' + area + ' · ' + kind) : (project + ' · ' + kind);
+  const item = area ? { project, area, kind } : { project, kind };
+  return { id, type: 'memory', title, project, area: area || null, when: info.updatedAt, ai: true,
+    meta: (area ? 'area memory · ' : 'project memory · ') + info.sections.length + ' sections', why, snippet: (matches[0] && matches[0].snippet) || '',
     sections: matched, sizes: { link: linkTokens + info.outline.length * 8, ...(matched.length ? { excerpt } : {}), full: info.tokens }, depth,
-    item: { project, kind } };
+    item };
 }
 // prefer: the project the finder is in, named for a record in several.
 async function docRow(file, { matches = [], why = null, prefer = '' } = {}) {
@@ -21826,6 +25651,10 @@ async function rowsFromGroups(identity, groups, { why = null, whyOf = null, pref
     if (src.type === 'memory') {
       if (!projectVisible(identity, src.project)) continue;
       const r = await memoryRow(src.project, src.kind, { matches: g.matches || [], why: reason });
+      if (r) rows.push(r);
+    } else if (src.type === 'meeting') {
+      if (!recordVisibleTo(identity, src.file)) continue;
+      const r = await meetingRow(identity, src.meetingId, { matches: g.matches || [], why: reason });
       if (r) rows.push(r);
     } else if (recordVisibleTo(identity, src.file)) {
       const r = await docRow(src.file, { matches: g.matches || [], why: reason, prefer });
@@ -21879,6 +25708,47 @@ async function recentFileRows(identity, project, limit = 6) {
   for (const f of picked) { const r = await fileRow(identity, f.path); if (r) rows.push({ ...r, when: new Date(f.at).toISOString(), why: (f.actor === 'agent' ? 'an agent ' : 'you ') + f.kind + ' it' }); if (rows.length >= limit) break; }
   return rows;
 }
+async function meetingRow(identity, id, { matches = [], why = null } = {}) {
+  try {
+    const lib = meetingsLibraryOf(identity);
+    const data = await meetingsOp(lib, 'get', id, { transcript: true });
+    if (!data || !data.meeting || data.meeting.status === 'discarded') return null;
+    const m = data.meeting;
+    const spks = [...new Set(Object.values(m.speakers || {}).map(s => s && s.name).filter(Boolean))];
+    const summaryText = data.enhancedMd || data.rawNotes || '';
+    const summaryTokens = summaryText ? estimateInputTokens(summaryText) : 400;
+    const txChars = (data.transcript || []).reduce((n, t) => n + String(t.text || '').length + 24, 0);
+    const fullTokens = summaryTokens + ctxFinder.tokensOfChars(txChars);
+    return {
+      id: 'meeting:' + m.id,
+      type: 'meeting',
+      title: m.title || m.id,
+      project: (m.projects && m.projects[0]) || null,
+      projects: m.projects || [],
+      when: m.startedAt || null,
+      meta: `meeting · ${meetingsLib.formatDuration(m.durationSec || 0)}${spks.length ? ' · ' + spks.slice(0, 4).join(', ') : ''}`,
+      why,
+      snippet: (matches[0] && matches[0].snippet) || m.summary || '',
+      sizes: { link: linkTokens, summary: summaryTokens, full: fullTokens },
+      depth: summaryTokens <= ctxFinder.RECOMMENDED_TOKENS ? 'summary' : 'link',
+      item: { type: 'meeting', id: m.id, title: String(m.title || m.id).slice(0, 80) },
+    };
+  } catch { return null; }
+}
+async function recentMeetingRows(identity, { project = '', after = '', limit = 6 } = {}) {
+  try {
+    const lib = meetingsLibraryOf(identity);
+    let list = await meetingsOp(lib, 'list');
+    if (project) list = list.filter(m => (m.projects || []).includes(project));
+    if (after) list = list.filter(m => String(m.startedAt || '') >= after);
+    const rows = [];
+    for (const m of list.slice(0, limit)) {
+      const r = await meetingRow(identity, m.id);
+      if (r) rows.push(r);
+    }
+    return rows;
+  } catch { return []; }
+}
 // File names matching the words, in the project's folder (Pi's own file
 // finder, as the person: design/105).
 async function completeFilesAs(identity, { root, cwd, query, signal }) {
@@ -21908,16 +25778,17 @@ async function fileRowsByName(identity, q, { key, project, signal }) {
 // channel: one finder's (the page names it): its newer search replaces its
 // older one still waiting; signal: the request, dropped when the page gives up.
 // A project's records (memory, epics, notes) match as its own: searchRecords.
-function finderSearch(identity, query, { kinds, project, inProject, after, exclude, any = false, limit = 30, channel, signal }) {
-  const filters = (inProject ? ' project:' + JSON.stringify(project) : '') + (after ? ' after:' + after : '');
+function finderSearch(identity, query, { kinds, project, area = '', inProject, after, exclude, any = false, limit = 30, channel, signal }) {
+  const filters = (inProject ? ' project:' + JSON.stringify(project) : '') + (area && inProject ? ' area:' + JSON.stringify(area) : '') + (after ? ' after:' + after : '');
   return searchRecords(query + filters, {
-    kinds, roles: ['user', 'assistant'], exclude, any, limit, boostProject: project || '',
+    kinds, roles: ['user', 'assistant'], exclude, any, limit, boostProject: project || '', area: area && inProject ? area : '',
   }, { channel: channel ? 'find:' + channel : null, signal });
 }
 async function contextFind(identity, body, signal) {
   const t0 = Date.now();
   const key = String(body.key || '');
   const project = String(body.project || '').trim();
+  const area = areasLib.normalizeAreaRel(body.area || '') || '';
   const q = String(body.q || '').trim().slice(0, 300);
   const draft = String(body.draft || '').slice(0, 6000);
   const types = new Set((Array.isArray(body.types) && body.types.length ? body.types : FIND_TYPES).filter(t => FIND_TYPES.includes(t)));
@@ -21928,7 +25799,7 @@ async function contextFind(identity, body, signal) {
   const kinds = [...types].flatMap(t => FIND_KINDS[t]);
   const exclude = key && index[key] ? [key] : [];
   const finder = /^[\w-]{6,40}$/.test(String(body.channel || '')) ? String(body.channel) : null;
-  const how = { kinds, project, inProject, after, exclude, signal };
+  const how = { kinds, project, area, inProject, after, exclude, signal };
   const groups = [];
   let ranking = 'relevance', repairing = null, keywords = [];
   if (body.stage === 'meaning') {
@@ -21967,10 +25838,17 @@ async function contextFind(identity, body, signal) {
     if (types.has('chat')) groups.push({ id: 'recent', title: project ? 'Recent in ' + project : 'Recent conversations', rows: await recentConversationRows(identity, { project, exclude: key, after, limit: 8 }) });
     if (types.has('memory') && project && projectVisible(identity, project)) {
       const rows = [];
+      if (area) {
+        for (const kind of MEMORY_DOC_KINDS) { const r = await memoryRow(project, kind, { area }); if (r) rows.push(r); }
+      }
       for (const kind of MEMORY_DOC_KINDS) { const r = await memoryRow(project, kind); if (r) rows.push(r); }
-      groups.push({ id: 'memory', title: project + ' memory', rows });
+      groups.push({ id: 'memory', title: area ? `${project} / ${area} & project memory` : project + ' memory', rows });
     }
     if (types.has('epic') && project && projectVisible(identity, project)) groups.push({ id: 'epics', title: 'Epics in ' + project, rows: await epicRows(identity, project) });
+    if (types.has('meeting')) {
+      const mrows = await recentMeetingRows(identity, { project: inProject ? project : '', after, limit: 6 });
+      if (mrows.length) groups.push({ id: 'meetings', title: inProject ? 'Meetings in ' + project : 'Recent meetings', rows: mrows });
+    }
     if (types.has('file')) groups.push({ id: 'files', title: 'Files worked on' + (project ? ' in ' + project : ''), rows: await recentFileRows(identity, project, 6) });
   }
   // A source shows once, in its first group.
@@ -22000,9 +25878,14 @@ async function contextSource(identity, id) {
     let abs, title, project = null;
     if (kind === 'mem') {
       const cut = rest.lastIndexOf(':');
-      project = rest.slice(0, cut); const docKind = rest.slice(cut + 1);
-      if (!MEMORY_DOC_KINDS.includes(docKind) || !projectVisible(identity, project)) throw Object.assign(new Error('not found'), { status: 404 });
-      abs = projectMemoryPaths(project)[docKind]; title = project + ' · ' + docKind;
+      const headPart = rest.slice(0, cut), docKind = rest.slice(cut + 1);
+      const atIdx = headPart.indexOf('@');
+      project = atIdx >= 0 ? headPart.slice(0, atIdx) : headPart;
+      const areaRel = atIdx >= 0 ? areasLib.normalizeAreaRel(headPart.slice(atIdx + 1)) : '';
+      if (!ALL_MEMORY_DOC_KINDS.includes(docKind) || !projectVisible(identity, project)) throw Object.assign(new Error('not found'), { status: 404 });
+      abs = memoryDocPathFor(areaRel ? areaMemoryPaths(project, areaRel) : projectMemoryPaths(project), docKind);
+      if (!abs) throw Object.assign(new Error('not found'), { status: 404 });
+      title = areaRel ? (project + ' / ' + areaRel + ' · ' + docKind) : (project + ' · ' + docKind);
     } else {
       if (!recordVisibleTo(identity, rest)) throw Object.assign(new Error('not found'), { status: 404 });
       abs = recordDocPath(rest); title = null;
@@ -22010,6 +25893,30 @@ async function contextSource(identity, id) {
     const info = await docInfo(abs);
     return { id, type: kind === 'mem' ? 'memory' : 'doc', title: title || info.title || path.basename(abs, '.md'), project, path: abs, updatedAt: info.updatedAt,
       trust: trustLabel(abs), tokens: info.tokens, sections: mdSections(info.text).map(x => ({ heading: x.heading, tokens: estimateInputTokens(x.text), text: x.text.length > 8000 ? x.text.slice(0, 8000) : x.text, clipped: x.text.length > 8000 })) };
+  }
+  if (kind === 'meeting') {
+    const lib = meetingsLibraryOf(identity);
+    const data = await meetingsOp(lib, 'get', rest, { transcript: true });
+    const merged = meetingsLib.mergeTranscriptTurns(data.transcript || []);
+    const summaryText = data.enhancedMd || data.rawNotes || '';
+    return {
+      id,
+      type: 'meeting',
+      meetingId: data.meeting.id,
+      title: data.meeting.title || data.meeting.id,
+      project: (data.meeting.projects && data.meeting.projects[0]) || null,
+      when: data.meeting.startedAt,
+      summary: summaryText ? { text: summaryText, tokens: estimateInputTokens(summaryText) } : null,
+      tokens: estimateInputTokens(summaryText) + merged.reduce((n, t) => n + estimateInputTokens(t.text), 0),
+      messages: merged.map((t, i) => ({
+        i,
+        role: t.track === 'mic' ? 'user' : 'assistant',
+        speaker: t.speakerName,
+        ts: meetingsLib.formatTime(t.t0),
+        tokens: estimateInputTokens(t.text),
+        text: `${t.speakerName}: ${t.text}`,
+      })),
+    };
   }
   throw Object.assign(new Error('nothing to read for that source'), { status: 400 });
 }
@@ -22081,6 +25988,7 @@ async function writeAttachedContextFile(items, { preview = false, brief = null, 
   const maps = normalized.filter(i => !i.type);
   const docs = normalized.filter(i => i.type === 'doc');
   const chats = normalized.filter(i => i.type === 'chat');
+  const meetings = normalized.filter(i => i.type === 'meeting');
   const files = normalized.filter(i => i.type === 'file');
   const notes = normalized.filter(i => i.type === 'note');
   const perItem = [];
@@ -22114,12 +26022,12 @@ async function writeAttachedContextFile(items, { preview = false, brief = null, 
   const addToProject = (project, text) => { if (!byProject.has(project)) byProject.set(project, []); byProject.get(project).push(text); };
   for (const item of maps) {
     if (item.depth) {
-      const id = item.project + '\0' + item.kind;
+      const id = item.project + '\0' + (item.area || '') + '\0' + item.kind;
       if (seen.has(id)) continue;
       seen.add(id);
       try {
         const b = await memoryItemBlock(item);
-        if (b.link) links.push(count(item, b.link)); else addToProject(item.project, count(item, b.text));
+        if (b.link) links.push(count(item, b.link)); else addToProject(item.area ? `${item.project} / ${item.area}` : item.project, count(item, b.text));
         docCount++;
       } catch (e) { if (preview) throw new Error('Could not preview ' + item.project + '/' + item.kind + ': ' + e.message); }
       continue;
@@ -22127,13 +26035,14 @@ async function writeAttachedContextFile(items, { preview = false, brief = null, 
     const kinds = item.kind === 'map' ? MEMORY_DOC_KINDS : [item.kind];
     let tokens = 0;
     for (const kind of kinds) {
-      const id = item.project + '\0' + kind;
+      const id = item.project + '\0' + (item.area || '') + '\0' + kind;
       if (seen.has(id)) continue;
       seen.add(id);
       try {
-        const doc = await projectMemoryDocument(item.project, kind);
-        const text = '### ' + item.project + ' · ' + kind + ' · ' + doc.path + ' ' + trustLabel(doc.path) + '\n\n' + doc.text.trim();
-        addToProject(item.project, text);
+        const doc = item.area ? await areaMemoryDocument(item.project, item.area, kind) : await projectMemoryDocument(item.project, kind);
+        const scopeLabel = item.area ? `${item.project} / ${item.area}` : item.project;
+        const text = '### ' + scopeLabel + ' · ' + kind + ' · ' + doc.path + ' ' + trustLabel(doc.path) + '\n\n' + doc.text.trim();
+        addToProject(scopeLabel, text);
         tokens += estimateInputTokens(text);
         docCount++;
       } catch (e) { if (preview && item.kind !== 'map') throw new Error('Could not preview ' + item.project + '/' + kind + ': ' + e.message); }
@@ -22157,6 +26066,27 @@ async function writeAttachedContextFile(items, { preview = false, brief = null, 
       chatCount++;
     } catch (e) { if (preview) throw new Error('Could not preview conversation: ' + e.message); }
   }
+  let meetingCount = 0;
+  const meetingBlocks = [];
+  if (meetings.length) {
+    const mLib = (() => { try { return meetingsLibraryOf(principal ? { user: principal.user } : currentIdentity()); } catch { return null; } })();
+    for (const item of meetings) {
+      if (!mLib) continue;
+      try {
+        const data = await meetingsOp(mLib, 'get', item.id, { transcript: item.depth === 'full' || item.depth === 'excerpt' || (!item.depth) });
+        const rendered = meetingsLib.renderMeetingContext(data.meeting, {
+          depth: item.depth || 'summary',
+          rawNotes: data.rawNotes || '',
+          enhancedMd: data.enhancedMd || '',
+          turns: data.transcript || [],
+          pick: item.pick || [],
+        });
+        if (rendered.link) links.push(count(item, rendered.link));
+        else meetingBlocks.push(count(item, rendered.text));
+        meetingCount++;
+      } catch (e) { if (preview) throw new Error('Could not preview meeting: ' + e.message); }
+    }
+  }
   let fileCount = 0;
   const fileBlocks = [];
   for (const item of files) {
@@ -22174,18 +26104,21 @@ async function writeAttachedContextFile(items, { preview = false, brief = null, 
   if (chatBlocks.length) {
     parts.push('', '## Attached conversations (user and assistant only)', '', chatBlocks.join('\n\n---\n\n'));
   }
+  if (meetingBlocks.length) {
+    parts.push('', '## Attached meetings (notes & transcripts)', '', meetingBlocks.join('\n\n---\n\n'));
+  }
   if (fileBlocks.length) {
     parts.push('', '## Attached files', '',
       'The user is reading or editing these files in Chattering and watches them live. When asked for a change, edit the file in place with your tools; do not rewrite unrelated parts; keep the author\'s formatting.', '',
       fileBlocks.join('\n\n---\n\n'));
   }
   if (brief) parts.push('', String(brief).trim());
-  if (!docCount && !chatCount && !fileCount && !noteCount && !brief) throw new Error('none of those context items exist yet');
+  if (!docCount && !chatCount && !meetingCount && !fileCount && !noteCount && !brief) throw new Error('none of those context items exist yet');
   const text = parts.join('\n') + '\n';
   const file = path.join(BRIEFINGS_DIR,
     new Date().toISOString().replace(/[:.]/g, '-') + '-attached-context.md');
   if (!preview) await fsp.writeFile(file, text);
-  return { file: preview ? null : file, text, tokens: estimateInputTokens(text), items: perItem, docs: docCount, chats: chatCount, files: fileCount, notes: noteCount };
+  return { file: preview ? null : file, text, tokens: estimateInputTokens(text), items: perItem, docs: docCount, chats: chatCount, meetings: meetingCount, files: fileCount, notes: noteCount };
 }
 
 // Wait for the session file the just-spawned agent creates. `existing` is a
@@ -22909,6 +26842,7 @@ async function docFollowAttach(conn, owner, kernel, doc, runtime) {
       if (!child) return;
       f.child = child;
       let buf = '';
+      const ignoredRuns = new Set();
       child.stdout.on('data', d => {
         buf += d;
         let i;
@@ -22918,6 +26852,14 @@ async function docFollowAttach(conn, owner, kernel, doc, runtime) {
           let ev;
           try { ev = JSON.parse(line); } catch { continue; }
           if (ev.event === 'look_called') continue; // the drawers' own looks: noise
+          if (ev.caller === notebookInspector.INSPECTOR_CALLER) {
+            if (ev.run_id) ignoredRuns.add(ev.run_id);
+            continue;
+          }
+          if (ev.run_id && ignoredRuns.has(ev.run_id)) {
+            if (ev.event === 'run_ended') ignoredRuns.delete(ev.run_id);
+            continue;
+          }
           const msg = 'data: ' + JSON.stringify({ type: 'kernel-event', kernel, event: ev }) + '\n\n';
           for (const c of f.conns) { const client = sseByConn.get(c); if (client) { try { client.res.write(msg); } catch {} } }
         }
@@ -23046,8 +26988,8 @@ async function ratSpawn(args, { cwd, env = null } = {}) {
   return child;
 }
 
-async function ratExec(args, { cwd, timeoutMs, capBytes = 200000, onChild } = {}) {
-  const child = await ratSpawn(args, { cwd });
+async function ratExec(args, { cwd, env = null, timeoutMs, capBytes = 200000, onChild } = {}) {
+  const child = await ratSpawn(args, { cwd, env });
   if (!child) return { out: RAT_MISSING, code: -1, missing: true };
   return new Promise(resolve => {
     if (onChild) onChild(child);
@@ -23135,6 +27077,7 @@ async function streamDocRun(res, { doc, runtime, code, runId, owner, callerName 
   await new Promise(resolve => { child.on('close', resolve); child.on('error', e => { failure = failure || String(e.message); resolve(); }); });
   finished = true;
   activeDocRuns.delete(runId);
+  invalidateDocMediaCache(doc);
   // The same `out` the one-shot path returns: rat's stderr (kernel-start
   // banner, errors) then the run's text with its status tail.
   let out = stderr + (result ? String(result.text || '') : live + (failure ? (live ? '\n' : '') + failure : ''));
@@ -23282,6 +27225,68 @@ function parseCompletions(out) {
 
 // Is a streamed or one-shot cell of this notebook running right now?
 const docHasActiveRun = doc => [...activeDocRuns.values()].some(e => e.doc === doc);
+
+// Small bounded cache of rendered in-memory kernel media (WAV / PNG from
+// /api/doc/inspect/media) so Range seeks in <audio> hit RAM in 0 ms without
+// re-probing the kernel. Invalidated whenever any cell runs or kernel resets.
+const docInspectMediaCache = new Map();
+const docInspectMediaInflight = new Map();
+const docInspectMediaEpoch = new Map();
+let docInspectMediaBytes = 0;
+const DOC_INSPECT_MEDIA_MAX_BYTES = 32 * 1024 * 1024;
+const DOC_INSPECT_MEDIA_MAX_ITEMS = 16;
+
+function invalidateDocMediaCache(doc) {
+  if (!doc) return;
+  docInspectMediaEpoch.set(doc, (docInspectMediaEpoch.get(doc) || 0) + 1);
+  for (const [k, entry] of docInspectMediaCache) {
+    if (entry.doc === doc) {
+      docInspectMediaBytes = Math.max(0, docInspectMediaBytes - entry.buf.length);
+      docInspectMediaCache.delete(k);
+    }
+  }
+}
+
+function putDocMediaCache(key, entry) {
+  if (entry.buf.length > DOC_INSPECT_MEDIA_MAX_BYTES / 2) return;
+  if (docInspectMediaCache.has(key)) {
+    docInspectMediaBytes = Math.max(0, docInspectMediaBytes - docInspectMediaCache.get(key).buf.length);
+    docInspectMediaCache.delete(key);
+  }
+  while (docInspectMediaCache.size >= DOC_INSPECT_MEDIA_MAX_ITEMS || (docInspectMediaBytes + entry.buf.length) > DOC_INSPECT_MEDIA_MAX_BYTES) {
+    const oldest = docInspectMediaCache.keys().next().value;
+    if (!oldest) break;
+    docInspectMediaBytes = Math.max(0, docInspectMediaBytes - docInspectMediaCache.get(oldest).buf.length);
+    docInspectMediaCache.delete(oldest);
+  }
+  docInspectMediaCache.set(key, entry);
+  docInspectMediaBytes += entry.buf.length;
+}
+
+function serveMemoryMediaBuffer(req, res, buf, mime, { filename = 'media', download = false, extraHeaders = {} } = {}) {
+  const total = buf.length;
+  const common = {
+    'Content-Type': mime,
+    'Accept-Ranges': 'bytes',
+    'Content-Disposition': fileMedia.disposition(filename, download),
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  };
+  const range = req.method === 'HEAD' ? null : fileMedia.byteRange(req.headers.range, total);
+  if (range === false) {
+    res.writeHead(416, { ...common, 'Content-Range': `bytes */${total}`, 'Content-Length': 0 });
+    return res.end();
+  }
+  const slice = range ? buf.subarray(range.start, range.end + 1) : buf;
+  res.writeHead(range ? 206 : 200, {
+    ...common,
+    'Content-Length': slice.length,
+    ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${total}` } : {}),
+  });
+  if (req.method === 'HEAD' || !slice.length) return res.end();
+  res.end(slice);
+}
 
 // rat's JSON reports (doctor/ensure/resolve) go to stdout; progress and
 // errors to stderr — both arrive in `out`. Take the JSON object.
@@ -24989,6 +28994,7 @@ function json(res, code, obj) {
 // 304 confirms them on every load. `no-store` (the old header) threw both
 // away, so each load re-parsed ~800 KB of JavaScript.
 const staticCache = new Map(); // file -> { key, raw, gz, etag }
+const sessionsResponseCache = new Map(); // etag -> { raw, gz } (bounded LRU of 4)
 const STATIC_CACHE_MAX = 16 * 1024 * 1024;
 // The app's own files (code, styles, vendored bundles): served at their
 // path to the app, and to the read-only conversation viewer of shared links
@@ -25017,6 +29023,8 @@ const APP_FILES = {
     '/harness/compose-commands.js': { file: 'harness/compose-commands.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/linediff.js': { file: 'linediff.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/notebook-env.js': { file: 'notebook-env.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/notebook-explorer.js': { file: 'notebook-explorer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/notebook-explorer.css': { file: 'notebook-explorer.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/ai-commands.js': { file: 'ai-commands.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/delegation-ui.js': { file: 'delegation-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/filesmode.js': { file: 'filesmode.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -25050,6 +29058,10 @@ const APP_FILES = {
     '/file-viewers.css': { file: 'file-viewers.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/table-view.js': { file: 'table-view.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-format.js': { file: 'ink-format.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ink-media.js': { file: 'ink-media.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ink-semantics.js': { file: 'ink-semantics.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ink-beautify.js': { file: 'ink-beautify.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/ink-lab.js': { file: 'ink-lab.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-changes.js': { file: 'ink-changes.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-live-client.js': { file: 'ink-live-client.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ink-editor.js': { file: 'ink-editor.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -25071,6 +29083,8 @@ const APP_FILES = {
     '/reading-focus.js': { file: 'reading-focus.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/conversation-tree.js': { file: 'conversation-tree.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/artifacts.js': { file: 'artifacts.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/artifact-gallery.js': { file: 'artifact-gallery.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/artifact-gallery.css': { file: 'artifact-gallery.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/shares-ui.js': { file: 'shares-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/document-look.js': { file: 'document-look.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/citations.js': { file: 'citations.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -25083,6 +29097,10 @@ const APP_FILES = {
     '/programs-ui.js': { file: 'programs-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/reading-ui.js': { file: 'reading-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/reading.css': { file: 'reading.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/meetings-ui.js': { file: 'meetings-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/meetings.css': { file: 'meetings.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/signals-systems-ui.js': { file: 'signals-systems-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/signals-systems.css': { file: 'signals-systems.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/programs.css': { file: 'programs.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/program-form.js': { file: 'program-form.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/programs-make.js': { file: 'programs-make.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -25108,13 +29126,16 @@ const APP_FILES = {
     '/v2/ui/app.js': { file: 'v2/ui/app.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/state.js': { file: 'v2/ui/state.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/usage.js': { file: 'v2/ui/usage.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
-    '/v2/ui/context-inspector.js': { file: 'v2/ui/context-inspector.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/trace-view.js': { file: 'v2/ui/trace-view.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/composer.js': { file: 'v2/ui/composer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/tool-semantics.js': { file: 'v2/ui/tool-semantics.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/step-ribbon.js': { file: 'v2/ui/step-ribbon.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/live-strip.js': { file: 'v2/ui/live-strip.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/timeline.js': { file: 'v2/ui/timeline.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/markdown.js': { file: 'v2/ui/markdown.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/tree-drawer.js': { file: 'v2/ui/tree-drawer.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/goal-panel.js': { file: 'v2/ui/goal-panel.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/v2/ui/compute-graph-studio.js': { file: 'v2/ui/compute-graph-studio.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/workspace-panel.js': { file: 'v2/ui/workspace-panel.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/v2/ui/styles.css': { file: 'v2/ui/styles.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/icon-192.png': { file: 'icons/icon-192.png', type: 'image/png', cache: 'public, max-age=86400', compress: false },
@@ -25156,6 +29177,8 @@ const APP_FILES = {
     '/vendor/mrmd-document/0.25.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.25.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.26.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.26.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/mrmd-document/0.27.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.27.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+    '/vendor/mrmd-document/0.28.0/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.28.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/vendor/mrmd-document/0.10.1/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.10.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/chattering.apk': { file: 'chattering.apk', type: 'application/vnd.android.package-archive', cache: 'no-store', compress: false },
 };
@@ -25180,7 +29203,7 @@ async function sendStatic(req, res, file, type, cacheControl, { compress = true 
   if (hit.raw.length < COMPRESS_MIN || !acceptsGzip(req) || req.method === 'HEAD') {
     return sendBody(req, res, 200, headers, hit.raw, { compress: false });
   }
-  if (!hit.gz) hit.gz = gzipAsync(hit.raw, 9).catch(() => null);
+  if (!hit.gz) hit.gz = gzipAsync(hit.raw, 6).catch(() => null);
   const gz = await hit.gz;
   if (!gz) return sendBody(req, res, 200, headers, hit.raw, { compress: false });
   res.writeHead(200, { ...headers, 'Content-Encoding': 'gzip', 'Content-Length': gz.length, Vary: 'Accept-Encoding' });
@@ -25403,6 +29426,9 @@ async function handleRequest(req, res) {
           readingChanged(lib, item.id);
           return json(res, 200, { item });
         }
+        if (u.pathname.startsWith('/api/browser/device/signals/')) {
+          return await browserSignalsRoute(u, req, res, person, browser);
+        }
         return json(res, 404, { error: 'no such route' });
       } catch (e) { return json(res, e.status || 500, { error: e.message }); }
     }
@@ -25500,8 +29526,20 @@ async function handleRequest(req, res) {
           }
           return json(res, 200, { ok: true, delivered });
         }
+        if (u.pathname.startsWith('/api/hotkeys/device/meetings/')) {
+          hotkeyStore.seen(computer);
+          return await meetingsDeviceRoute(u, req, res, person, computer);
+        }
+        if (u.pathname.startsWith('/api/hotkeys/device/signals/')) {
+          hotkeyStore.seen(computer);
+          return await signalsDeviceRoute(u, req, res, person, computer);
+        }
         return json(res, 404, { error: 'no such route' });
       } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    }
+    if (u.pathname.startsWith('/api/webhooks/system/') && req.method === 'POST') {
+      try { return await systemWebhookRoute(u, req, res); }
+      catch (e) { return json(res, e.status || 500, { error: e.message }); }
     }
     // Company sign-in (OpenID Connect, design/72): before any credential,
     // like the invite and token doors below, and behind the same limiter.
@@ -25758,6 +29796,22 @@ async function handleRequest(req, res) {
         if (!k.startsWith('v2:') || !e || e.v2Empty) continue;
         if (keyVisible(identity, k)) visibleV2Ids.add(k.slice(3));
       }
+      const ownedHideCache = new Map();
+      const shouldHideOwnedNative = ownedId => {
+        if (!ownedId) return false;
+        if (visibleV2Ids.has(ownedId)) return true;
+        if (ownedHideCache.has(ownedId)) return ownedHideCache.get(ownedId);
+        let hide = false;
+        const idxV2 = index['v2:' + ownedId];
+        if (!(idxV2 && idxV2.v2Empty)) {
+          try {
+            const conv = v2b.notebook.getConversation(ownedId);
+            if (conv && (conv.archived || v2b.canSeeConversation(identity, conv))) hide = true;
+          } catch {}
+        }
+        ownedHideCache.set(ownedId, hide);
+        return hide;
+      };
       for (const pair of Object.entries(index)) {
         const [k, e] = pair;
         if (e.hiddenFanout || e.importCopyOf || e.v2Empty) continue;
@@ -25767,14 +29821,15 @@ async function handleRequest(req, res) {
           if (!visibleV2Ids.has(k.slice(3))) continue;
         } else {
           if (!all && !see(targetOf(k))) continue;
-          // Deduplicate raw native files already represented by a visible unified v2 conversation.
+          // Deduplicate raw native files already owned by a unified v2 conversation
+          // (including archived v2 chats and chats mid-hydration on a cold cache).
           const ownedByV1 = v2b.v2IdForV1Key(k);
-          if (ownedByV1 && visibleV2Ids.has(ownedByV1)) continue;
+          if (shouldHideOwnedNative(ownedByV1)) continue;
           const base = SOURCES[e.source];
           if (base) {
             const abs = path.resolve(base, k.slice(e.source.length + 1));
             const ownedByPath = v2b.isNativePathOwnedByV2(abs);
-            if (ownedByPath && visibleV2Ids.has(ownedByPath)) continue;
+            if (shouldHideOwnedNative(ownedByPath)) continue;
           }
         }
         visibleEntries.push(pair);
@@ -25782,23 +29837,39 @@ async function handleRequest(req, res) {
         if ((e.lastTs || '') > last) last = e.lastTs || '';
         if ((e.mtimeMs || 0) > mt) mt = e.mtimeMs || 0;
       }
-      // The rules and the person are part of the list's identity: a
-      // sharing change must not answer 304 with the old list.
-      const etag = '"' + n + '-' + last + '-' + mt + '-' + (identity.user ? identity.user.id : '') + '-' + accessRulesVersion + '-' + BOOT_ID + '.' + indexRevision + '"';
+      // The rules, project folds, v2 native-ownership, and person are part of
+      // the list's identity: any change invalidates both 304 and the response cache.
+      const etag = '"' + n + '-' + last + '-' + mt + '-' + (identity.user ? identity.user.id : '') + '-' + accessRulesVersion + '-' + projectStructRevision + '-' + v2b.getOwnedNativeRevision() + '-' + BOOT_ID + '.' + indexRevision + '"';
       if (req.headers['if-none-match'] === etag) {
         res.writeHead(304, { ETag: etag });
         return res.end();
       }
-      const fam = groupFamilies(visibleEntries, keyForSessionPath);
-      const list = visibleEntries.map(([key, e]) => {
-        const f = fam.get(key);
-        // family fields appear only on multi-member families: less payload.
-        const project = projectNameOf(e.cwd, key);
-        const mirror = syncLib.isMirrorKey(key) ? mirrorInfoFor(key) : null;
-        return f && f.size > 1 ? { key, ...e, project, family: f.primary, familySize: f.size, ...(mirror ? { mirror } : {}) } : { key, ...e, project, ...(mirror ? { mirror } : {}) };
-      });
-      list.sort((a, b) => (b.lastTs || '').localeCompare(a.lastTs || ''));
-      sendBody(req, res, 200, { 'Content-Type': 'application/json; charset=utf-8', ETag: etag }, JSON.stringify(list));
+      let cached = sessionsResponseCache.get(etag);
+      if (!cached) {
+        const fam = groupFamilies(visibleEntries, keyForSessionPath);
+        const list = visibleEntries.map(([key, e]) => {
+          const f = fam.get(key);
+          // family fields appear only on multi-member families: less payload.
+          const project = projectNameOf(e.cwd, key);
+          const mirror = syncLib.isMirrorKey(key) ? mirrorInfoFor(key) : null;
+          return f && f.size > 1 ? { key, ...e, project, family: f.primary, familySize: f.size, ...(mirror ? { mirror } : {}) } : { key, ...e, project, ...(mirror ? { mirror } : {}) };
+        });
+        list.sort((a, b) => (b.lastTs || '').localeCompare(a.lastTs || ''));
+        cached = { raw: Buffer.from(JSON.stringify(list)), gz: null };
+        sessionsResponseCache.set(etag, cached);
+        while (sessionsResponseCache.size > 4) sessionsResponseCache.delete(sessionsResponseCache.keys().next().value);
+      }
+      const headers = { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, Vary: 'Accept-Encoding' };
+      if (acceptsGzip(req) && cached.raw.length >= COMPRESS_MIN && req.method !== 'HEAD') {
+        if (!cached.gz) cached.gz = gzipAsync(cached.raw, 6).catch(() => null);
+        const gz = await cached.gz;
+        if (gz) {
+          res.writeHead(200, { ...headers, 'Content-Encoding': 'gzip', 'Content-Length': gz.length });
+          return res.end(gz);
+        }
+      }
+      res.writeHead(200, { ...headers, 'Content-Length': cached.raw.length });
+      res.end(cached.raw);
     } else if (u.pathname === '/api/session') {
       const key = u.searchParams.get('id');
       if (!key || !index[key]) return json(res, 404, { error: 'not found' });
@@ -25867,12 +29938,21 @@ async function handleRequest(req, res) {
       try { ix = await plainStepsIndex(key); }
       catch { return json(res, 404, { error: 'not found' }); }
       json(res, 200, plainSteps.lookup(ix, groups, { key, live: plainStepsLive(key) }));
-    } else if (u.pathname === '/api/conversation/media' && req.method === 'GET') {
+    } else if (u.pathname === '/api/conversation/media' && (req.method === 'GET' || req.method === 'HEAD')) {
       try {
         const media = await transcriptImage(u.searchParams.get('id'), u.searchParams.get('entry'), u.searchParams.get('path'));
-        res.writeHead(200, { 'Content-Type': media.mime, 'Content-Length': media.body.length,
-          'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' });
-        res.end(media.body);
+        const common = { 'Content-Type': media.mime, 'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' };
+        const range = req.method === 'HEAD' ? null : fileMedia.byteRange(req.headers.range, media.body.length);
+        if (range === false) { res.writeHead(416, { ...common, 'Content-Range': `bytes */${media.body.length}`, 'Content-Length': 0 }); res.end(); }
+        else if (range) {
+          const slice = media.body.subarray(range.start, range.end + 1);
+          res.writeHead(206, { ...common, 'Content-Range': `bytes ${range.start}-${range.end}/${media.body.length}`, 'Content-Length': slice.length });
+          res.end(slice);
+        } else {
+          res.writeHead(200, { ...common, 'Content-Length': media.body.length });
+          res.end(req.method === 'HEAD' ? undefined : media.body);
+        }
       } catch (e) { json(res, 404, { error: e.message }); }
     } else if (u.pathname === '/api/path/info' && req.method === 'GET') {
       try {
@@ -25958,13 +30038,13 @@ async function handleRequest(req, res) {
           const { abs } = await accountFiles.locate(mine.host, ownCandidates(mine, u.searchParams.get('id'), u.searchParams.get('path')));
           assertPathAccess(identity, abs, 'see');
           const mime = fileMedia.mediaType(abs);
-          if (!mime) throw Error('This file is not a supported image, video or PDF');
+          if (!mime) throw Error('This file is not a supported image, video, audio file or PDF');
           return await accountFiles.serve(req, res, mine.host, abs, mime, { download: u.searchParams.get('download') === '1', maxBytes: mime.startsWith('image/') ? 32 * 1024 * 1024 : Infinity });
         }
         const found = await transcriptFilePath(u.searchParams.get('id'), u.searchParams.get('path'), Infinity, isConsoleRequest(req));
         assertPathAccess(identity, found.abs, 'see');
         const mime = fileMedia.mediaType(found.abs);
-        if (!mime) throw Error('This file is not a supported image, video or PDF');
+        if (!mime) throw Error('This file is not a supported image, video, audio file or PDF');
         await fileMedia.serveFile(req, res, found, mime, { download: u.searchParams.get('download') === '1',
           maxBytes: mime.startsWith('image/') ? 32 * 1024 * 1024 : Infinity });
       } catch (e) { if (!res.headersSent) json(res, 404, { error: e.message }); }
@@ -26034,29 +30114,36 @@ async function handleRequest(req, res) {
           g.notePath = e.notePath || null;
         }
       }
-      // Also include matching Chattering v2 Master Notebook conversations for this person.
-      try {
-        const v2Hits = getV2Bridge().searchForUser(identity, q, 15);
-        if (v2Hits.length) {
-          const seenKeys = new Set(out.groups.map(g => g.key).filter(Boolean));
-          for (const h of v2Hits) {
-            if (seenKeys.has(h.key)) continue;
-            out.groups.unshift({
-              key: h.key,
-              v2: true,
-              v2Id: h.v2Id,
-              title: h.title,
-              timelineTitle: h.title,
-              project: h.project,
-              cwd: h.cwd,
-              source: 'v2',
-              lastTs: h.mtime,
-              hits: h.snippet ? [{ role: 'assistant', text: h.snippet, snippet: h.snippet }] : [],
-            });
-            out.total = (Number(out.total) || 0) + 1;
+      // Fallback to Master Notebook FTS only on page 1 of unfiltered queries
+      // (filtered/paginated searches run cleanly through searchIdx alone, which
+      // already indexes synced v2 conversations with full weighting & filters).
+      const searchOffset = Number(u.searchParams.get('offset')) || 0;
+      const hasSearchFilters = /(?:^|\s)(?:project|area|role|type|after|before|path):/i.test(q);
+      if (searchOffset === 0 && !hasSearchFilters) {
+        try {
+          const v2Hits = getV2Bridge().searchForUser(identity, q, 15);
+          if (v2Hits.length) {
+            const seenKeys = new Set(out.groups.map(g => g.key).filter(Boolean));
+            for (const h of v2Hits) {
+              if (seenKeys.has(h.key)) continue;
+              out.groups.push({
+                key: h.key,
+                v2: true,
+                v2Id: h.v2Id,
+                title: h.title,
+                timelineTitle: h.title,
+                project: h.project,
+                cwd: h.cwd,
+                source: 'v2',
+                lastTs: h.mtime,
+                matches: h.snippet ? [{ role: 'assistant', text: h.snippet, snippet: h.snippet }] : [],
+                hits: h.snippet ? [{ role: 'assistant', text: h.snippet, snippet: h.snippet }] : [],
+              });
+              out.total = (Number(out.total) || 0) + 1;
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
       json(res, 200, { q, tookMs: Date.now() - t0, sem: semanticEnabled(), ...out });
     } else if (u.pathname === '/api/search/semantic') {
       // Stage two: late-interaction hits from the GPU server. Failures are
@@ -26208,6 +30295,7 @@ async function handleRequest(req, res) {
         let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 2 * 1024 * 1024) throw Object.assign(Error('Too many steps in one request'), { status: 413 }); }
         const input = JSON.parse(raw || '{}');
         const key = String(input.id || '');
+        ensureV2Indexed(key);
         if (!index[key]) return json(res, 404, { error: 'conversation not found' });
         assertCan(identity, 'see', targetOf(key), 'this conversation');
         const groups = (Array.isArray(input.groups) ? input.groups : []).slice(0, 5000)
@@ -26218,19 +30306,31 @@ async function handleRequest(req, res) {
       try {
         const key = u.searchParams.get('id') || '', abs = u.searchParams.get('path') || '';
         const calls = (u.searchParams.get('calls') || '').split(',').filter(Boolean).slice(0, 2000);
+        ensureV2Indexed(key);
         if (!index[key]) return json(res, 404, { error: 'conversation not found' });
         if (!calls.length || !path.isAbsolute(abs)) return json(res, 400, { error: 'Name the steps and the file' });
         assertPathAccess(identity, abs, 'see');
         const picture = u.pathname.endsWith('-blob');
         if (!picture) return json(res, 200, await stepChanges(identity, key).content(key, calls, abs));
         const bytes = await stepChanges(identity, key).blob(key, calls, abs, u.searchParams.get('side') === 'old' ? 'old' : 'next');
-        const mime = imageMimeForPath(abs);
-        if (!mime) return json(res, 415, { error: 'Only pictures are shown this way' });
-        res.writeHead(200, { 'Content-Type': mime, 'Content-Length': bytes.length, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" });
-        res.end(bytes);
+        const kind = fileMedia.mediaKind(abs);
+        const mime = kind === 'image' || kind === 'audio' ? fileMedia.mediaType(abs) : null;
+        if (!mime) return json(res, 415, { error: 'Only pictures and audio are shown this way' });
+        const common = { 'Content-Type': mime, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox" };
+        const range = fileMedia.byteRange(req.headers.range, bytes.length);
+        if (range === false) { res.writeHead(416, { ...common, 'Content-Range': `bytes */${bytes.length}`, 'Content-Length': 0 }); res.end(); }
+        else if (range) {
+          const slice = bytes.subarray(range.start, range.end + 1);
+          res.writeHead(206, { ...common, 'Content-Range': `bytes ${range.start}-${range.end}/${bytes.length}`, 'Content-Length': slice.length });
+          res.end(slice);
+        } else {
+          res.writeHead(200, { ...common, 'Content-Length': bytes.length });
+          res.end(bytes);
+        }
       } catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); }
     } else if (u.pathname === '/api/made' && req.method === 'GET') {
       const key = u.searchParams.get('key') || '';
+      ensureV2Indexed(key);
       if (!index[key]) return json(res, 404, { error: 'conversation not found' });
       try { json(res, 200, await madeSummaryOf(key)); }
       catch (e) { json(res, 500, { error: e.message }); }
@@ -26253,6 +30353,7 @@ async function handleRequest(req, res) {
         };
         // A new review of a conversation: built by its keeper's store.
         const forKey = (key, right = 'act') => {
+          ensureV2Indexed(key);
           if (!index[key]) throw Object.assign(new Error('conversation not found'), { status: 404 });
           const store = reviewStoreForKey(key);
           assertReviewAccess(identity, store, key, right);
@@ -26403,7 +30504,8 @@ async function handleRequest(req, res) {
         } else if (ownFilesOf(identity)) {
           // Their project's folder, listed by their host as them (design/105).
           const mine = ownFilesOf(identity);
-          const io = accountFiles.hostIo(mine.host);
+          const actor = actorOf(identity);
+          const io = { ...accountFiles.hostIo(mine.host), gitFiles: (r, sub) => actor.op('git.listFiles', r, sub) };
           const roots = [await io.realpath(meta.cwd)];
           const root = params.root ? path.resolve(params.root) : roots[0];
           if (!roots.includes(root)) throw new Error('Repository is not part of this project');
@@ -26414,7 +30516,8 @@ async function handleRequest(req, res) {
           const root = params.root ? path.resolve(params.root) : roots[0];
           if (!root || !roots.includes(root)) throw new Error('Repository is not part of this project');
           const deleted = (await deletedFiles.list(r => r.project === params.name).catch(() => [])).length;
-          json(res, 200, { ...await browser.browse(root, { dir: params.dir, q: params.q, contents: params.contents === '1' }), roots, deleted });
+          const io = { ...serverIo, gitFiles: (r, sub) => actorForPath(r).op('git.listFiles', r, sub) };
+          json(res, 200, { ...await browser.browse(root, { dir: params.dir, q: params.q, contents: params.contents === '1' }, io), roots, deleted });
         }
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/files/timeline') {
@@ -26463,7 +30566,7 @@ async function handleRequest(req, res) {
         // Someone on their own account sees the repositories their account reaches.
         const mine = ownFilesOf(identity);
         if (mine) { const can = new Set(await mine.host.call('op', 'fs.readableMany', repos.map(r => r.root))); repos = repos.filter(r => can.has(r.root)); }
-        json(res, 200, { repos });
+        json(res, 200, { repos, grouped: groupGitRepos(repos) });
       }
       catch (e) { json(res, 500, { error: e.message }); }
     } else if (u.pathname === '/api/git/file-history') {
@@ -26517,7 +30620,7 @@ async function handleRequest(req, res) {
           const { abs } = reviewed ? { abs: reviewed } : await accountFiles.locate(mine.host, ownCandidates(mine, u.searchParams.get('id') || '', u.searchParams.get('path') || ''));
           assertPathAccess(identity, abs, 'see');
           const out = inkNotes.isInkPath(abs) ? await readInk(actorOf(identity), abs) : await accountFiles.readText(mine.host, abs, { max: FILE_EDIT_MAX });
-          if (inkNotes.isInkPath(abs)) out.inkLive = true;
+          if (inkNotes.isInkPath(abs)) { out.inkLive = true; out.inkPressure = 1; out.inkSemantics = 1; }
           out.historyWarning = observeFileHistory(abs, { text: out.text, source: 'opened file' });
           reconcileCollabDisk(abs, out.text);
           const writable = await mine.host.call('access', abs, fs.constants.W_OK).then(() => true, () => false);
@@ -26527,9 +30630,20 @@ async function handleRequest(req, res) {
         const out = await fileReadResponse(u.searchParams.get('path') || '', u.searchParams.get('id') || '', u.searchParams.get('reviewId') || '');
         assertPathAccess(identity, out.path, 'see');
         reconcileCollabDisk(out.path, out.text);
-        if (inkNotes.isInkPath(out.path)) out.inkLive = true;
+        if (inkNotes.isInkPath(out.path)) { out.inkLive = true; out.inkPressure = 1; out.inkSemantics = 1; }
         out.canAct = canDo(identity, 'act', { project: projectOfPath(out.path), creator: projectCreatorOf(projectOfPath(out.path)) });
         json(res, 200, out);
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/ink/drawing' && req.method === 'POST') {
+      try {
+        const body = JSON.parse(await readRequestText(req, inkLiveLib.MAX_EDIT * 2));
+        const peer = await inkPeer(req, identity, body.path, crypto.randomUUID(), body.created);
+        json(res, 200, await inkLive.drawing(peer, body));
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/ink/read' && req.method === 'POST') {
+      try {
+        const body = JSON.parse(await readRequestText(req, 512 * 1024));
+        json(res, 200, await inkReadResponse(req, body, identity));
       } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/ink/live' && req.method === 'POST') {
       // A page without a working socket retries its own unconfirmed edits.
@@ -26601,13 +30715,30 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/project/docs' && req.method === 'GET') {
       try { json(res, 200, await projectDocsResponse(u.searchParams.get('name') || '')); }
       catch (e) { json(res, e.message === 'project not found' ? 404 : 500, { error: e.message }); }
-    } else if (u.pathname === '/api/doc/asset' && req.method === 'GET') {
+    } else if (u.pathname === '/api/doc/asset' && (req.method === 'GET' || req.method === 'HEAD')) {
       try {
-        const out = await docAssetResponse(u.searchParams.get('doc') || '', u.searchParams.get('src') || '', actorOf(identity));
+        const actor = actorOf(identity);
+        const resolved = await docAssetResolve(u.searchParams.get('doc') || '', u.searchParams.get('src') || '', actor);
+        assertPathAccess(identity, resolved.abs, 'see');
+        if (resolved.isMedia) {
+          const mine = ownFilesOf(identity);
+          if (mine) {
+            return await accountFiles.serve(req, res, mine.host, resolved.abs, resolved.mime, {
+              download: u.searchParams.get('download') === '1',
+              maxBytes: resolved.mime.startsWith('image/') ? 32 * 1024 * 1024 : Infinity,
+            });
+          }
+          const found = await transcriptFilePath('', resolved.abs, Infinity, isConsoleRequest(req));
+          return await fileMedia.serveFile(req, res, found, resolved.mime, {
+            download: u.searchParams.get('download') === '1',
+            maxBytes: resolved.mime.startsWith('image/') ? 32 * 1024 * 1024 : Infinity,
+          });
+        }
+        const bytes = Buffer.from(await actor.op('files.readAsset', resolved.abs, 24 * 1024 * 1024));
         // A saved display page (or an SVG) may carry scripts: sandboxed.
-        res.writeHead(200, { 'Content-Type': out.mime, 'Cache-Control': 'no-store', ...(/html|svg/.test(out.mime) ? SANDBOXED : {}) });
-        return res.end(out.bytes);
-      } catch (e) { json(res, 404, { error: e.message }); }
+        res.writeHead(200, { 'Content-Type': resolved.mime, 'Content-Length': bytes.length, 'Cache-Control': 'no-store', ...SANDBOXED });
+        return res.end(req.method === 'HEAD' ? undefined : bytes);
+      } catch (e) { if (!res.headersSent) json(res, 404, { error: e.message }); }
     } else if (u.pathname === '/api/vouch' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -26663,7 +30794,7 @@ async function handleRequest(req, res) {
       let body = '';
       for await (const chunk of req) body += chunk;
       const parsed = JSON.parse(body || '{}');
-      try { json(res, 202, jobView(startEpicDocsJob(parsed.id || ''))); }
+      try { json(res, 202, jobView(startEpicDocsJob(parsed.id || '', { forceTaxonomy: !!parsed.forceTaxonomy }))); }
       catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/memory/leaf' && req.method === 'GET') {
       const key = u.searchParams.get('id') || '';
@@ -26674,10 +30805,11 @@ async function handleRequest(req, res) {
       let body = '';
       for await (const chunk of req) body += chunk;
       const parsed = JSON.parse(body || '{}');
+      const regenOpts = { forceTaxonomy: !!parsed.forceTaxonomy };
       try {
         json(res, 202, jobView(parsed.area
-          ? startAreaDocsJob(parsed.project || '', areasLib.normalizeAreaRel(parsed.area))
-          : startMemoryDocsJob(parsed.project || '')));
+          ? startAreaDocsJob(parsed.project || '', areasLib.normalizeAreaRel(parsed.area), regenOpts)
+          : startMemoryDocsJob(parsed.project || '', regenOpts)));
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/memory/backfill' && req.method === 'POST') {
       let body = '';
@@ -26854,6 +30986,50 @@ async function handleRequest(req, res) {
         const p = JSON.parse(body || '{}');
         json(res, 200, removeArea(p.project, p.rel));
       } catch (e) { json(res, 400, { error: e.message }); }
+    } else if (u.pathname === '/api/area/update' && req.method === 'PUT') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try { json(res, 200, updateArea(JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.message === 'area not found' ? 404 : 400, { error: e.message }); }
+    } else if (u.pathname === '/api/area/suggestions' && req.method === 'GET') {
+      try { json(res, 200, await areaSuggestionsResponse(u.searchParams.get('project') || '')); }
+      catch (e) { json(res, e.message === 'project not found' ? 404 : 400, { error: e.message }); }
+    } else if (u.pathname === '/api/area/suggestions/dismiss' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try {
+        const p = JSON.parse(body || '{}');
+        json(res, 200, dismissAreaSuggestion(p.project, p.rel));
+      } catch (e) { json(res, 400, { error: e.message }); }
+    } else if (u.pathname === '/api/repo/worktrees' && req.method === 'GET') {
+      try {
+        json(res, 200, await repoWorktreesResponse(identity, {
+          project: u.searchParams.get('project') || '',
+          root: u.searchParams.get('root') || '',
+        }));
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/repo/worktrees/create' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try { json(res, 200, await createRepoWorktree(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/repo/worktrees/remove' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try { json(res, 200, await removeRepoWorktree(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/repo/worktrees/prune' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try { json(res, 200, await pruneRepoWorktrees(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/repo/settings' && req.method === 'PUT') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      try {
+        const p = JSON.parse(body || '{}');
+        json(res, 200, { ok: true, settings: updateRepoSettings(p.repoKey, p) });
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/project/undo-setup' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -27047,7 +31223,8 @@ async function handleRequest(req, res) {
           if (id === 'default') throw new Error('the main account is Claude Code\'s own login: sign out there');
           const ofThem = k => claudeHolderOf(k) === holder;
           const using = [...(liveTerminalsLib ? liveTerminalsLib.sessions.keys() : [])].filter(k => ofThem(k) && claudeAccountOf(k) === id && liveTerminalsLib.status(k).running);
-          if (using.length) throw Object.assign(new Error('Claude Code runs as this account in ' + using.length + ' conversation' + (using.length === 1 ? '' : 's') + ': stop ' + (using.length === 1 ? 'it' : 'them') + ' first.'), { status: 409 });
+          const v2Busy = !!(v2BridgeInstance && typeof v2BridgeInstance.hasActiveClaudeAccountRun === 'function' && v2BridgeInstance.hasActiveClaudeAccountRun(id));
+          if (using.length || v2Busy) throw Object.assign(new Error('Claude Code runs as this account in ' + (using.length || 1) + ' conversation' + ((using.length || 1) === 1 ? '' : 's') + ': stop ' + ((using.length || 1) === 1 ? 'it' : 'them') + ' first.'), { status: 409 });
           if (holder) {
             claudeLogins.stop(loginKey);
             await personClaudeActor(holder).op('claude.accounts.remove', id);
@@ -27279,8 +31456,8 @@ async function handleRequest(req, res) {
       try {
         const p = JSON.parse(body || '{}');
         // A preview renders the same text for any conversation, including
-        // a draft that has no session yet (id 'draft:…').
-        if (p.id && !index[p.id] && !String(p.id).startsWith('draft:')) throw new Error('conversation not found');
+        // a draft that has no session yet (id 'draft:…' or 'v2:…').
+        if (p.id && !index[p.id] && !String(p.id).startsWith('draft:') && !String(p.id).startsWith('v2:')) throw new Error('conversation not found');
         const items = normalizeContextItems(p.context);
         json(res, 200, items.length ? await writeAttachedContextFile(items, { preview: true }) : { text: '', tokens: 0 });
       } catch (e) { json(res, 400, { error: e.message }); }
@@ -27310,6 +31487,13 @@ async function handleRequest(req, res) {
         json(res, 200, { summary: { text: sum.text, v: sum.v, at: sum.at, messages: sum.messages, model: sum.model, omitted: sum.omitted || 0,
           current: sum.v === ctxFinder.versionOf(index[key]), tokens: estimateInputTokens(sum.text) } });
       } catch (e) { json(res, e.status || 502, { error: 'The summary could not be written: ' + e.message }); }
+    } else if (u.pathname === '/api/conversation/attached-context' && req.method === 'GET') {
+      try {
+        const id = String(u.searchParams.get('id') || '').trim();
+        if (!id) throw new Error('missing conversation id');
+        assertCan(identity, 'see', targetOf(id), 'this conversation');
+        json(res, 200, { ok: true, context: conversationContextOf(id) });
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/conversation/attached-context' && req.method === 'PUT') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -27419,6 +31603,35 @@ async function handleRequest(req, res) {
       let body = '';
       for await (const chunk of req) { body += chunk; if (body.length > 16384) return json(res, 413, { error: 'too large' }); }
       try { json(res, 200, await artifactBrowserLink(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/gallery' && req.method === 'GET') {
+      try { json(res, 200, await artifactGalleryApi(identity, Object.fromEntries(u.searchParams))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/search' && req.method === 'GET') {
+      try { json(res, 200, await artifactGallerySearchApi(identity, Object.fromEntries(u.searchParams))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/thumb' && (req.method === 'GET' || req.method === 'HEAD')) {
+      try { await artifactThumbServe(identity, Object.fromEntries(u.searchParams), req, res); }
+      catch (e) { if (!res.headersSent) json(res, e.status || 404, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/thumb/request' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 32768) return json(res, 413, { error: 'too large' }); }
+      try { json(res, 200, await artifactThumbRequestApi(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/thumb/custom' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 6 * 1024 * 1024) return json(res, 413, { error: 'too large' }); }
+      try { json(res, 200, await artifactThumbCustomApi(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/meta' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 32768) return json(res, 413, { error: 'too large' }); }
+      try { json(res, 200, await artifactMetaApi(identity, JSON.parse(body || '{}'))); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
+    } else if (u.pathname === '/api/artifacts/promote' && req.method === 'POST') {
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 16384) return json(res, 413, { error: 'too large' }); }
+      try { json(res, 200, await artifactPromoteApi(identity, JSON.parse(body || '{}'))); }
       catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/conversation/reading' && req.method === 'PUT') {
       let body = '';
@@ -28426,6 +32639,10 @@ async function handleRequest(req, res) {
       if (ps && ps.provider && ps.model && listed.length && !settingsLib.findModel(listed, ps.provider, ps.model)) {
         return json(res, 400, { error: 'unknown model for steps in plain words: ' + ps.provider + '/' + ps.model });
       }
+      const sr = parsed.stepRibbon;
+      if (sr && sr.provider && sr.model && listed.length && !settingsLib.findModel(listed, sr.provider, sr.model)) {
+        return json(res, 400, { error: 'unknown model for step ribbon: ' + sr.provider + '/' + sr.model });
+      }
       const cs = parsed.contextSummary;
       if (cs && cs.provider && cs.model && listed.length && !settingsLib.findModel(listed, cs.provider, cs.model)) {
         return json(res, 400, { error: 'unknown model for context summaries: ' + cs.provider + '/' + cs.model });
@@ -28485,8 +32702,11 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/models') {
       const listed = await listPiModels(u.searchParams.get('refresh') === '1');
       // Reply-speed figures come from the usage index; bring it up to date
-      // in the background so the next opening of the picker has them.
-      if (usageIdx && usersLib.canManageUsers(identity)) usageIdx.startSync(usageIndexEntries(), absPathForKey, pricingCatalog()).then(() => { speedStatsCache.at = 0; }).catch(error => console.error('usage index', error.message));
+      // in the background (throttled) so opening the picker stays instant.
+      if (usageIdx && usersLib.canManageUsers(identity) && Date.now() - lastModelsUsageSyncAt >= 30000) {
+        lastModelsUsageSyncAt = Date.now();
+        usageIdx.startSync(usageIndexEntries(), absPathForKey, pricingCatalog()).then(() => { speedStatsCache.at = 0; }).catch(error => console.error('usage index', error.message));
+      }
       const ownerHere = policy.isOwnerTier(identity);
       // Below the owner tier, not the owner's other Claude accounts; someone
       // on their own account and models, theirs instead (their own Pi reads them).
@@ -29160,6 +33380,8 @@ async function handleRequest(req, res) {
         // { restore: [keys] } undoes a close.
         if (Array.isArray(p.restore)) agentReadRestore(mine(p.restore), identity);
         if (p.pin && typeof p.pin === 'object') agentReadPin(Object.fromEntries(Object.entries(p.pin).filter(([k]) => can.key(k))), identity);
+        // { migrate: [[fromKey, toKey], ...] } transfers legacy v1 marks onto unified v2 keys.
+        if (Array.isArray(p.migrate)) agentReadMigrate(p.migrate.filter(x => Array.isArray(x) && x.length >= 2 && can.key(String(x[0])) && can.key(String(x[1]))), identity);
         // { grouping: { groups: { id: {…} | 0 }, member: { key: id | '' } } } (design/96).
         if (p.grouping && typeof p.grouping === 'object') agentReadGroups(p.grouping, identity);
         json(res, 200, can.all ? agentRead : policy.eventView({ type: 'agent-read', ...agentRead }, { ...can, member: true }));
@@ -29185,6 +33407,7 @@ async function handleRequest(req, res) {
         json(res, 200, { muted: voiceMuted(), mutedUntil: voice.mutedUntil || null });
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/speech/transcribe' && req.method === 'POST') {
+      noteChatteringVoice(identity);
       const max = 16000 * 2 * 600;
       const chunks = [];
       let size = 0;
@@ -29273,6 +33496,7 @@ async function handleRequest(req, res) {
       });
       const entry = activeDocRuns.get(runId);
       activeDocRuns.delete(runId);
+  invalidateDocMediaCache(doc);
       if (entry && entry.cancelled) result.out += (result.out ? '\n' : '') + '■ cancelled — the kernel was interrupted; its variables are intact';
       json(res, 200, { ...result, runtime, cancelled: !!(entry && entry.cancelled), ms: Date.now() - t0run });
     } else if (u.pathname === '/api/doc/run-input' && req.method === 'POST') {
@@ -29368,6 +33592,139 @@ async function handleRequest(req, res) {
         if (at) return json(res, 200, { kernel, running: true, at, text: r.out.replace(/\s+$/, '') });
         json(res, 200, { kernel, running: true, ...notebookEnv.parseLookOverview(r.out) });
       } catch (e) { json(res, e.status || 403, { error: e.message }); }
+    } else if (u.pathname === '/api/doc/inspect' && req.method === 'POST') {
+      // Structured variable inspection for the Variable Explorer (DataFrames,
+      // arrays/tensors, lazy trees, images, JSON, scalars) via the live kernel.
+      // Never starts a stopped kernel, never queues behind a running cell,
+      // leaves the user's namespace untouched, and hides its own probe from
+      // `rat events` followers via INSPECTOR_CALLER.
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
+      const doc = await notebookPathFor(identity, parsed.doc);
+      if (!doc) return json(res, 400, { error: 'doc (the notebook path) is required' });
+      const runtime = RAT_LANGS[String(parsed.lang || 'py').toLowerCase()];
+      if (!runtime) return json(res, 400, { error: 'no rat runtime for that language' });
+      const norm = notebookInspector.normalizeRequest(parsed);
+      if (norm.error) return json(res, 400, { error: norm.error });
+      if (!ratBinary().path) return json(res, 200, { ratMissing: true, error: RAT_MISSING });
+      try {
+        assertPathAccess(identity, doc, 'act');
+        let kernel = await docKernelState(doc, runtime);
+        if (kernel.error) return json(res, 502, kernel);
+        if (!kernel.running) return json(res, 200, { kernel, running: false, found: false });
+        if (docHasActiveRun(doc) || kernel.state === 'waiting_for_input') {
+          return json(res, 200, { kernel, running: true, busy: true });
+        }
+        // A quick prior inspect probe or look can leave the kernel briefly busy
+        // for ~50 ms; wait briefly when no user cell is running.
+        for (let attempt = 0; attempt < 5 && kernel.state === 'busy' && !docHasActiveRun(doc); attempt++) {
+          await new Promise(r => setTimeout(r, 120));
+          kernel = await docKernelState(doc, runtime);
+        }
+        if (docHasActiveRun(doc) || kernel.state === 'busy' || kernel.state === 'waiting_for_input') {
+          return json(res, 200, { kernel, running: true, busy: true });
+        }
+        const code = notebookInspector.buildInspectCode(runtime, norm);
+        if (code) {
+          const r = await ratExec(['run', '--doc', doc, runtime, code], {
+            cwd: path.dirname(doc),
+            env: { RAT_CALLER: notebookInspector.INSPECTOR_CALLER },
+            timeoutMs: 20000,
+            capBytes: 2500000,
+          });
+          const data = notebookInspector.parseInspectOutput(r.out);
+          if (data) return json(res, 200, { kernel, running: true, ...data });
+        }
+        // Fallback for runtimes without structured inspection (e.g. shell) or custom kernels.
+        const look = await ratExec(['look', '--doc', doc, runtime, '--at', norm.expr], { cwd: path.dirname(doc), timeoutMs: 15000 });
+        if (look.code !== 0) return json(res, 200, { kernel, running: true, found: false, expr: norm.expr, error: look.out.trim().split('\n').at(-1) || 'rat look failed' });
+        json(res, 200, { kernel, running: true, ...notebookInspector.fromLookText(norm.expr, runtime, look.out) });
+      } catch (e) { json(res, e.status || 403, { error: e.message }); }
+    } else if (u.pathname === '/api/doc/inspect/media' && (req.method === 'GET' || req.method === 'HEAD')) {
+      // Stream a live in-memory array/tensor as playable 16-bit PCM WAV
+      // (mode=audio) or PNG image/heatmap (mode=image) with HTTP Range support
+      // so <audio> scrubbing and waveform decoding work instantaneously.
+      const doc = await notebookPathFor(identity, u.searchParams.get('doc'));
+      if (!doc) return json(res, 400, { error: 'doc (the notebook path) is required' });
+      const runtime = RAT_LANGS[String(u.searchParams.get('lang') || 'py').toLowerCase()];
+      if (!runtime) return json(res, 400, { error: 'no rat runtime for that language' });
+      const norm = notebookInspector.normalizeMediaRequest({
+        expr: u.searchParams.get('expr'),
+        mode: u.searchParams.get('mode'),
+        sr: u.searchParams.get('sr'),
+        normalize: u.searchParams.get('normalize'),
+        cmap: u.searchParams.get('cmap'),
+        transpose: u.searchParams.get('transpose'),
+        slice: u.searchParams.get('slice'),
+      });
+      if (norm.error) return json(res, 400, { error: norm.error });
+      if (!ratBinary().path) return json(res, 503, { error: RAT_MISSING });
+      try {
+        assertPathAccess(identity, doc, 'act');
+        const epoch = docInspectMediaEpoch.get(doc) || 0;
+        const cacheKey = JSON.stringify([doc, runtime, epoch, norm]);
+        const download = u.searchParams.get('download') === '1';
+        const safeName = norm.expr.replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64) || 'value';
+        const ext = norm.mode === 'image' ? '.png' : '.wav';
+        const cached = docInspectMediaCache.get(cacheKey);
+        if (cached) {
+          return serveMemoryMediaBuffer(req, res, cached.buf, cached.mime, {
+            filename: safeName + ext,
+            download,
+            extraHeaders: cached.headers,
+          });
+        }
+        // Single-flight coalescing: <audio> metadata load and Web Audio waveform
+        // fetch() hit the exact same URL simultaneously — run ONE kernel probe
+        // and share its buffer with every concurrent waiter.
+        let promise = docInspectMediaInflight.get(cacheKey);
+        if (!promise) {
+          promise = (async () => {
+            let kernel = await docKernelState(doc, runtime);
+            if (kernel.error) { const err = new Error(kernel.error); err.status = 502; throw err; }
+            if (!kernel.running) { const err = new Error('The kernel is not running yet.'); err.status = 409; throw err; }
+            for (let attempt = 0; attempt < 12 && kernel.state === 'busy' && !docHasActiveRun(doc); attempt++) {
+              await new Promise(r => setTimeout(r, 120));
+              kernel = await docKernelState(doc, runtime);
+            }
+            if (docHasActiveRun(doc) || kernel.state === 'busy' || kernel.state === 'waiting_for_input') {
+              const err = new Error('The kernel is busy running a cell.'); err.status = 409; throw err;
+            }
+            const code = notebookInspector.buildMediaCode(runtime, norm);
+            if (!code) { const err = new Error('in-memory media rendering is not supported for ' + runtime); err.status = 400; throw err; }
+            const r = await ratExec(['run', '--doc', doc, runtime, code], {
+              cwd: path.dirname(doc),
+              env: { RAT_CALLER: notebookInspector.INSPECTOR_CALLER },
+              timeoutMs: 30000,
+              capBytes: 80 * 1024 * 1024,
+            });
+            const media = notebookInspector.parseMediaOutput(r.out);
+            if (!media || !media.found || !media.b64) {
+              const err = new Error((media && media.error) || 'could not render media from ' + norm.expr); err.status = 422; throw err;
+            }
+            const buf = Buffer.from(media.b64, 'base64');
+            const mime = media.mime || (norm.mode === 'image' ? 'image/png' : 'audio/wav');
+            const headers = {};
+            if (media.sampleRate) headers['X-Audio-Sample-Rate'] = String(media.sampleRate);
+            if (media.channels) headers['X-Audio-Channels'] = String(media.channels);
+            if (media.duration != null) headers['X-Audio-Duration'] = String(media.duration);
+            if (media.truncated) headers['X-Media-Truncated'] = '1';
+            if (media.width) headers['X-Image-Width'] = String(media.width);
+            if (media.height) headers['X-Image-Height'] = String(media.height);
+            if (media.isRgb != null) headers['X-Image-Rgb'] = media.isRgb ? '1' : '0';
+            const entry = { doc, buf, mime, headers };
+            if ((docInspectMediaEpoch.get(doc) || 0) === epoch) putDocMediaCache(cacheKey, entry);
+            return entry;
+          })().finally(() => {
+            if (docInspectMediaInflight.get(cacheKey) === promise) docInspectMediaInflight.delete(cacheKey);
+          });
+          docInspectMediaInflight.set(cacheKey, promise);
+        }
+        const entry = await promise;
+        return serveMemoryMediaBuffer(req, res, entry.buf, entry.mime, { filename: safeName + ext, download, extraHeaders: entry.headers });
+      } catch (e) { if (!res.headersSent) json(res, e.status || 403, { error: e.message }); }
     } else if (u.pathname === '/api/doc/ai' && req.method === 'GET') {
       // What the command box needs: which model answers, and whether AI
       // commands are open to this person.
@@ -29723,6 +34080,7 @@ async function handleRequest(req, res) {
         // cancel: interrupt whatever runs on the kernel (Stop on a cell
         // another client runs); the kernel keeps its variables.
         const r = await ratExec([op, '--doc', doc, runtime], { cwd: path.dirname(doc), timeoutMs: op === 'restart' ? 120000 : 30000 });
+        if (op !== 'cancel') invalidateDocMediaCache(doc);
         const kernel = await docKernelState(doc, runtime);
         json(res, 200, { ok: r.code === 0, op, out: r.out.trim().slice(-2000), kernel });
       } catch (e) { json(res, e.status || 403, { error: e.message }); }
@@ -29787,6 +34145,7 @@ async function handleRequest(req, res) {
       if (!report) return json(res, 502, { error: 'rat play failed', detail: r.out.trim().slice(-4000) });
       json(res, 200, report);
     } else if (u.pathname === '/api/tts' && req.method === 'POST') {
+      noteChatteringVoice(identity);
       let body = '';
       for await (const chunk of req) body += chunk;
       const parsed = JSON.parse(body || '{}');
@@ -29913,6 +34272,18 @@ async function handleRequest(req, res) {
       // The reading list (design/111): the requester's own library only.
       try { await readingRoute(u, req, res, identity); }
       catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); else res.destroy(); }
+    } else if (u.pathname === '/api/meetings' || u.pathname.startsWith('/api/meetings/')) {
+      // Meetings & voice clusters (design/117): the requester's own library only.
+      try { await meetingsRoute(u, req, res, identity); }
+      catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); else res.destroy(); }
+    } else if (u.pathname === '/api/signals' || u.pathname.startsWith('/api/signals/')) {
+      // Signals & universal context ledger (design/118): the requester's own store only.
+      try { await signalsRoute(u, req, res, identity); }
+      catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); else res.destroy(); }
+    } else if (u.pathname === '/api/systems' || u.pathname.startsWith('/api/systems/')) {
+      // Autonomous Persistent Systems (design/118): the requester's own systems only.
+      try { await systemsRoute(u, req, res, identity); }
+      catch (e) { if (!res.headersSent) json(res, e.status || 500, { error: e.message }); else res.destroy(); }
     } else if (u.pathname.startsWith('/api/records/') && req.method === 'GET') {
       // The agent-facing read API: same text the CLI and the Pi tools print.
       // Failures are plain text too, so a shell or a tool call reads them as is.
@@ -30002,6 +34373,7 @@ async function handleRequest(req, res) {
       setImmediate(() => shutdownGracefully());
     } else if (u.pathname === '/api/rescan' && req.method === 'POST') {
       await fullScan();
+      await reconcileV2Index().catch(e => console.error('[v2] rescan sync:', e.message));
       sweepOrphanFanouts();
       await refreshProjectFolds().catch(() => {});
       syncSearchIndex();
@@ -30084,11 +34456,21 @@ function v2SnapshotToMessages(snapshot) {
     if (role === 'user') {
       const authorId = typeof n.author === 'string' && n.author.startsWith('user:') ? n.author.slice(5) : null;
       const authorRec = authorId ? usersLib.findUser(roster, authorId) : null;
+      const isDelegated = !!(conv.meta && (conv.meta.delegation || conv.meta.goalAttempt || conv.meta.origin === 'delegation'));
+      const images = [];
+      for (let pi = 0; pi < parts.length; pi++) {
+        const p = parts[pi];
+        if (p && p.kind === 'image') {
+          images.push({ entry: n.id, at: String(pi), mime: p.mimeType || 'image/png', label: p.label || `Image ${images.length + 1}` });
+        }
+      }
       out.push({
         id: n.id,
         eid: n.id,
         role: 'user',
         text,
+        ...(images.length ? { images } : {}),
+        ...(isDelegated ? { origin: 'delegation' } : {}),
         ...(isOff ? { off: true } : {}),
         ...(authorId ? { author: { id: authorId, name: (authorRec && authorRec.name) || '' } } : {}),
         ts: n.createdAt || conv.createdAt || conv.updatedAt || new Date().toISOString(),
@@ -30193,7 +34575,7 @@ function v2SnapshotToMessages(snapshot) {
   return out;
 }
 
-function syncV2ConversationToIndex(convId, snapshot) {
+function syncV2ConversationToIndex(convId, snapshot, { silent = false } = {}) {
   const conv = snapshot && snapshot.conversation;
   if (!conv || !convId) return;
   if (conv.archived) {
@@ -30203,12 +34585,19 @@ function syncV2ConversationToIndex(convId, snapshot) {
   const key = 'v2:' + conv.id;
   const nodes = Array.isArray(snapshot && snapshot.nodes) ? snapshot.nodes : [];
   const entryParents = {};
-  for (const n of nodes) if (n && n.id) entryParents[n.id] = n.parentId || null;
+  let maxNodeUpdatedAt = '';
+  for (const n of nodes) {
+    if (!n) continue;
+    if (n.id) entryParents[n.id] = n.parentId || null;
+    const nu = n.updatedAt || '';
+    if (nu > maxNodeUpdatedAt) maxNodeUpdatedAt = nu;
+  }
   const messages = v2SnapshotToMessages(snapshot);
   const firstTs = (messages[0] && messages[0].ts) || conv.createdAt || new Date().toISOString();
   const lastMsgTs = messages.length ? messages[messages.length - 1].ts : null;
   const lastTs = (lastMsgTs && conv.updatedAt && conv.updatedAt > lastMsgTs) ? conv.updatedAt : (lastMsgTs || conv.updatedAt || firstTs);
   const mtimeMs = Math.max(Date.parse(conv.updatedAt || lastTs) || 0, Date.parse(lastTs) || 0) || Date.now();
+  const latestMsgMs = messages.reduce((mx, m) => Math.max(mx, Date.parse(m.ts || '') || 0), 0);
   const ownerRec = usersLib.ownerOf(roster);
   const createdBy = (conv.ownerId && conv.ownerId !== 'owner') ? conv.ownerId : (ownerRec && ownerRec.id) || null;
   const activeMsgs = messages.filter(m => !m.off);
@@ -30251,20 +34640,41 @@ function syncV2ConversationToIndex(convId, snapshot) {
       const k = keyForSessionPath(snapshot.nativePaths[i]);
       if (k && index[k]) {
         v2NativeKey = k;
-        if (searchIdx) { try { searchIdx.removeConversation(k); } catch {} }
         break;
       }
     }
   }
   if (!v2NativeKey && v1Key && index[v1Key]) v2NativeKey = v1Key;
-  if (v1Key && searchIdx) { try { searchIdx.removeConversation(v1Key); } catch {} }
 
   const pendingApr = Array.isArray(snapshot.approvals)
     ? snapshot.approvals.find(a => a && a.state === 'pending')
     : null;
+  const cgRuns = Array.isArray(snapshot.computeGraphs) ? snapshot.computeGraphs : [];
+  const latestCg = cgRuns[0] || null;
+  const hasComputeGraph = Boolean(latestCg);
   const lastSummary = pendingApr
     ? { role: 'assistant', text: pendingApr.subject || 'Waiting for your OK', asks: true }
-    : lastMessageSummary(activeMsgs.length ? activeMsgs : messages);
+    : (messages.length > 0
+      ? lastMessageSummary(activeMsgs.length ? activeMsgs : messages)
+      : (latestCg
+        ? { role: 'assistant', text: `❖ Compute Graph (${latestCg.status}): ${(latestCg.delivery && latestCg.delivery.headline) || (latestCg.vision && latestCg.vision.core_bet) || latestCg.goal || ''}` }
+        : null));
+
+  const latestCgSig = latestCg ? `${latestCg.id}:${latestCg.status || ''}:${latestCg.updatedAt || ''}` : '';
+  const pendingApprovalId = (pendingApr && pendingApr.id) || '';
+  const v2SyncSig = `${conv.updatedAt || ''}|${conv.headNodeId || ''}|${nodes.length}|${maxNodeUpdatedAt}|${conv.title || ''}|${conv.cwd || ''}|${conv.projectId || ''}|${conv.ownerId || ''}|${pendingApprovalId}|${latestCgSig}`;
+
+  // Preserve real message activity time across non-message metadata updates
+  // (e.g. crash recovery marking a node incomplete, rename, project move) so
+  // closed conversations never falsely reopen in the sidebar.
+  const baseMsgActivityMs = pendingApr ? mtimeMs : (latestMsgMs || mtimeMs);
+  const msgChanged = liveNotify.messagesActivityChanged(prevEntry, {
+    assistantCount: asstMsgs.length,
+    userCount: userMsgs.length,
+    last: lastSummary,
+  });
+  const keptActivityAt = prevEntry && !msgChanged ? liveNotify.entryActivityAt(prevEntry) : 0;
+  const activityAt = keptActivityAt > 0 ? keptActivityAt : baseMsgActivityMs;
 
   const v2Project = (conv.projectId && conv.projectId !== '?' && conv.projectId !== LOOSE_PROJECT)
     ? conv.projectId
@@ -30284,22 +34694,45 @@ function syncV2ConversationToIndex(convId, snapshot) {
   const lastUsageNode = [...nodes].reverse().find(n => n && n.kind === 'assistant' && n.usage);
   if (lastUsageNode && lastUsageNode.usage) {
     const u = lastUsageNode.usage;
-    const usedTok = Number(u.inputTokens || u.input || 0) + Number(u.cacheRead || u.cache_read_input_tokens || 0) + Number(u.outputTokens || u.output || 0);
-    if (usedTok > 0) ctx = { tokens: usedTok, window: 200000, pct: Math.min(100, Math.round((usedTok / 200000) * 100)) };
+    const usedTok = Number(u.contextTokens || 0)
+      || (Number(u.inputNew || 0) + Number(u.cacheRead || u.cache_read_input_tokens || 0) + Number(u.cacheWrite || u.cache_creation_input_tokens || 0))
+      || Number(u.inputTokens || u.input || 0);
+    const { inferModelContextWindow } = require('./v2/protocol/schema.js');
+    const win = Number(u.contextWindow || 0)
+      || inferModelContextWindow(lastUsageNode.modelId || lastUsageNode.modelLabel || '', lastUsageNode.agentId || '')
+      || 200000;
+    const rawModel = String(lastUsageNode.modelId || lastUsageNode.modelLabel || '');
+    const slash = rawModel.indexOf('/');
+    const provider = slash > 0 ? rawModel.slice(0, slash) : (lastUsageNode.agentId || '');
+    const model = slash > 0 ? rawModel.slice(slash + 1) : rawModel;
+    if (usedTok > 0) {
+      ctx = {
+        used: usedTok,
+        tokens: usedTok,
+        window: win,
+        pct: Math.min(100, Math.round((usedTok / win) * 100)),
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+      };
+    }
   }
 
   const memoryHash = messages.length ? memoryFingerprint.fingerprint(messages) : null;
+  const toolsHash = messages.length ? memoryFingerprint.toolsFingerprint(messages) : null;
+  const toolCount = messages.filter(m => m && m.role === 'tool').length;
   let artifacts = artifactsOfMessages(messages, cwd);
   if ((!artifacts || !artifacts.length) && v1Entry && Array.isArray(v1Entry.artifacts) && v1Entry.artifacts.length) {
     artifacts = v1Entry.artifacts;
   }
 
+  const realUserMsgs = userMsgs.filter(m => m.origin !== 'delegation');
   const entry = {
     source: 'v2',
     v2Agent,
     v2Project,
     v2NativeKey: v2NativeKey || undefined,
     v2Id: conv.id,
+    v2SyncSig,
     sessionId: String(conv.id || '').replace(/^conv_/, ''),
     cwd,
     title: effectiveFullTitle,
@@ -30308,10 +34741,11 @@ function syncV2ConversationToIndex(convId, snapshot) {
     lastTs,
     lastUserTs: userMsgs.length ? userMsgs[userMsgs.length - 1].ts : null,
     mtimeMs,
-    activityAt: mtimeMs,
+    activityAt,
     size: messages.reduce((acc, m) => acc + String(m.text || '').length, 0),
     userCount: userMsgs.length,
-    realUserCount: userMsgs.length,
+    toolCount,
+    realUserCount: realUserMsgs.length,
     assistantCount: asstMsgs.length,
     totalMessages: messages.length,
     last: lastSummary,
@@ -30320,13 +34754,14 @@ function syncV2ConversationToIndex(convId, snapshot) {
     createdBy,
     v1Key,
     memoryHash,
+    toolsHash,
     artifacts,
     ctx,
     av: ARTIFACT_INDEX_V,
     cv: CTX_INDEX_V,
     notePath: (prevEntry && prevEntry.notePath) || (v1Entry && v1Entry.notePath) || undefined,
     notedAt: (prevEntry && prevEntry.notedAt) || (v1Entry && v1Entry.notedAt) || undefined,
-    v2Empty: messages.length === 0,
+    v2Empty: messages.length === 0 && !hasComputeGraph,
     densityChat: densityProfile(activeMsgs, firstTs, lastTs, false),
     densityAll: densityProfile(activeMsgs, firstTs, lastTs, true),
     v: CACHE_VERSION,
@@ -30334,6 +34769,13 @@ function syncV2ConversationToIndex(convId, snapshot) {
   const payload = JSON.stringify({ key, relPath: conv.id, ...entry, messages, entryParents });
   index[key] = entry;
   indexRevision++;
+  const nextArtSig = artifactsSig(entry);
+  const prevArtSig = artifactsSig(prevEntry);
+  const artProjChanged = nextArtSig && prevEntry && projectNameOf(prevEntry.cwd, key) !== projectNameOf(entry.cwd, key);
+  if (nextArtSig !== prevArtSig || artProjChanged) {
+    artifactIndexRevision++;
+    if (artifactGalleryInst) scheduleArtifactGalleryRefresh(projectNameOf(entry.cwd, key));
+  }
   saveIndexSoon();
   // hub-own: mirror unified v2 conversation into the hub's transcript cache for search and records
   writeFileAtomic(cachePathFor(key), payload).catch(() => {});
@@ -30346,12 +34788,16 @@ function syncV2ConversationToIndex(convId, snapshot) {
       searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
       if (v1Key) searchIdx.removeConversation(v1Key);
       if (v2NativeKey && v2NativeKey !== v1Key) searchIdx.removeConversation(v2NativeKey);
+      scheduleSemanticSync(10000);
     } catch (e) { console.error('[v2] search index:', key, e.message); }
+  }
+  const shadowedKeys = [...new Set([v1Key, v2NativeKey].filter(k => k && k !== key))];
+  if (!silent && shadowedKeys.length) {
+    for (const sk of shadowedKeys) agentReadMigrateEveryone(sk, key);
   }
   if (!entry.v2Empty) {
     // Clear any stale pre-v2 recovery card on the shadowed native key once v2 moves forward,
     // and supersede pending recovery records on this v2 key once a newer turn lands.
-    const shadowedKeys = [v1Key, v2NativeKey].filter(Boolean);
     const curRecInfo = getV2Bridge().getRecoveryInfo(conv.id);
     if (agentRecovery && agentRecovery.records) {
       for (const sk of shadowedKeys) {
@@ -30371,8 +34817,149 @@ function syncV2ConversationToIndex(convId, snapshot) {
         if (changed) agentRecovery.save();
       }
     }
-    broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
+    if (!silent) {
+      broadcast({ type: 'update', key, ...entry, project: projectNameOf(entry.cwd, key) });
+    }
   }
+}
+
+// Link `v2NativeKey` onto warm `v2:*` index entries in memory after `fullScan`
+// discovers native files, and drop any duplicate shadowed entries from search.db.
+function linkV2NativeKeys(bridge) {
+  if (!bridge || typeof bridge.getOwnedNativePathMap !== 'function') return 0;
+  const owned = bridge.getOwnedNativePathMap();
+  if (!owned) return 0;
+  let linked = 0;
+  if (owned.byPath && owned.byPath.size) {
+    for (const [absPath, convId] of owned.byPath.entries()) {
+      if (!convId) continue;
+      const v2Key = 'v2:' + convId;
+      const entry = index[v2Key];
+      if (!entry) continue;
+      const nk = keyForSessionPath(absPath);
+      if (!nk || nk === v2Key) continue;
+      if (index[nk] && entry.v2NativeKey !== nk) {
+        entry.v2NativeKey = nk;
+        linked++;
+        if (searchIdx) { try { searchIdx.removeConversation(nk); } catch {} }
+      }
+    }
+  }
+  if (owned.byV1Key && owned.byV1Key.size) {
+    for (const [v1Key, convId] of owned.byV1Key.entries()) {
+      if (!v1Key || !convId) continue;
+      const v2Key = 'v2:' + convId;
+      const entry = index[v2Key];
+      if (!entry || v1Key === v2Key) continue;
+      if (!entry.v2NativeKey && index[v1Key]) {
+        entry.v2NativeKey = v1Key;
+        linked++;
+        if (searchIdx) { try { searchIdx.removeConversation(v1Key); } catch {} }
+      }
+    }
+  }
+  if (linked > 0) {
+    indexRevision++;
+    saveIndexSoon();
+  }
+  return linked;
+}
+
+// Migrate and retire any orphaned legacy v1/native sidebar marks onto their
+// owning `v2:*` keys across all people, emitting at most one merged delta per
+// person. Runs at boot (and after fullScan) so shadowed v1 keys never pop open.
+function reconcileV2AgentReadMarks(bridge) {
+  const pairs = new Map(); // fromKey -> toKey
+  for (const [k, entry] of Object.entries(index)) {
+    if (!k.startsWith('v2:') || !entry) continue;
+    if (entry.v1Key && entry.v1Key !== k) pairs.set(entry.v1Key, k);
+    if (entry.v2NativeKey && entry.v2NativeKey !== k) pairs.set(entry.v2NativeKey, k);
+  }
+  if (bridge && typeof bridge.getOwnedNativePathMap === 'function') {
+    const owned = bridge.getOwnedNativePathMap();
+    if (owned && owned.byV1Key && owned.byV1Key.size) {
+      for (const [v1Key, convId] of owned.byV1Key.entries()) {
+        if (!v1Key || !convId) continue;
+        const toKey = 'v2:' + convId;
+        if (v1Key !== toKey && !pairs.has(v1Key)) pairs.set(v1Key, toKey);
+      }
+    }
+    if (owned && owned.byPath && owned.byPath.size) {
+      for (const [absPath, convId] of owned.byPath.entries()) {
+        if (!absPath || !convId) continue;
+        const fromKey = keyForSessionPath(absPath);
+        const toKey = 'v2:' + convId;
+        if (fromKey && fromKey !== toKey && !pairs.has(fromKey)) pairs.set(fromKey, toKey);
+      }
+    }
+  }
+  if (!pairs.size) return 0;
+  let totalMigrated = 0;
+  for (const id of agentReadEveryone()) {
+    const state = agentReadOf(id);
+    const merged = {};
+    let any = false;
+    for (const [fromKey, toKey] of pairs.entries()) {
+      const toInfo = agentReadTargetInfo(toKey);
+      if (!toInfo.exists) continue;
+      const d = agentReadLib.migrateKey(state, fromKey, toKey, {
+        fromMtimeMs: liveNotify.entryActivityAt(index[fromKey]),
+        toMtimeMs: toInfo.mtimeMs,
+      });
+      if (d) { mergeAgentReadDelta(merged, d); any = true; totalMigrated++; }
+    }
+    if (any) agentReadApply(id, merged);
+  }
+  return totalMigrated;
+}
+
+// Incremental, event-loop-friendly v2 <-> v1 index reconciliation. Skips
+// unchanged v2 conversations using `v2SyncSig` + cache-file presence so warm
+// restarts complete in milliseconds instead of reparsing multi-GB SQLite rows.
+let v2ReconcilePromise = null;
+function reconcileV2Index({ emitIndexOnBulk = true } = {}) {
+  if (v2ReconcilePromise) return v2ReconcilePromise;
+  v2ReconcilePromise = (async () => {
+    const b = getV2Bridge();
+    let removed = 0;
+    const res = await b.syncToV1Async({
+      onActiveIds: activeIds => {
+        for (const k of Object.keys(index)) {
+          if (!k.startsWith('v2:')) continue;
+          const id = k.slice(3);
+          if (!activeIds.has(id)) {
+            delete conversationProjects[k];
+            delete timelineTitles[k];
+            dropIndexed(k);
+            removed++;
+          }
+        }
+      },
+      shouldSync: async summary => {
+        const key = 'v2:' + summary.id;
+        const existing = index[key];
+        if (!existing) return true;
+        if (existing.v !== CACHE_VERSION || existing.av !== ARTIFACT_INDEX_V || existing.cv !== CTX_INDEX_V) return true;
+        if (existing.v2SyncSig !== summary.syncSig) return true;
+        try {
+          // hub-own: verify cached v2 transcript file exists before skipping incremental resync
+          await fsp.access(cachePathFor(key));
+        } catch {
+          return true;
+        }
+        return false;
+      },
+    });
+    linkV2NativeKeys(b);
+    reconcileV2AgentReadMarks(b);
+    if (emitIndexOnBulk && (removed > 0 || (res.bulk && res.synced > 0))) {
+      broadcast({ type: 'index' });
+    }
+    return { ...res, removed };
+  })().finally(() => {
+    v2ReconcilePromise = null;
+  });
+  return v2ReconcilePromise;
 }
 
 function handleV2RunStateChange(identity, info) {
@@ -30398,7 +34985,10 @@ function handleV2RunStateChange(identity, info) {
           : 'done';
       if (info.errorText && info.status === 'failed') job.error = info.errorText;
       const lastText = String(info.lastAssistantText || (entry && entry.last && entry.last.role === 'assistant' ? entry.last.text : '') || '');
-      if (lastText) job.lastAssistantText = lastText;
+      if (lastText) {
+        job.lastAssistantText = lastText;
+        job.doneSpeechSource = lastText;
+      }
       job.finished = true;
       job.finishedAt = Date.now();
       agentReadFinished(key, job.finishedAt);
@@ -30528,15 +35118,32 @@ function getV2Bridge() {
     assertWithinBudget: identity => {
       if (identity && identity.user) assertWithinBudget(identity.user);
     },
-    getAttachedContextParts: async (key, identity) => {
-      let items = conversationContextOf(key);
-      if (!items.length && key !== 'v2:draft') {
-        const draftItems = conversationContextOf('v2:draft');
-        if (draftItems.length) {
-          items = draftItems;
-          modelPrefs.context[key] = draftItems;
-          delete modelPrefs.context['v2:draft'];
-          saveModelPrefs();
+    runAiProgram: (identity, name, inputs, opts = {}) => aiProgram(name, inputs, {
+      person: identity && identity.user ? identity.user.id : undefined,
+      principal: identity ? (principalFor(identity) || undefined) : undefined,
+      ...opts,
+    }),
+    getStepRibbonConfig: stepRibbonConfig,
+    getDelegationFavorites: () => (appSettings && Array.isArray(appSettings.delegationFavorites) ? appSettings.delegationFavorites : []),
+    getAttachedContextParts: async (key, identity, explicitItems = null) => {
+      const uid = identity && identity.user && identity.user.id ? String(identity.user.id) : '';
+      let items = [];
+      if (Array.isArray(explicitItems)) {
+        items = saveConversationContext(key, explicitItems);
+        if (uid && modelPrefs.context['v2:draft:' + uid]) { delete modelPrefs.context['v2:draft:' + uid]; saveModelPrefs(); }
+        if (key !== 'v2:draft' && modelPrefs.context['v2:draft']) { delete modelPrefs.context['v2:draft']; saveModelPrefs(); }
+      } else {
+        items = conversationContextOf(key);
+        if (!items.length && key !== 'v2:draft') {
+          const userDraftKey = uid ? 'v2:draft:' + uid : '';
+          const draftKey = userDraftKey && conversationContextOf(userDraftKey).length ? userDraftKey : 'v2:draft';
+          const draftItems = conversationContextOf(draftKey);
+          if (draftItems.length) {
+            items = draftItems;
+            modelPrefs.context[key] = draftItems;
+            delete modelPrefs.context[draftKey];
+            saveModelPrefs();
+          }
         }
       }
       if (!items.length) return [];
@@ -30561,6 +35168,10 @@ function getV2Bridge() {
       if (newProjectId) conversationProjects[key] = newProjectId;
       else delete conversationProjects[key];
       saveConversationProjectsSoon();
+      if (index[key] && index[key].artifacts && index[key].artifacts.length) {
+        artifactIndexRevision++;
+        if (artifactGalleryInst) scheduleArtifactGalleryRefresh(projectNameOf(index[key].cwd, key));
+      }
     },
     resolveProjectName: (cwd, key = '') => {
       const n = projectNameOf(cwd || '', key || '');
@@ -30672,7 +35283,7 @@ function getV2Bridge() {
       }
       return out;
     },
-    loadSharedProjectMemory: async (identity, { cwd = '', projectId = '' } = {}) => {
+    loadSharedProjectMemory: async (identity, { cwd = '', projectId = '', area = '' } = {}) => {
       const resolvedName = projectId || (cwd ? projectNameOf(cwd, '') : '');
       const project = resolvedName && resolvedName !== '?' && resolvedName !== LOOSE_PROJECT
         ? canonicalProjectName(resolvedName)
@@ -30681,9 +35292,24 @@ function getV2Bridge() {
       const sharing = cwd ? projectSharingFor(cwd, identity) : null;
       const sharedWithMe = !!(sharing && (sharing.mine || (sharing.with || []).some(w => w.me)));
       if (!sharedWithMe && !projectVisible(identity, project)) return null;
+      const areaRel = areasLib.normalizeAreaRel(area || '') || (cwd ? areaOfCwdIn(project, cwd) : '') || '';
+      const areaDocs = [];
       const docs = [];
       const sections = [];
       const sources = [];
+      if (areaRel) {
+        for (const kind of MEMORY_DOC_KINDS) {
+          try {
+            const doc = await areaMemoryDocument(project, areaRel, kind);
+            const txt = String(doc && doc.text || '').trim();
+            if (txt) {
+              areaDocs.push({ kind, text: txt, path: doc.path || null });
+              sections.push(`## area ${kind} (${areaRel})\n${txt}`);
+              if (doc.path) sources.push(doc.path);
+            }
+          } catch {}
+        }
+      }
       for (const kind of MEMORY_DOC_KINDS) {
         try {
           const doc = await projectMemoryDocument(project, kind);
@@ -30695,9 +35321,65 @@ function getV2Bridge() {
           }
         } catch {}
       }
-      if (!docs.length) return null;
-      return { projectName: project, docs, sections, sources };
+      if (!areaDocs.length && !docs.length) return null;
+      return { projectName: project, areaName: areaRel || null, areaDocs, docs, sections, sources };
     },
+    resolveWorkspaceContext: async (identity, cwd) => {
+      const p = principalFor(identity);
+      const userHome = (p && p.walls && p.walls.account && p.walls.account.home) || (p && p.account && p.account.home) || os.homedir();
+      const rawCwd = String(cwd || '').trim();
+      const expandedCwd = rawCwd === '~' ? userHome : rawCwd.startsWith('~/') ? path.join(userHome, rawCwd.slice(2)) : rawCwd;
+      const absCwd = expandedCwd ? path.resolve(expandedCwd) : '';
+      if (absCwd) assertPathAccess(identity, absCwd, 'see');
+      const rawProj = absCwd ? projectNameOf(absCwd, '') : '';
+      const project = rawProj && rawProj !== '?' && rawProj !== LOOSE_PROJECT ? canonicalProjectName(rawProj) : '';
+      const declared = project ? declaredAreasFor(project) : {};
+      const area = project && absCwd ? (areaOfCwdIn(project, absCwd, declared) || '') : '';
+      const areas = Object.entries(declared).map(([rel, rec]) => ({
+        rel,
+        title: (rec && rec.title) || null,
+        paths: areasLib.areaPathsOf(rel, rec),
+      }));
+      const pathActor = absCwd ? actorForPath(absCwd) : actorOf(identity);
+      const repoRoot = absCwd ? (await pathActor.op('git.findRoot', absCwd).catch(() => null)) || '' : '';
+      let branch = null;
+      let mainRoot = repoRoot;
+      let repoId = '';
+      if (repoRoot) {
+        const repoActor = actorForPath(repoRoot);
+        try { ({ branch } = await repoActor.op('git.readHead', repoRoot)); } catch {}
+        try {
+          const cd = await repoActor.op('git.commonDir', repoRoot);
+          if (cd && path.basename(cd) === '.git') mainRoot = path.resolve(path.dirname(cd));
+          if (cd) repoId = crypto.createHash('sha256').update(cd).digest('hex').slice(0, 12);
+        } catch {}
+      }
+      let worktrees = [];
+      let worktreeBaseDir = '';
+      if (mainRoot || project) {
+        try {
+          const wt = await repoWorktreesResponse(identity, { project, root: mainRoot || '' });
+          worktrees = wt.worktrees || [];
+          worktreeBaseDir = wt.worktreeBaseDir || '';
+          if (!mainRoot && wt.repoRoot) mainRoot = wt.repoRoot;
+        } catch {}
+      }
+      const meta = project ? projectMetaFor(project) : null;
+      return {
+        cwd: absCwd,
+        project,
+        projectRoot: (meta && meta.cwd) || '',
+        area,
+        areas,
+        repoRoot,
+        mainRoot,
+        repoId,
+        branch,
+        worktrees,
+        worktreeBaseDir,
+      };
+    },
+    createRepoWorktree: (identity, body) => createRepoWorktree(identity, body),
     listPromptModes,
     getPlanLimits: async identity => {
       try {
@@ -30710,7 +35392,33 @@ function getV2Bridge() {
     observePlanUsage: (identity, info) => {
       try {
         const acct = principalAccount(principalFor(identity)) || '';
-        planLimits.used(acct, { harness: info.agentId === 'pi' ? '' : info.agentId, provider: info.modelId || '' });
+        const isPi = info.agentId === 'pi';
+        const rawModel = String(info.modelId || '');
+        const piProvider = isPi && rawModel.includes('/') ? rawModel.split('/')[0] : '';
+        planLimits.used(acct, {
+          harness: isPi ? '' : info.agentId,
+          provider: isPi ? piProvider : '',
+          claudeAccount: info.agentId === 'claude' ? (info.accountId || 'default') : '',
+          accountId: info.accountId || 'default',
+        });
+      } catch {}
+    },
+    observePlanEvent: (identity, info) => {
+      try {
+        const acct = principalAccount(principalFor(identity)) || '';
+        const isPi = info.agentId === 'pi';
+        const rawModel = String(info.modelId || '');
+        const piProvider = isPi && rawModel.includes('/') ? rawModel.split('/')[0] : '';
+        planLimits.observe(acct, {
+          harness: isPi ? '' : info.agentId,
+          provider: isPi ? piProvider : '',
+          claudeAccount: info.agentId === 'claude' ? (info.accountId || 'default') : '',
+          accountId: info.accountId || 'default',
+          model: rawModel,
+          ...(info.claudeEvent ? { claudeEvent: info.claudeEvent } : {}),
+          ...(info.codexLimits ? { codexLimits: info.codexLimits } : {}),
+          ...(info.error ? { error: info.error } : {}),
+        });
       } catch {}
     },
     resolveV1Session: async (identity, v1Key) => {
@@ -30804,7 +35512,9 @@ function getV2Bridge() {
       if (!profile || !profile.program) throw Object.assign(new Error('No embedded terminal profile for ' + agentId), { status: 400 });
       const refusal = liveTerminalRefusal(identity, agentId);
       if (refusal) throw Object.assign(new Error(refusal), { status: 403 });
-      const cwd = conv.cwd || process.env.HOME || '/';
+      const p = principalFor(identity);
+      const userHome = (p && p.walls && p.walls.account && p.walls.account.home) || (p && p.account && p.account.home) || os.homedir();
+      const cwd = conv.cwd || userHome || '/';
       const temp = 'live:v2-' + conv.id + '-' + crypto.randomBytes(4).toString('hex');
       const sid = nativeSessionId || lt.newSessionId(agentId);
       const isNew = !nativeSessionId;
@@ -30826,7 +35536,7 @@ function getV2Bridge() {
       }
       return { ok: true, key: temp, harness: agentId, sessionId: sid, sessionPath, name: profile.name || agentId, resumed: !isNew };
     },
-    onConversationSynced: (convId, snap) => syncV2ConversationToIndex(convId, snap),
+    onConversationSynced: (convId, snap, opts) => syncV2ConversationToIndex(convId, snap, opts),
     onConversationDeleted: convId => removeV2ConversationFromIndex(convId),
     onRunStateChange: (identity, info) => handleV2RunStateChange(identity, info),
     log: msg => console.error(msg),
@@ -30848,6 +35558,7 @@ async function shutdownGracefully() {
   clearInterval(delegationTimer);
   clearInterval(recoveryTimer);
   delegationCoordinator.stop();
+  try { if (typeof systemsEngine !== 'undefined' && systemsEngine) systemsEngine.stop(); } catch {}
   const hardExit = setTimeout(() => process.exit(0), 8000);
   try {
     const active = [...headlessRuns.values()];
@@ -30869,14 +35580,50 @@ async function shutdownGracefully() {
       captureInterruptedRun(job, job.key);
     }
   } catch {}
+  try { if (artifactGalleryInst) { await artifactGalleryInst.thumbs.close(); artifactGalleryInst.idx.close(); } } catch {}
   try { if (v2BridgeInstance) await v2BridgeInstance.shutdown(); } catch {}
   try { stopAllEngineSessions(); } catch {}
   saveAgentRunsNow();
+  // Flush debounced sidebar marks, project assignments, and index cache so
+  // actions taken in the last second before a restart are never silently lost.
+  await Promise.race([
+    Promise.allSettled([flushAgentReadSaves(), flushConversationProjectsSave(), flushIndexSave()]),
+    sleep(2000),
+  ]);
   await sharedSaves;
+  // Close SQLite workers and stores cleanly (with WAL checkpoint) so restarts
+  // never leave malformed FTS5 tables requiring 80s rebuilds on next boot.
+  try { if (searchService) await searchService.close(); } catch {}
+  try { if (searchIdx) searchIdx.close(); } catch {}
+  try { if (usageIdx) usageIdx.close(); } catch {}
+  try { if (fileLedger) fileLedger.close(); } catch {}
+  try { if (fileArchive) fileArchive.close(); } catch {}
+  try { if (checkpointStore) checkpointStore.close(); } catch {}
   clearTimeout(hardExit);
   process.exit(0);
 }
 process.on('SIGTERM', () => { shutdownGracefully(); });
+
+// Lightweight event-loop stall watchdog: surfaces any future synchronous
+// main-thread block (>400 ms) in journal logs before it degrades UI responsiveness.
+if (process.env.CHATTERING_EVENT_LOOP_WATCHDOG !== '0') {
+  try {
+    const { monitorEventLoopDelay } = require('node:perf_hooks');
+    const elMonitor = monitorEventLoopDelay({ resolution: 20 });
+    elMonitor.enable();
+    let lastStallLogAt = 0;
+    const elTimer = setInterval(() => {
+      const maxMs = Math.round(elMonitor.max / 1e6);
+      const p99Ms = Math.round(elMonitor.percentile(99) / 1e6);
+      elMonitor.reset();
+      if (maxMs >= 400 && Date.now() - lastStallLogAt >= 30000) {
+        lastStallLogAt = Date.now();
+        console.warn(`[perf] event-loop stall: max=${maxMs}ms p99=${p99Ms}ms`);
+      }
+    }, 5000);
+    if (elTimer.unref) elTimer.unref();
+  } catch {}
+}
 
 // ---- restart to use what is on disk (design/107) ----
 // The code this process runs against the code on disk (app-update.js),
@@ -31007,7 +35754,11 @@ const { acceptWebSocket, refuseUpgrade } = require('./wsserver.js');
 // file is read and replaced by the requester's actor, including loose notes
 // in a separate account. Neither the path nor author can change on a socket.
 const inkLiveLib = require('./ink-live.js');
-const inkLive = inkLiveLib.createInkLive({ log: message => console.error('[ink]', message) });
+const inkDrawing = require('./ink-drawing.js');
+const inkLive = inkLiveLib.createInkLive({
+  log: message => console.error('[ink]', message),
+  drawings: inkDrawing.createDrawings({ store: inkDrawing.undoStore(path.join(DATA_DIR, 'ink-undo.sqlite')) }),
+});
 async function readInk(actor, abs, known = null) {
   const stat = await actor.io.stat(abs);
   if (!stat.isFile() || stat.size > inkNotes.INK_EDIT_MAX || await actor.io.realpath(abs) !== abs) throw new Error('Not an editable ink file');
@@ -31031,13 +35782,156 @@ async function inkPeer(req, identity, named, client, created) {
     const current = wallsFor(usersLib.identify({ roster, installToken: LAN_TOKEN, ...proof }));
     if (!current || current.user.id !== identity.user.id || viewerAccount(current) !== actor.account || !canDo(current, write ? 'act' : 'see', target)) throw Object.assign(new Error('No longer shared'), { status: 403 });
   };
-  return { path: abs, key: abs + '\0' + identity.user.id + '\0' + client, created, writable, check,
+  return { path: abs, person: identity.user.id, key: abs + '\0' + identity.user.id + '\0' + client, created, writable, check,
     read: known => readInk(actor, abs, known),
     readable: () => reachable(identity, abs),
-    write: (text, baseSha) => requestContext.run({ identity }, async () => {
+    write: (text, baseSha, source) => requestContext.run({ identity }, async () => {
       const oldText = await actor.op('notes.save', abs, text, baseSha);
-      return recordFileSave(abs, { text, project, input: 'pen' }, identity.user, { oldText, oldState: 'present', sha: sha256Hex(text) });
+      return recordFileSave(abs, { text, project, input: 'pen' }, identity.user, { oldText, oldState: 'present', sha: sha256Hex(text), drawing: source === 'drawing' });
     }) };
+}
+function indexInkNoteInSearch(identity, absPath, note, sha) {
+  if (!searchIdx || !note || !absPath) return;
+  try {
+    const ownerId = (identity && identity.user && identity.user.id) || (usersLib.ownerOf(roster) || {}).id || 'owner';
+    const text = inkSemantics.extractNoteText(note);
+    const project = projectOfPath(absPath) || null;
+    if (searchIdx.putInkNote(ownerId, absPath, { title: note.title || '', text, project, updatedAt: Date.now(), sig: sha || '' })) {
+      scheduleSemanticSync(3000);
+    }
+  } catch {}
+}
+async function recognizeInkViaOcrUrl(url, { imageBase64, mimeType, system, input }) {
+  const cleanUrl = String(url || '').trim();
+  if (!cleanUrl) return null;
+  // Support OpenAI-compatible multimodal /chat/completions endpoints AND raw PNG /recognize bridges (e.g. inktype-ocr).
+  if (/\/chat\/completions\/?$/i.test(cleanUrl)) {
+    const model = String(process.env.CHATTERING_INK_OCR_MODEL || appSettings.inkOcrModel || 'default');
+    const headers = { 'Content-Type': 'application/json' };
+    if (process.env.CHATTERING_INK_OCR_KEY) headers.Authorization = 'Bearer ' + process.env.CHATTERING_INK_OCR_KEY;
+    const r = await fetch(cleanUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 2048,
+        messages: [
+          { role: 'system', content: system },
+          {
+            role: 'user',
+            content: [
+              { type: 'image_url', image_url: { url: `data:${mimeType};base64,${imageBase64}` } },
+              { type: 'text', text: input },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!r.ok) throw Object.assign(new Error(`OCR endpoint returned HTTP ${r.status}`), { status: 502 });
+    const data = await r.json();
+    const raw = String(data?.choices?.[0]?.message?.content || '').trim();
+    return { raw, engine: 'ocr-chat', model: String(data?.model || model) };
+  }
+  const pngBuf = Buffer.from(imageBase64, 'base64');
+  const r = await fetch(cleanUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': mimeType },
+    body: pngBuf,
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!r.ok) throw Object.assign(new Error(`OCR endpoint returned HTTP ${r.status}`), { status: 502 });
+  const raw = (await r.text()).trim();
+  return { raw, engine: 'ocr-http', model: cleanUrl };
+}
+function resolveInkVisionTarget(principal, explicitModel) {
+  const runAs = principalAccount(principal) ? principal : null;
+  if (explicitModel && typeof explicitModel === 'object' && settingsLib.targetHasModel(explicitModel)) {
+    const h = settingsLib.normalizeHarness(explicitModel.harness);
+    return {
+      harness: h === 'agy' ? 'pi' : h,
+      account: explicitModel.account || 'default',
+      provider: h === 'pi' ? (explicitModel.provider || '') : '',
+      model: explicitModel.model || '',
+      thinking: explicitModel.thinking || 'low',
+    };
+  }
+  const own = runAs
+    ? personModelPick(runAs)
+    : (!appSettings.usePiDefault && appSettings.model
+        ? { harness: settingsLib.normalizeHarness(appSettings.harness), account: appSettings.account || 'default', provider: appSettings.provider || '', model: appSettings.model, thinking: appSettings.thinking || 'low' }
+        : null);
+  if (own && own.harness && own.harness !== 'agy') {
+    return {
+      harness: own.harness,
+      account: own.account || 'default',
+      provider: own.harness === 'pi' ? (own.provider || '') : '',
+      model: own.model || '',
+      thinking: 'low',
+    };
+  }
+  // Fallback to this account's Pi default (supports inline @image files natively).
+  return { harness: 'pi', account: 'default', provider: '', model: '', thinking: 'low' };
+}
+async function inkReadResponse(req, body, identity) {
+  const peer = await inkPeer(req, identity, body.path, crypto.randomUUID(), body.created);
+  const page = Number.isInteger(body.page) && body.page >= 0 ? body.page : 0;
+  const mode = body.mode === 'selection' || (Array.isArray(body.strokeKeys) && body.strokeKeys.length) || Array.isArray(body.box) ? 'selection' : 'page';
+  const wantSave = body.save !== false && mode === 'page';
+  if (wantSave && !peer.writable) throw Object.assign(new Error('Read-only note'), { status: 403 });
+  const source = await peer.read();
+  const note = inkFormat.parse(source.text);
+  if (note.format !== inkFormat.FORMAT) throw Object.assign(new Error('Unknown ink format'), { status: 409 });
+
+  const principal = principalFor(identity);
+  const runAs = principalAccount(principal) ? principal : null;
+  const ocrUrl = String(process.env.CHATTERING_INK_OCR_URL || appSettings.inkOcrUrl || '').trim();
+
+  const recognize = async ({ imageBase64, mimeType, system, input }) => {
+    if (ocrUrl) {
+      return recognizeInkViaOcrUrl(ocrUrl, { imageBase64, mimeType, system, input });
+    }
+    const target = resolveInkVisionTarget(principal, body.model);
+    const health = runAs ? personModelHealth(runAs.walls.account.name) : memoryModelHealth;
+    const msg = await execHarnessTurn({
+      target,
+      system,
+      input,
+      images: [{ mimeType, data: imageBase64 }],
+      runAs,
+      health,
+      automatic: false,
+      ctx: { purpose: 'ink-read', thinking: target.thinking || 'low', timeoutMs: 120000, person: identity && identity.user ? identity.user.id : undefined },
+    });
+    const raw = (msg && Array.isArray(msg.content) ? msg.content : [])
+      .filter(c => c && c.type === 'text')
+      .map(c => c.text || '')
+      .join('')
+      .trim();
+    const modelName = [msg.provider, msg.model].filter(Boolean).join('/') || settingsLib.targetLabel(target, target.harness);
+    return { raw, engine: target.harness, model: modelName };
+  };
+
+  const result = await inkReader.readNotePage(note, page, {
+    mode,
+    strokeKeys: Array.isArray(body.strokeKeys) ? body.strokeKeys : undefined,
+    box: Array.isArray(body.box) ? body.box : undefined,
+    recognize,
+  });
+
+  let saved = null;
+  if (wantSave) {
+    saved = await inkLive.updatePageMeta(peer, page, { text: result.text, semantics: result.semantics });
+    indexInkNoteInSearch(identity, peer.path, saved.note, saved.sha);
+  }
+  return {
+    ok: true,
+    ...result,
+    saved: !!saved,
+    fresh: true,
+    sha: saved ? saved.sha : source.sha,
+  };
 }
 async function inkUpgrade(req, socket, head, u, identity) {
   if (req.headers.origin && identity.via !== 'bearer') {
@@ -31279,7 +36173,7 @@ const SHARE_STATIC = {
   'mermaid.js': { file: 'vendor/mermaid.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
   'viewer.js': { file: 'share-page/viewer.js', type: 'text/javascript; charset=utf-8' },
   'viewer.css': { file: 'share-page/viewer.css', type: 'text/css; charset=utf-8' },
-  'mrmd.js': { file: 'vendor/mrmd-document/0.26.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
+  'mrmd.js': { file: 'vendor/mrmd-document/0.28.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
 };
 const shareStaticCache = new Map();
 function shareStaticFile(name) {
@@ -32080,7 +36974,7 @@ function upgradeRequestInner(req, socket, head) {
   if (u.pathname.startsWith('/api/collab/')) return collabUpgrade(req, socket, head).catch(() => { try { socket.destroy(); } catch {} });
   if (u.pathname === '/api/ink/live') return inkUpgrade(req, socket, head, u, identity).catch(() => socket.destroy());
   if (u.pathname === '/api/v2/ws') return getV2Bridge().handleUpgrade(req, socket, head, identity);
-  if (u.pathname === '/api/voice/listen') return voiceListenUpgrade(req, socket, head);
+  if (u.pathname === '/api/voice/listen') { noteChatteringVoice(identity, socket); return voiceListenUpgrade(req, socket, head); }
   if (u.pathname === '/api/live-terminal/ws') {
     const lt = liveTerminals(), key = u.searchParams.get('id') || '';
     // A new conversation is in its hub before its file exists: under a
@@ -32093,6 +36987,7 @@ function upgradeRequestInner(req, socket, head) {
     if (conn) lt.attach(lt.sessions.has(key) ? key : real, conn, { name: identity.user.name || 'a page', watchOnly: liveWatchOnly(identity, index[real] ? real : null, pend) });
     return;
   }
+  noteChatteringVoice(identity, socket);
   return speechStreamUpgrade(req, socket, head);
 }
 server.on('upgrade', upgradeRequest);
@@ -32108,6 +37003,9 @@ server.on('error', e => {
 });
 
 let recoveryReady = false;
+if (!NO_WATCH && process.env.CHATTERING_NO_SYNC !== '1' && process.env.CHATTERING_DISABLE_SYSTEMS !== '1') {
+  try { systemsEngine.start(); } catch {}
+}
 const recoveryTimer = setInterval(() => {
   if (recoveryReady && !shuttingDown && process.env.CHATTERING_DISABLE_NETWORK_RECOVERY !== '1') agentRecovery.tick().catch(e => console.error('[agent recovery]', e.message));
 }, 15000);
@@ -32207,22 +37105,22 @@ applyLanMode(lanWanted(), () => {
   }
   // The server upgrades the history store before any Pi worker opens it.
   try { checkpoints(); } catch (e) { console.error('Saved file history unavailable:', e.message); }
+  // Reconcile unified v2 conversations immediately and incrementally (in parallel
+  // with fullScan and account probing) so v2 entries are fresh from T+0 with zero
+  // blackout window and zero multi-second event-loop freeze.
+  const v2BootReady = reconcileV2Index().catch(e => console.error('[v2] boot sync:', e.message));
   // People's own accounts get ready while the scan runs; runs interrupted
   // by the restart resume as their owners, so they wait for it (briefly).
   const accountsReady = accountManager.refreshAll(roster.users).catch(e => console.error('[accounts] boot:', e.message));
   fullScan().then(async () => {
     convertArtifactFolders();
     await Promise.race([accountsReady, sleep(20000)]);
+    await v2BootReady;
     try {
       const b = getV2Bridge();
-      b.syncAllToV1();
-      // Purge stale `source === 'v2'` index entries deleted/archived while offline.
-      for (const k of Object.keys(index)) {
-        if (!k.startsWith('v2:')) continue;
-        const c = b.notebook.getConversation(k.slice(3));
-        if (!c || c.archived) dropIndexed(k);
-      }
-    } catch (e) { console.error('[v2] boot sync:', e.message); }
+      linkV2NativeKeys(b);
+      reconcileV2AgentReadMarks(b);
+    } catch (e) { console.error('[v2] boot link:', e.message); }
     restoreInterruptedRuns();
     recoverLiveTerminals();
     watch(); watchNotes();
@@ -32230,7 +37128,6 @@ applyLanMode(lanWanted(), () => {
     startDelegationMonitor();
     sweepOrphanFanouts();
     refreshProjectFolds().catch(() => {})
-      .then(() => { try { getV2Bridge().syncAllToV1(); } catch {} })
       .then(() => syncSearchIndex())
       .then(() => scheduleSemanticSync(2000))
       .then(() => backfillFileLedger().catch(e => console.error('file ledger backfill', e.message)));

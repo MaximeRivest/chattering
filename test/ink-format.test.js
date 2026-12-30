@@ -137,6 +137,37 @@ test('settling a line drops jitter, follows the pen, and ends where it lifted', 
   assert.ok(F.settle(still).length / 3 <= 2);
 });
 
+test('settling is zero-phase symmetric and preserves sharp hairpin peaks without spline overshoot', () => {
+  // Reversing a smooth arch produces the same settled curve (zero directional lag).
+  const arch = [];
+  for (let i = 0; i <= 60; i++) {
+    const t = i / 60;
+    arch.push(t * 60, -24 * Math.sin(t * Math.PI), 0.3 + 0.5 * Math.sin(t * Math.PI));
+  }
+  const rev = [];
+  for (let i = arch.length - 3; i >= 0; i -= 3) rev.push(arch[i], arch[i + 1], arch[i + 2]);
+  const fwd = F.settle(arch, { follow: 0.45, tolerance: 0 });
+  const bwd = F.settle(rev, { follow: 0.45, tolerance: 0 });
+  assert.equal(fwd.length, bwd.length);
+  for (let i = 0; i < fwd.length; i += 3) {
+    const j = bwd.length - 3 - i;
+    assert.ok(Math.abs(fwd[i] - bwd[j]) < 1e-6, `x symmetric at ${i}`);
+    assert.ok(Math.abs(fwd[i + 1] - bwd[j + 1]) < 1e-6, `y symmetric at ${i}`);
+    assert.ok(Math.abs(fwd[i + 2] - bwd[j + 2]) < 1e-6, `p symmetric at ${i}`);
+  }
+  // A 180° hairpin reversal (top of h / t / i) keeps its true apex instead of clipping inward.
+  const hairpin = [];
+  for (let i = 0; i <= 25; i++) hairpin.push(0, 25 - i, 0.5);
+  for (let i = 1; i <= 25; i++) hairpin.push(i * 0.12, i, 0.5);
+  const settled = F.settle(hairpin, { follow: 0.45 });
+  const minY = Math.min(...settled.filter((_, i) => i % 3 === 1));
+  assert.ok(minY < 0.05, 'hairpin apex preserved: ' + minY);
+  // Centripetal Catmull-Rom does not overshoot on uneven long-short-long hairpin chords.
+  const dense = F.densify([0, 30, 0.5, 0, 1, 0.5, 1, 0, 0.5, 2, 1, 0.5, 2, 30, 0.5], 1.5);
+  const denseMinY = Math.min(...dense.filter((_, i) => i % 3 === 1));
+  assert.ok(denseMinY >= -0.35, 'no uniform-spline hairpin overshoot: ' + denseMinY);
+});
+
 test('a stroke is drawn as discs and bands, tapered at the ends, wider when pressed', () => {
   assert.match(F.outline({ pts: [10, 10, 0.5], w: 2 }), /^M11\.55 10M8\.45 10a1\.55 1\.55 0 1 1 3\.11 0a1\.55 1\.55 0 1 1 -3\.11 0Z$/, 'a tap is a dot wider than the line');
   const line = { pts: [0, 0, 0.5, 100, 0, 0.5], w: 4 };
@@ -266,4 +297,27 @@ test('a file with a text layer from elsewhere keeps what is not a typed block', 
   const note = F.parse(svg);
   assert.equal(note.pages[0].texts[0].text, 'plain');
   assert.equal(note.pages[0].extra[0].tag, 'rect', 'kept, in the extra layer');
+});
+
+test('infinite canvas layout serializes unbounded coordinates with tight viewBox and round-trips cleanly', () => {
+  const note = F.empty({ layout: 'canvas', paper: 'grid', title: 'Board' });
+  assert.equal(note.layout, 'canvas');
+  note.pages[0].strokes.push({ pts: [-420, -180, 0.5, -300, -120, 0.6], w: 3, t0: 1000, dur: 40, color: '' });
+  note.pages[0].strokes.push({ pts: [1600, 900, 0.5, 1750, 940, 0.7], w: 3, t0: 2000, dur: 50, color: '#1f5fbf' });
+  const svg = F.serialize(note);
+  assert.match(svg, /data-layout="canvas"/);
+  assert.match(svg, /viewBox="-504 -264 /);
+  const back = F.parse(svg);
+  assert.equal(back.layout, 'canvas');
+  assert.equal(back.pages.length, 1);
+  assert.equal(back.pages[0].strokes.length, 2);
+  assert.equal(back.pages[0].strokes[0].pts[0], -420);
+  assert.equal(back.pages[0].strokes[0].pts[1], -180);
+  assert.equal(back.pages[0].strokes[1].pts[0], 1600);
+  // Unbounded baseline works for negative and far-positive y on canvas.
+  assert.ok(F.baselineAt('lines', -200, { unbounded: true }) < -150);
+  assert.ok(F.baselineAt('lines', 5000, { unbounded: true }) > 4950);
+  // Merge preserves canvas layout.
+  const merged = F.merge(note, back, F.parse(svg));
+  assert.equal(merged.layout, 'canvas');
 });

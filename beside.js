@@ -38,7 +38,7 @@
   // can be large, and its conversation shows it again.
   const LASTING = new Set(['files', 'document', 'file', 'folder', 'lists', 'change', 'reading']);
   // What the app reads without an editor (file-media.js serves these).
-  const MEDIA = /\.(pdf|png|jpe?g|gif|webp|avif|bmp|ico|mp4|m4v|webm|ogv|mov)$/i;
+  const MEDIA = /\.(pdf|png|jpe?g|gif|webp|avif|bmp|ico|mp4|m4v|webm|ogv|mov|wav|mp3|ogg|oga|opus|m4a|aac|flac|weba)$/i;
   const NAVIGATORS = new Set(['folder', 'lists']);
   const LIST_NAMES = { made: 'Made', files: 'Files', artifacts: 'Artifacts', programs: 'Programs' };
 
@@ -88,13 +88,14 @@
     }
   }
   const isFile = spec => !!spec && (spec.kind === 'document' || spec.kind === 'file');
-  const GLYPH = { pdf: '▯', image: '◩', video: '▷', md: '¶', ink: '✎', code: '‹›' };
+  const GLYPH = { pdf: '▯', image: '◩', video: '▷', audio: '♪', md: '¶', ink: '✎', code: '‹›' };
   function fileGlyph(path) {
     const p = String(path || '');
     if (/\.ink\.svg$/i.test(p)) return GLYPH.ink;
     if (/\.pdf$/i.test(p)) return GLYPH.pdf;
     if (/\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i.test(p)) return GLYPH.image;
     if (/\.(mp4|m4v|webm|ogv|mov)$/i.test(p)) return GLYPH.video;
+    if (/\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|weba)$/i.test(p)) return GLYPH.audio;
     if (/\.(md|markdown|mdx|qmd|rmd)$/i.test(p)) return GLYPH.md;
     return GLYPH.code;
   }
@@ -115,6 +116,7 @@
       case 'media': return ['▣', spec.title || 'Picture'];
       case 'context': return ['@', 'Context'];
       case 'reading': return ['❐', spec.title || 'Reading'];
+      case 'meetings': return ['🎙', spec.title || 'Meeting'];
       default: return ['◧', spec.title || 'Beside'];
     }
   }
@@ -152,6 +154,7 @@
     if (vk === 'file' && typeof fileWs !== 'undefined' && fileWs && fileWs.placement !== 'beside') return 'file:' + fileWs.path;
     // An item of the reading list (design/111): a note about it follows it.
     if (vk === 'reading') return 'reading:' + (window.ReadingUI ? ReadingUI.currentId() : '');
+    if (vk === 'meetings') return 'meetings:' + (window.MeetingsUI ? MeetingsUI.currentId() : '');
     // Settings opens over the page: the place stays the one under it.
     if (vk === 'settings') return place || 'home';
     return vk || 'home';

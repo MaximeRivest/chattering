@@ -11,9 +11,10 @@ test('work-first panel, visible timeline tools, quiet jobs and Back to the work 
   fs.writeFileSync(path.join(fixture, 'second.jsonl'), fs.readFileSync(path.join(fixture, 'media.jsonl'), 'utf8').replace('"id":"media"', '"id":"second"'));
   assert.equal((await fetch(base + '/api/rescan', { method: 'POST', headers: auth })).status, 200); await ev(`load()`);
   await until(`sessions.length >= 2 && nav.current() && $('projSort').children.length`);
-  // One top row: machine, Gantt, then the project control; Agents is the
-  // only left panel (design/51, 59). No icon rail.
-  assert.deepEqual(await ev(`[...document.querySelectorAll('.side-project-row button')].map(b=>b.id)`), ['railMachine', 'sideHome', 'sideReading', 'sideProject', 'sideProjectMore']);
+  // One pure top row (design/119): Home, Project pill, and Search; machine
+  // lives legibly in the footer; Spaces dock folds underneath. No icon rail.
+  assert.deepEqual(await ev(`[...document.querySelectorAll('.side-project-row button')].map(b=>b.id)`), ['sideHome', 'sideProject', 'sideProjectMore', 'sideSearch']);
+  assert.equal(await ev(`!!$('railMachine').closest('#sideFootSlot')`), true, 'machine pill sits cleanly in the sidebar footer');
   assert.equal(await ev(`!document.querySelector('#sideRail,.rail-primary,[data-rail]')`), true, 'no icon rail');
   assert.equal(await ev(`sidePanel()`), 'inbox');
   // Sorting and the compact camera controls share one quiet toolbar.

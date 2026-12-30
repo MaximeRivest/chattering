@@ -34,24 +34,25 @@ class FileArchive {
     return (p('page_count') - p('freelist_count')) * p('page_size');
   }
   // Oldest first, like saved checkpoints (design/81): above 80% of the
-  // budget, remove the oldest quarter of what may go until below 60%. Kept:
-  // the last day, each file's newest version, and versions a review with a
-  // person's work points at (`protect`).
+  // budget, remove the oldest quarter of what may go until below 60%.
+  // Tier 1 keeps the last day, each file's newest version, and versions a
+  // review with a person's work points at (`protect`).
+  // Tier 2 (only if Tier 1 is exhausted and usage is still above 60%, e.g.
+  // tens of thousands of single-version passive filesystem observations):
+  // prunes the oldest unpinned non-human observations older than keepMs while
+  // still keeping human-authored saves, pinned versions, and the last day.
   async retain({ now = Date.now(), keepMs = 24 * 3600000, protect = new Set(), high = 0.8, low = 0.6 } = {}) {
-    const report = { removed: 0, before: null, protectedOverBudget: false };
+    const report = { removed: 0, passivePruned: 0, before: null, protectedOverBudget: false };
     if (this.used() < this.budget * high) return report;
-    for (let round = 0; round < 16 && this.used() > this.budget * low; round++) {
-      const newest = new Set(this.db.prepare('SELECT MAX(id) AS id FROM archive_versions GROUP BY path').all().map(r => r.id));
-      const candidates = this.db.prepare('SELECT id, ts FROM archive_versions WHERE ts<? ORDER BY ts, id').all(now - keepMs).filter(r => !newest.has(r.id) && !protect.has(r.id));
-      if (!candidates.length) { report.protectedOverBudget = true; break; }
-      const cutoff = candidates[Math.max(0, Math.ceil(candidates.length / 4) - 1)].ts, chosen = candidates.filter(r => r.ts <= cutoff);
-      for (let i = 0; i < chosen.length; i += 1000) {
+    const dropBatch = async (chosen, cutoff) => {
+      const tomb = this.db.prepare('INSERT OR REPLACE INTO archive_removed VALUES (?, ?)');
+      const sha = this.db.prepare('SELECT sha FROM archive_versions WHERE id=?');
+      const drop = this.db.prepare('DELETE FROM archive_versions WHERE id=?');
+      const orphan = this.db.prepare('DELETE FROM archive_blobs WHERE sha=? AND NOT EXISTS (SELECT 1 FROM archive_versions WHERE sha=?)');
+      for (let i = 0; i < chosen.length; i += 500) {
         this.db.exec('BEGIN IMMEDIATE');
         try {
-          const tomb = this.db.prepare('INSERT OR REPLACE INTO archive_removed VALUES (?, ?)');
-          const sha = this.db.prepare('SELECT sha FROM archive_versions WHERE id=?'), drop = this.db.prepare('DELETE FROM archive_versions WHERE id=?');
-          const orphan = this.db.prepare('DELETE FROM archive_blobs WHERE sha=? AND NOT EXISTS (SELECT 1 FROM archive_versions WHERE sha=?)');
-          for (const { id } of chosen.slice(i, i + 1000)) {
+          for (const { id } of chosen.slice(i, i + 500)) {
             const s = sha.get(id)?.sha; tomb.run(id, cutoff + 1); drop.run(id);
             if (s) orphan.run(s, s);
           }
@@ -60,6 +61,24 @@ class FileArchive {
         await new Promise(r => setImmediate(r));
       }
       report.removed += chosen.length; report.before = cutoff + 1;
+    };
+    for (let round = 0; round < 16 && this.used() > this.budget * low; round++) {
+      const newest = new Set(this.db.prepare('SELECT MAX(id) AS id FROM archive_versions GROUP BY path').all().map(r => r.id));
+      const candidates = this.db.prepare('SELECT id, ts FROM archive_versions WHERE ts<? ORDER BY ts, id').all(now - keepMs).filter(r => !newest.has(r.id) && !protect.has(r.id));
+      if (!candidates.length) break;
+      const cutoff = candidates[Math.max(0, Math.ceil(candidates.length / 4) - 1)].ts, chosen = candidates.filter(r => r.ts <= cutoff);
+      await dropBatch(chosen, cutoff);
+    }
+    if (this.used() > this.budget * low) {
+      for (let round = 0; round < 16 && this.used() > this.budget * low; round++) {
+        const candidates = this.db.prepare("SELECT id, ts FROM archive_versions WHERE ts<? AND actor != 'human' ORDER BY ts, id")
+          .all(now - keepMs).filter(r => !protect.has(r.id));
+        if (!candidates.length) { report.protectedOverBudget = true; break; }
+        const cutoff = candidates[Math.max(0, Math.ceil(candidates.length / 4) - 1)].ts, chosen = candidates.filter(r => r.ts <= cutoff);
+        await dropBatch(chosen, cutoff);
+        report.passivePruned += chosen.length;
+      }
+      if (this.used() > this.budget * low) report.protectedOverBudget = true;
     }
     await this.shrink();
     if (this.used() + 8192 <= this.budget) this.error = null;
@@ -128,6 +147,6 @@ class FileArchive {
     const row = this.db.prepare('SELECT before_id, after_id FROM archive_events WHERE event = ? AND path = ?').get(event, path.resolve(file));
     return row ? { fromVersion: row.before_id ? 'saved:' + row.before_id : null, toVersion: row.after_id ? 'saved:' + row.after_id : null } : {};
   }
-  close() { this.db.close(); }
+  close() { try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {} this.db.close(); }
 }
 module.exports = { FileArchive, MAX_FILE_BYTES };

@@ -125,6 +125,7 @@ function askBubbleClose({ refocus = true } = {}) {
   askDrafts.set(b.ws.path, { text: b.ta.value, images: b.images });
   for (const off of b.cleanup) { try { off(); } catch {} }
   b.root.remove();
+  if (typeof syncAgentSpeech === 'function') syncAgentSpeech({ restoreValue: false });
   if (refocus && b.ws.editor) b.ws.editor.focus();
 }
 
@@ -294,7 +295,35 @@ function askBubbleWire(b) {
       onPick: level => { saveAskPrefs({ thinking: level === 'default' ? null : level }); askBubblePaintControls(); ta.focus(); },
     });
   };
-  if (typeof wireAgentSpeech === 'function') wireAgentSpeech(ta, b.mic, askBubbleGrow);
+  if (typeof wireAgentSpeech === 'function') {
+    const filePath = (b.ws && b.ws.path) || '';
+    const fileName = filePath ? filePath.split(/[\\/]/).pop() : 'file';
+    wireAgentSpeech(ta, b.mic, askBubbleGrow, () => ({
+      id: 'ask:' + filePath,
+      kind: 'ask',
+      label: 'Ask · ' + fileName,
+      writeDraft: text => {
+        const prev = askDrafts.get(filePath) || { text: '', images: [] };
+        askDrafts.set(filePath, { ...prev, text: String(text || '') });
+      },
+      focusTarget: async () => {
+        if (askBox && askBox.ws && askBox.ws.path === filePath) {
+          askBox.ta.focus();
+          return;
+        }
+        if (typeof fileWs !== 'undefined' && fileWs && fileWs.path === filePath && typeof askBubbleToggle === 'function') {
+          askBubbleToggle(true);
+          return;
+        }
+        if (filePath && typeof openLiveFile === 'function') {
+          await openLiveFile(filePath);
+          if (typeof askBubbleToggle === 'function' && typeof fileWs !== 'undefined' && fileWs && fileWs.path === filePath) {
+            askBubbleToggle(true);
+          }
+        }
+      },
+    }));
+  }
 
   // The box follows the text it points at: scrolling, resizing, and the
   // selection moving (what goes along is the selection at send time).
@@ -774,6 +803,7 @@ async function askBubbleSend() {
   b.sending = false;
   if (askBox === b) askBubblePaintSend();
   if (!out) return;
+  if (typeof cancelAgentSpeechFor === 'function') cancelAgentSpeechFor('ask:' + (ws.path || ''));
   askDrafts.delete(ws.path);
   if (askBox === b) {
     b.ta.value = '';

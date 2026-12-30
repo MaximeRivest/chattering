@@ -107,9 +107,13 @@ const all = (f, no) => f.get(no) || [];
 const str = v => (Buffer.isBuffer(v) ? v.toString('utf8') : '');
 const msg = v => fields(Buffer.isBuffer(v) ? v : null);
 const num = v => (typeof v === 'number' ? v : 0);
-function isoOf(v) {
+function msOf(v) {
   const t = msg(v), s = num(one(t, 1)), n = num(one(t, 2));
-  return s > 0 ? new Date(s * 1000 + Math.floor(n / 1e6)).toISOString() : null;
+  return s > 0 ? s * 1000 + Math.floor(n / 1e6) : null;
+}
+function isoOf(v) {
+  const ms = msOf(v);
+  return ms != null ? new Date(ms).toISOString() : null;
 }
 function folderOf(uri) {
   if (typeof uri !== 'string' || !uri.startsWith('file:')) return null;
@@ -672,7 +676,7 @@ function parseAgyConversation(absPath, { mtimeMs = null, media = new Map(), incl
         meta.ctx = { used: ctxTok + usage.output, contextTokens: ctxTok, provider: 'agy', model: stepModel, window: stepWin, input: usage.input, cacheRead: usage.cacheRead, output: usage.output, thinking: usage.thinking };
       }
       const thinking = str(one(p, 3));
-      if (thinking.trim()) push({ role: 'thinking', text: cap(thinking, 8000), ...(stepUsage ? { usage: stepUsage } : {}), ...(stepModel ? { model: stepModel } : {}) });
+      if (thinking.trim()) push({ role: 'thinking', text: cap(thinking, 64000), ...(stepUsage ? { usage: stepUsage } : {}), ...(stepModel ? { model: stepModel } : {}) });
       const text = str(one(p, 8)) || str(one(p, 1));
       if (text.trim()) push({ role: 'assistant', text, provider: 'agy', ...(stepModel ? { model: stepModel } : {}), ...(stepUsage ? { usage: stepUsage } : {}) });
       else if (stepUsage && !thinking.trim()) {
@@ -792,8 +796,9 @@ function liveStep(absPath) {
     const startedAt = isoOf(one(md, 1));
     if (planner) {
       const p = msg(one(f, 20));
+      const rawThink = str(one(p, 3));
       const calls = all(p, 7).map(callOf).filter(c => c.name).map(c => { const t = toolMessageOf(c, null, null); return { name: t.name, summary: t.summary || '', text: tail(t.text, 400) }; });
-      step = { idx: Number(r.idx), state, kind: 'model', think: tail(str(one(p, 3)), LIVE_TEXT), text: tail(str(one(p, 8)) || str(one(p, 1)), LIVE_TEXT), calls, startedAt };
+      step = { idx: Number(r.idx), state, kind: 'model', think: tail(rawThink, LIVE_TEXT), thinkFull: rawThink, text: tail(str(one(p, 8)) || str(one(p, 1)), LIVE_TEXT), calls, startedAt };
     } else {
       const call = callOf(one(md, 4));
       if (!call.name) continue;
@@ -812,6 +817,187 @@ function liveStep(absPath) {
     model: (gm && (gm.concreteModel || gm.model)) || null,
     checkpoint,
   };
+}
+
+// Incremental turn step poller for `agy.js` (150ms WAL sideband).
+// Unlike `liveStep()`, which only inspects the single newest unfinished row,
+// `pollTurnDb()` tracks EVERY step created after `afterIdx` plus any earlier
+// still-unfinished `openIndices` (e.g. a backgrounded `run_command`). This
+// bypasses `agy --output-format stream-json`'s strict sequential cursor, which
+// head-of-line blocks all later `step_update` envelopes until an earlier
+// backgrounded task finishes.
+//
+// Performance: first runs a metadata-only query (`idx, step_type, status,
+// length(step_payload)`) and only fetches/decodes `step_payload` BLOBs for rows
+// that are new or whose `(status, len)` changed since `knownMeta`.
+const BG_TASK_STUB_RE = /Tool is running as a background task\b/i;
+function pollTurnDb(absPath, { afterIdx = -1, openIndices = [], knownMeta = null, needGenMeta = false } = {}) {
+  let db;
+  try {
+    db = openDb(absPath);
+    const maxRow = db.prepare('select coalesce(max(idx), -1) as max_idx from steps').get();
+    const maxIdx = maxRow && Number.isFinite(Number(maxRow.max_idx)) ? Number(maxRow.max_idx) : -1;
+    const total = maxIdx + 1;
+
+    const after = Number.isInteger(afterIdx) ? afterIdx : -1;
+    const watch = [...new Set(
+      (Array.isArray(openIndices) ? openIndices : [])
+        .map(Number)
+        .filter(n => Number.isInteger(n) && n >= 0 && n <= after)
+    )].sort((a, b) => a - b);
+
+    const metaSql = watch.length
+      ? `select idx, step_type, status, length(step_payload) as len from steps where idx > ? or idx in (${watch.map(() => '?').join(',')}) order by idx`
+      : 'select idx, step_type, status, length(step_payload) as len from steps where idx > ? order by idx';
+    const rawMeta = db.prepare(metaSql).all(after, ...watch);
+    const metaRows = [];
+    const changedIndices = [];
+    let wantGenMeta = Boolean(needGenMeta);
+
+    for (const r of rawMeta) {
+      const idx = Number(r.idx);
+      const stepType = Number(r.step_type);
+      const status = Number(r.status);
+      const len = Number(r.len || 0);
+      metaRows.push({ idx, stepType, status, len });
+      const prev = knownMeta && typeof knownMeta.get === 'function' ? knownMeta.get(idx) : null;
+      if (!prev || prev.status !== status || prev.len !== len || idx > after) {
+        changedIndices.push(idx);
+        if (stepType === TYPE.PLANNER_RESPONSE || stepType === TYPE.CHECKPOINT) wantGenMeta = true;
+      }
+    }
+
+    if (!changedIndices.length) {
+      return {
+        total,
+        maxIdx,
+        metaRows,
+        steps: [],
+        checkpoints: [],
+        lastUsage: null,
+        model: null,
+        contextWindow: null,
+      };
+    }
+
+    const gm = wantGenMeta ? latestGenMetadataFromDb(db) : null;
+    const contextWindow = (gm && gm.contextWindow) || null;
+    const model = (gm && (gm.concreteModel || gm.model)) || null;
+
+    const payloadRows = db.prepare(
+      `select idx, step_type, status, step_payload from steps where idx in (${changedIndices.map(() => '?').join(',')}) order by idx`
+    ).all(...changedIndices);
+
+    const steps = [];
+    const checkpoints = [];
+    let lastUsage = null;
+
+    for (const r of payloadRows) {
+      const idx = Number(r.idx);
+      const stepType = Number(r.step_type);
+      const status = Number(r.status);
+      const f = fields(r.step_payload ? Buffer.from(r.step_payload) : null);
+      const md = msg(one(f, 5));
+      const unfinishedState = UNFINISHED.get(status) || null;
+      const done = !unfinishedState;
+      const state = unfinishedState
+        || (status === STATUS.ERROR ? 'error'
+          : status === STATUS.CANCELED ? 'canceled'
+            : status === STATUS.INTERRUPTED ? 'interrupted'
+              : 'done');
+      const isError = status === STATUS.ERROR;
+      const createdAtMs = msOf(one(md, 1));
+      const completedAtMs = msOf(one(md, 8));
+
+      if (stepType === TYPE.CHECKPOINT || one(f, 30)) {
+        const cp = parseCheckpoint(f, md);
+        if (cp && done) checkpoints.push({ idx, ...cp });
+        steps.push({ idx, stepType, status, state, done, isError, kind: 'checkpoint', checkpoint: cp, createdAtMs, completedAtMs });
+        continue;
+      }
+      if (stepType === TYPE.USER_INPUT || one(f, 19)) {
+        steps.push({ idx, stepType, status, state, done, isError, kind: 'user', createdAtMs, completedAtMs });
+        continue;
+      }
+      if (stepType === TYPE.SYSTEM_MESSAGE || one(f, 114)) {
+        const text = str(one(msg(one(f, 114)), 1));
+        steps.push({ idx, stepType, status, state, done, isError, kind: 'system', text, createdAtMs, completedAtMs });
+        continue;
+      }
+      if (stepType === TYPE.ERROR_MESSAGE || one(f, 24)) {
+        const error = errorText(one(msg(one(f, 24)), 3));
+        steps.push({ idx, stepType, status, state, done, isError: true, kind: 'error', error, createdAtMs, completedAtMs });
+        continue;
+      }
+      if (stepType === TYPE.PLANNER_RESPONSE || one(f, 20)) {
+        const p = msg(one(f, 20));
+        const think = str(one(p, 3));
+        const text = str(one(p, 8)) || str(one(p, 1));
+        const u = usageOf(md);
+        const hasToolCalls = all(p, 7).length > 0;
+        if (u && done) {
+          lastUsage = { idx, ...u, contextWindow };
+        }
+        steps.push({ idx, stepType, status, state, done, isError, kind: 'model', think, text, usage: u, hasToolCalls, createdAtMs, completedAtMs });
+        continue;
+      }
+
+      const call = callOf(one(md, 4));
+      if (!call.name) continue;
+      const g = msg(one(f, 140));
+      let args = parseJson(call.args);
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        const genericArgs = {};
+        for (const v of all(g, 1)) {
+          const kv = msg(v);
+          const k = str(one(kv, 1));
+          if (k) genericArgs[k] = str(one(kv, 2));
+        }
+        args = genericArgs;
+      }
+      const rawResult = str(one(msg(one(g, 2)), 1));
+      const errMsg = errorText(one(f, 31));
+      const isBackgroundStub = Boolean(rawResult && BG_TASK_STUB_RE.test(rawResult));
+      const isShell = call.name === 'run_command';
+      const result = rawResult
+        ? ((isShell || isError)
+          ? (rawResult.length > 16000 ? rawResult.slice(-16000) : rawResult)
+          : cap(rawResult, MAX_TEXT))
+        : '';
+      steps.push({
+        idx,
+        stepType,
+        status,
+        state,
+        done,
+        isError,
+        kind: 'tool',
+        nativeCallId: call.id || null,
+        name: call.name,
+        args,
+        result,
+        error: errMsg,
+        isBackgroundStub,
+        createdAtMs,
+        completedAtMs,
+      });
+    }
+
+    return {
+      total,
+      maxIdx,
+      metaRows,
+      steps,
+      checkpoints,
+      lastUsage,
+      model,
+      contextWindow,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db && db.close(); } catch {}
+  }
 }
 
 // Read exact per-call context usage & compactions from an Antigravity SQLite DB
@@ -1028,10 +1214,32 @@ function agyToolArgs(absPath, entry, callId) {
   } catch { return null; } finally { try { db && db.close(); } catch {} }
 }
 
+// Read full thinking text for a single planner step by index (read-only).
+// Used by `agy.js` as a non-wire-filter backfill when a planner step finishes
+// faster than the 150 ms `.db-wal` poll or emits its final thinking tokens right
+// before text / tool calls.
+function readStepThinking(absPath, stepIdx) {
+  if (!absPath || !Number.isInteger(stepIdx) || stepIdx < 0) return '';
+  let db;
+  try {
+    db = openDb(absPath);
+    const row = db.prepare('select step_type, step_payload from steps where idx = ?').get(stepIdx);
+    if (!row || !row.step_payload) return '';
+    const f = fields(Buffer.from(row.step_payload));
+    if (Number(row.step_type) !== TYPE.PLANNER_RESPONSE && !one(f, 20)) return '';
+    return str(one(msg(one(f, 20)), 3));
+  } catch {
+    return '';
+  } finally {
+    try { db && db.close(); } catch {}
+  }
+}
+
 module.exports = {
   parseAgyConversation,
   agyImageAt,
   agyToolArgs,
+  readStepThinking,
   isAgyConversation,
   agyConversationsDir,
   fields,
@@ -1041,6 +1249,7 @@ module.exports = {
   msg,
   num,
   isoOf,
+  msOf,
   openDb,
   trajectoryMeta,
   stepsOf,
@@ -1055,6 +1264,7 @@ module.exports = {
   readFullGenMetadata,
   classifySystemMessage,
   liveStep,
+  pollTurnDb,
   readTurnTelemetry,
   subagentReportSenders,
   TYPE,

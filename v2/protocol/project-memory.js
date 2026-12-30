@@ -28,6 +28,8 @@ const DEFAULT_MEMORY_BUDGET_CHARS = 400000; // ~100K tokens
 const MIN_MEMORY_BUDGET_CHARS = 12000;      // ~3K tokens
 const MAX_MEMORY_BUDGET_CHARS = 600000;     // ~150K tokens
 const LOCAL_RULE_MAX_CHARS = 24000;
+const WORK_DOC_MAX_CHARS = 14000;           // ~3.5K tokens hard cap for non-authoritative agent scouting log
+const CORE_INTENT_BRIEF_CHARS = 24000;      // in `core` profile (subagents/goals), compact Zoom 2 pyramids above this size cleanly to Zoom 1 brief
 const README_FALLBACK_MAX_CHARS = 16000;
 
 // Empirical per-harness single-message UTF-8 byte limits.
@@ -50,8 +52,22 @@ function utf8ByteLength(text) {
   return Buffer.byteLength(String(text || ''), 'utf8');
 }
 
-const CORE_DOC_ORDER = Object.freeze(['overview', 'intent', 'environment', 'status']);
+const CORE_DOC_ORDER = Object.freeze(['overview', 'intent', 'environment', 'status', 'work']);
+const PROJECT_MEMORY_MODES = Object.freeze(['core', 'full', 'none']);
 const EVIDENCE_FOOTER_PREFIX = '> _[Project memory budget:';
+const CORE_EVIDENCE_FOOTER_PREFIX = '> _[Project memory (core):';
+
+function normalizeProjectMemoryMode(raw, fallback = 'core') {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (raw === false) return 'none';
+  if (raw === true) return fallback;
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === 'core' || s === 'summary' || s === 'compact') return 'core';
+  if (s === 'full' || s === 'all' || s === 'complete') return 'full';
+  if (s === 'none' || s === 'off' || s === 'false' || s === 'skip') return 'none';
+  return null;
+}
 
 const TIER_PRIORITY = new Map([
   ['core drives', 0],
@@ -140,6 +156,85 @@ function clipCleanMarkdown(text, maxChars, notice = '') {
   return combined.length <= limit ? combined : combined.slice(0, limit).trimEnd();
 }
 
+// Detect an Intent Pyramid v3 document (`<!-- intent-pyramid:v3 -->` or `## Pillar map`).
+function isIntentPyramidDoc(rawText) {
+  const src = String(rawText || '');
+  if (!src) return false;
+  if (/<!--\s*intent-pyramid:v\d+\s*-->/i.test(src)) return true;
+  return /(?:^|\n)## Pillar map\s*\n/.test(src) && /(?:^|\n)## Core intent\s*\n/.test(src);
+}
+
+// Pure zero-I/O Zoom 2 -> Zoom 1 projection for Intent Pyramid `intent.md`:
+// keeps the Executive Apex (Core intent, Current direction, Standing mantras,
+// Human intent seed, Pillar map, Global non-goals) + all `[hard]` constraints
+// extracted from individual pillars, replacing verbose pillar bodies with a
+// crisp retrieval pointer to full `intent.md` and `intent-atoms.md`.
+function compressIntentPyramidToBrief(rawText, { projectName = '', intentPath = '' } = {}) {
+  const src = String(rawText || '').replace(/\r\n/g, '\n').trim();
+  if (!src || !isIntentPyramidDoc(src)) return src;
+
+  const chunks = src.split(/\n(?=## )/);
+  const preamble = chunks[0] || '';
+  const keptApexTitles = new Set([
+    'human intent seed (vouched)',
+    'core intent',
+    'current direction',
+    'standing mantras',
+    'pillar map',
+  ]);
+  const keptTailTitles = new Set([
+    'global non-goals',
+  ]);
+  const skipTitles = new Set([
+    'cross-cutting tensions & trade-offs',
+    'open intent questions',
+    'intent evidence',
+  ]);
+
+  const apexBlocks = [preamble.trim()];
+  const tailBlocks = [];
+  const hardConstraints = [];
+  let pillarCount = 0;
+
+  for (let i = 1; i < chunks.length; i++) {
+    const block = chunks[i].trim();
+    if (!block) continue;
+    const nl = block.indexOf('\n');
+    const heading = (nl >= 0 ? block.slice(0, nl) : block).replace(/^##\s+/, '').trim();
+    const normHead = heading.toLowerCase();
+    const body = nl >= 0 ? block.slice(nl + 1).trim() : '';
+
+    if (keptApexTitles.has(normHead)) {
+      apexBlocks.push(block);
+    } else if (keptTailTitles.has(normHead)) {
+      // Strip any trailing pyramid footer attached to the last section
+      const cleaned = body.replace(/\n*> _\[Intent pyramid[\s\S]*$/i, '').trim();
+      if (cleaned) tailBlocks.push(`## ${heading}\n\n${cleaned}`);
+    } else if (!skipTitles.has(normHead)) {
+      pillarCount++;
+      for (const line of body.split('\n')) {
+        const m = /^-\s+\[hard\]\s+(.+)$/i.exec(line.trim());
+        if (m && hardConstraints.length < 16) {
+          hardConstraints.push(`- **${heading}:** ${m[1].trim()}`);
+        }
+      }
+    }
+  }
+
+  const out = [...apexBlocks];
+  if (hardConstraints.length) {
+    out.push(`## Hard constraints\n\n${hardConstraints.join('\n')}`);
+  }
+  out.push(...tailBlocks);
+
+  const retrieval = [];
+  if (projectName) retrieval.push(`use \`records_search\` scoped to project \`${projectName}\``);
+  if (intentPath) retrieval.push(`read \`${intentPath}\``);
+  const howTo = retrieval.length ? ` To inspect all ${pillarCount} full pillars and citations, ${retrieval.join(' or ')}.` : '';
+  out.push(`> _[Intent pyramid (Zoom 1 brief): compacted ${pillarCount} thematic pillars to apex + pillar map + hard constraints.${howTo}]_`);
+  return out.filter(Boolean).join('\n\n');
+}
+
 // Split an `intent.md` document into:
 //   - synthesis: everything before `## Intent evidence` (all 11 synthesized
 //     intent sections plus any human-written creation seed)
@@ -162,8 +257,10 @@ function splitIntentDocument(rawText) {
   const synthesis = src.slice(0, evMatch.index).trim();
   let evBody = src.slice(evMatch.index + evMatch[0].length).trim();
 
-  // Strip any previously-appended budget footer if re-fitting an already assembled block.
-  const footerIdx = evBody.lastIndexOf(EVIDENCE_FOOTER_PREFIX);
+  // Strip any previously-appended budget/core footer if re-fitting an already assembled block.
+  const budgetFooterIdx = evBody.lastIndexOf(EVIDENCE_FOOTER_PREFIX);
+  const coreFooterIdx = evBody.lastIndexOf(CORE_EVIDENCE_FOOTER_PREFIX);
+  const footerIdx = Math.max(budgetFooterIdx, coreFooterIdx);
   if (footerIdx >= 0) {
     evBody = evBody.slice(0, footerIdx).trim();
   }
@@ -249,7 +346,15 @@ function selectSpanIndices(count) {
   return order;
 }
 
-function buildEvidenceFooter({ projectName, intentPath, includedByTier, omittedByTier, priorOmittedNote = '' }) {
+function buildEvidenceFooter({
+  projectName,
+  intentPath,
+  includedByTier = [],
+  omittedByTier = [],
+  priorOmittedNote = '',
+  profile = 'full',
+  totalOmittedQuotes = 0,
+}) {
   const incBits = includedByTier
     .filter(x => x.included > 0)
     .map(x => `${x.included}/${x.total} ${x.name}`);
@@ -258,29 +363,60 @@ function buildEvidenceFooter({ projectName, intentPath, includedByTier, omittedB
     .map(x => `${x.omitted} ${x.name}`);
 
   const summaryParts = [];
-  if (incBits.length) summaryParts.push(`included ${incBits.join(', ')} across the full project span`);
-  if (omitBits.length) summaryParts.push(`omitted ${omitBits.join(', ')}`);
-  if (priorOmittedNote) summaryParts.push(priorOmittedNote);
+  if (profile === 'core' && !incBits.length) {
+    if (totalOmittedQuotes > 0) {
+      summaryParts.push(
+        `omitted ${totalOmittedQuotes} verbatim intent evidence quote${totalOmittedQuotes === 1 ? '' : 's'}`
+        + (omitBits.length ? ` (${omitBits.join(', ')})` : '')
+      );
+    } else if (omitBits.length) {
+      summaryParts.push(`omitted ${omitBits.join(', ')}`);
+    }
+    if (priorOmittedNote) summaryParts.push(priorOmittedNote);
+  } else {
+    if (incBits.length) summaryParts.push(`included ${incBits.join(', ')} across the full project span`);
+    if (omitBits.length) summaryParts.push(`omitted ${omitBits.join(', ')}`);
+    if (priorOmittedNote) summaryParts.push(priorOmittedNote);
+  }
 
   const retrieval = [];
   if (projectName) retrieval.push(`use \`records_search\` scoped to project \`${projectName}\``);
   if (intentPath) retrieval.push(`read \`${intentPath}\``);
-  const howTo = retrieval.length ? ` To inspect omitted evidence, ${retrieval.join(' or ')}.` : '';
+  const howTo = retrieval.length
+    ? (profile === 'core'
+        ? ` To inspect verbatim evidence, ${retrieval.join(' or ')}.`
+        : ` To inspect omitted evidence, ${retrieval.join(' or ')}.`)
+    : '';
 
-  return `${EVIDENCE_FOOTER_PREFIX} ${summaryParts.join('; ')}.${howTo}]_`;
+  const prefix = profile === 'core' ? CORE_EVIDENCE_FOOTER_PREFIX : EVIDENCE_FOOTER_PREFIX;
+  return `${prefix} ${summaryParts.join('; ')}.${howTo}]_`;
 }
 
-// Assemble project memory cleanly from hub documents and local workspace rules.
+// Assemble project memory cleanly from optional area docs, hub documents, and local workspace rules.
 function assembleProjectMemory({
   projectName = 'project',
+  areaName = '',
+  areaDocs = [],      // [{ kind: 'overview'|'intent'|'environment'|'status', text, path? }]
   hubDocs = [],       // [{ kind: 'overview'|'intent'|'environment'|'status', text, path? }]
   localRules = [],    // [{ name: 'AGENTS.md'|'CLAUDE.md', text, path? }]
-  readme = null,      // { name?: 'README.md', text, path? } (fallback ONLY if no hubDocs and no localRules)
+  readme = null,      // { name?: 'README.md', text, path? } (fallback ONLY if no hubDocs, no areaDocs, and no localRules)
   budgetChars = DEFAULT_MEMORY_BUDGET_CHARS,
+  includeEvidence = true,
   priorOmittedNote = '',
 } = {}) {
   const budget = clampBudget(budgetChars, DEFAULT_MEMORY_BUDGET_CHARS);
+  const wantEvidence = includeEvidence !== false;
+  const profile = wantEvidence ? 'full' : 'core';
   const name = String(projectName || 'project').trim() || 'project';
+  const cleanArea = String(areaName || '').trim();
+
+  const normalizedArea = (Array.isArray(areaDocs) ? areaDocs : [])
+    .filter(d => d && typeof d.text === 'string' && d.text.trim())
+    .map(d => ({
+      kind: String(d.kind || '').trim().toLowerCase(),
+      text: d.text.replace(/\r\n/g, '\n').trim(),
+      path: d.path || null,
+    }));
 
   const normalizedHub = (Array.isArray(hubDocs) ? hubDocs : [])
     .filter(d => d && typeof d.text === 'string' && d.text.trim())
@@ -303,6 +439,8 @@ function assembleProjectMemory({
     : null;
 
   // Separate `intent.md` into synthesis (Phase 1) and `## Intent evidence` (Phase 2).
+  // Narrow before wide: when area docs exist, area docs ride first and area
+  // evidence takes priority over parent-project evidence.
   let intentEvidence = null; // { intro, tiers, path, rawChars }
   let totalRawChars = 0;
 
@@ -310,6 +448,66 @@ function assembleProjectMemory({
   // Priority weights control which sections stay protected if Phase 1 itself
   // overflows a very tight budget (e.g. a 32K local model).
   const phase1 = [];
+  let anyRuleTruncated = false;
+  const truncatedSections = [];
+
+  if (normalizedArea.length) {
+    const areaByKind = new Map();
+    for (const d of normalizedArea) {
+      if (!areaByKind.has(d.kind)) areaByKind.set(d.kind, d);
+    }
+    const areaTag = cleanArea ? ` (${cleanArea})` : '';
+    for (const kind of CORE_DOC_ORDER) {
+      const doc = areaByKind.get(kind);
+      if (!doc) continue;
+      totalRawChars += doc.text.length + kind.length + areaTag.length + 10;
+      if (kind === 'intent') {
+        const split = splitIntentDocument(doc.text);
+        if (split.synthesis) {
+          let body = split.synthesis;
+          const isPyr = isIntentPyramidDoc(body);
+          if (!wantEvidence && isPyr && body.length > CORE_INTENT_BRIEF_CHARS) {
+            body = compressIntentPyramidToBrief(body, { projectName: name, intentPath: doc.path || '' });
+            anyRuleTruncated = true;
+            truncatedSections.push(`area:${kind}`);
+          }
+          phase1.push({
+            key: `area:${kind}`,
+            header: `## area ${kind}${areaTag}`,
+            body,
+            path: doc.path,
+            priority: 0,
+            isIntentPyramid: isPyr,
+          });
+        }
+        if (split.tiers.length) {
+          const rawEvChars = split.tiers.reduce((s, t) => s + t.quotes.reduce((qs, q) => qs + q.length + 2, 0), 0);
+          intentEvidence = {
+            intro: split.evidenceIntro,
+            tiers: split.tiers,
+            path: doc.path,
+            rawChars: rawEvChars,
+          };
+        }
+      } else {
+        let body = doc.text;
+        if (kind === 'work' && body.length > WORK_DOC_MAX_CHARS) {
+          const note = `> _[Truncated area \`work\` cleanly at ${WORK_DOC_MAX_CHARS.toLocaleString()} chars (full file is ${doc.text.length.toLocaleString()} chars${doc.path ? `: \`${doc.path}\`` : ''}).]_`;
+          body = clipCleanMarkdown(body, WORK_DOC_MAX_CHARS, note);
+          anyRuleTruncated = true;
+          truncatedSections.push(`area:${kind}`);
+        }
+        phase1.push({
+          key: `area:${kind}`,
+          header: `## area ${kind}${areaTag}`,
+          body,
+          path: doc.path,
+          priority: kind === 'overview' ? 0 : kind === 'work' ? 4 : 1,
+        });
+      }
+    }
+  }
+
   const docByKind = new Map();
   for (const d of normalizedHub) {
     if (!docByKind.has(d.kind)) docByKind.set(d.kind, d);
@@ -322,15 +520,23 @@ function assembleProjectMemory({
     if (kind === 'intent') {
       const split = splitIntentDocument(doc.text);
       if (split.synthesis) {
+        let body = split.synthesis;
+        const isPyr = isIntentPyramidDoc(body);
+        if (!wantEvidence && isPyr && body.length > CORE_INTENT_BRIEF_CHARS) {
+          body = compressIntentPyramidToBrief(body, { projectName: name, intentPath: doc.path || '' });
+          anyRuleTruncated = true;
+          truncatedSections.push('intent');
+        }
         phase1.push({
           key: 'intent',
           header: '## intent',
-          body: split.synthesis,
+          body,
           path: doc.path,
-          priority: 1,
+          priority: normalizedArea.length ? 2 : 1,
+          isIntentPyramid: isPyr,
         });
       }
-      if (split.tiers.length) {
+      if (split.tiers.length && !intentEvidence) {
         const rawEvChars = split.tiers.reduce((s, t) => s + t.quotes.reduce((qs, q) => qs + q.length + 2, 0), 0);
         intentEvidence = {
           intro: split.evidenceIntro,
@@ -340,12 +546,21 @@ function assembleProjectMemory({
         };
       }
     } else {
+      let body = doc.text;
+      if (kind === 'work' && body.length > WORK_DOC_MAX_CHARS) {
+        const note = `> _[Truncated \`work\` cleanly at ${WORK_DOC_MAX_CHARS.toLocaleString()} chars (full file is ${doc.text.length.toLocaleString()} chars${doc.path ? `: \`${doc.path}\`` : ''}).]_`;
+        body = clipCleanMarkdown(body, WORK_DOC_MAX_CHARS, note);
+        anyRuleTruncated = true;
+        truncatedSections.push('work');
+      }
       phase1.push({
         key: kind,
         header: `## ${kind}`,
-        body: doc.text,
+        body,
         path: doc.path,
-        priority: kind === 'overview' ? 0 : kind === 'status' ? 2 : 3,
+        priority: kind === 'work'
+          ? 5
+          : (normalizedArea.length ? (kind === 'overview' ? 2 : 3) : (kind === 'overview' ? 0 : kind === 'status' ? 2 : 3)),
       });
     }
   }
@@ -364,8 +579,6 @@ function assembleProjectMemory({
   }
 
   // Local project rules (AGENTS.md / CLAUDE.md) — cleanly bounded, placed BEFORE evidence.
-  let anyRuleTruncated = false;
-  const truncatedSections = [];
   for (const rule of normalizedRules) {
     totalRawChars += rule.text.length + rule.name.length + 4;
     let body = rule.text;
@@ -406,16 +619,37 @@ function assembleProjectMemory({
   if (!phase1.length && !intentEvidence) return null;
 
   // ---- Phase 1 allocation (core docs + local rules) ----
-  const renderedPhase1 = phase1.map(sec => ({
+  const sepLen = 2; // '\n\n'
+  let renderedPhase1 = phase1.map(sec => ({
     ...sec,
     rendered: `${sec.header}\n${sec.body}`,
   }));
-  const sepLen = 2; // '\n\n'
-  const phase1TotalLen = renderedPhase1.reduce((acc, s, i) => acc + s.rendered.length + (i > 0 ? sepLen : 0), 0);
+  let phase1TotalLen = renderedPhase1.reduce((acc, s, i) => acc + s.rendered.length + (i > 0 ? sepLen : 0), 0);
 
   let phase1Truncated = anyRuleTruncated;
   let coreDocsTrimmed = false;
   const keptPhase1 = [];
+
+  // Tight-window graceful zoom-down: before slicing any Phase 1 doc by paragraph,
+  // try projecting any Zoom 2 Intent Pyramid down to Zoom 1 Ultra-Dense Brief!
+  if (phase1TotalLen > budget) {
+    let zoomed = false;
+    renderedPhase1 = renderedPhase1.map(sec => {
+      if (sec.isIntentPyramid && !sec.body.includes('Intent pyramid (Zoom 1 brief):')) {
+        const brief = compressIntentPyramidToBrief(sec.body, { projectName: name, intentPath: sec.path || '' });
+        if (brief && brief.length < sec.body.length) {
+          zoomed = true;
+          if (!truncatedSections.includes(sec.key)) truncatedSections.push(sec.key);
+          return { ...sec, body: brief, rendered: `${sec.header}\n${brief}` };
+        }
+      }
+      return sec;
+    });
+    if (zoomed) {
+      phase1Truncated = true;
+      phase1TotalLen = renderedPhase1.reduce((acc, s, i) => acc + s.rendered.length + (i > 0 ? sepLen : 0), 0);
+    }
+  }
 
   if (phase1TotalLen <= budget) {
     for (const s of renderedPhase1) keptPhase1.push(s);
@@ -426,7 +660,7 @@ function assembleProjectMemory({
     // docs trim cleanly on markdown paragraph/line boundaries.
     phase1Truncated = true;
     coreDocsTrimmed = true;
-    const footerReserve = intentEvidence ? 380 : 0;
+    const footerReserve = (intentEvidence || priorOmittedNote) ? 380 : 0;
     const usable = Math.max(2000, budget - footerReserve);
     const alloc = new Map();
     let remaining = usable - Math.max(0, renderedPhase1.length - 1) * sepLen;
@@ -447,7 +681,7 @@ function assembleProjectMemory({
     // Divide remaining budget among the overflowing sections, weighted slightly by priority.
     if (pool.length > 0) {
       pool.sort((a, b) => a.priority - b.priority);
-      const weights = pool.map(s => (s.priority <= 1 ? 1.25 : s.priority === 2 ? 1.0 : 0.85));
+      const weights = pool.map(s => (s.priority <= 1 ? 1.25 : s.priority === 2 ? 1.0 : s.priority <= 3 ? 0.85 : 0.6));
       const totalW = weights.reduce((a, b) => a + b, 0);
       let left = remaining;
       for (let i = 0; i < pool.length; i++) {
@@ -537,7 +771,28 @@ function assembleProjectMemory({
         })}`
       : fullEvidenceBlock;
 
-    if (!coreDocsTrimmed && usedChars + (outputSections.length ? sepLen : 0) + fullWithPriorFooter.length <= budget) {
+    if (!wantEvidence) {
+      for (const tier of intentEvidence.tiers) {
+        evidenceQuotesOmitted += tier.quotes.length;
+        includedByTier.push({ name: tier.name, included: 0, total: tier.quotes.length });
+        omittedByTier.push({ name: tier.name, omitted: tier.quotes.length });
+        omittedTiers.push(tier.name);
+      }
+      const footer = buildEvidenceFooter({
+        projectName: name,
+        intentPath: intentEvidence.path,
+        includedByTier,
+        omittedByTier,
+        priorOmittedNote,
+        profile: 'core',
+        totalOmittedQuotes: evidenceQuotesTotal,
+      });
+      if (usedChars + sepLen + evHeader.length + 2 + footer.length <= budget) {
+        outputSections.push(`${evHeader}\n\n${footer}`);
+      } else if (usedChars + sepLen + footer.length <= budget) {
+        outputSections.push(footer);
+      }
+    } else if (!coreDocsTrimmed && usedChars + (outputSections.length ? sepLen : 0) + fullWithPriorFooter.length <= budget) {
       outputSections.push(fullWithPriorFooter);
       addSource(intentEvidence.path);
       evidenceQuotesIncluded = evidenceQuotesTotal;
@@ -607,6 +862,7 @@ function assembleProjectMemory({
         includedByTier,
         omittedByTier,
         priorOmittedNote,
+        profile,
       });
 
       if (builtTierChunks.length > 0) {
@@ -621,7 +877,13 @@ function assembleProjectMemory({
       }
     }
   } else if (priorOmittedNote) {
-    const note = `${EVIDENCE_FOOTER_PREFIX} ${priorOmittedNote}.]_`;
+    const intentSec = phase1.find(s => s.key === 'area:intent' || s.key === 'intent');
+    const note = buildEvidenceFooter({
+      projectName: name,
+      intentPath: (intentSec && intentSec.path) || null,
+      priorOmittedNote,
+      profile,
+    });
     if (usedChars + sepLen + note.length <= budget) outputSections.push(note);
   }
 
@@ -636,14 +898,17 @@ function assembleProjectMemory({
       evidenceQuotesTotal,
       evidenceQuotesOmitted,
       evidenceTiersOmitted: omittedTiers,
+      ...(profile === 'core' ? { reason: 'core-profile' } : {}),
     } : {}),
   } : null;
 
   return {
-    id: `mem_${name}`,
+    id: cleanArea ? `mem_${name}_${cleanArea.replace(/[^a-zA-Z0-9_-]+/g, '_')}` : `mem_${name}`,
     kind: 'project-memory',
-    label: `Project Memory · ${name}`,
+    profile,
+    label: cleanArea ? `Project Memory · ${name} / ${cleanArea}` : `Project Memory · ${name}`,
     projectName: name,
+    ...(cleanArea ? { areaName: cleanArea } : {}),
     sources: includedSources,
     charCount: fullText.length,
     estTokens: Math.ceil(fullText.length / 4),
@@ -658,7 +923,7 @@ function assembleProjectMemory({
 // Parse an already-assembled `<project_memory>` text back into structured inputs
 // so we can cleanly re-budget it for a smaller target model window without
 // mid-word/mid-quote slicing.
-const TOP_SECTION_RE = /(?:^|\n\n)## (overview|intent|environment|status|AGENTS\.md|CLAUDE\.md|README\.md|Intent evidence)\n/g;
+const TOP_SECTION_RE = /(?:^|\n\n)## ((?:area )?(?:overview|intent|environment|status|work)(?: \([^)\n]+\))?|(?:AGENTS|CLAUDE)\.md(?: \([^)\n]+\))?|README\.md|Intent evidence)\n/g;
 
 function parseAssembledProjectMemory(text, sources = []) {
   const src = String(text || '').replace(/\r\n/g, '\n');
@@ -682,9 +947,12 @@ function parseAssembledProjectMemory(text, sources = []) {
     }) || null;
   };
 
+  const areaDocs = [];
+  let areaName = '';
   const hubDocs = [];
   const localRules = [];
   let readme = null;
+  let areaIntentDoc = null;
   let intentDoc = null;
   let evidenceBody = '';
 
@@ -693,12 +961,20 @@ function parseAssembledProjectMemory(text, sources = []) {
     const nextStart = i + 1 < matches.length ? matches[i + 1].start : src.length;
     const body = src.slice(cur.bodyStart, nextStart).trim();
     if (!body) continue;
-    if (CORE_DOC_ORDER.includes(cur.key)) {
+    const areaMatch = /^area (overview|intent|environment|status|work)(?: \(([^)\n]+)\))?$/.exec(cur.key);
+    if (areaMatch) {
+      const kind = areaMatch[1];
+      if (areaMatch[2] && !areaName) areaName = areaMatch[2].trim();
+      const entry = { kind, text: body, path: findSource(kind) };
+      areaDocs.push(entry);
+      if (kind === 'intent') areaIntentDoc = entry;
+    } else if (CORE_DOC_ORDER.includes(cur.key)) {
       const entry = { kind: cur.key, text: body, path: findSource(cur.key) };
       hubDocs.push(entry);
       if (cur.key === 'intent') intentDoc = entry;
-    } else if (cur.key === 'AGENTS.md' || cur.key === 'CLAUDE.md') {
-      localRules.push({ name: cur.key, text: body, path: findSource(cur.key) });
+    } else if (/^(?:AGENTS|CLAUDE)\.md(?: \([^)\n]+\))?$/.test(cur.key)) {
+      const base = cur.key.split(' ')[0];
+      localRules.push({ name: cur.key, text: body, path: findSource(base) });
     } else if (cur.key === 'README.md') {
       readme = { name: 'README.md', text: body, path: findSource('README.md') };
     } else if (cur.key === 'Intent evidence') {
@@ -707,15 +983,16 @@ function parseAssembledProjectMemory(text, sources = []) {
   }
 
   if (evidenceBody) {
-    if (intentDoc) {
-      intentDoc.text = `${intentDoc.text}\n\n## Intent evidence\n\n${evidenceBody}`;
+    const targetIntent = areaIntentDoc || intentDoc;
+    if (targetIntent) {
+      targetIntent.text = `${targetIntent.text}\n\n## Intent evidence\n\n${evidenceBody}`;
     } else {
       hubDocs.push({ kind: 'intent', text: `## Intent evidence\n\n${evidenceBody}`, path: findSource('intent') });
     }
   }
 
-  if (!hubDocs.length && !localRules.length && !readme) return null;
-  return { hubDocs, localRules, readme };
+  if (!areaDocs.length && !hubDocs.length && !localRules.length && !readme) return null;
+  return { areaName, areaDocs, hubDocs, localRules, readme };
 }
 
 // Fit a `project-memory` part cleanly into `targetBudgetChars` (and optional
@@ -742,8 +1019,12 @@ function fitProjectMemoryPart(part, targetBudgetChars, { maxUtf8Bytes = null } =
     || String(part.label || '').replace(/^Project Memory\s*·\s*/i, '').trim()
     || 'project';
 
-  const priorOmitted = part.omitted && part.omitted.evidenceQuotesOmitted > 0
-    ? `plus ${part.omitted.evidenceQuotesOmitted} earlier-omitted evidence quotes`
+  const isCoreProfile = part.profile === 'core';
+  const priorOmittedCount = Number(part.omitted && part.omitted.evidenceQuotesOmitted) || 0;
+  const priorOmitted = priorOmittedCount > 0
+    ? (isCoreProfile
+        ? `omitted ${priorOmittedCount} verbatim intent evidence quote${priorOmittedCount === 1 ? '' : 's'}`
+        : `plus ${priorOmittedCount} earlier-omitted evidence quotes`)
     : '';
 
   const parsed = parseAssembledProjectMemory(raw, part.sources || []);
@@ -753,10 +1034,13 @@ function fitProjectMemoryPart(part, targetBudgetChars, { maxUtf8Bytes = null } =
     if (parsed && safeChars >= MIN_MEMORY_BUDGET_CHARS) {
       const fitted = assembleProjectMemory({
         projectName,
+        areaName: part.areaName || parsed.areaName || '',
+        areaDocs: parsed.areaDocs || [],
         hubDocs: parsed.hubDocs,
         localRules: parsed.localRules,
         readme: parsed.readme,
         budgetChars: safeChars,
+        includeEvidence: !isCoreProfile,
         priorOmittedNote: priorOmitted,
       });
       if (fitted) {
@@ -766,6 +1050,15 @@ function fitProjectMemoryPart(part, targetBudgetChars, { maxUtf8Bytes = null } =
           id: part.id || fitted.id,
           label: part.label || fitted.label,
           totalRawChars: Math.max(Number(part.totalRawChars || 0), raw.length, fitted.totalRawChars),
+          ...(priorOmittedCount > 0 && !(fitted.omitted && fitted.omitted.evidenceQuotesOmitted > 0) ? {
+            omitted: {
+              ...(fitted.omitted || {}),
+              evidenceQuotesIncluded: 0,
+              evidenceQuotesTotal: Number((part.omitted && part.omitted.evidenceQuotesTotal) || priorOmittedCount),
+              evidenceQuotesOmitted: priorOmittedCount,
+              ...(isCoreProfile ? { reason: 'core-profile' } : {}),
+            },
+          } : {}),
         };
       }
     }
@@ -827,14 +1120,20 @@ module.exports = {
   MIN_MEMORY_BUDGET_CHARS,
   MAX_MEMORY_BUDGET_CHARS,
   LOCAL_RULE_MAX_CHARS,
+  WORK_DOC_MAX_CHARS,
+  CORE_INTENT_BRIEF_CHARS,
   README_FALLBACK_MAX_CHARS,
   HARNESS_MAX_PROMPT_BYTES,
   CORE_DOC_ORDER,
+  PROJECT_MEMORY_MODES,
+  normalizeProjectMemoryMode,
   clampBudget,
   maxPromptBytesForAgent,
   utf8ByteLength,
   memoryBudgetForContextWindow,
   clipCleanMarkdown,
+  isIntentPyramidDoc,
+  compressIntentPyramidToBrief,
   splitIntentDocument,
   selectSpanIndices,
   assembleProjectMemory,

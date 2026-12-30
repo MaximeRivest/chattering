@@ -9,8 +9,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
-const MAX_BYTES = 20 * 1024 * 1024;
+const MIME = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg',
+  m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', weba: 'audio/webm',
+};
+const MAX_BYTES = 48 * 1024 * 1024;
 
 function mediaDir(dbPath) {
   const id = path.basename(dbPath).replace(/\.db$/i, '');

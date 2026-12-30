@@ -31,33 +31,37 @@ Two hard rules follow:
 ## The pyramid
 
 ```text
-layer 2    deep intent · environment · status · overview     (regenerated docs)
-              ▲              ▲            ▲         ▲
-layer 1.5  global weighing of intent quotes (tiers)          (cheap, whole-span, cached)
-              ▲
-layer 1    intent quotes · env facts · problems · abstract   (per-conversation leaf, cached)
-              ▲              ▲            ▲         ▲
-layer 0    raw transcript (immutable once the conversation settles)
+layer 2    deep intent · environment · status · overview · work (agent scouting log)
+              ▲              ▲            ▲         ▲        ▲
+layer 1.5  global weighing (intent tiers + work/trial triage) (incremental, cached)
+              ▲                                              ▲
+layer 1    intent quotes · env facts · problems · abstract · work/attempts/mistakes
+              ▲              ▲            ▲         ▲        ▲
+layer 0    raw transcript (immutable once settled; marathon checkpoints on long runs)
 ```
 
 ### Layer 0 — raw transcripts
 
 Unchanged. The cached conversation JSON is the source of truth. Its existing
-`memoryHash` identifies a conversation version.
+`memoryHash` fingerprints dialogue (user + assistant) while `toolsHash`
+fingerprints tool/abort/dialogue activity independently.
 
 ### Layer 1 — the leaf: one extraction per conversation
 
-One background job per settled conversation produces one leaf file. The leaf
-is JSON, small, dated, and typed. It contains four lanes, each extracted from
-the transcript slice that carries that information:
+One background job per settled conversation (or live marathon checkpoint once a
+still-open chat crosses +150 tool calls after >=10 minutes) produces one leaf
+file. The leaf is JSON, small, dated, and typed.
 
-Extraction uses **two focused calls** (leaf v2), split by channel so judgment
-work and extraction work never share one prompt:
+Extraction uses **two independently versioned calls** (`v = 2` for dialogue,
+`toolsV = 3` for tools/work), split by channel so judgment work and empirical
+execution extraction never share one prompt — and upgrading the tools/work lane
+or checkpointing a marathon run never re-runs `memory_dialogue` or perturbs
+human intent:
 
 | Call | Reads | Produces |
 | --- | --- | --- |
-| dialogue | user messages + the assistant message before each, plus a short **project primer** (current overview + core intent, for judging importance only) | `abstract`: one honest narrative paragraph (what was attempted, why, direction changes, outcome) · `intent`: selected quotes with kind, **force** (reactive-fix → core-drive), **situation** (what the user was reacting to), confidence, reason |
-| tools | tool calls, commands, results, errors, final exchange | `environment`: dated setup facts · `problems`: open/resolved records |
+| dialogue (human convs only) | user messages + the assistant message before each + final assistant reply (for abstract only, never selectable as intent) + short **project primer** | `abstract`: one honest narrative paragraph · `intent`: selected quotes with kind, **force**, **situation**, confidence, reason |
+| tools (human + delegated/goal convs) | full-span deterministic compressed **activity spine** (`memory-pyramid.js`: coalesces read/poll bursts and repeated same-file edits; preserves every phase, error, abort, substantive command, user correction, and assistant conclusion — zero middle amputation) | `environment`: dated setup facts · `problems`: open/resolved records · `work`: `{ summary, attempts, mistakes }` (descriptive, dated, never prescriptive) |
 
 Leaf shape:
 
@@ -114,16 +118,16 @@ the pyramid inputs snapshot.
 
 ### Layer 2 — documents: fresh full-span synthesis
 
-Four documents, same files and same on-disk locations as today
-(`~/notes/chattering/projects/<slug>/`). Each is one synthesis pass over one
-lane, across all leaves of the project, ordered by date:
+Five documents, stored under `~/notes/chattering/projects/<slug>/`. Each is one
+synthesis pass over one lane, across all leaves of the project, ordered by date:
 
 | Document | Input | Synthesis rule |
 | --- | --- | --- |
-| `intent.md` | weighed quotes (tiers core/standing/pattern full, superseded clipped) | weigh by tier and recurrence; report the CURRENT direction; superseded directions go to an explicit "evolution" section; evidence appendix grouped by tier |
+| `intent.md` (+ `intent-atoms.md`) | Stage-0 cleaned quotes (real leaf `force`/`situation` + optional leaf-extracted `point`/`anchor`, stripped wrappers, fork-deduped, auto-factored Standing Mantras) → Layer 1.5 global weighing (`tiers`) → **Intent Pyramid v3**: anchored thematic taxonomy (`intent_taxonomy`) → Level-1 distilled atoms (`intent_atoms`, cached by content `fp`) → per-pillar Level-2 synthesis (`intent_pillar`, skipped when `pillarInputHash` unchanged; raw excerpts included for `core-drive` items) → deterministic anti-drift verification gate → Level-3 executive apex (`intent_apex`) | **Zoom 2 Compact Pyramid** written to `intent.md` (Executive Apex + Standing Mantras + Pillar Map + thematic pillars with `[hard]` commitments, compacted `[YYYY-MM sid#msg]` citations, Evolution, Non-goals, and verified verbatim signature quotes; preserves human creation seed). **Zoom 3 Grouped Atom Ledger** written to `intent-atoms.md` (auto-indexed by FTS5 & semantic search, excluded from Turn 1). `v2/protocol/project-memory.js` automatically projects Zoom 2 → **Zoom 1 Ultra-Dense Brief** in `core` profile (subagents/goals) when >24K chars or on tiny context windows. Anti-drift guards: (1) raw quotes stay on leaves; (2) touched pillars regenerate fresh from all dated atoms, never editing prior prose; (3) anchored taxonomy with hysteresis rediscovers fresh only on `forceTaxonomy`, ≥5 `_unfit` atoms, or ≥20% (+≥25) growth; (4) `superseded` atoms feed Evolution only; (5) deterministic post-synthesis gate strips hallucinated citations, verifies verbatim quotes, and guarantees zero core-drive silent omission. |
 | `environment.md` | all `environment` facts | newest evidence wins; unresolved conflicts go to cautions; never output secret values |
-| `status.md` | all `problems` facts + the newest abstracts | snapshot of open items and recent focus; resolved items disappear |
-| `overview.md` | all narrative abstracts on the full timeline | honest identity ("prototype / experiment / daily tool / product"), explicit evolution ("began as X, became Y"), purpose and vision from the whole arc |
+| `status.md` | all `problems` facts + the 12 newest sessions sorted by latest activity (`lastTs`), pairing `Dialogue` (`abstract`) and `Observed work` (`work.summary`) per session | snapshot of open items and recent focus; reconciles tool-completed work and `[subagent]` runs against dialogue abstracts; resolved items disappear |
+| `overview.md` | all human-dialogue narrative abstracts on the full timeline | compact honest identity ("prototype / experiment / daily tool / product"), purpose, and chronological evolution arc (without duplicating Vision/Outcomes/Principles/Non-goals owned by `intent.md`); also discovers epic candidates |
+| `work.md` | weighed `attempts` + `mistakes` (Layer 1.5 `work_weigh` chunks bounded by both tokens and `WORK_WEIGH_MAX_ITEMS = 80`, content-fingerprinted `workTiers` cache, surviving-only `work_weigh_changes` delta pass with dates) + newest `work.summary`s (sorted by `lastTs`) | short, dense, **explicitly non-authoritative** scouting log of what prior agents built, tried, observed, and got wrong (dated, conditional, linked by short session id; never prescriptive rules; never fed back into `intent` or `projectPrimerFor`; lowest core truncation priority and hard-capped in `project-memory.js`) |
 
 All synthesis prompts share three honesty rules: say what the project truly
 is; newer direction supersedes older only when clearly replaced — unrevoked

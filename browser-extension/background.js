@@ -7,6 +7,61 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({ id: 'save-page', title: 'Save this page to your reading list', contexts: ['page', 'selection'] });
     chrome.contextMenus.create({ id: 'save-link', title: 'Save this link to your reading list', contexts: ['link'] });
   });
+  chrome.alarms.create('chattering-web-watchers', { periodInMinutes: 2 });
+});
+
+chrome.alarms.onAlarm.addListener(async alarm => {
+  if (alarm.name !== 'chattering-web-watchers') return;
+  try {
+    const watchers = await C.fetchExtensionWatchers();
+    if (!watchers.length) return;
+    const tabs = await chrome.tabs.query({});
+    const { watcherSnaps = {} } = await chrome.storage.local.get('watcherSnaps');
+    let changedSnaps = false;
+    const collected = [];
+
+    for (const w of watchers) {
+      const url = w && w.config && w.config.url;
+      if (!url) continue;
+      let origin = '';
+      try { origin = new URL(url).origin; } catch { continue; }
+      const tab = tabs.find(t => t && typeof t.url === 'string' && t.url.startsWith(origin));
+      if (!tab || !tab.id) continue;
+      const [{ result } = {}] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const clone = document.body ? document.body.cloneNode(true) : null;
+          if (clone) for (const bad of clone.querySelectorAll('script,style,noscript,svg,iframe')) bad.remove();
+          const lines = (clone ? clone.innerText : '').split(/\n+/).map(l => l.replace(/\s+/g, ' ').trim()).filter(l => l.length >= 4 && l.length <= 400);
+          return { title: document.title || location.hostname, url: location.href, host: location.hostname, lines: [...new Set(lines)].slice(0, 200) };
+        },
+      }).catch(() => []);
+      if (!result || !Array.isArray(result.lines)) continue;
+      const prev = new Set(Array.isArray(watcherSnaps[w.id]) ? watcherSnaps[w.id] : []);
+      if (prev.size > 0) {
+        const added = result.lines.filter(l => !prev.has(l));
+        if (added.length) {
+          collected.push({
+            source: w.kind === 'slack' ? 'slack' : 'web',
+            connectorId: w.id,
+            account: w.account || result.host,
+            sender: result.host,
+            channel: w.name || result.host,
+            threadId: `web:${w.id}:diff`,
+            title: `${result.title}: ${added.length} new line${added.length === 1 ? '' : 's'}`,
+            body: added.slice(0, 30).join('\n'),
+            url: result.url,
+            trust: w.defaultTrust || 'external',
+            projects: w.defaultProject ? [w.defaultProject] : [],
+          });
+        }
+      }
+      watcherSnaps[w.id] = result.lines;
+      changedSnaps = true;
+    }
+    if (changedSnaps) await chrome.storage.local.set({ watcherSnaps });
+    if (collected.length) await C.ingestWatchedSignals(collected);
+  } catch {}
 });
 
 async function badge(text, color, title) {

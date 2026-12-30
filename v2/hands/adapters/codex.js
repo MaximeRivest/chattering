@@ -28,6 +28,7 @@ const {
   chatteringMcpScript,
   chatteringMcpEnv,
   chatteringToolNote,
+  composeSystemPromptAddendum,
   listNamedAccountDirs,
   USE_PROCESS_GROUP,
   isProcessGroupAlive,
@@ -49,16 +50,20 @@ function findCodexRolloutFile(env, threadId) {
   const root = path.join(env.CODEX_HOME || path.join(homeDir(env), '.codex'), 'sessions');
   const stack = [root];
   let guard = 0;
-  while (stack.length && guard < 400) {
+  while (stack.length && guard < 5000) {
     const dir = stack.pop();
     guard++;
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    // Push directories sorted ascending so stack.pop() visits newest YYYY/MM/DD folders first.
+    const subdirs = [];
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      if (e.isDirectory()) stack.push(full);
+      if (e.isDirectory()) subdirs.push(full);
       else if (e.isFile() && e.name.includes(threadId) && /\.(jsonl|json)$/.test(e.name)) return full;
     }
+    subdirs.sort();
+    for (const d of subdirs) stack.push(d);
   }
   return null;
 }
@@ -225,7 +230,11 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
       try {
         await rpc.request('initialize', { clientInfo: { name: 'chattering-v2', title: 'Chattering v2', version: '2' } }, 10000);
         rpc.notify('initialized');
-        const mRes = await rpc.request('model/list', {}, 12000).catch(() => null);
+        let modelListErr = null;
+        const mRes = await rpc.request('model/list', {}, 12000).catch(e => { modelListErr = e; return null; });
+        if (modelListErr && /\b(401|403|unauth|not logged|not signed|login|credential|token|expired|forbidden)\b/i.test(String(modelListErr.message || ''))) {
+          throw modelListErr;
+        }
         const rawList = mRes && (Array.isArray(mRes.data) ? mRes.data : Array.isArray(mRes.models) ? mRes.models : []);
         models = rawList.filter(m => m && (m.id || m.model)).map(m => {
           const id = m.id || m.model;
@@ -242,7 +251,11 @@ async function discover({ cwd = null, env = process.env, refresh = false } = {})
             supportsImages: true,
           };
         });
-        const rRes = await rpc.request('account/rateLimits/read', {}, 6000).catch(() => null);
+        let rateErr = null;
+        const rRes = await rpc.request('account/rateLimits/read', {}, 6000).catch(e => { rateErr = e; return null; });
+        if (rateErr && !models.length && /\b(401|403|unauth|not logged|not signed|login|credential|token|expired)\b/i.test(String(rateErr.message || ''))) {
+          throw rateErr;
+        }
         const rl = rRes && (rRes.rateLimits || rRes);
         if (rl && rl.primary && typeof rl.primary.usedPercent === 'number') {
           const bits = [`${Math.round(rl.primary.usedPercent)}% of primary`];
@@ -375,17 +388,78 @@ function runTurn(req, emit) {
   }
   const mergedEnv = { ...env, ...acctEnv };
 
+  const supportedEfforts = (req.modelDescriptor && Array.isArray(req.modelDescriptor.efforts) && req.modelDescriptor.efforts.length)
+    ? req.modelDescriptor.efforts
+    : EFFORTS;
+  const rawEffort = String(req.effort || '').toLowerCase();
+  const thinkingDisabled = rawEffort === 'off' || rawEffort === 'none';
+  const nativeEffort = thinkingDisabled
+    ? (supportedEfforts.map(s => String(s).toLowerCase()).includes('none') ? 'none' : mapEffortToNative('quick', supportedEfforts))
+    : mapEffortToNative(req.effort, supportedEfforts);
+  const reasoningSummary = thinkingDisabled ? 'none' : 'auto';
+
   const mcpScript = mergedEnv && (mergedEnv.CHATTERING_PORT || mergedEnv.CHATTERING_TOKEN || mergedEnv.CHATTERING_TOKEN_FILE)
     ? chatteringMcpScript()
     : null;
   const codexExtraArgs = [];
   const codexExtraEnv = {};
+  // Codex >=0.174 defaults `default_reasoning_summary` to "none", ignores
+  // `turn/start.effort` when `~/.codex/config.toml` sets `model_reasoning_effort`,
+  // and sends `reasoning_summary_delivery: "sequential_cutoff"` unless
+  // `features.concurrent_reasoning_summaries=false`. Pass all three via `-c`
+  // alongside `turn/start` so effort & live reasoning summaries work reliably.
+  if (nativeEffort) {
+    codexExtraArgs.push('-c', `model_reasoning_effort=${JSON.stringify(nativeEffort)}`);
+  }
+  codexExtraArgs.push('-c', `model_reasoning_summary=${JSON.stringify(reasoningSummary)}`);
+  if (!thinkingDisabled) {
+    codexExtraArgs.push(
+      '-c', 'features.concurrent_reasoning_summaries=false',
+      '-c', 'show_raw_agent_reasoning=true'
+    );
+  }
   if (mcpScript) {
-    Object.assign(codexExtraEnv, chatteringMcpEnv(req, mergedEnv));
+    const mcpEnv = chatteringMcpEnv(req, mergedEnv);
+    Object.assign(codexExtraEnv, mcpEnv);
     codexExtraArgs.push(
       '-c', `mcp_servers.chattering.command=${JSON.stringify(process.execPath)}`,
-      '-c', `mcp_servers.chattering.args=[${JSON.stringify(mcpScript)}]`
+      '-c', `mcp_servers.chattering.args=[${JSON.stringify(mcpScript)}]`,
+      '-c', 'features.goals=false',
+      '-c', 'features.collab=false'
     );
+    // Codex >=0.174 rejects MCP tool calls under `approvalPolicy="never"` unless
+    // approved in `mcp_servers.<name>`. In `full` mode approve all Chattering tools;
+    // in `look`/`ask` mode approve non-repo-mutating read & reporting tools so
+    // `records_search`, `records_show`, and `cg_submit_artifact` are never silently blocked.
+    if (req.accessMode === 'full') {
+      codexExtraArgs.push('-c', 'mcp_servers.chattering.default_tools_approval_mode="approve"');
+    } else {
+      const safeReadReportTools = [
+        'records_search',
+        'records_show',
+        'ink_view', 'ink_select', 'ink_draw', 'ink_preview', 'ink_apply',
+        'cg_submit_artifact',
+        'artifact',
+        'show',
+        'goal_get',
+        'goal_progress',
+        'goal_complete',
+        'delegate_agents',
+        'delegate_status',
+        'delegate_wait',
+        'delegate_read',
+      ];
+      for (const tName of safeReadReportTools) {
+        codexExtraArgs.push('-c', `mcp_servers.chattering.tools.${tName}.approval_mode="approve"`);
+      }
+    }
+    // Pass CHATTERING_* explicitly via `mcp_servers.chattering.env.*` so newer
+    // Codex builds with strict MCP child env allowlists never strip them.
+    for (const [k, v] of Object.entries(mcpEnv)) {
+      if (v !== undefined && v !== null && v !== '') {
+        codexExtraArgs.push('-c', `mcp_servers.chattering.env.${k}=${JSON.stringify(String(v))}`);
+      }
+    }
   }
 
   const appServerArgs = [...codexExtraArgs, 'app-server'];
@@ -413,6 +487,10 @@ function runTurn(req, emit) {
   let finalText = '';
   let usage = null;
   const toolOut = new Map();
+  const startedItems = new Set(); // item ids Codex has announced with item/started
+  const reasoningState = new Map(); // itemId -> { sawDelta, lastSummaryIdx, textSent }
+  let lastContentKind = null;
+  let lastReasoningItemId = null;
   const aborter = createAbortEscalator({
     getChild: () => rpc.child,
     isSettled: () => settled,
@@ -505,14 +583,48 @@ function runTurn(req, emit) {
             break;
           case 'item/agentMessage/delta':
             if (p.delta) {
+              lastContentKind = 'text';
               finalText += p.delta;
               emit({ kind: 'text_delta', delta: p.delta });
             }
             break;
-          case 'item/reasoning/summaryTextDelta':
-          case 'item/reasoning/textDelta':
-            if (p.delta) emit({ kind: 'thinking_delta', delta: p.delta });
+          case 'item/reasoning/summaryPartAdded': {
+            const rid = p.itemId || '__default__';
+            const st = reasoningState.get(rid) || { sawDelta: false, lastSummaryIdx: null, textSent: '' };
+            reasoningState.set(rid, st);
+            const nextIdx = typeof p.summaryIndex === 'number' ? p.summaryIndex : null;
+            if (st.textSent && nextIdx != null && st.lastSummaryIdx != null && nextIdx !== st.lastSummaryIdx && !st.textSent.endsWith('\n\n')) {
+              const sep = st.textSent.endsWith('\n') ? '\n' : '\n\n';
+              st.textSent += sep;
+              lastContentKind = 'thinking';
+              lastReasoningItemId = rid;
+              emit({ kind: 'thinking_delta', delta: sep });
+            }
+            if (nextIdx != null) st.lastSummaryIdx = nextIdx;
             break;
+          }
+          case 'item/reasoning/summaryTextDelta':
+          case 'item/reasoning/textDelta': {
+            if (!p.delta) break;
+            const rid = p.itemId || '__default__';
+            const st = reasoningState.get(rid) || { sawDelta: false, lastSummaryIdx: null, textSent: '' };
+            reasoningState.set(rid, st);
+            const nextIdx = typeof p.summaryIndex === 'number' ? p.summaryIndex : null;
+            if (!st.textSent && lastContentKind === 'thinking' && lastReasoningItemId && lastReasoningItemId !== rid) {
+              emit({ kind: 'thinking_delta', delta: '\n\n' });
+            } else if (msg.method === 'item/reasoning/summaryTextDelta' && st.textSent && nextIdx != null && st.lastSummaryIdx != null && nextIdx !== st.lastSummaryIdx && !st.textSent.endsWith('\n\n')) {
+              const sep = st.textSent.endsWith('\n') ? '\n' : '\n\n';
+              st.textSent += sep;
+              emit({ kind: 'thinking_delta', delta: sep });
+            }
+            if (nextIdx != null) st.lastSummaryIdx = nextIdx;
+            st.sawDelta = true;
+            st.textSent += p.delta;
+            lastContentKind = 'thinking';
+            lastReasoningItemId = rid;
+            emit({ kind: 'thinking_delta', delta: p.delta });
+            break;
+          }
           case 'item/commandExecution/outputDelta':
           case 'item/fileChange/outputDelta': {
             const txt = ((toolOut.get(p.itemId) || '') + (p.delta || '')).slice(-8000);
@@ -520,15 +632,55 @@ function runTurn(req, emit) {
             emit({ kind: 'tool_update', callId: p.itemId, output: txt });
             break;
           }
+          case 'item/fileChange/patchUpdated': {
+            const callId = p.itemId || (p.item && p.item.id);
+            if (!callId) break;
+            const changes = Array.isArray(p.changes)
+              ? p.changes
+              : (p.item && Array.isArray(p.item.changes) ? p.item.changes : null);
+            const diff = typeof p.diff === 'string' && p.diff
+              ? p.diff
+              : (typeof p.patch === 'string' && p.patch
+                ? p.patch
+                : (changes ? changes.map(c => (c && (c.diff || c.patch)) || '').filter(Boolean).join('\n') : ''));
+            const summary = changes
+              ? changes.map(c => c && c.path).filter(Boolean).join(', ').slice(0, 160)
+              : '';
+            // Codex previews a patch while the model is still writing it
+            // (feature `apply_patch_streaming_events`): before the item starts
+            // that is a step being prepared, afterwards an update of it.
+            emit({
+              kind: startedItems.has(callId) ? 'tool_update' : 'tool_args_delta',
+              callId,
+              ...(startedItems.has(callId) ? {} : { name: 'apply_patch', phase: 'args' }),
+              ...(changes ? { args: { changes } } : {}),
+              ...(diff ? { diff } : {}),
+              ...(summary ? { summary } : {}),
+            });
+            break;
+          }
           case 'item/started': {
             const item = p.item || {};
+            if (item.id) startedItems.add(item.id);
             if (item.type === 'commandExecution') {
+              lastContentKind = 'tool';
               const cmd = item.command || (Array.isArray(item.commandActions) && item.commandActions[0] && item.commandActions[0].command) || '';
               emit({ kind: 'tool_start', callId: item.id, name: 'shell', args: { command: cmd }, summary: String(cmd).slice(0, 160) });
             } else if (item.type === 'fileChange') {
-              const files = (item.changes || []).map(c => c.path).filter(Boolean).join(', ');
-              emit({ kind: 'tool_start', callId: item.id, name: 'apply_patch', args: { changes: item.changes || [] }, summary: files.slice(0, 160) });
+              lastContentKind = 'tool';
+              const changes = Array.isArray(item.changes) ? item.changes : [];
+              const files = changes.map(c => c.path).filter(Boolean).join(', ');
+              const initDiff = changes.map(c => (c && (c.diff || c.patch)) || '').filter(Boolean).join('\n');
+              emit({
+                kind: 'tool_start',
+                callId: item.id,
+                name: 'apply_patch',
+                args: { changes },
+                summary: files.slice(0, 160),
+                ...(initDiff ? { diff: initDiff } : {}),
+              });
             } else if (item.type === 'collabAgentToolCall' || item.type === 'subagent') {
+              lastContentKind = 'tool';
               const title = String(item.agentRole || item.tool || 'Subagent').slice(0, 120);
               emit({ kind: 'tool_start', callId: item.id, name: 'subagent', args: { prompt: item.prompt || '' }, summary: title });
               emit({
@@ -542,6 +694,7 @@ function runTurn(req, emit) {
                 sessionId: item.receiverThreadId || null,
               });
             } else if (item.type === 'mcpToolCall' || item.type === 'webSearch' || item.type === 'dynamicToolCall') {
+              lastContentKind = 'tool';
               let parsedArgs = item.arguments;
               if (typeof parsedArgs === 'string') { try { parsedArgs = JSON.parse(parsedArgs); } catch {} }
               emit({ kind: 'tool_start', callId: item.id, name: item.tool || item.type, args: (parsedArgs && typeof parsedArgs === 'object') ? parsedArgs : { query: item.query || '' }, summary: String(item.query || item.tool || '').slice(0, 160) });
@@ -550,7 +703,26 @@ function runTurn(req, emit) {
           }
           case 'item/completed': {
             const item = p.item || {};
-            if (item.type === 'collabAgentToolCall' || item.type === 'subagent') {
+            if (item.type === 'reasoning') {
+              const rid = item.id || '__default__';
+              const st = reasoningState.get(rid) || { sawDelta: false, lastSummaryIdx: null, textSent: '' };
+              const joinParts = arr => (Array.isArray(arr) ? arr.map(x => typeof x === 'string' ? x : (x && typeof x.text === 'string' ? x.text : '')).filter(Boolean).join('\n\n') : '');
+              const full = joinParts(item.summary) || joinParts(item.content);
+              if (full) {
+                if (!st.sawDelta) {
+                  const sep = (lastContentKind === 'thinking' && lastReasoningItemId && lastReasoningItemId !== rid) ? '\n\n' : '';
+                  lastContentKind = 'thinking';
+                  lastReasoningItemId = rid;
+                  emit({ kind: 'thinking_delta', delta: sep + full });
+                } else if (full.startsWith(st.textSent) && full.length > st.textSent.length) {
+                  const tail = full.slice(st.textSent.length);
+                  lastContentKind = 'thinking';
+                  lastReasoningItemId = rid;
+                  emit({ kind: 'thinking_delta', delta: tail });
+                }
+              }
+              reasoningState.delete(rid);
+            } else if (item.type === 'collabAgentToolCall' || item.type === 'subagent') {
               const out = String(item.result || item.message || '');
               const isError = item.status === 'failed' || !!item.error;
               emit({
@@ -613,6 +785,12 @@ function runTurn(req, emit) {
             }
             break;
           }
+          case 'account/rateLimits/updated': {
+            if (p && (p.rateLimits || p.primary || p.secondary)) {
+              emit({ kind: 'rate_limit', codexLimits: p.rateLimits || p });
+            }
+            break;
+          }
           case 'turn/completed': {
             const turn = p.turn || {};
             if (turn.id) turnId = turn.id;
@@ -652,11 +830,17 @@ function runTurn(req, emit) {
         await rpc.request('initialize', { clientInfo: { name: 'chattering-v2', title: 'Chattering v2', version: '2' } }, 12000);
         rpc.notify('initialized');
 
+        const devInstructions = composeSystemPromptAddendum({
+          prefix: 'chattering:',
+          modeStep: req.modeStep,
+          includeChatteringNote: Boolean(mcpScript),
+        });
         const baseOpts = {
           cwd,
           sandbox,
           approvalPolicy,
           ...(req.modelId ? { model: req.modelId } : {}),
+          ...(devInstructions ? { developerInstructions: devInstructions } : {}),
         };
 
         let usedNativeThread = false;
@@ -680,17 +864,22 @@ function runTurn(req, emit) {
             threadId = null;
           }
         } else if (threadId) {
-          const r = await rpc.request('thread/resume', { threadId, excludeTurns: true, ...baseOpts }, 20000);
-          threadId = (r && r.thread && r.thread.id) || threadId;
-          if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
-          usedNativeThread = true;
+          try {
+            const r = await rpc.request('thread/resume', { threadId, excludeTurns: true, ...baseOpts }, 20000);
+            threadId = (r && r.thread && r.thread.id) || threadId;
+            if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
+            usedNativeThread = true;
+          } catch {
+            // Pruned or inaccessible Codex thread: fall back cleanly to thread/start + handoff.
+            threadId = null;
+            threadPath = null;
+          }
         }
 
         let promptBody = String(req.promptText || '');
         if (!usedNativeThread) {
           const r = await rpc.request('thread/start', {
             ...baseOpts,
-            ...(mcpScript ? { developerInstructions: chatteringToolNote('chattering:') } : {}),
           }, 20000);
           threadId = (r && r.thread && r.thread.id) || threadId;
           if (r && r.thread && (r.thread.path || r.thread.rolloutPath)) threadPath = r.thread.path || r.thread.rolloutPath;
@@ -725,12 +914,12 @@ function runTurn(req, emit) {
             input.push({ type: 'image', url: `data:${img.mimeType || 'image/png'};base64,${img.data}` });
           }
         }
-        const nativeEffort = mapEffortToNative(req.effort, EFFORTS);
         const turnRes = await rpc.request('turn/start', {
           threadId,
           input,
           ...(req.modelId ? { model: req.modelId } : {}),
           ...(nativeEffort ? { effort: nativeEffort } : {}),
+          summary: reasoningSummary,
         }, 20000);
         if (turnRes && turnRes.turn && turnRes.turn.id) turnId = turnRes.turn.id;
       } catch (e) {

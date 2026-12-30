@@ -234,3 +234,43 @@ test('each call belongs to the person whose message it answers; a terminal messa
     assert.deepEqual(agg.people.map(p => [p.person, p.calls]).sort(), [['u_lilly', 2], ['unattributed', 1]]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('startSync prunes only orphaned events and speed samples when a stale session drops, preserving shared fork rows', async t => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'chattering-usage-prune-')));
+  const idx = new UsageIndex(path.join(dir, 'usage.db'));
+  t.after(() => { idx.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const sharedFile = path.join(dir, 'shared.jsonl');
+  const staleOnlyFile = path.join(dir, 'stale.jsonl');
+  fs.writeFileSync(sharedFile, [
+    { type: 'message', id: 'shared-ev', timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', provider: 'acme', model: 'fast-1', usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.1 } } } },
+    { type: 'custom', id: 'sp-shared', customType: 'chattering-speed', timestamp: '2026-01-01T00:00:02Z', data: { v: 1, measurementId: 'm-shared', samples: [speedSample({ entryId: 'shared-ev' })] } },
+  ].map(JSON.stringify).join('\n'));
+  fs.writeFileSync(staleOnlyFile, [
+    { type: 'message', id: 'shared-ev', timestamp: '2026-01-01T00:00:01Z', message: { role: 'assistant', provider: 'acme', model: 'fast-1', usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.1 } } } },
+    { type: 'message', id: 'stale-only-ev', timestamp: '2026-01-01T00:00:03Z', message: { role: 'assistant', provider: 'acme', model: 'fast-1', usage: { input: 20, output: 10, cacheRead: 0, cacheWrite: 0, cost: { total: 0.2 } } } },
+    { type: 'custom', id: 'sp-shared', customType: 'chattering-speed', timestamp: '2026-01-01T00:00:02Z', data: { v: 1, measurementId: 'm-shared', samples: [speedSample({ entryId: 'shared-ev' })] } },
+    { type: 'custom', id: 'sp-stale', customType: 'chattering-speed', timestamp: '2026-01-01T00:00:04Z', data: { v: 1, measurementId: 'm-stale', samples: [speedSample({ entryId: 'stale-only-ev', ts: 1767225605000 })] } },
+  ].map(JSON.stringify).join('\n'));
+  const st1 = fs.statSync(sharedFile);
+  const st2 = fs.statSync(staleOnlyFile);
+  const e1 = { source: 'pi', project: 'KeepProj', mtimeMs: st1.mtimeMs, size: st1.size };
+  const e2 = { source: 'pi', project: 'DropProj', mtimeMs: st2.mtimeMs, size: st2.size };
+  await idx.updateFile('pi:keep', e1, sharedFile, new PricingCatalog());
+  await idx.updateFile('pi:drop', e2, staleOnlyFile, new PricingCatalog());
+  assert.equal(idx.facts(0, Date.now()).length, 2);
+  assert.equal(idx.speedSamples(0, Date.now()).length, 2);
+
+  // Drop pi:drop while keeping pi:keep.
+  await idx.startSync([['pi:keep', e1]], () => sharedFile, new PricingCatalog());
+  const factsAfter = idx.facts(0, Date.now());
+  const speedAfter = idx.speedSamples(0, Date.now());
+  assert.equal(factsAfter.length, 1);
+  assert.equal(factsAfter[0].sessionKey, 'pi:keep');
+  assert.equal(factsAfter[0].project, 'KeepProj');
+  assert.equal(speedAfter.length, 1);
+  assert.equal(speedAfter[0].project, 'KeepProj');
+  // Underlying tables should have no orphaned stale-only rows left behind.
+  assert.equal(idx.db.prepare('SELECT COUNT(*) n FROM usage_events').get().n, 1);
+  assert.equal(idx.db.prepare('SELECT COUNT(*) n FROM usage_speed').get().n, 1);
+  assert.equal(idx.status().indexedEvents, 1);
+});

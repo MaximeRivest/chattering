@@ -28,7 +28,7 @@ test('a note in the shell\'s frame hands the pen to the app, in window coordinat
   await run(`(()=>{const calls=[];${W}.ChatteringInk={calls,drawn:0,
     setEnabled(on){calls.push(['enabled',on])},setRegion(l,t,r,b){calls.push(['region',l,t,r,b])},setPixelRatio(x){calls.push(['ratio',x])},setPen(id,tone,argb){calls.push(['pen',id,tone,argb])},
     setErase(){},setWidth(){},setPressureTypical(){},clearLive(){},clearAll(){},fastNib(){return true},strokeDrawn(){this.drawn++}};return 1})()`);
-  const file = await run(`${W}.InkNotes.create('')`);
+  const file = await run(`${W}.InkNotes.create('', { layout: 'pages' })`);
   await until(`!!${W}.document.querySelector('.ink-view .ink-page') && ${W}.document.getElementById('docStatus').textContent==='Saved'`, () => run(`JSON.stringify({file:${JSON.stringify(String(file))},page:!!${W}.document.querySelector('.ink-page'),status:${W}.document.getElementById('docStatus')?.textContent,hash:${W}.location.hash,view:${W}.eval('typeof viewKind==="undefined"?null:viewKind')})`));
 
   const calls = await run(`${W}.ChatteringInk.calls`);
@@ -78,7 +78,7 @@ test('the app leaves covered parts of the note to the page; the lasso is fast', 
     ${precise ? "setHoles(h){calls.push(['holes',h])}," : ''}
     setErase(){},setWidth(){},setPressureTypical(){},clearLive(){this.live++},clearAll(){},fastNib(){return true},strokeDrawn(){this.drawn++}};return 1})()`;
   await run(stub(true));
-  const file = await run(`InkNotes.create('')`);
+  const file = await run(`InkNotes.create('', { layout: 'pages' })`);
   await until(`!!document.querySelector('.ink-view .ink-page') && $('docStatus').textContent==='Saved'`);
   const last = kind => run(`(ChatteringInk.calls.filter(c=>c[0]==='${kind}').pop()||[])`);
   await until(`ChatteringInk.calls.some(c=>c[0]==='holes')`, 'the app is told what covers the note');
@@ -123,7 +123,7 @@ test('an app without holes gives the page the pen while something covers the not
   const { evaluate: run, until } = b;
   await until(`typeof InkNotes!=='undefined'`);
   await run(`(()=>{const calls=[];window.ChatteringInk={calls,setEnabled(on){calls.push(['enabled',on])},setRegion(){},setPixelRatio(){},setPen(){},setErase(){},setWidth(){},setPressureTypical(){},clearLive(){},clearAll(){},fastNib(){return true},strokeDrawn(){}};return 1})()`);
-  await run(`InkNotes.create('')`);
+  await run(`InkNotes.create('', { layout: 'pages' })`);
   await until(`!!document.querySelector('.ink-view .ink-page') && $('docStatus').textContent==='Saved'`);
   const enabled = `(ChatteringInk.calls.filter(c=>c[0]==='enabled').pop()||[])[1]`;
   await until(`${enabled}===true`);
@@ -147,7 +147,7 @@ test('a side list menu over the note is a hole', { timeout: 120000 }, async t =>
   // The conversation in the side list, then a note.
   await run(`location.hash='#pi:fixture/media.jsonl'`);
   await until(`!!document.querySelector('.ag-more')`, 'the conversation is in the side list');
-  await run(`InkNotes.create('')`);
+  await run(`InkNotes.create('', { layout: 'pages' })`);
   await until(`!!document.querySelector('.ink-view .ink-page') && $('docStatus').textContent==='Saved'`);
   const holes = `(ChatteringInk.calls.filter(c=>c[0]==='holes').pop()||[])[1]`;
   await until(`${holes}===''`);

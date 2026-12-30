@@ -33,6 +33,7 @@ function fileWsKind(p) {
   if (/\.ink\.svg$/i.test(String(p || ''))) return 'ink';
   if (/\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(String(p || ''))) return 'image';
   if (/\.(mp4|m4v|webm|ogv|mov)$/i.test(String(p || ''))) return 'video';
+  if (/\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|weba)$/i.test(String(p || ''))) return 'audio';
   if (/\.pdf$/i.test(String(p || ''))) return 'pdf';
   return MD_EXT.test(String(p || '')) ? 'md' : 'code';
 }
@@ -150,22 +151,57 @@ async function fileWsHeadingLine(pathValue, fragment) {
     return d.error ? undefined : findHeadingLine(d.text, fragment);
   } catch { return undefined; }
 }
-async function fileWsFollowLink(ws, target, { system = false } = {}) {
+async function fileWsFollowLink(ws, target, { system = false, shift = false } = {}) {
   if (fileWs !== ws || !ws.path) return;
   const link = parseFileLinkTarget(target);
   if (!link.path) return; // a bare #fragment stays in this document
   const wanted = resolveDocRelative(ws.path, link.path);
+  // Relative links inside notebooks in subfolders (e.g. tools/foo/nb.md)
+  // often reference paths relative to the project/repo root (os.chdir).
+  // Keep `wanted` first so document-relative matches always win.
+  const candidates = [wanted];
+  const isRel = !link.path.startsWith('/') && !link.path.startsWith('~') && !/^[A-Za-z]:[\\/]/.test(link.path);
+  if (isRel) {
+    const repoRoot = ws.touched && ws.touched.repoRoot;
+    if (repoRoot) {
+      const fromRepo = resolveDocRelative(repoRoot.replace(/[\\/]+$/, '') + '/_', link.path);
+      if (fromRepo && !candidates.includes(fromRepo)) candidates.push(fromRepo);
+    }
+    let dir = String(ws.path).replace(/[\\/][^\\/]+$/, '');
+    for (let depth = 0; depth < 6; depth++) {
+      const parent = dir.replace(/[\\/][^\\/]+$/, '');
+      if (!parent || parent === dir || parent === '/home' || parent === '/Users') break;
+      dir = parent;
+      const cand = resolveDocRelative(dir + '/_', link.path);
+      if (cand && !candidates.includes(cand)) candidates.push(cand);
+    }
+  }
   let out;
-  try { out = await postJson('/api/path/exists', { paths: [wanted] }); }
+  try { out = await postJson('/api/path/exists', { paths: candidates }); }
   catch { out = { error: 'could not check the link · ' + link.path }; }
   if (fileWs !== ws) return;
   if (out.error) return errToast(out.error);
-  const found = out.found && out.found[wanted];
+  const found = candidates.map(c => out.found && out.found[c]).find(Boolean) || null;
   if (!found) return errToast('link target not found · ' + link.path);
   // Ctrl/Cmd-click means the system application, as it does on every file
   // control in the app.
   if (system) return runNativePathAction({ key: '', path: found.path }, 'open');
   if (found.kind !== 'file') return fileWsOpenFolder(found.path, link.path);
+  // Plain click on media inside a Markdown notebook plays/previews in place
+  // without kicking you out of the notebook (Shift+click still opens full file view).
+  if (!shift) {
+    const p = String(found.path || '');
+    if (/\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i.test(p) && typeof openMediaLightbox === 'function') {
+      openMediaLightbox('/api/file/media?path=' + encodeURIComponent(p), p);
+      return true;
+    }
+    if (/\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|weba|mp4|m4v|webm|ogv|mov)$/i.test(p)
+      && typeof NotebookExplorer !== 'undefined' && NotebookExplorer.inspectFile
+      && typeof docState !== 'undefined' && docState && docState.path === ws.path) {
+      NotebookExplorer.inspectFile(docState, p, { open: true, full: false });
+      return true;
+    }
+  }
   let line = null;
   const at = link.fragment.match(/^L?(\d+)(?:-L?\d+)?$/);
   if (at) line = Number(at[1]);
@@ -199,7 +235,7 @@ function fileWsWireDocLinks(ws) {
   host.addEventListener('file-link-navigate', e => {
     const detail = e.detail || {};
     const modifiers = detail.modifiers || {};
-    fileWsFollowLink(fileWs || ws, detail.path, { system: !!(modifiers.ctrl || modifiers.meta) });
+    fileWsFollowLink(fileWs || ws, detail.path, { system: !!(modifiers.ctrl || modifiers.meta), shift: !!modifiers.shift });
   });
 }
 
@@ -395,6 +431,7 @@ async function fileWsMountBody(ws, opts) {
   if (fileWs !== ws) return;
   if (ws.kind === 'image') await liveFileMountImage(ws);
   else if (ws.kind === 'video') await liveFileMountVideo(ws);
+  else if (ws.kind === 'audio') await liveFileMountAudio(ws);
   else if (ws.kind === 'pdf') await liveFileMountPDF(ws);
   // A page served before ink-editor.js existed opens the note as its SVG text.
   else if (ws.kind === 'ink' && typeof InkNotes !== 'undefined') await InkNotes.mount(ws);

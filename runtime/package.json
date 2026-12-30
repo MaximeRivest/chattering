@@ -5,8 +5,10 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@lydell/node-pty": "1.1.0",
+    "@resvg/resvg-wasm": "2.6.2",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/headless": "6.0.0",
-    "node-datachannel": "0.33.4"
+    "node-datachannel": "0.33.4",
+    "svgpath": "2.8.0"
   }
 }

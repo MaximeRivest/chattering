@@ -11,7 +11,30 @@ owns the editing surface.
 
 ## Current artifact
 
-- Version: 0.26.1 (entry `src/document-entry.js`, global `mrmdDocument`)
+- Version: 0.28.0 (entry `src/document-entry.js`, global `mrmdDocument`)
+- 0.28.0: inline notebook media and clickable output hyperlinks:
+  `media-utils.js` & `widgets/media.js` add `renderMedia` (`mediaRendererFacet`),
+  inline `![alt](file.wav)` / `![alt](file.mp4)` / `<audio>` / `<video>` embeds,
+  clickable file paths & URLs inside ```` ```output ```` blocks and ephemeral
+  run panels (`file-link-navigate`), and a StateField-backed `OutputMediaStripWidget`
+  with padding wrapper (zero vertical margins) + `editor.refreshOutputMedia()` so
+  printed audio/image/video paths mount playable players right under cell outputs
+  and reload automatically when re-run.
+- 0.27.0: partial code-cell execution and variable inspection hooks:
+  `document-cell-targets.js` resolves selections (with smart dedent), single
+  lines, and semantic regions (Python, R with `|>`/`%>%`/`+`/`else`, Julia with
+  `arr[1:end]` protection, JS/TS, SQL, Shell) plus segment-aware symbols at
+  any position; `onRunSnippet` adds `Alt-Enter` (run semantic region & advance),
+  `Mod-Shift-Enter` (run line & advance), selection-aware `Mod-Enter`/`Shift-Enter`,
+  a quiet `▾` split menu on runnable cells with hover preview highlighting,
+  brief flash decorations, and `runner.runSnippet` ephemeral output panels
+  (silent runs auto-close; output panels offer `Keep in doc`); `documentHostServices`
+  `hover` accepts rich DOM elements `{dom, pos, end, above}`; `onInspectSymbol`
+  and `setInspectClickMode` wire `Alt+Click` / `Ctrl+Click` and optional
+  plain-click variable exploration inside code cells; fixes `.mrmd-cell-run`
+  block-widget geometry (padding wrapper instead of vertical margins) and
+  `.mrmd-selection-overlay` `pointer-events: none` so clicks over selections
+  and below open run panels stay pixel-accurate.
 - 0.26.1: keep wide Markdown tables inside the reading column: `.cm-content.cm-lineWrapping`
   gets `min-width: 0` so flex `.cm-scroller` can shrink wrapped content beside
   gutters (without affecting unwrapped code editors), `.cm-table-widget` gets
@@ -201,12 +224,12 @@ owns the editing surface.
   app.html); every value is a `var()` reference into tokens.css, so the
   editor follows light, dark, custom, and binary e-ink themes.
 - Source: `/home/maxime/Projects/mrmd-packages/mrmd-editor`
-- Source commit: `fc5cc02` ("document entry 0.25.0").
-- SHA-256: `0d06d056bd3e7f92b4ef29c6aa8d5ade1a1b56ab3c315907e6218f1e604a457d`
+- Source commit: `fc5cc02` + local 0.28.0 partial-run, variable-inspect & inline-media additions
+- SHA-256: `bce5d88d9eb22814c1f97a7b3e472a8113d4c7c1d8272eaad4e699dae50f3326`
 - License: MIT (see `0.13.0/LICENSE`)
 - Deployment: restart the server **after active runs finish**, then reload
   clients. Until the new static route is available, the loader falls back to
-  0.26.0. Keep that artifact and route while the fallback exists.
+  0.27.0. Keep that artifact and route while the fallback exists.
   0.20.0 and older are no longer loaded; delete their folders and routes
   once 0.22.0 has run for a few days.
 

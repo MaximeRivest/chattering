@@ -88,6 +88,8 @@ body.artifact-open #artifactPane { container-type: inline-size; }
 .art-body:fullscreen { background: var(--bg); }
 .art-media { position: absolute; inset: 0; display: grid; place-items: center; overflow: auto; padding: 12px; }
 .art-media img, .art-media video { max-width: 100%; max-height: 100%; }
+.art-media audio { width: min(520px, 100%); max-width: 100%; }
+.art-media .lf-audio-card { width: min(540px, 100%); }
 .art-read { position: absolute; inset: 0; overflow: auto; padding: 16px 20px 40px; }
 .art-read pre { white-space: pre-wrap; font: 13px/1.5 var(--font-mono); margin: 0; }
 

@@ -1,6 +1,6 @@
 {
  "about": "design/106: places in the hub that touch files or start programs directly. May only go down. Update: node scripts/disk-ratchet.js --update",
- "total": 1180,
+ "total": 1177,
  "places": {
   "access.js › loadRules": 1,
   "access.js › saveRules": 2,
@@ -459,7 +459,6 @@
   "server.js › rm": 1,
   "server.js › run": 1,
   "server.js › runWindowsProgram": 2,
-  "server.js › saveAgentReadSoon": 2,
   "server.js › saveAgentRuns": 1,
   "server.js › saveAgentRunsNow": 1,
   "server.js › saveAppSettings": 2,
@@ -473,7 +472,6 @@
   "server.js › saveEvidenceStateMemoSoon": 1,
   "server.js › saveFoldStore": 2,
   "server.js › saveInboxImage": 2,
-  "server.js › saveIndexSoon": 1,
   "server.js › saveLeafCache": 1,
   "server.js › saveLiveChoices": 2,
   "server.js › saveMirrorManifest": 2,

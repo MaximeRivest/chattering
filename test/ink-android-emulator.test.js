@@ -48,7 +48,7 @@ test('the app: pen on a note, through the app overlay, into the file', { timeout
   let id = 0; const pend = new Map(); ws.onmessage = e => { const m = JSON.parse(e.data); pend.get(m.id)?.(m); };
   const run = async expr => { const m = await Promise.race([new Promise(r => { pend.set(++id, r); ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression: expr, awaitPromise: true, returnByValue: true } })); }), sleep(20000).then(() => { throw Error('the page did not answer: ' + expr.slice(0, 80)); })]); if (m.result?.exceptionDetails) throw Error(JSON.stringify(m.result.exceptionDetails)); return m.result?.result?.value; };
   for (let i = 0; i < 60 && !(await run(`typeof InkNotes!=='undefined' && typeof load==='function'`).catch(() => false)); i++) await sleep(500);
-  const file = await run(`InkNotes.create('')`);
+  const file = await run(`InkNotes.create('', { layout: 'pages' })`);
   for (let i = 0; i < 40 && (await run(`$('docStatus')?.textContent`)) !== 'Saved'; i++) await sleep(250);
   assert.equal(await run(`typeof ChatteringInk.setRegion + typeof ChatteringInk.strokeDrawn`), 'functionfunction', 'an app that confines the pen and hears back');
   assert.equal(await run(`ChatteringInk.fastNib()`), false, 'no e-ink overlay on the emulator: the app draws as a view');

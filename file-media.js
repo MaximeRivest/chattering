@@ -11,6 +11,8 @@ const TYPES = Object.freeze({
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm', '.ogv': 'video/ogg', '.mov': 'video/quicktime',
+  '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.flac': 'audio/flac', '.weba': 'audio/webm',
   '.pdf': 'application/pdf',
 });
 const ASSET_TYPES = Object.freeze({ ...TYPES, '.pdf': null,
@@ -20,7 +22,11 @@ const ASSET_TYPES = Object.freeze({ ...TYPES, '.pdf': null,
 function mediaType(file) { return TYPES[path.extname(file).toLowerCase()] || null; }
 function mediaKind(file) {
   const mime = mediaType(file);
-  return mime?.startsWith('image/') ? 'image' : mime?.startsWith('video/') ? 'video' : mime === 'application/pdf' ? 'pdf' : null;
+  return mime?.startsWith('image/') ? 'image'
+    : mime?.startsWith('video/') ? 'video'
+    : mime?.startsWith('audio/') ? 'audio'
+    : mime === 'application/pdf' ? 'pdf'
+    : null;
 }
 function byteRange(header, size) {
   if (!header || !header.startsWith('bytes=') || header.includes(',')) return null; // Ignore unsupported units/multipart.

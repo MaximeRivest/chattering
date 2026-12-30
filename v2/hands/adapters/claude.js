@@ -24,6 +24,7 @@ const {
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
 const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
+const { createClaudeAccounts } = require('../../../claude-accounts.js');
 const {
   summarizeArgs,
   resolveRealAndAlt,
@@ -31,6 +32,7 @@ const {
   chatteringMcpEnv,
   chatteringMcpAllowedTools,
   chatteringToolNote,
+  composeSystemPromptAddendum,
   listNamedAccountDirs,
   USE_PROCESS_GROUP,
   isProcessGroupAlive,
@@ -38,11 +40,43 @@ const {
   createAbortEscalator,
 } = require('./base.js');
 
+function claudeAccountsRoot(env = process.env) {
+  const h = homeDir(env);
+  return (env && env.CHATTERING_CLAUDE_ACCOUNTS_DIR) || path.join(h, '.claude-accounts');
+}
+
+function claudeAccountsFor(env = process.env) {
+  const h = homeDir(env);
+  const mainDir = (env && env.CLAUDE_CONFIG_DIR) || path.join(h, '.claude');
+  return createClaudeAccounts({
+    home: h,
+    root: claudeAccountsRoot(env),
+    mainDir,
+    mainState: path.join(h, '.claude.json'),
+  });
+}
+
+function hasClaudeAuthState(dir, isDefault, env = process.env) {
+  if (fs.existsSync(path.join(dir, '.credentials.json'))) return true;
+  // Also check .claude.json for oauthAccount or primaryApiKey
+  const statePath = isDefault ? path.join(homeDir(env), '.claude.json') : path.join(dir, '.claude.json');
+  try {
+    if (fs.existsSync(statePath)) {
+      const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (raw && (raw.oauthAccount || raw.primaryApiKey)) return true;
+    }
+  } catch {}
+  if (isDefault) {
+    if (env && (env.ANTHROPIC_API_KEY || env.CLAUDE_CODE_OAUTH_TOKEN || env.CHATTERING_CLAUDE)) return true;
+  }
+  return false;
+}
+
 function claudeSessionFileFor(cwd, sessionId, account, env) {
   if (!sessionId || !cwd) return null;
   const h = homeDir(env);
   const cfgRoot = account && account !== 'default'
-    ? path.join(h, '.claude-accounts', account)
+    ? path.join(claudeAccountsRoot(env), account)
     : (env.CLAUDE_CONFIG_DIR || path.join(h, '.claude'));
   const projSlug = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
   return path.join(cfgRoot, 'projects', projSlug, `${sessionId}.jsonl`);
@@ -109,9 +143,17 @@ function findClaude(env = process.env) {
 
 function accountEnv(account, env = process.env) {
   if (!account || account === 'default') return {};
-  const dir = path.join(homeDir(env), '.claude-accounts', account);
+  const accts = claudeAccountsFor(env);
+  const dir = path.join(claudeAccountsRoot(env), account);
   if (!fs.existsSync(dir)) throw Object.assign(new Error(`Claude account "${account}" not found.`), { status: 404 });
-  return { CLAUDE_CONFIG_DIR: dir };
+  // Always sync symlinks (projects/, CLAUDE.md, skills, hooks) and copy settings.json one-way before launching.
+  try {
+    return accts.envFor(account);
+  } catch (e) {
+    if (e && e.status === 404) throw e;
+    // Fallback if folder name uses underscore (not in NAME_RE) while existing on disk
+    return { CLAUDE_CONFIG_DIR: dir };
+  }
 }
 
 async function discover({ env = process.env, refresh = false } = {}) {
@@ -135,28 +177,48 @@ async function discover({ env = process.env, refresh = false } = {}) {
   }
 
   const hasBwrap = !!findBwrap(env);
-  return listNamedAccountDirs('.claude-accounts', env).map(account => makeAdapterDescriptor({
-    id: 'claude',
-    name: 'Claude Code',
-    maker: 'Anthropic',
-    account,
-    accountLabel: account === 'default' ? 'Claude Code' : `Claude Code (${account})`,
-    available: true,
-    version: cachedVersion,
-    models: DEFAULT_CLAUDE_MODELS,
-    defaultModelId: DEFAULT_CLAUDE_MODELS[0].id,
-    capabilities: {
-      streaming: capabilitySupported('claude-stream-json'),
-      images: capabilitySupported('claude-stream-json'),
-      thinking: capabilitySupported('claude-stream-json'),
-      look: hasBwrap ? capabilitySupported('bwrap+plan') : capabilitySupported('plan-mode'),
-      ask: capabilitySupported('claude-can-use-tool'),
-      full: capabilitySupported('claude-bypass-permissions'),
-      nativeContinue: capabilitySupported('claude-resume'),
-      nativeFork: capabilitySupported('claude-fork-session'),
-      steer: capabilityUnsupported('Claude Code finishes its current turn before taking your next message.'),
-    },
-  }));
+  const acctsRoot = claudeAccountsRoot(env);
+  const mainDir = (env && env.CLAUDE_CONFIG_DIR) || path.join(homeDir(env), '.claude');
+  const seen = new Set(['default']);
+  const accountIds = ['default'];
+  try {
+    for (const e of fs.readdirSync(acctsRoot, { withFileTypes: true })) {
+      if (e.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(e.name) && !seen.has(e.name)) {
+        seen.add(e.name);
+        accountIds.push(e.name);
+      }
+    }
+  } catch {}
+  accountIds.sort((a, b) => (a === 'default' ? -1 : b === 'default' ? 1 : a.localeCompare(b)));
+
+  return accountIds.map(account => {
+    const isDefault = account === 'default';
+    const dir = isDefault ? mainDir : path.join(acctsRoot, account);
+    const signedIn = hasClaudeAuthState(dir, isDefault, env);
+    return makeAdapterDescriptor({
+      id: 'claude',
+      name: 'Claude Code',
+      maker: 'Anthropic',
+      account,
+      accountLabel: isDefault ? 'Claude Code' : `Claude Code (${account})`,
+      available: signedIn,
+      unavailableReason: signedIn ? null : `Claude account "${account}" is not signed in. Sign in from Settings → AI accounts.`,
+      version: cachedVersion,
+      models: DEFAULT_CLAUDE_MODELS,
+      defaultModelId: DEFAULT_CLAUDE_MODELS[0].id,
+      capabilities: {
+        streaming: capabilitySupported('claude-stream-json'),
+        images: capabilitySupported('claude-stream-json'),
+        thinking: capabilitySupported('claude-stream-json'),
+        look: hasBwrap ? capabilitySupported('bwrap+plan') : capabilitySupported('plan-mode'),
+        ask: capabilitySupported('claude-can-use-tool'),
+        full: capabilitySupported('claude-bypass-permissions'),
+        nativeContinue: capabilitySupported('claude-resume'),
+        nativeFork: capabilitySupported('claude-fork-session'),
+        steer: capabilityUnsupported('Claude Code finishes its current turn before taking your next message.'),
+      },
+    });
+  });
 }
 
 function toolResultText(content) {
@@ -227,8 +289,21 @@ function runTurn(req, emit) {
     args.push('--session-id', newSessionId);
   }
   if (req.modelId) args.push('--model', req.modelId);
-  const nativeEffort = mapEffortToNative(req.effort, EFFORTS);
-  if (nativeEffort) args.push('--effort', nativeEffort);
+  const supportedEfforts = (req.modelDescriptor && Array.isArray(req.modelDescriptor.efforts) && req.modelDescriptor.efforts.length)
+    ? req.modelDescriptor.efforts
+    : EFFORTS;
+  const rawEffort = String(req.effort || '').toLowerCase();
+  const thinkingDisabled = rawEffort === 'off' || rawEffort === 'none';
+  if (thinkingDisabled) {
+    args.push('--settings', JSON.stringify({ alwaysThinkingEnabled: false }));
+  } else {
+    const nativeEffort = mapEffortToNative(req.effort, supportedEfforts);
+    if (nativeEffort) args.push('--effort', nativeEffort);
+    // Override per-run without touching ~/.claude/settings.json: Claude Code
+    // defaults/persists `alwaysThinkingEnabled: false` for many users, which
+    // otherwise forces `thinking: { type: "disabled" }` even when `--effort` is set.
+    args.push('--settings', JSON.stringify({ alwaysThinkingEnabled: true, showThinkingSummaries: true }));
+  }
 
   if (req.accessMode === 'full') args.push('--permission-mode', 'bypassPermissions');
   else if (req.accessMode === 'look') args.push('--permission-mode', 'plan');
@@ -254,8 +329,16 @@ function runTurn(req, emit) {
     args.push(
       '--mcp-config=' + JSON.stringify(mcpConfig),
       '--allowedTools=' + chatteringMcpAllowedTools('mcp__chattering__'),
-      '--append-system-prompt=' + chatteringToolNote('mcp__chattering__')
+      '--disallowedTools=Task,Agent'
     );
+  }
+  const sysAddendum = composeSystemPromptAddendum({
+    prefix: 'mcp__chattering__',
+    modeStep: req.modeStep,
+    includeChatteringNote: Boolean(mcpScript),
+  });
+  if (sysAddendum) {
+    args.push('--append-system-prompt=' + sysAddendum);
   }
 
   let launch = { file: bin, args };
@@ -318,6 +401,9 @@ function runTurn(req, emit) {
     const blocks = new Map();
     const childBlocks = new Map(); // `${parentId}:${index}` -> block
     const openTools = new Map();   // callId -> { name, args }
+    let lastContentKind = null;
+    let lastThinkingKey = null;
+    let msgSeq = 0;
 
     const writeJson = obj => {
       if (!child || child.killed || !child.stdin.writable) return false;
@@ -444,9 +530,15 @@ function runTurn(req, emit) {
             sendPermissionAnswer(rec, true);
             return;
           }
-          if (req.accessMode === 'look' && !/^(Read|Glob|Grep|LS|WebSearch|WebFetch)$/i.test(toolName)) {
-            sendPermissionAnswer(rec, false, { message: 'Blocked by Just look (read-only) mode.' });
-            return;
+          if (req.accessMode === 'look') {
+            if (!/^(Read|Glob|Grep|LS|WebSearch|WebFetch)$/i.test(toolName)) {
+              sendPermissionAnswer(rec, false, { message: 'Blocked by Just look (read-only) mode.' });
+              return;
+            }
+            if (req.autoApproveReadTools) {
+              sendPermissionAnswer(rec, true);
+              return;
+            }
           }
           pendingPermissions.set(nativeRequestId, { ctrlRec: rec, kind: 'permission' });
           const summary = summarizeArgs(toolName, toolInput);
@@ -528,23 +620,54 @@ function runTurn(req, emit) {
 
       if (rec.type === 'stream_event' && rec.event) {
         const e = rec.event;
+        if (e.type === 'message_start') msgSeq++;
         if (e.type === 'content_block_start' && e.content_block) {
           const cb = e.content_block;
-          blocks.set(e.index, { type: cb.type, id: cb.id || null, name: cb.name || null, json: '', text: '' });
+          blocks.set(e.index, { type: cb.type, id: cb.id || null, name: cb.name || null, json: '', text: '', sentLen: 0, lastEmitAt: 0 });
+          if (cb.type === 'tool_use' && cb.id && cb.name) {
+            lastContentKind = 'tool';
+            emit({ kind: 'tool_args_delta', callId: cb.id, name: cb.name, argsDelta: '', argsOffset: 0, phase: 'args' });
+          }
         } else if (e.type === 'content_block_delta' && e.delta) {
-          const b = blocks.get(e.index) || { type: '', json: '', text: '' };
+          const b = blocks.get(e.index) || { type: '', json: '', text: '', lastEmitAt: 0 };
           blocks.set(e.index, b);
           if (e.delta.type === 'text_delta' && e.delta.text) {
             b.type = 'text';
             b.text += e.delta.text;
             finalText += e.delta.text;
+            lastContentKind = 'text';
             emit({ kind: 'text_delta', delta: e.delta.text });
           } else if (e.delta.type === 'thinking_delta' && e.delta.thinking) {
             b.type = 'thinking';
+            const tKey = `${msgSeq}:${e.index}`;
+            if (lastContentKind === 'thinking' && lastThinkingKey && lastThinkingKey !== tKey) {
+              emit({ kind: 'thinking_delta', delta: '\n\n' });
+            }
+            lastContentKind = 'thinking';
+            lastThinkingKey = tKey;
             b.text += e.delta.thinking;
             emit({ kind: 'thinking_delta', delta: e.delta.thinking });
           } else if (e.delta.type === 'input_json_delta' && e.delta.partial_json) {
             b.json += e.delta.partial_json;
+            if (b.type === 'tool_use' && b.id && b.name) {
+              const nowMs = Date.now();
+              const sent = b.sentLen || 0;
+              const upto = Math.min(b.json.length, 262144);
+              if ((nowMs - (b.lastEmitAt || 0) >= 50 || b.json.length <= 256) && upto > sent) {
+                b.lastEmitAt = nowMs;
+                // Only the new piece: what the model wrote since the last event.
+                emit({
+                  kind: 'tool_args_delta',
+                  callId: b.id,
+                  name: b.name,
+                  argsDelta: b.json.slice(sent, upto),
+                  argsOffset: sent,
+                  argsTruncated: b.json.length > 262144,
+                  phase: 'args',
+                });
+                b.sentLen = upto;
+              }
+            }
           }
         } else if (e.type === 'content_block_stop') {
           const b = blocks.get(e.index);
@@ -552,6 +675,7 @@ function runTurn(req, emit) {
             let parsedArgs = {};
             try { parsedArgs = b.json ? JSON.parse(b.json) : {}; } catch {}
             openTools.set(b.id, { name: b.name, args: parsedArgs });
+            lastContentKind = 'tool';
             emit({ kind: 'tool_start', callId: b.id, name: b.name, args: parsedArgs, summary: summarizeArgs(b.name, parsedArgs) });
             if (b.name === 'Task' || b.name === 'Agent') {
               emit({
@@ -649,6 +773,11 @@ function runTurn(req, emit) {
             emit({ kind: 'tool_end', callId: b.tool_use_id, name: cur.name, output: outTxt, isError: !!b.is_error });
           }
         }
+        return;
+      }
+
+      if (rec.type === 'rate_limit_event' && rec.rate_limit_info) {
+        emit({ kind: 'rate_limit', claudeEvent: rec.rate_limit_info });
         return;
       }
 

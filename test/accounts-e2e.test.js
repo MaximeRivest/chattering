@@ -468,6 +468,15 @@ test('a person on their own account: artifacts, pictures, changes, documents and
   }, tess));
   assert.equal(ink.saved, 1);
   assert.equal(require('../ink-format.js').parse(ink.text).pages[0].strokes.length, 1);
+  const drawing = (op, extra = {}) => okJson('ink drawing ' + op, post(remote + '/api/ink/drawing', { path: page.path, op, ...extra }, tess));
+  const snapshot = await drawing('read');
+  const source = require('../ink-format.js').parse(snapshot.text);
+  const staged = await drawing('stage', { page: 0, created: source.created, layout: source.layout,
+    lines: [{ pts: [10, 12, .4, 110, 112, .5], w: 3, color: '', t0: Date.now(), dur: 0 }] });
+  const applied = await drawing('apply', { draft: staged.draft });
+  assert.equal(require('../ink-format.js').parse((await drawing('read')).text).pages[0].strokes.length, 2);
+  await drawing('undo', { undo: applied.undo });
+  assert.equal((await drawing('read')).text, snapshot.text, 'the account restored its own ink');
   theirs(path.relative(proj, page.path));
   const loose = await okJson('loose note', post(remote + '/api/notes/new', { kind: 'text' }, tess));
   assert.ok(loose.path.startsWith('/home/' + ACCOUNT + '/'), 'a note without a project is in her home: ' + loose.path);

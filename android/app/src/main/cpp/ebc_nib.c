@@ -17,6 +17,11 @@
  *     resize or rotation (checked on every pen-down);
  *   - destroy clears and submits BEFORE disabling, or old ink stays on the
  *     panel until something else repaints there;
+ *   - create clears the ENTIRE OSD buffer (not just the clip rectangle) and
+ *     flushes writes before EBC_ENABLE_OVERLAY: once enabled, the controller
+ *     composites the whole panel-sized buffer, and after a fresh boot (before
+ *     the vendor notes app runs) memory outside the clip holds uninitialized
+ *     DRAM including 0x00 (solid black);
  *   - panel coordinates stay in the panel's portrait orientation: points
  *     and rectangles are turned for the display's rotation.
  * New here: a radius per point, so the live line follows pressure as the
@@ -89,6 +94,10 @@ static int submit(struct nib *n, int left, int top, int right, int bottom) {
     return 0;
 }
 
+static void clear_all_memory(struct nib *n) {
+    memset(n->pixels, TRANSPARENT_Y8, (size_t)n->width * (size_t)n->height);
+}
+
 static void clear_memory(struct nib *n) {
     for (int y = n->top; y < n->bottom; y++)
         memset(n->pixels + (size_t)y * n->width + n->left, TRANSPARENT_Y8, (size_t)(n->right - n->left));
@@ -100,6 +109,7 @@ static void clear_memory(struct nib *n) {
  * random speckle, a pencil's grain. The mask is the panel's pixel, so a
  * line drawn over itself stays the same and never fills in. */
 #define TONE_GRAIN 0x100
+#define TONE_FINE 0x1000  /* 1..255/256 instead of 1..15/16 for pencil grain */
 /* A dashed line (the lasso's loop): DASH_ON panel pixels drawn, then a gap,
  * counted along the whole line across calls; TONE_START begins a new line. */
 #define TONE_DASH 0x200
@@ -113,11 +123,11 @@ static void clear_memory(struct nib *n) {
 static const uint8_t BAYER[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 static int tone_on(int tone, int x, int y) {
     int density = tone & 0xff;
-    if (density <= 0 || density >= 16) return 1;
+    if (density <= 0 || (!(tone & TONE_FINE) && density >= 16)) return 1;
     if (tone & TONE_GRAIN) {
         uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
         h = (h ^ (h >> 13)) * 1274126177u;
-        return (int)((h >> 24) & 15) < density;
+        return (int)((h >> 24) & ((tone & TONE_FINE) ? 255 : 15)) < density;
     }
     return BAYER[(y & 3) * 4 + (x & 3)] < density;
 }
@@ -187,14 +197,16 @@ static void segment(struct nib *n, float x1, float y1, float ra, float x2, float
              (int)ceilf(fmaxf(ax, bx)) + pad, (int)ceilf(fmaxf(ay, by)) + pad);
         return;
     }
-    int steps = (int)ceilf(len);
+    float rmin = ra < rb ? ra : rb;
+    float stepPx = (tone & TONE_DASH) ? 1.0f : fmaxf(1.0f, rmin * 0.25f);
+    int steps = (int)ceilf(len / stepPx);
     if (steps < 1) steps = 1;
     for (int i = 0; i <= steps; i++) {
         float t = (float)i / (float)steps;
         if ((tone & TONE_DASH) && fmodf(n->dash + len * t, DASH_PERIOD) >= DASH_ON) continue;
         int cx = (int)lroundf(ax + (bx - ax) * t), cy = (int)lroundf(ay + (by - ay) * t);
         float r = ra + (rb - ra) * t;
-        if ((tone & 0xff) > 0 && (tone & 0xff) < 16) disc_tone(n, cx, cy, r, value, tone);
+        if ((tone & TONE_FINE) || ((tone & 0xff) > 0 && (tone & 0xff) < 16)) disc_tone(n, cx, cy, r, value, tone);
         else disc(n, cx, cy, r, value);
     }
     if (tone & TONE_DASH) n->dash += len;
@@ -246,7 +258,8 @@ Java_app_rockfrog_chattering_EbcNib_create(JNIEnv *env, jclass clazz, jint left,
     if (n->right > n->width) n->right = n->width;
     if (n->bottom > n->height) n->bottom = n->height;
     if (n->left >= n->right || n->top >= n->bottom) goto fail;
-    clear_memory(n);
+    clear_all_memory(n);
+    __sync_synchronize();
     if (ioctl(n->fd, EBC_ENABLE_OVERLAY, NULL) != 0) goto fail;
     return (jlong)(uintptr_t)n;
 fail:
@@ -257,40 +270,50 @@ fail:
 }
 
 /* One MotionEvent's points (screen pixels) and radii: one rectangle, one ioctl. */
-static jint polyline(JNIEnv *env, jlong handle, jfloatArray xs, jfloatArray ys, jfloatArray rs, jint count, jboolean erase, jint tone) {
+static jint polyline(JNIEnv *env, jlong handle, jfloatArray xs, jfloatArray ys, jfloatArray rs, jint count, jboolean erase, jint tone, jintArray tones) {
     struct nib *n = (struct nib *)(uintptr_t)handle;
     if (!n || !xs || !ys || !rs || count < 1) return -EINVAL;
     if ((*env)->GetArrayLength(env, xs) < count || (*env)->GetArrayLength(env, ys) < count || (*env)->GetArrayLength(env, rs) < count) return -EINVAL;
+    if (tones && (*env)->GetArrayLength(env, tones) < count) return -EINVAL;
+    struct dirty d = {0, 0, 0, 0, 0};
     jfloat *px = (*env)->GetPrimitiveArrayCritical(env, xs, NULL);
     jfloat *py = (*env)->GetPrimitiveArrayCritical(env, ys, NULL);
     jfloat *pr = (*env)->GetPrimitiveArrayCritical(env, rs, NULL);
+    jint *pt = tones ? (*env)->GetPrimitiveArrayCritical(env, tones, NULL) : NULL;
     int result = -ENOMEM;
-    if (px && py && pr) {
+    if (px && py && pr && (!tones || pt)) {
         uint8_t value = erase ? TRANSPARENT_Y8 : BLACK_Y8;
         if (erase) tone = 0;
         if (tone & TONE_START) n->dash = 0;
-        struct dirty d = {0, 0, 0, 0, 0};
-        if (count == 1) segment(n, px[0], py[0], pr[0], px[0], py[0], pr[0], value, tone, &d);
-        for (jint i = 1; i < count; i++) segment(n, px[i - 1], py[i - 1], pr[i - 1], px[i], py[i], pr[i], value, tone, &d);
-        result = d.valid ? submit(n, d.left, d.top, d.right, d.bottom) : 0;
+        if (count == 1) segment(n, px[0], py[0], pr[0], px[0], py[0], pr[0], value, pt ? pt[0] : tone, &d);
+        for (jint i = 1; i < count; i++) segment(n, px[i - 1], py[i - 1], pr[i - 1], px[i], py[i], pr[i], value, pt ? pt[i] : tone, &d);
+        result = 0;
     }
+    if (pt) (*env)->ReleasePrimitiveArrayCritical(env, tones, pt, JNI_ABORT);
     if (pr) (*env)->ReleasePrimitiveArrayCritical(env, rs, pr, JNI_ABORT);
     if (py) (*env)->ReleasePrimitiveArrayCritical(env, ys, py, JNI_ABORT);
     if (px) (*env)->ReleasePrimitiveArrayCritical(env, xs, px, JNI_ABORT);
-    return result;
+    /* No pinned Java arrays during the potentially blocking panel update. */
+    return result == 0 && d.valid ? submit(n, d.left, d.top, d.right, d.bottom) : result;
 }
 
 JNIEXPORT jint JNICALL
 Java_app_rockfrog_chattering_EbcNib_polyline(JNIEnv *env, jclass clazz, jlong handle, jfloatArray xs, jfloatArray ys, jfloatArray rs, jint count, jboolean erase) {
     (void)clazz;
-    return polyline(env, handle, xs, ys, rs, count, erase, 0);
+    return polyline(env, handle, xs, ys, rs, count, erase, 0, NULL);
 }
 
 /* The same, in a pen's tone (tone_on): a grey, a pencil, a highlighter. */
 JNIEXPORT jint JNICALL
 Java_app_rockfrog_chattering_EbcNib_polylineTone(JNIEnv *env, jclass clazz, jlong handle, jfloatArray xs, jfloatArray ys, jfloatArray rs, jint count, jint tone) {
     (void)clazz;
-    return polyline(env, handle, xs, ys, rs, count, JNI_FALSE, tone);
+    return polyline(env, handle, xs, ys, rs, count, JNI_FALSE, tone, NULL);
+}
+
+JNIEXPORT jint JNICALL
+Java_app_rockfrog_chattering_EbcNib_polylineMaterial(JNIEnv *env, jclass clazz, jlong handle, jfloatArray xs, jfloatArray ys, jfloatArray rs, jint count, jintArray tones) {
+    (void)clazz;
+    return polyline(env, handle, xs, ys, rs, count, JNI_FALSE, 0, tones);
 }
 
 JNIEXPORT jint JNICALL

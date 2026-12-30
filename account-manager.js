@@ -94,17 +94,21 @@ function createHost(walls, { appDir, script = 'account-host.js', nodePath, log =
     ready.catch(e => log('[accounts] host: ' + e.message));
     return ready;
   }
-  async function call(op, ...args) {
+  async function callWithTimeout(timeoutMs, op, ...args) {
     await start();
     scheduleIdle();
     const id = ++seq;
+    const effTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : callMs;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { waiting.delete(id); reject(new Error(op + ' timed out')); }, callMs);
+      const timer = setTimeout(() => { waiting.delete(id); reject(new Error(op + ' timed out')); }, effTimeout);
       waiting.set(id, { resolve, reject, timer });
       try { child.send({ id, op, args }); } catch (e) { waiting.delete(id); clearTimeout(timer); reject(e); }
     });
   }
-  return { call, stop, start, get running() { return !!child; } };
+  async function call(op, ...args) {
+    return callWithTimeout(callMs, op, ...args);
+  }
+  return { call, callWithTimeout, stop, start, get running() { return !!child; } };
 }
 
 function blockedWalls(name, reason, status = 503) {

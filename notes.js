@@ -36,6 +36,7 @@
   const penSeen = () => !!(window.InkNotes && InkNotes.penSeen());
   function defaultKind() { return penSeen() ? 'ink' : 'text'; }
   function paperPref() { try { return localStorage.getItem('chattering.ink.paper') || 'lines'; } catch { return 'lines'; } }
+  function layoutPref() { try { return localStorage.getItem('chattering.ink.layout') || 'canvas'; } catch { return 'canvas'; } }
   const unreachable = 'Could not reach this computer. Check the connection and try again.';
 
   // ---- a new note ----
@@ -45,7 +46,10 @@
     const kind = opts.kind === 'ink' || opts.kind === 'text' ? opts.kind : defaultKind();
     const now = new Date();
     const body = { project: project || '', kind, when: now.getTime(), tzOffset: now.getTimezoneOffset() };
-    if (kind === 'ink') Object.assign(body, { title: window.InkNotes ? InkNotes.noteTitle(now) : '', paper: paperPref() });
+    if (kind === 'ink') {
+      const layout = opts.layout === 'canvas' || opts.layout === 'pages' ? opts.layout : layoutPref();
+      Object.assign(body, { title: window.InkNotes ? InkNotes.noteTitle(now) : '', paper: opts.paper || paperPref(), layout });
+    }
     let out;
     try { out = await postJson('/api/notes/new', body); } catch { out = { error: unreachable }; }
     if (!out || out.error) {
@@ -62,7 +66,7 @@
   async function convertFile(ws, to) {
     let out;
     const title = to === 'ink' && window.InkNotes ? InkNotes.noteTitle() : '';
-    try { out = await postJson('/api/notes/convert', { path: ws.path, to, project: ws.project || '', paper: paperPref(), when: Date.now(), title }); }
+    try { out = await postJson('/api/notes/convert', { path: ws.path, to, project: ws.project || '', paper: paperPref(), layout: layoutPref(), when: Date.now(), title }); }
     catch { out = { error: unreachable }; }
     if (!out || out.error) {
       const why = out && out.error;

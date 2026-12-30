@@ -53,12 +53,13 @@ function isNotePath(abs, notesDir) {
   if (notesDir && looseFolders(notesDir).includes(dir)) return true;
   return dir.endsWith(path.sep + NOTE_FOLDER) || dir.endsWith(path.sep + LEGACY_FOLDER) || isReadingNotesDir(dir);
 }
-// Notes about something on a reading list (design/111): <library>/<item>/notes,
-// the library being …/reading or …/reading/.people/<person>.
+// Notes about something on a reading list (design/111) or a meeting (design/117):
+// <library>/<item>/notes, the library being …/reading, …/meetings or …/.people/<person>.
 function isReadingNotesDir(dir) {
   if (path.basename(dir) !== 'notes') return false;
   const library = path.dirname(path.dirname(dir));
-  return path.basename(library) === 'reading' || path.basename(path.dirname(library)) === '.people';
+  const base = path.basename(library);
+  return base === 'reading' || base === 'meetings' || path.basename(path.dirname(library)) === '.people';
 }
 
 // The person's local time: `when` (ms) seen with their offset from UTC in
@@ -71,8 +72,8 @@ function localDate(when, tzOffset) {
   return new Date(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate(), shifted.getUTCHours(), shifted.getUTCMinutes());
 }
 
-function inkText({ when, title = '', paper }) {
-  return InkFormat.serialize(InkFormat.empty({ title: String(title || '').slice(0, 200), paper, created: new Date(Number(when) || Date.now()).toISOString() }));
+function inkText({ when, title = '', paper, layout }) {
+  return InkFormat.serialize(InkFormat.empty({ title: String(title || '').slice(0, 200), paper, layout, created: new Date(Number(when) || Date.now()).toISOString() }));
 }
 // The first free name for a stamp (2026-10-10-1405), created with `text`.
 async function createNamed(folder, stem, ext, text) {
@@ -89,10 +90,10 @@ async function createNamed(folder, stem, ext, text) {
 
 // kind 'ink' (a page; the default, as before) or 'text' (Markdown, which
 // holds `text`, usually nothing yet).
-async function create({ folder, when, tzOffset, title = '', paper, kind = 'ink', text = '' }) {
+async function create({ folder, when, tzOffset, title = '', paper, layout, kind = 'ink', text = '' }) {
   const stem = InkFormat.fileName(localDate(when, tzOffset)).replace(/\.ink\.svg$/i, '');
   if (kind === 'text') return createNamed(folder, stem, TEXT_EXT, String(text || ''));
-  return createNamed(folder, stem, '.ink.svg', inkText({ when, title, paper }));
+  return createNamed(folder, stem, '.ink.svg', inkText({ when, title, paper, layout }));
 }
 
 // Is this note still empty: nothing written, nothing typed? Only an empty
@@ -108,7 +109,7 @@ function isEmptyNote(abs, text) {
 // (2026-10-10-1405.ink.svg → 2026-10-10-1405.md, or -2 when taken) in the
 // same folder, then the empty one goes. Refused (status 409) once anything
 // is in it, so a note another device just wrote in is never removed.
-async function convert({ path: abs, to, text = '', paper, when, title = '' }) {
+async function convert({ path: abs, to, text = '', paper, layout, when, title = '' }) {
   abs = path.resolve(String(abs || ''));
   const from = isInkPath(abs) ? 'ink' : isTextPath(abs) ? 'text' : '';
   if (!from) throw Object.assign(new Error('not a note'), { status: 400 });
@@ -124,7 +125,7 @@ async function convert({ path: abs, to, text = '', paper, when, title = '' }) {
   if (from === 'ink' && !title) { try { title = InkFormat.parse(before).title || ''; } catch {} }
   const made = to === 'text'
     ? await createNamed(path.dirname(abs), stem, TEXT_EXT, String(text || ''))
-    : await createNamed(path.dirname(abs), stem, '.ink.svg', inkText({ when, title, paper }));
+    : await createNamed(path.dirname(abs), stem, '.ink.svg', inkText({ when, title, paper, layout }));
   // Read again just before it goes: something written meanwhile keeps it.
   const now = await fsp.readFile(abs, 'utf8').catch(() => null);
   if (now != null && isEmptyNote(abs, now)) await fsp.unlink(abs).catch(() => {});
