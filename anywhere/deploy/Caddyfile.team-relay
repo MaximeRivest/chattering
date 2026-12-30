@@ -1,0 +1,55 @@
+# Caddy v2 wildcard TLS configuration for Rockfrog Team Relay (*.rockfrog.team, design/129).
+#
+# Ready to drop into /etc/caddy/conf.d/team-relay.caddy on ubuntu@encrypted-link-relay
+# (where /etc/caddy/Caddyfile imports /etc/caddy/conf.d/*.caddy and HAProxy passes
+# all non-*.rockfrog.site TLS connections straight to Caddy via PROXY protocol v2).
+#
+# Prerequisites on the relay host:
+#   1. Caddy built with the Cloudflare DNS-01 module (github.com/caddy-dns/cloudflare):
+#        caddy add-package github.com/caddy-dns/cloudflare
+#      (or custom binary via xcaddy build --with github.com/caddy-dns/cloudflare)
+#   2. Cloudflare scoped API token (Zone:DNS:Edit for rockfrog.team only) exposed to
+#      caddy.service via systemd drop-in EnvironmentFile=/etc/caddy/cloudflare.env (0600):
+#        CLOUDFLARE_API_TOKEN=<scoped-token>
+#   3. Cloudflare DNS records (DNS-only / gray cloud — NOT proxied, so WebSockets and
+#      unlimited SSE streams terminate directly on Caddy):
+#        A / AAAA  rockfrog.team     -> <relay IPv4 / IPv6>
+#        A / AAAA  *.rockfrog.team   -> <relay IPv4 / IPv6>
+#
+# Privacy: NO "log" directive is enabled. Caddy emits zero HTTP access logs.
+
+http://rockfrog.team, http://*.rockfrog.team {
+	header -Server
+	redir https://{host}{uri} 308
+}
+
+rockfrog.team, *.rockfrog.team {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1 1.0.0.1
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy 127.0.0.1:8792 {
+		# Disable response buffering so SSE (/api/events) and streaming AI turns flush immediately.
+		flush_interval -1
+
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-For {http.request.remote.host}
+
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 35s
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+}

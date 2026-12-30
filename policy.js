@@ -45,7 +45,8 @@ const ROUTES = {
   'GET /api/accounts': 'owner',
   'GET /api/accounts/hub-status': 'owner',
   'POST /api/accounts/folder-move': 'owner',
-  // Team setup wizard, SSO verification, offboarding, audit trail & backup info (design/124).
+  // Team setup wizard, SSO verification, offboarding, audit trail, backups (design/124),
+  // and Zero-DNS Rockfrog Team Relay (/api/team/relay, /api/team/relay/claim, /api/team/relay/disconnect; design/129).
   '/api/team': 'owner',
   '/api/team/*': 'owner',
   // Sharing a project's folder: the folder's owner or an administrator (checked in the handler).
@@ -970,6 +971,8 @@ const EVENTS = {
   'remote-nodes': () => can => can.member,
   // The public address changed state (design/92): a ping, the dialog refetches.
   'public-links': () => () => true,
+  // Zero-DNS Team Relay status changed (design/129): owner/admin tier only.
+  'team-relay': () => () => false,
   // The AI accounts changed (design/73): a ping, the browser refetches.
   'ai-accounts': () => () => true,
   // A reading list changed (design/111): sent to its person only

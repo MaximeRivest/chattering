@@ -34,11 +34,16 @@
   }
 
   let setupData = null;
+  let relayData = null;
   let auditData = { entries: [], total: 0 };
   let auditFilters = { q: '', actionPrefix: '', ok: '', limit: 50 };
   let lastReceipt = null;
   let ssoProbeState = null; // { busy, ok, message }
   let wizardStatus = null;  // { cls, text }
+  let relayStatus = null;   // { cls, text }
+  let relayBusy = false;
+  let confirmRelease = false;
+  let relayDraft = { slug: '', relayUrl: '', inviteCode: '' };
   let offboardTarget = null;
   let activeRoot = null;
 
@@ -55,11 +60,12 @@
 
   async function loadAll() {
     if (!canAdmin()) return;
-    try {
-      setupData = await fetchJson('/api/team/setup-status');
-    } catch (e) {
-      setupData = { _error: e.message };
-    }
+    const [setupRes, relayRes] = await Promise.all([
+      fetchJson('/api/team/setup-status').catch(e => ({ _error: e.message })),
+      fetchJson('/api/team/relay').catch(e => ({ _error: e.message })),
+    ]);
+    setupData = setupRes;
+    relayData = relayRes && !relayRes._error ? relayRes : (setupRes && setupRes.relay) || relayRes;
     await loadAudit();
     if (activeRoot) paintInto(activeRoot);
   }
@@ -109,6 +115,91 @@
     }
     const text = parts.join(' · ');
     return text.length > 180 ? text.slice(0, 177) + '…' : text;
+  }
+
+  function relayStateBadge(relay) {
+    const st = (relay && relay.state) || 'disconnected';
+    if (st === 'connected') return '<span class="tsw-pill ok">Connected</span>';
+    if (st === 'connecting') return '<span class="tsw-pill warn">Connecting…</span>';
+    if (st === 'reconnecting') return '<span class="tsw-pill warn">Reconnecting…</span>';
+    if (relay && relay.lastError) return '<span class="tsw-pill error">Disconnected</span>';
+    return '<span class="tsw-pill">Disconnected</span>';
+  }
+
+  function renderRelayCardHtml() {
+    const r = relayData || (setupData && setupData.relay) || {
+      state: 'disconnected',
+      configured: false,
+      slug: '',
+      publicUrl: '',
+      relayUrl: 'https://relay.rockfrog.team',
+      defaultRelayUrl: 'https://relay.rockfrog.team',
+      tokenHint: '',
+      lastError: '',
+    };
+    const isClaimed = Boolean(r.configured && r.slug);
+    const isActive = r.state === 'connected' || r.state === 'connecting' || r.state === 'reconnecting';
+    const statusText = (relayStatus && relayStatus.text) || '';
+    const statusCls = (relayStatus && relayStatus.cls) || '';
+
+    const body = isClaimed
+      ? `<div class="tsw-code-box">
+          <a class="tsw-relay-url" id="tswRelayPublicUrl" href="${esc(r.publicUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.publicUrl)}</a>
+          <button type="button" class="tsw-btn sm" id="tswCopyRelayUrl">Copy</button>
+        </div>
+        <div class="tsw-relay-meta">
+          <span>Relay: <code class="tsw-mono">${esc(r.relayUrl)}</code></span>
+          ${r.tokenHint ? `<span>Credential: <code class="tsw-mono">${esc(r.tokenHint)}</code></span>` : ''}
+          ${r.state === 'connected' ? `<span>Streams: ${Number(r.activeStreams || 0)}</span>` : ''}
+          ${r.state === 'connected' && r.connectedAt ? `<span>Connected ${esc(fmtTime(r.connectedAt))}</span>` : ''}
+        </div>
+        ${r.lastError ? `<div class="tsw-status error">${esc(r.lastError)}</div>` : ''}
+        <div class="tsw-actions">
+          ${isActive
+            ? `<button type="button" class="tsw-btn" id="tswRelayDisconnect"${relayBusy ? ' disabled' : ''}>Disconnect</button>`
+            : `<button type="button" class="tsw-btn primary" id="tswRelayReconnect"${relayBusy ? ' disabled' : ''}>Reconnect</button>`}
+          ${confirmRelease
+            ? `<button type="button" class="tsw-btn danger" id="tswRelayReleaseConfirm"${relayBusy ? ' disabled' : ''}>Confirm release (${esc(r.slug)})</button>
+               <button type="button" class="tsw-btn sm" id="tswRelayReleaseCancel"${relayBusy ? ' disabled' : ''}>Cancel</button>`
+            : `<button type="button" class="tsw-btn danger" id="tswRelayRelease"${relayBusy ? ' disabled' : ''}>Release</button>`}
+          <span id="tswRelayStatus" class="tsw-status ${esc(statusCls)}">${esc(statusText)}</span>
+        </div>`
+      : `<div class="tsw-field wide">
+          <label for="tswRelaySlug">Team slug</label>
+          <div class="tsw-slug-input">
+            <input id="tswRelaySlug" class="mono" type="text" placeholder="acme" autocomplete="off" spellcheck="false" maxlength="32" value="${esc(relayDraft.slug)}">
+            <span class="tsw-slug-suffix">.rockfrog.team</span>
+          </div>
+          <small>3–32 lowercase letters, digits, or hyphens. Your Hub connects outbound over TLS — no DNS records, no open firewall ports, and zero team data stored on the relay.</small>
+        </div>
+        <details class="tsw-relay-adv"${relayDraft.relayUrl || relayDraft.inviteCode ? ' open' : ''}>
+          <summary>Self-hosted relay URL or invite code (optional)</summary>
+          <div class="tsw-grid" style="margin-top:8px">
+            <div class="tsw-field">
+              <label for="tswRelayUrl">Relay URL</label>
+              <input id="tswRelayUrl" class="mono" type="url" placeholder="${esc(r.defaultRelayUrl || 'https://relay.rockfrog.team')}" value="${esc(relayDraft.relayUrl)}">
+            </div>
+            <div class="tsw-field">
+              <label for="tswRelayInvite">Invite code</label>
+              <input id="tswRelayInvite" type="password" autocomplete="off" placeholder="optional" value="${esc(relayDraft.inviteCode)}">
+            </div>
+          </div>
+        </details>
+        <div class="tsw-actions">
+          <button type="button" class="primary" id="tswRelayClaim"${relayBusy ? ' disabled' : ''}>Claim &amp; Connect</button>
+          <span id="tswRelayStatus" class="tsw-status ${esc(statusCls)}">${esc(statusText)}</span>
+        </div>`;
+
+    return `<section class="tsw-card" id="tswRelayCard">
+      <div class="tsw-card-head">
+        <div>
+          <h3>Zero-DNS Team Address (<code>*.rockfrog.team</code>)</h3>
+          <small>Encrypted outbound tunnel with zero DNS setup, zero request-body logging, and instant self-hosting portability.</small>
+        </div>
+        ${relayStateBadge(r)}
+      </div>
+      ${body}
+    </section>`;
   }
 
   function renderModalHtml() {
@@ -206,7 +297,10 @@
         </div>
       </section>
 
-      <!-- 2. Guided Team Setup Wizard -->
+      <!-- 2. Zero-DNS Team Address (*.rockfrog.team) -->
+      ${renderRelayCardHtml()}
+
+      <!-- 3. Guided Team Setup Wizard -->
       <section class="tsw-card">
         <div class="tsw-card-head">
           <div>
@@ -373,6 +467,7 @@
             <option value="sso."${auditFilters.actionPrefix === 'sso.' ? ' selected' : ''}>SSO (sso.*)</option>
             <option value="user."${auditFilters.actionPrefix === 'user.' ? ' selected' : ''}>Users &amp; offboarding (user.*)</option>
             <option value="team."${auditFilters.actionPrefix === 'team.' ? ' selected' : ''}>Team setup (team.*)</option>
+            <option value="team_relay."${auditFilters.actionPrefix === 'team_relay.' ? ' selected' : ''}>Team relay (team_relay.*)</option>
             <option value="remote_node."${auditFilters.actionPrefix === 'remote_node.' ? ' selected' : ''}>Remote nodes</option>
             <option value="project_env."${auditFilters.actionPrefix === 'project_env.' ? ' selected' : ''}>Project envs &amp; secrets</option>
             <option value="ai_gateway."${auditFilters.actionPrefix === 'ai_gateway.' ? ' selected' : ''}>Company AI gateway</option>
@@ -466,6 +561,162 @@
 
     const refreshBtn = q('#tswRefreshStatus');
     if (refreshBtn) refreshBtn.onclick = () => loadAll();
+
+    // Zero-DNS Team Relay card handlers
+    const copyRelayBtn = q('#tswCopyRelayUrl');
+    if (copyRelayBtn) {
+      copyRelayBtn.onclick = () => {
+        const txt = (q('#tswRelayPublicUrl') && q('#tswRelayPublicUrl').textContent) || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(() => {
+            copyRelayBtn.textContent = 'Copied';
+            setTimeout(() => { copyRelayBtn.textContent = 'Copy'; }, 1500);
+          }).catch(() => {});
+        }
+      };
+    }
+
+    const syncRelayDraft = () => {
+      const slugIn = q('#tswRelaySlug');
+      const urlIn = q('#tswRelayUrl');
+      const invIn = q('#tswRelayInvite');
+      if (slugIn) relayDraft.slug = slugIn.value;
+      if (urlIn) relayDraft.relayUrl = urlIn.value;
+      if (invIn) relayDraft.inviteCode = invIn.value;
+    };
+
+    const claimBtn = q('#tswRelayClaim');
+    const runClaim = async () => {
+      syncRelayDraft();
+      const slug = (relayDraft.slug || '').trim().toLowerCase();
+      if (!slug) {
+        relayStatus = { cls: 'error', text: 'Enter a team slug (e.g. acme).' };
+        paintInto(root);
+        return;
+      }
+      relayBusy = true;
+      confirmRelease = false;
+      relayStatus = { cls: '', text: 'Claiming address and opening encrypted tunnel…' };
+      paintInto(root);
+      try {
+        const payload = { slug };
+        if (relayDraft.relayUrl && relayDraft.relayUrl.trim()) payload.relayUrl = relayDraft.relayUrl.trim();
+        if (relayDraft.inviteCode && relayDraft.inviteCode.trim()) payload.inviteCode = relayDraft.inviteCode.trim();
+        const res = await fetchJson('/api/team/relay/claim', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        relayData = res.relay || relayData;
+        relayDraft = { slug: '', relayUrl: '', inviteCode: '' };
+        relayStatus = { cls: 'ok', text: `✓ Claimed ${relayData.publicUrl}` };
+        if (typeof toast === 'function') toast(`Claimed ${relayData.publicUrl}`);
+        relayBusy = false;
+        await loadAll();
+      } catch (e) {
+        relayBusy = false;
+        relayStatus = { cls: 'error', text: '✗ ' + e.message };
+        paintInto(root);
+      }
+    };
+    if (claimBtn) claimBtn.onclick = runClaim;
+    const slugInput = q('#tswRelaySlug');
+    if (slugInput) {
+      slugInput.oninput = syncRelayDraft;
+      slugInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); runClaim(); } };
+    }
+
+    const reconnectBtn = q('#tswRelayReconnect');
+    if (reconnectBtn) {
+      reconnectBtn.onclick = async () => {
+        relayBusy = true;
+        confirmRelease = false;
+        relayStatus = { cls: '', text: 'Reconnecting encrypted tunnel…' };
+        paintInto(root);
+        try {
+          const res = await fetchJson('/api/team/relay/claim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reconnect: true }),
+          });
+          relayData = res.relay || relayData;
+          relayStatus = { cls: 'ok', text: '✓ Tunnel connected' };
+          relayBusy = false;
+          await loadAll();
+        } catch (e) {
+          relayBusy = false;
+          relayStatus = { cls: 'error', text: '✗ ' + e.message };
+          paintInto(root);
+        }
+      };
+    }
+
+    const disconnectBtn = q('#tswRelayDisconnect');
+    if (disconnectBtn) {
+      disconnectBtn.onclick = async () => {
+        relayBusy = true;
+        confirmRelease = false;
+        relayStatus = { cls: '', text: 'Disconnecting tunnel…' };
+        paintInto(root);
+        try {
+          const res = await fetchJson('/api/team/relay/disconnect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ release: false }),
+          });
+          relayData = res.relay || relayData;
+          relayStatus = { cls: 'ok', text: 'Tunnel paused (address kept).' };
+          relayBusy = false;
+          await loadAll();
+        } catch (e) {
+          relayBusy = false;
+          relayStatus = { cls: 'error', text: '✗ ' + e.message };
+          paintInto(root);
+        }
+      };
+    }
+
+    const releaseBtn = q('#tswRelayRelease');
+    if (releaseBtn) {
+      releaseBtn.onclick = () => {
+        confirmRelease = true;
+        relayStatus = { cls: 'warn', text: 'Releasing gives up this address so another team can claim it.' };
+        paintInto(root);
+      };
+    }
+    const releaseCancelBtn = q('#tswRelayReleaseCancel');
+    if (releaseCancelBtn) {
+      releaseCancelBtn.onclick = () => {
+        confirmRelease = false;
+        relayStatus = null;
+        paintInto(root);
+      };
+    }
+    const releaseConfirmBtn = q('#tswRelayReleaseConfirm');
+    if (releaseConfirmBtn) {
+      releaseConfirmBtn.onclick = async () => {
+        relayBusy = true;
+        relayStatus = { cls: '', text: 'Releasing address…' };
+        paintInto(root);
+        try {
+          const res = await fetchJson('/api/team/relay/disconnect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ release: true }),
+          });
+          relayData = res.relay || relayData;
+          confirmRelease = false;
+          relayStatus = { cls: 'ok', text: 'Address released.' };
+          if (typeof toast === 'function') toast('Team relay address released');
+          relayBusy = false;
+          await loadAll();
+        } catch (e) {
+          relayBusy = false;
+          relayStatus = { cls: 'error', text: '✗ ' + e.message };
+          paintInto(root);
+        }
+      };
+    }
 
     const copyBtn = q('#tswCopyRedirect');
     if (copyBtn) {

@@ -268,7 +268,15 @@ const isConsoleRequest = req => isLocalRequest(req) && !!req.identity && req.ide
 // machines land on a secure page where copy, microphone and offline mode
 // work, instead of the bare http LAN address.
 const PUBLIC_URL = String(process.env.CHATTERING_PUBLIC_URL || '').trim().replace(/\/+$/, '');
-const effectivePublicUrl = () => PUBLIC_URL || (typeof appSettings !== 'undefined' && appSettings && appSettings.publicUrl) || '';
+const effectivePublicUrl = () => {
+  if (PUBLIC_URL) return PUBLIC_URL;
+  if (typeof appSettings !== 'undefined' && appSettings && appSettings.publicUrl) return appSettings.publicUrl;
+  if (typeof teamRelay !== 'undefined' && teamRelay) {
+    const st = teamRelay.status();
+    if (st && st.enabled && st.publicUrl) return st.publicUrl;
+  }
+  return '';
+};
 // The preview origin (design/67): artifacts run here, never on the app's
 // address. Its own port on this machine; a Tailscale Serve port for the
 // tailnet; a TLS port beside the LAN one.
@@ -11962,6 +11970,23 @@ const anywhere = anywhereLib.createAnywhereHome({
   // (settings → machines → recent sign-ins): never a mystery afterwards.
   onRemoved: (d, why, by) => signInLog.record({ ip: '-', door: 'anywhere', outcome: 'device-removed', device: d.name, why,
     user: d.userId ? { id: d.userId, name: (usersLib.findUser(roster, d.userId) || {}).name || '' } : undefined, by: by ? { id: by.id, name: by.name } : undefined }),
+  log: m => console.error(m),
+});
+// ---- Rockfrog Team Relay (*.rockfrog.team, design/129): zero-DNS,
+// zero-port-forwarding outbound encrypted tunnel for self-hosted Team Hubs.
+const teamTunnelLib = require('./anywhere/team-tunnel.js');
+let teamRelayTimer = null;
+const teamRelay = teamTunnelLib.createTeamTunnel({
+  dataDir: DATA_DIR,
+  localTarget: () => ({
+    host: !HOST || HOST === '0.0.0.0' || HOST === '::' || isLoopback(HOST) ? '127.0.0.1' : HOST,
+    port: (typeof server !== 'undefined' && server && server.listening && server.address() && server.address().port) || PORT,
+  }),
+  defaultRelayUrl: process.env.CHATTERING_TEAM_RELAY_URL || teamTunnelLib.DEFAULT_TEAM_RELAY_URL,
+  onChange: () => {
+    clearTimeout(teamRelayTimer);
+    teamRelayTimer = setTimeout(() => broadcast({ type: 'team-relay' }), 150);
+  },
   log: m => console.error(m),
 });
 // This install's links to other computers (design/90): each one opened here
@@ -29625,7 +29650,8 @@ const server = http.createServer((req, res) => requestContext.run({ req }, () =>
 // in a Host header is a page that is not ours, even when the address is.
 function allowedHostOptions() {
   const extra = String(process.env.CHATTERING_ALLOWED_HOSTS || '').split(/[\s,]+/).filter(Boolean);
-  for (const u of [effectivePublicUrl(), appSettings && appSettings.previewBase]) { try { if (u) extra.push(new URL(u).hostname); } catch {} }
+  const relayPublicUrl = typeof teamRelay !== 'undefined' && teamRelay ? teamRelay.status().publicUrl : '';
+  for (const u of [effectivePublicUrl(), appSettings && appSettings.previewBase, relayPublicUrl]) { try { if (u) extra.push(new URL(u).hostname); } catch {} }
   return { hostnames: [os.hostname(), HOST_NAME], extra };
 }
 async function handleRequest(req, res) {
@@ -35880,6 +35906,7 @@ function getTeamAdminRoutes() {
       const executor = (op, args = [], opts = {}) => getV2Bridge().callHands(identity, op, args, { timeoutMs: opts && opts.timeoutMs });
       return pe.manager.probeDrivers({ executor, cacheKey });
     },
+    teamRelay,
     onSettingsChanged: () => {
       reapplyGuestLimits();
       aiProvidersChanged();
@@ -36816,6 +36843,7 @@ async function shutdownGracefully() {
   try { if (liveTerminalsLib) liveTerminalsLib.detachAll(); } catch {}
   try { anywhere.stop(); } catch {}
   try { anywhereLinks.stop(); } catch {}
+  try { if (typeof teamRelay !== 'undefined' && teamRelay) teamRelay.stop(); } catch {}
   clearInterval(delegationTimer);
   clearInterval(recoveryTimer);
   delegationCoordinator.stop();
@@ -37721,6 +37749,7 @@ const siteHome = require('./site-home.js').createSiteHome({
   log: msg => console.error(msg),
 });
 setTimeout(() => siteHome.sync(), 3000).unref();
+if (process.env.CHATTERING_NO_TEAM_RELAY !== '1') setTimeout(() => teamRelay.autoStart(), 1500).unref();
 // ---- publications (design/92): frozen copies at their own addresses ----
 // A web page or game an agent made (an artifact), or an AI program made
 // here, published as a version kept by its content (publications.js), signed
