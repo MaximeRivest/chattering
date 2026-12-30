@@ -57,6 +57,8 @@
   const fullBodyCache = new Map(); // sigId -> full signal object
 
   const state = {
+    lane: 'personal', // 'personal' | 'team'
+    teamSubtab: 'team-signals', // 'team-signals' | 'team-connectors' | 'team-systems'
     tab: 'systems', // 'systems' | 'signals' | 'sources' | 'graphs'
     projectFilter: '',
     systemsData: null,
@@ -343,13 +345,20 @@
           <button type="button" class="sys-tab${state.tab === 'graphs' ? ' active' : ''}" data-sys-tab="graphs">Compute Graphs<span class="sys-cnt" id="sysCntGraphs">${graphs.length || ''}</span></button>
         </div>`;
 
+    const laneHtml = (window.TeamSignalsUI && typeof window.TeamSignalsUI.renderLaneSwitcherHtml === 'function')
+      ? window.TeamSignalsUI.renderLaneSwitcherHtml(state.lane)
+      : '';
+    const isTeamLane = state.lane === 'team' && window.TeamSignalsUI;
+
     host.innerHTML = `<div class="sys-wrap" data-systems-root="1">
       <div class="sys-head">
-        <h1>${isFeed ? 'Feed' : 'Automations'}</h1>
-        ${headTabs}
+        <h1>${isTeamLane ? 'Team Signals &amp; Automations' : (isFeed ? 'Feed' : 'Automations')}</h1>
+        ${isTeamLane ? '' : headTabs}
       </div>
+      ${laneHtml}
       <div id="sysBody">${
-        state.tab === 'systems' ? renderSystemsTab()
+        isTeamLane ? ''
+        : state.tab === 'systems' ? renderSystemsTab()
         : state.tab === 'signals' ? renderSignalsTab()
         : state.tab === 'graphs' ? renderGraphsTab()
         : renderSourcesTab()
@@ -357,6 +366,10 @@
     </div>`;
 
     bindEvents(host);
+    if (isTeamLane) {
+      const bodyEl = document.getElementById('sysBody');
+      if (bodyEl) window.TeamSignalsUI.mount(bodyEl, { subtab: state.teamSubtab, projectFilter: state.projectFilter });
+    }
     call('syncSpaceStrip');
   }
 
@@ -1221,6 +1234,20 @@
   let remoteSearchTimer = null;
 
   function bindEvents(root) {
+    root.querySelectorAll('[data-ts-lane]').forEach(btn => {
+      btn.onclick = () => {
+        const nextLane = btn.dataset.tsLane === 'team' ? 'team' : 'personal';
+        if (state.lane === nextLane) return;
+        state.lane = nextLane;
+        const projQ = state.projectFilter ? '&project=' + encodeURIComponent(state.projectFilter) : '';
+        const hash = (nextLane === 'team'
+          ? `systems=${state.teamSubtab}`
+          : (state.tab === 'systems' ? 'systems' : `systems=${state.tab}`)) + projQ;
+        call('replaceRoute', hash);
+        if (location.hash !== '#' + hash) history.replaceState(null, '', '#' + hash);
+        render();
+      };
+    });
     root.querySelectorAll('[data-sys-tab]').forEach(btn => {
       btn.onclick = () => {
         const next = btn.dataset.sysTab;
@@ -1653,20 +1680,32 @@
     const sub = head.startsWith('systems=') ? head.slice('systems='.length) : '';
     const params = new URLSearchParams(rest.join('&'));
     const project = params.get('project') || '';
+    if (['team-signals', 'team-connectors', 'team-systems'].includes(sub)) {
+      return { lane: 'team', teamSubtab: sub, tab: 'systems', project };
+    }
     const tab = ['signals', 'sources', 'graphs'].includes(sub) ? sub : 'systems';
-    return { tab, project };
+    return { lane: 'personal', teamSubtab: 'team-signals', tab, project };
   }
 
   function describe(hash) {
-    const { tab } = parseSysHash(hash);
+    const { lane, teamSubtab, tab } = parseSysHash(hash);
+    if (lane === 'team') {
+      return { kind: 'systems', title: teamSubtab === 'team-connectors' ? 'company connectors' : teamSubtab === 'team-systems' ? 'team automations' : 'team signals' };
+    }
     return { kind: 'systems', title: tab === 'signals' ? 'feed' : tab === 'sources' ? 'sources' : tab === 'graphs' ? 'compute graphs' : 'automations' };
   }
 
   async function dispatch(hash) {
     const parsed = parseSysHash(hash);
+    state.lane = parsed.lane;
+    state.teamSubtab = parsed.teamSubtab;
     state.tab = parsed.tab;
     state.projectFilter = parsed.project;
     call('setRoute', 'systems', hash || 'systems');
+    if (state.lane === 'team') {
+      render();
+      return;
+    }
     hydrateCache();
     readPhoneStatus();
 

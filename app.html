@@ -2947,6 +2947,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/meetings-ui.js"></script>
 <link rel="stylesheet" href="/signals-systems.css">
 <script src="/signals-systems-ui.js"></script>
+<link rel="stylesheet" href="/team-signals.css">
+<script src="/team-signals-ui.js"></script>
 <link rel="stylesheet" href="/project-env.css">
 <script src="/project-env-ui.js"></script>
 <link rel="stylesheet" href="/reading-reader.css">
@@ -24433,6 +24435,10 @@ live.onmessage = ev => {
     spaceProjectCounts.systems = null;
     if (window.SystemsUI) SystemsUI.changed(d);
     if (!document.body.classList.contains('systems-page')) scheduleSpaceBadgeRefresh(['systems']);
+    return;
+  }
+  if (d.type === 'team-signals' || d.type === 'team-systems') {
+    if (window.TeamSignalsUI) TeamSignalsUI.changed(d);
     return;
   }
   if (d.type === 'artifact-thumb') { if (window.ArtifactGallery) ArtifactGallery.onThumbEvent(d); return; }

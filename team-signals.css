@@ -1,0 +1,261 @@
+/* team-signals.css — Two-Lane Team Signals, Official Company Connectors & Team Automations UI (design/126).
+ * Respects design/tokens.css across Light, Dark, and strictly Binary E-Ink themes. */
+
+.ts-lane-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 6px 10px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.ts-lane-pills {
+  display: inline-flex;
+  gap: 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px;
+}
+
+.ts-lane-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 4px 12px;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ts-lane-btn:hover { color: var(--text); }
+
+.ts-lane-btn.active {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 650;
+}
+
+.ts-privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.ts-privacy-badge.personal {
+  border-color: var(--border-strong, var(--border));
+  color: var(--text);
+}
+
+.ts-privacy-badge.team {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.ts-subtabs {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+
+.ts-subtab {
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 6px 0 9px;
+  margin-bottom: -1px;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ts-subtab:hover { color: var(--text); }
+.ts-subtab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  font-weight: 650;
+}
+
+.ts-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  background: var(--surface-1);
+}
+
+.ts-badge.env {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.ts-badge.clamp {
+  border-color: var(--warn, #c77d19);
+  color: var(--warn, #c77d19);
+}
+
+.ts-badge.override {
+  border-color: var(--danger, #d9534f);
+  color: var(--danger, #d9534f);
+}
+
+.ts-badge.group {
+  background: var(--bg);
+}
+
+.ts-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.ts-connector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.ts-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ts-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-card-title {
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.ts-card-meta {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
+.ts-webhook-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+}
+
+.ts-webhook-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.ts-approvals {
+  margin-bottom: 16px;
+  border: 1px solid var(--warn, #c77d19);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface-1);
+}
+
+.ts-approvals-title {
+  font-weight: 650;
+  font-size: 13.5px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ts-approval-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.ts-probe-result {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12.5px;
+  margin-bottom: 10px;
+}
+
+/* Strictly Binary E-Ink Theme */
+:root[data-theme-mode="binary"] .ts-lane-bar,
+:root[data-theme-mode="binary"] .ts-lane-pills,
+:root[data-theme-mode="binary"] .ts-privacy-badge,
+:root[data-theme-mode="binary"] .ts-card,
+:root[data-theme-mode="binary"] .ts-banner,
+:root[data-theme-mode="binary"] .ts-approvals,
+:root[data-theme-mode="binary"] .ts-badge,
+:root[data-theme-mode="binary"] .ts-webhook-box {
+  border-color: var(--text);
+  background: var(--bg);
+  color: var(--text);
+}
+
+:root[data-theme-mode="binary"] .ts-lane-btn.active {
+  background: var(--text);
+  color: var(--bg);
+}
+
+@media (max-width: 640px) {
+  .ts-lane-bar { flex-direction: column; align-items: flex-start; }
+  .ts-connector-grid { grid-template-columns: 1fr; }
+}

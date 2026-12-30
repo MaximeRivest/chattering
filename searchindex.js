@@ -32,7 +32,7 @@ const UNIT_TEXT_CAP = 16000;
 
 const PREFIX_MIN = 3;
 
-const FILTER_FIELDS = new Set(['project', 'area', 'role', 'source', 'type', 'kind', 'after', 'before', 'path', 'speaker']);
+const FILTER_FIELDS = new Set(['project', 'area', 'role', 'source', 'type', 'kind', 'scope', 'after', 'before', 'path', 'speaker']);
 
 // Split a raw query into { terms, phrases, filters }.
 // Grammar: bare words AND together; "quoted phrases" match exactly;
@@ -361,6 +361,51 @@ class SearchIndex {
 
   removeSignal(personId, id) { this.removeSrc(`signal:${String(personId || 'owner')}:${id}`); }
 
+  // Index one shared Team Signal (design/126) under `team-signals/<id>` so
+  // `scope:team` filtering and `recordVisibleTo` group/project checks stay strictly
+  // separated from personal `signals/<personId>/<id>` rows.
+  putTeamSignal(signal) {
+    if (this.held) { this.held.push(['putTeamSignal', [...arguments]]); return false; }
+    if (!signal || !signal.id) return false;
+    const src = `team-signal:${signal.id}`;
+    const cls = signal.classification || {};
+    const project = signal.project || (Array.isArray(signal.projects) && signal.projects[0]) || cls.project || null;
+    const stamp = `${SCHEMA_VERSION}:team:${signal.ts || ''}:${project || ''}:${cls.kind || ''}:${(signal.body || '').length}`;
+    if (this.hasCurrent(src, stamp)) return false;
+    const file = `team-signals/${signal.id}`;
+    const header = [
+      `[team:${signal.source}${signal.account ? ' · ' + signal.account : ''}]`,
+      signal.channelOrRepo || signal.channel || '',
+      signal.sender ? 'from ' + signal.sender : '',
+    ].filter(Boolean).join(' ');
+    const text = [
+      signal.title || '',
+      header,
+      cls.summary ? 'Summary: ' + cls.summary : '',
+      signal.body || '',
+    ].filter(Boolean).join('\n').slice(0, UNIT_TEXT_CAP);
+    this.db.exec('BEGIN');
+    try {
+      this._removeSrc(src);
+      this._add({
+        src,
+        kind: 'signal',
+        file,
+        role: 'assistant',
+        ts: signal.ts || null,
+        project,
+        source: signal.source || null,
+        title: `[team] ${signal.source}: ${signal.title || signal.id}`,
+        text,
+      });
+      this._putSig.run(src, stamp);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return true;
+  }
+
+  removeTeamSignal(id) { this.removeSrc(`team-signal:${id}`); }
+
   // Index a handwritten (.ink.svg) note's recognized text and typed blocks.
   // Scoped by personId (`ink/<personId>/<absPath>`) so recordVisibleTo enforces privacy.
   putInkNote(personId, absPath, { title = '', text = '', project = null, updatedAt = null, sig = '' } = {}) {
@@ -602,6 +647,12 @@ function searchDb(db, rawQ, opts = {}) {
   if (f.type) {
     if (f.type === 'conversation') where.push("u.kind IN ('title','message')");
     else { where.push('u.kind = ?'); args.push(f.type); }
+  }
+  const scopeFilter = String(f.scope || opts.scope || '').trim().toLowerCase();
+  if (scopeFilter === 'team') {
+    where.push("u.kind = 'signal' AND u.file LIKE 'team-signals/%'");
+  } else if (scopeFilter === 'personal') {
+    where.push("u.kind = 'signal' AND u.file LIKE 'signals/%'");
   }
   if (Array.isArray(opts.kinds) && opts.kinds.length) {
     where.push('u.kind IN (' + opts.kinds.map(() => '?').join(',') + ')'); args.push(...opts.kinds);

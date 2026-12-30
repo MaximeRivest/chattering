@@ -234,6 +234,17 @@ const ROUTES = {
   '/api/signals/*': 'member',
   '/api/systems': 'member',
   '/api/systems/*': 'member',
+  // Official Company Connectors, Two-Lane Team Signals & Safe Team Automations (design/126).
+  // Never guests; members see filtered team signals & masked connectors; admins configure connectors.
+  '/api/team-signals': 'member',
+  '/api/team-signals/*': 'member',
+  'GET /api/team-connectors': 'member',
+  'POST /api/team-connectors': 'owner',
+  'PUT /api/team-connectors': 'owner',
+  'DELETE /api/team-connectors': 'owner',
+  '/api/team-connectors/*': 'owner',
+  '/api/team-systems': 'member',
+  '/api/team-systems/*': 'member',
   '/api/notes': 'member',
   '/api/notefile': 'member',
   '/api/evidence': 'member',
@@ -518,6 +529,10 @@ const BEFORE_SIGN_IN = ['/api/sync/join', '/api/file/preview-assets/*',
   '/api/browser/device/signals/*',
   // Authenticated per-system incoming webhooks (design/118): each carries its own chwh_… bearer/path token.
   '/api/webhooks/system/*',
+  // Cryptographically signed company webhooks (design/126): HMAC-SHA256 + replay guard verified BEFORE trusting payload.
+  '/api/webhooks/slack', '/api/webhooks/slack/*',
+  '/api/webhooks/github', '/api/webhooks/github/*',
+  '/api/webhooks/linear', '/api/webhooks/linear/*',
   // Networked Remote Hands Bridge (design/122): node pairing & outbound WS authenticated by chn_… bearer token.
   '/api/v2/remote-hands/pair', '/api/v2/remote-hands/pair/poll', '/api/v2/remote-hands/ws'];
 
@@ -578,6 +593,10 @@ const ACCOUNT_ROUTES = {
   // Their Signals & Autonomous Persistent Systems live in their home, run strictly as them (design/118).
   '/api/signals': 'theirs', '/api/signals/*': 'theirs',
   '/api/systems': 'theirs', '/api/systems/*': 'theirs',
+  // Shared Team Signals, Official Company Connectors & Team Automations (design/126): Hub-owned store only.
+  '/api/team-signals': 'index', '/api/team-signals/*': 'index',
+  'GET /api/team-connectors': 'index',
+  '/api/team-systems': 'index', '/api/team-systems/*': 'index',
   '/api/project': 'index', '/api/project/people': 'index', '/api/project-folds': 'index', '/api/projects/stats': 'index',
   '/api/projects/memory-index': 'index', '/api/project/memory': 'index', '/api/epics': 'index', '/api/epic': 'index',
   'GET /api/hotkeys': 'index', 'PUT /api/hotkeys': 'index', 'POST /api/hotkeys/starter': 'index', 'GET /api/hotkeys/code': 'index',
@@ -876,6 +895,9 @@ const EVENTS = {
   // Signals & Autonomous Systems changed (design/118): sent to its person only.
   signals: () => () => true,
   systems: () => () => true,
+  // Shared Team Signals & Team Automations changed (design/126): ping-only metadata; API enforces full group/project filtering.
+  'team-signals': ev => can => can.member && (!ev.project || can.project(ev.project)),
+  'team-systems': ev => can => can.member && (!ev.project || can.project(ev.project)),
   // A plan's numbers changed (design/109): a ping; /api/plan-limits filters.
   'plan-limits': () => () => true,
   // A plan's limit reached or over: sent to the people of that plan only.
