@@ -146,13 +146,18 @@ class SearchIndex {
     // truncation corrupting external-content FTS5 tables on delete, and skips N FFI calls.
     this._delSrcFts = this.db.prepare("INSERT INTO units_fts(units_fts, rowid, text) SELECT 'delete', id, text FROM units WHERE src = ?");
     this._delSrcUnits = this.db.prepare('DELETE FROM units WHERE src = ?');
+    this._delSrcFtsChunk = this.db.prepare("INSERT INTO units_fts(units_fts, rowid, text) SELECT 'delete', id, text FROM units WHERE id IN (SELECT id FROM units WHERE src = ? ORDER BY id LIMIT ?)");
+    this._delSrcUnitsChunk = this.db.prepare('DELETE FROM units WHERE id IN (SELECT id FROM units WHERE src = ? ORDER BY id LIMIT ?)');
     this._hasUnit = this.db.prepare('SELECT 1 FROM units WHERE src = ? LIMIT 1');
     this._sigOf = this.db.prepare('SELECT sig FROM srcs WHERE src = ?');
     this._delSig = this.db.prepare('DELETE FROM srcs WHERE src = ?');
     this._putSig = this.db.prepare('INSERT INTO srcs (src, sig) VALUES (?, ?) ON CONFLICT(src) DO UPDATE SET sig = excluded.sig');
+    this._closed = false;
+    this._asyncChain = Promise.resolve();
   }
 
   close() {
+    this._closed = true;
     try { this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
     try { this.db.close(); } catch {}
   }
@@ -218,6 +223,87 @@ class SearchIndex {
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
     return true;
+  }
+
+  // Event-loop-friendly chunked variant of putConversation: deletes and inserts
+  // FTS5 rows in small transactions yielding via setImmediate between chunks so
+  // indexing large (500–7,000 message) conversations into a multi-GB search.db
+  // never freezes the main thread. Crash-safe: `srcs.sig` is cleared before
+  // chunked removal and written only on the final commit.
+  putConversationAsync(key, entry, messages, { chunkSize = 80 } = {}) {
+    const run = async () => {
+      if (this._closed) return false;
+      if (this.held) { this.held.push(['putConversation', [key, entry, messages]]); return false; }
+      const src = 'conv:' + key;
+      const sig = SearchIndex.conversationSig(entry);
+      if (this.hasCurrent(src, sig)) return false;
+
+      const step = Math.max(20, Number(chunkSize) || 80);
+      const delStep = step * 2;
+      const list = Array.isArray(messages) ? messages : [];
+
+      // Fast single-transaction path for small conversations that have few existing rows.
+      if (list.length <= step) {
+        const hasAny = this._hasUnit.get(src);
+        if (!hasAny) {
+          return this.putConversation(key, entry, list);
+        }
+      }
+
+      // Clear signature first so any crash mid-chunk causes boot sync to cleanly re-index.
+      this.db.exec('BEGIN');
+      try {
+        this._delSig.run(src);
+        this.db.exec('COMMIT');
+      } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+
+      // Remove existing units in bounded chunks so deleting 7k FTS5 rows never blocks.
+      for (;;) {
+        if (this._closed) return false;
+        if (this.held) { this.held.push(['putConversation', [key, entry, list]]); return false; }
+        let removed = 0;
+        this.db.exec('BEGIN');
+        try {
+          this._delSrcFtsChunk.run(src, delStep);
+          removed = Number(this._delSrcUnitsChunk.run(src, delStep).changes || 0);
+          this.db.exec('COMMIT');
+        } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+        if (removed < delStep) break;
+        await new Promise(r => setImmediate(r));
+      }
+
+      const base = { src, key, project: entry.project || null, source: entry.source || null };
+      let idx = 0;
+      let firstChunk = true;
+      for (;;) {
+        if (this._closed) return false;
+        if (this.held) { this.held.push(['putConversation', [key, entry, list]]); return false; }
+        const end = Math.min(list.length, idx + step);
+        const isLast = end >= list.length;
+        this.db.exec('BEGIN');
+        try {
+          if (firstChunk) {
+            this._add({ ...base, kind: 'title', ts: entry.lastTs || null, text: entry.title || '' });
+            firstChunk = false;
+          }
+          for (let i = idx; i < end; i++) {
+            const m = list[i];
+            if (!m || !m.text) continue;
+            this._add({ ...base, kind: 'message', idx: i, role: m.role, ts: m.ts || null, off: !!m.off, path: m.path || null, text: m.text });
+          }
+          if (isLast) this._putSig.run(src, sig);
+          this.db.exec('COMMIT');
+        } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+        idx = end;
+        if (isLast) break;
+        await new Promise(r => setImmediate(r));
+      }
+      return true;
+    };
+
+    const next = this._asyncChain.then(run, run);
+    this._asyncChain = next.catch(() => {});
+    return next;
   }
 
   removeConversation(key) { this.removeSrc('conv:' + key); }

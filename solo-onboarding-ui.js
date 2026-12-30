@@ -148,10 +148,22 @@
     return !!(cat && Array.isArray(cat.harnesses) && cat.harnesses.some(h => h && h.job && h.job.status === 'running'));
   }
 
+  function pruneDisconnectedHosts() {
+    for (const h of [...harnessHosts]) {
+      if (!h || !h.el || !h.el.isConnected) harnessHosts.delete(h);
+    }
+    return harnessHosts.size > 0;
+  }
+
   function syncHarnessPolling() {
-    const want = hasRunningHarnessJob(catalogState) && (backdrop || harnessHosts.size > 0);
+    const hasHost = pruneDisconnectedHosts();
+    const want = hasRunningHarnessJob(catalogState) && ((backdrop && backdrop.isConnected) || hasHost);
     if (want && !harnessPollTimer) {
       harnessPollTimer = setInterval(() => {
+        if (!((backdrop && backdrop.isConnected) || pruneDisconnectedHosts())) {
+          syncHarnessPolling();
+          return;
+        }
         UI.refreshCatalog(false).catch(() => {});
       }, 750);
     } else if (!want && harnessPollTimer) {
@@ -1163,7 +1175,7 @@
 
   UI.onEvent = function onEvent(ev) {
     if (!ev || !isOwner()) return;
-    if (backdrop || harnessHosts.size > 0) {
+    if ((backdrop && backdrop.isConnected) || pruneDisconnectedHosts()) {
       UI.refreshCatalog(ev.status === 'done').catch(() => {});
     }
   };

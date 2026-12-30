@@ -660,7 +660,8 @@
   }
 
   UI.mount = function mount(el) {
-    if (!el) return;
+    if (!el || !UI.isHostedApp()) return;
+    for (const h of [...hosts]) if (!h || !h.isConnected) hosts.delete(h);
     hosts.add(el);
     el.innerHTML = renderPanelHtml();
     bindPanel(el);

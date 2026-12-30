@@ -96,16 +96,21 @@ async function listProjects(env = process.env) {
   const root = projectsRoot(env);
   const byPath = new Map();
 
+  const markerSet = new Set(PROJECT_MARKERS);
+
   async function walk(dir, depth) {
     if (depth > 3 || byPath.size >= 160) return;
     let entries;
     try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
+      if (byPath.size >= 160) break;
       if (!e.isDirectory() || e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue;
       const full = path.join(dir, e.name);
       const isDirectChild = depth === 1;
-      const isGit = fs.existsSync(path.join(full, '.git'));
-      const hasMarker = isGit || isDirectChild || PROJECT_MARKERS.some(m => fs.existsSync(path.join(full, m)));
+      let childEntries = null;
+      try { childEntries = await fsp.readdir(full, { withFileTypes: true }); } catch {}
+      const isGit = Array.isArray(childEntries) && childEntries.some(ce => ce.name === '.git');
+      const hasMarker = isGit || isDirectChild || (Array.isArray(childEntries) && childEntries.some(ce => markerSet.has(ce.name)));
       if (hasMarker) {
         let mtimeMs = 0;
         try { mtimeMs = (await fsp.stat(full)).mtimeMs; } catch {}
@@ -124,14 +129,13 @@ async function listProjects(env = process.env) {
       // so nested repositories are discoverable too.
       if (depth < 3 && !isGit) {
         await walk(full, depth + 1);
-      } else if (depth === 1 && isGit) {
-        let subEntries = [];
-        try { subEntries = await fsp.readdir(full, { withFileTypes: true }); } catch {}
-        for (const se of subEntries) {
+      } else if (depth === 1 && isGit && Array.isArray(childEntries)) {
+        for (const se of childEntries) {
           if (byPath.size >= 160) break;
           if (!se.isDirectory() || se.name.startsWith('.') || SKIP_DIRS.has(se.name)) continue;
           const subFull = path.join(full, se.name);
-          if (!fs.existsSync(path.join(subFull, '.git'))) continue;
+          const hasSubGit = await fsp.access(path.join(subFull, '.git')).then(() => true, () => false);
+          if (!hasSubGit) continue;
           let mtimeMs = 0;
           try { mtimeMs = (await fsp.stat(subFull)).mtimeMs; } catch {}
           const rel = path.relative(root, subFull);

@@ -1327,19 +1327,27 @@ async function writeFileAtomic(p, data, { sync = false } = {}) {
   }
 }
 
+const SAVE_INDEX_DEBOUNCE_MS = 2500;
+const SAVE_INDEX_MAX_WAIT_MS = 10000;
+let saveIndexFirstAt = 0;
 function saveIndexSoon() {
   indexRevision++;
+  const now = Date.now();
+  if (!saveIndexFirstAt) saveIndexFirstAt = now;
   clearTimeout(saveIndexSoon.t);
+  const delay = Math.max(0, Math.min(SAVE_INDEX_DEBOUNCE_MS, saveIndexFirstAt + SAVE_INDEX_MAX_WAIT_MS - now));
   saveIndexSoon.t = setTimeout(() => {
     saveIndexSoon.t = null;
+    saveIndexFirstAt = 0;
     // hub-own: the hub's derived conversation index cache
     writeFileAtomic(INDEX_FILE, JSON.stringify(index)).catch(() => {});
-  }, 500);
+  }, delay);
 }
 async function flushIndexSave() {
   if (!saveIndexSoon.t) return;
   clearTimeout(saveIndexSoon.t);
   saveIndexSoon.t = null;
+  saveIndexFirstAt = 0;
   // hub-own: flush the hub's derived conversation index cache before shutdown
   await writeFileAtomic(INDEX_FILE, JSON.stringify(index)).catch(() => {});
 }
@@ -3999,10 +4007,7 @@ async function indexFile(source, relPath, stat) {
       if (entry.importCopyOf || shadowedByV2) {
         try { searchIdx.removeConversation(key); } catch {}
       } else {
-        try {
-          searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
-          scheduleSemanticSync(10000); // batch live edits before pushing
-        } catch (e) { console.error('search index', key, e.message); }
+        scheduleSearchConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
       }
     }
     pruneLiveRunTail(key);
@@ -4172,8 +4177,13 @@ function scheduleIndex(key) {
   let p = pending.get(key);
   if (!p) { p = { firstAt: now, timer: null }; pending.set(key, p); }
   clearTimeout(p.timer);
-  const maxWait = Math.max(WATCH_MAX_WAIT_MS, (parseCostMs.get(key) || 0) * 3);
-  const delay = Math.max(0, Math.min(WATCH_SETTLE_MS, p.firstAt + maxWait - now));
+  // Native transcripts already owned by a live unified v2 conversation stream directly
+  // through v2-notebook.db; throttle redundant full re-parses of multi-10MB native files.
+  const entry = index[key];
+  const shadowed = Boolean(entry && v2OwnerKeyFor(key, entry));
+  const settle = shadowed ? 4000 : WATCH_SETTLE_MS;
+  const maxWait = Math.max(shadowed ? 15000 : WATCH_MAX_WAIT_MS, (parseCostMs.get(key) || 0) * 3);
+  const delay = Math.max(0, Math.min(settle, p.firstAt + maxWait - now));
   p.timer = setTimeout(() => { pending.delete(key); reindexIfChanged(key); }, delay);
 }
 
@@ -4451,6 +4461,53 @@ function searchRecords(q, opts = {}, how = {}) {
 }
 
 // Feed changed conversations and markdown memory into the FTS index.
+// Coalescing async queue for live FTS5 conversation indexing: prevents
+// multi-hundred-ms synchronous SQLite FTS5 blocks during live agent turns
+// and yields between chunks via searchIdx.putConversationAsync.
+const pendingSearchConvs = new Map(); // key -> { entry, messages, removeKeys }
+let searchConvTimer = null;
+let searchConvDraining = false;
+function scheduleSearchConversation(key, entry, messages, { removeKeys = null, immediate = false } = {}) {
+  if (!searchIdx || !key || !entry) return;
+  pendingSearchConvs.set(key, { entry, messages, removeKeys });
+  if (searchConvTimer) clearTimeout(searchConvTimer);
+  const delay = immediate ? 0 : 120;
+  searchConvTimer = setTimeout(() => {
+    searchConvTimer = null;
+    drainSearchConversations();
+  }, delay);
+  if (searchConvTimer.unref) searchConvTimer.unref();
+}
+async function drainSearchConversations() {
+  if (!searchIdx || searchConvDraining) return;
+  searchConvDraining = true;
+  let any = false;
+  try {
+    while (pendingSearchConvs.size) {
+      const nextKey = pendingSearchConvs.keys().next().value;
+      const item = pendingSearchConvs.get(nextKey);
+      pendingSearchConvs.delete(nextKey);
+      if (!item) continue;
+      try {
+        const updated = typeof searchIdx.putConversationAsync === 'function'
+          ? await searchIdx.putConversationAsync(nextKey, item.entry, item.messages)
+          : searchIdx.putConversation(nextKey, item.entry, item.messages);
+        if (Array.isArray(item.removeKeys)) {
+          for (const rk of item.removeKeys) {
+            if (rk && rk !== nextKey) try { searchIdx.removeConversation(rk); } catch {}
+          }
+        }
+        if (updated) any = true;
+      } catch (e) { console.error('search index', nextKey, e.message); }
+      await new Promise(r => setImmediate(r));
+    }
+    if (any) scheduleSemanticSync(10000);
+  } finally {
+    searchConvDraining = false;
+    if (pendingSearchConvs.size) drainSearchConversations();
+  }
+}
+
 // Runs after boot and after every notes-tree change; each step yields the
 // event loop so indexing never blocks a request.
 let searchSyncRunning = false;
@@ -4471,7 +4528,10 @@ async function syncSearchIndex() {
       let data;
       try { data = JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8')); } catch { continue; }
       try {
-        if (searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, data.messages)) convs++;
+        const putOk = typeof searchIdx.putConversationAsync === 'function'
+          ? await searchIdx.putConversationAsync(key, { ...entry, project: projectNameOf(entry.cwd, key) }, data.messages)
+          : searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, data.messages);
+        if (putOk) convs++;
       } catch (e) { console.error('search index', key, e.message); }
       await new Promise(r => setImmediate(r));
     }
@@ -11702,6 +11762,7 @@ function aiProvidersChanged() {
   guestProxyPort = 0; // guests' sandboxes ask the new proxy for its port
   for (const u of roster.users) if (u.models === 'shared' && ownAccountOf(u)) { accountManager.forget(u.id); accountManager.refresh(u); }
   if (v2BridgeInstance) v2BridgeInstance.invalidateDiscovery(null);
+  if (teamAdminRoutesInstance && typeof teamAdminRoutesInstance.invalidateCaches === 'function') teamAdminRoutesInstance.invalidateCaches();
 }
 // The model a guest's run uses: theirs if the proxy can serve it, else the
 // best the proxy can, so a conversation whose model is not guest-servable
@@ -12871,8 +12932,9 @@ function budgetLimitFor(user) {
 function monthStartMs(now = new Date()) { return new Date(now.getFullYear(), now.getMonth(), 1).getTime(); }
 function personSpend(userId, fromMs = monthStartMs()) {
   if (!usageIdx) return 0;
-  let total = 0;
-  for (const f of usageIdx.facts(fromMs, Date.now())) if (f.person === userId && f.estimatedCost) total += f.estimatedCost;
+  const total = typeof usageIdx.personCostSince === 'function'
+    ? usageIdx.personCostSince(userId, fromMs, Date.now())
+    : usageIdx.facts(fromMs, Date.now()).reduce((acc, f) => acc + (f.person === userId && f.estimatedCost ? f.estimatedCost : 0), 0);
   return Math.round(total * 100) / 100;
 }
 function budgetStatus(user) {
@@ -18664,7 +18726,7 @@ const planLimits = planLimitsLib.createPlanLimits({
   accounts: planAccounts,
   // The usage index's calls, with the route each took: whose account, which
   // agent, which Claude Code login (the conversation's choice).
-  ledger: usageIdx ? { facts: (from, to) => usageIdx.facts(from, to).map(f => {
+  ledger: usageIdx ? { facts: (from, to) => (typeof usageIdx.factsForLimits === 'function' ? usageIdx.factsForLimits(from, to) : usageIdx.facts(from, to)).map(f => {
     const harness = harnessOfSource(f.source) || 'pi';
     return { ...f, account: accountOfSource(f.source) || '', harness: harness === 'pi' ? '' : harness,
       claudeAccount: harness === 'claude' && f.sessionKey && index[f.sessionKey] ? claudeAccountOf(f.sessionKey) : '' };
@@ -20256,10 +20318,9 @@ function liveOwnPids(procs) {
   }
   return out;
 }
-function listRunningAgents() {
+function listRunningAgentsFrom(procs) {
   const running = [];
   const seen = new Set();
-  const procs = processesLib.list();
   const own = liveOwnPids(procs);
   for (const { pid, argv: args } of procs) {
     if (own.has(pid)) continue;
@@ -20290,6 +20351,13 @@ function listRunningAgents() {
   }
   return running;
 }
+function listRunningAgents() {
+  return listRunningAgentsFrom(processesLib.list());
+}
+async function listRunningAgentsAsync() {
+  const procs = typeof processesLib.listAsync === 'function' ? await processesLib.listAsync() : processesLib.list();
+  return listRunningAgentsFrom(procs);
+}
 
 function keyFromOpenFiles(pid, kind) {
   const held = openFilesUnder(pid);
@@ -20313,13 +20381,16 @@ function findRunningConversation(key) {
 // that a live terminal agent owns; broadcast only when the set changes. The
 // browser pairs this with file mtimes and headless runs to paint a static
 // working/recent mark — no browser polling, no per-second churn (e-ink safe).
+function runningAgentKeysFrom(runningList) {
+  const live = [...liveStates].filter(([k, st]) => liveNotify.isLiveBusy(st, index[k], { includeWaiting: true })).map(([k]) => k);
+  const web = [...headlessRuns.values()].map(r => r.fanoutRootKey || r.key).filter(Boolean);
+  return [...new Set([...(runningList || []).map(r => r.key).filter(Boolean), ...live, ...web])].sort();
+}
 function runningAgentKeys() {
   // A program run live here counts while it works, waits for an answer, or
   // runs background tasks (unless its latest reply asks a question).
-  const live = [...liveStates].filter(([k, st]) => liveNotify.isLiveBusy(st, index[k], { includeWaiting: true })).map(([k]) => k);
-  const web = [...headlessRuns.values()].map(r => r.fanoutRootKey || r.key).filter(Boolean);
-  try { return [...new Set([...listRunningAgents().map(r => r.key).filter(Boolean), ...live, ...web])].sort(); }
-  catch { return [...new Set([...live, ...web])].sort(); }
+  try { return runningAgentKeysFrom(listRunningAgents()); }
+  catch { return runningAgentKeysFrom([]); }
 }
 // Identifies this server process. A client that reconnects and sees a new
 // boot id knows the server (and possibly the interface) was replaced — it
@@ -20329,8 +20400,7 @@ const BOOT_AT = Date.now();
 const APP_VERSION = (() => { try { return require('./package.json').version || null; } catch { return null; } })();
 const ANDROID_APP_VERSION = (() => { try { return require('./package.json').androidApp || null; } catch { return null; } })();
 let runningAgentsSig = null;
-function refreshAgentsSignal() {
-  const keys = runningAgentKeys();
+function applyAgentsSignalKeys(keys) {
   const sig = keys.join('|');
   if (sig === runningAgentsSig) return;
   // A conversation an agent's program (or a terminal) was working in, and
@@ -20346,13 +20416,26 @@ function refreshAgentsSignal() {
   runningAgentsSig = sig;
   broadcast({ type: 'agents', keys });
 }
-setInterval(() => { refreshAgentsSignal(); liveConflicts(); }, 15000).unref();
+function refreshAgentsSignal() {
+  applyAgentsSignalKeys(runningAgentKeys());
+}
+let agentsPollBusy = false;
+setInterval(() => {
+  if (agentsPollBusy) return;
+  agentsPollBusy = true;
+  listRunningAgentsAsync().then(running => {
+    applyAgentsSignalKeys(runningAgentKeysFrom(running));
+    liveConflicts(running);
+  }).catch(() => {
+    try { applyAgentsSignalKeys(runningAgentKeysFrom([])); } catch {}
+  }).finally(() => { agentsPollBusy = false; });
+}, 15000).unref();
 // A conversation run live here and also open in a terminal elsewhere on
 // this computer has two writers: its devices are told, plainly.
-function liveConflicts() {
+function liveConflicts(prelisted = null) {
   if (!liveTerminalsLib || !liveTerminalsLib.sessions.size) return;
   let others = [];
-  try { others = listRunningAgents(); } catch { return; }
+  try { others = Array.isArray(prelisted) ? prelisted : listRunningAgents(); } catch { return; }
   for (const key of liveTerminalsLib.sessions.keys()) {
     const other = others.find(r => r.key === key);
     const name = (liveTerminalProfiles.PROFILES[index[key] && harnessOfSource(index[key].source)] || {}).name || 'The agent';
@@ -21617,16 +21700,26 @@ async function walkRefStamps(dir, depth = 0) {
   return out;
 }
 
+const gitCommonMetaByRoot = new Map(); // resolved root -> { commonDir, commonSig }
 async function gitHistorySignature(root) {
   const dir = await resolveGitDir(root);
   const parts = [await stampPath(path.join(dir, 'HEAD')), await stampPath(path.join(dir, 'packed-refs'))];
+  let commonDir = dir;
+  let commonParts;
   try {
     const common = path.resolve(dir, (await fsp.readFile(path.join(dir, 'commondir'), 'utf8')).trim());
-    parts.push(await stampPath(path.join(common, 'packed-refs')));
-    parts.push(await walkRefStamps(path.join(common, 'refs')));
+    commonDir = common;
+    const pPacked = await stampPath(path.join(common, 'packed-refs'));
+    const pRefs = await walkRefStamps(path.join(common, 'refs'));
+    parts.push(pPacked, pRefs);
+    commonParts = [pPacked, pRefs];
   } catch {
-    parts.push(await walkRefStamps(path.join(dir, 'refs')));
+    const pRefs = await walkRefStamps(path.join(dir, 'refs'));
+    parts.push(pRefs);
+    commonParts = [parts[1], pRefs];
   }
+  const commonSig = crypto.createHash('sha256').update(commonParts.join('|')).digest('hex').slice(0, 24);
+  gitCommonMetaByRoot.set(path.resolve(root), { commonDir: path.resolve(commonDir), commonSig });
   return crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 24);
 }
 
@@ -22490,7 +22583,9 @@ async function ledgerIngestConversation(key, { announce = false } = {}) {
     const row = fileLedgerLib.fromDiffEvent(ev, { repoRoot: root || '', repoId, repoRel, project });
     if (row) rows.push(row);
   }
-  const n = fileLedger.putConversation(key, version, rows);
+  const n = typeof fileLedger.putConversationAsync === 'function'
+    ? await fileLedger.putConversationAsync(key, version, rows)
+    : fileLedger.putConversation(key, version, rows);
   if (!held) { delete diffCache[key]; diffCacheDiskChecked.delete(key); }
   if (announce && rows.length) {
     const last = rows[rows.length - 1];
@@ -22507,9 +22602,16 @@ async function ledgerIngestRepo(root, repo, project = '') {
   const sig = repo.histSig || '';
   const metaKey = 'git:' + root;
   if (sig && fileLedger.meta(metaKey) === sig) return;
+  const commonInfo = gitCommonMetaByRoot.get(path.resolve(root)) || null;
+  const commonMetaKey = commonInfo ? 'git-common:' + commonInfo.commonDir : null;
+  if (commonMetaKey && commonInfo.commonSig && fileLedger.meta(commonMetaKey) === commonInfo.commonSig) {
+    if (sig) fileLedger.setMeta(metaKey, sig);
+    return;
+  }
   const rows = [];
   const rootInfo = repoInfoForPath(root);
   const repoId = (rootInfo && rootInfo.repoId) || repo.id || crypto.createHash('sha256').update(root).digest('hex').slice(0, 12);
+  let built = 0;
   for (const commit of repo.commits || []) {
     const ts = Date.parse(commit.ts || '');
     if (!Number.isFinite(ts)) continue;
@@ -22519,10 +22621,13 @@ async function ledgerIngestRepo(root, repo, project = '') {
         producer: 'git-commit', actor: 'git', outcome: 'applied', added: file.additions || 0, removed: file.deletions || 0,
         commit_hash: commit.hash, src_version: sig,
       });
+      if ((++built & 2047) === 0) await new Promise(r => setImmediate(r));
     }
   }
-  fileLedger.put(rows);
+  if (typeof fileLedger.putAsync === 'function') await fileLedger.putAsync(rows, { chunkSize: 200 });
+  else fileLedger.put(rows);
   if (sig) fileLedger.setMeta(metaKey, sig);
+  if (commonMetaKey && commonInfo.commonSig) fileLedger.setMeta(commonMetaKey, commonInfo.commonSig);
 }
 
 // Editor producer.
@@ -22561,8 +22666,9 @@ function recentProjectFileActivity(file) {
 // A real line diff (shared with the browser) so the +/- counts in the code
 // tree match what the whole-file view shows, instead of prefix/suffix guesses.
 function watchedLineDelta(oldText, newText) {
-  const stats = lineDiff.scriptStats(lineDiff.diffLines(oldText, newText));
-  return { removed: stats.removed, added: stats.added, chars: lineDiff.diffLines(oldText, newText).reduce((s, op) => s + (op.type === 'equal' ? 0 : (op.text || '').length), 0) };
+  const ops = lineDiff.diffLines(oldText, newText);
+  const stats = lineDiff.scriptStats(ops);
+  return { removed: stats.removed, added: stats.added, chars: ops.reduce((s, op) => s + (op.type === 'equal' ? 0 : (op.text || '').length), 0) };
 }
 
 // Watched snapshots are what the next watch event diffs against. Bounded:
@@ -22798,7 +22904,10 @@ async function seedProjectFileActivity(repositories, rows, project = '') {
       });
     }
   }
-  if (out.length) fileLedger.put(out);
+  if (out.length) {
+    if (typeof fileLedger.putAsync === 'function') await fileLedger.putAsync(out, { chunkSize: 200 });
+    else fileLedger.put(out);
+  }
 }
 
 // ---- files mode API (design/33 §4.3) ----
@@ -23474,7 +23583,29 @@ async function backfillFileLedger() {
   let conversations = 0, repos = 0;
   const announce = () => { ledgerJobs.set(job.id, job); jobChanged(job); };
   try {
-    const pending = Object.keys(index).filter(key => fileLedger.conversationVersion(key) !== ledgerVersionOf(index[key]));
+    const allKeys = Object.keys(index);
+    const knownVers = typeof fileLedger.knownConversationVersions === 'function'
+      ? fileLedger.knownConversationVersions()
+      : new Map();
+    const pending = [];
+    const backfillTracked = [];
+    for (let i = 0; i < allKeys.length; i++) {
+      const key = allKeys[i];
+      const want = ledgerVersionOf(index[key]);
+      let have = knownVers.get(key);
+      if (have === undefined) {
+        have = fileLedger.conversationVersion(key);
+        if (have != null) backfillTracked.push([key, have]);
+      }
+      if (have !== want) pending.push(key);
+      if ((i & 127) === 127) await new Promise(r => setImmediate(r));
+    }
+    if (backfillTracked.length && typeof fileLedger.recordConversationVersions === 'function') {
+      for (let i = 0; i < backfillTracked.length; i += 250) {
+        fileLedger.recordConversationVersions(backfillTracked.slice(i, i + 250));
+        if (i + 250 < backfillTracked.length) await new Promise(r => setImmediate(r));
+      }
+    }
     job.total = pending.length;
     if (pending.length) announce();
     for (const key of pending) {
@@ -23492,14 +23623,31 @@ async function backfillFileLedger() {
       try { roots = await projectGitRepositories(meta); } catch { continue; }
       if (!roots.length && meta.cwd && (await pathExists(meta.cwd))) roots = [path.resolve(meta.cwd)];
       for (const root of roots) {
+        const absRoot = path.resolve(root);
+        // Fast stat-only history signature check BEFORE spawning git or reading
+        // multi-MB git-history/*.json caches: skips unchanged repos & linked
+        // worktrees sharing an already-ingested git commonDir.
+        const sig = await gitHistorySignature(absRoot).catch(() => '');
+        const metaKey = 'git:' + absRoot;
+        const commonInfo = gitCommonMetaByRoot.get(absRoot) || null;
+        const commonMetaKey = commonInfo ? 'git-common:' + commonInfo.commonDir : null;
+        const alreadyByRoot = Boolean(sig && fileLedger.meta(metaKey) === sig);
+        const alreadyByCommon = Boolean(commonMetaKey && commonInfo.commonSig && fileLedger.meta(commonMetaKey) === commonInfo.commonSig);
+        if (alreadyByRoot || alreadyByCommon) {
+          if (sig && !alreadyByRoot) fileLedger.setMeta(metaKey, sig);
+          ensureProjectFileWatch([absRoot], [], project).catch(() => {});
+          await new Promise(r => setImmediate(r));
+          continue;
+        }
         // Forty repositories' histories must not stay resident after the
         // ingest (the disk copy makes the next load cheap); only histories
         // the server already held stay.
-        const held = gitHistoryCache.has(root);
-        const repo = await loadGitRepository(root).catch(() => null);
-        if (repo) { await ledgerIngestRepo(root, repo, project); repos++; }
-        if (!held) gitHistoryCache.delete(root);
-        ensureProjectFileWatch([root], [], project).catch(() => {});
+        const held = gitHistoryCache.has(absRoot);
+        const repo = await loadGitRepository(absRoot).catch(() => null);
+        if (repo) { await ledgerIngestRepo(absRoot, repo, project); repos++; }
+        if (!held) gitHistoryCache.delete(absRoot);
+        ensureProjectFileWatch([absRoot], [], project).catch(() => {});
+        await new Promise(r => setImmediate(r));
       }
       await new Promise(r => setImmediate(r));
     }
@@ -30097,6 +30245,7 @@ function json(res, code, obj) {
 // away, so each load re-parsed ~800 KB of JavaScript.
 const staticCache = new Map(); // file -> { key, raw, gz, etag }
 const sessionsResponseCache = new Map(); // etag -> { raw, gz } (bounded LRU of 4)
+const sessionsStateEtagCache = new Map(); // stateKey -> etag (bounded LRU of 16)
 const STATIC_CACHE_MAX = 16 * 1024 * 1024;
 // The app's own files (code, styles, vendored bundles): served at their
 // path to the app, and to the read-only conversation viewer of shared links
@@ -31069,78 +31218,94 @@ async function handleRequest(req, res) {
       json(res, 200, { stats: await projectStatsFor(paths, wantSize) });
     } else if (u.pathname === '/api/sessions') {
       await ensureProjectSharing(identity);
-      // Temporary fan-out files do not enlarge the visible fork family.
-      let n = 0, last = '', mt = 0;
-      const visibleEntries = [];
-      const all = accessLib.seesAll(identity);
       const v2b = getV2Bridge();
-      const visibleV2Ids = new Set();
-      for (const [k, e] of Object.entries(index)) {
-        if (!k.startsWith('v2:') || !e || e.v2Empty) continue;
-        if (keyVisible(identity, k)) visibleV2Ids.add(k.slice(3));
-      }
-      const ownedHideCache = new Map();
-      const shouldHideOwnedNative = ownedId => {
-        if (!ownedId) return false;
-        if (visibleV2Ids.has(ownedId)) return true;
-        if (ownedHideCache.has(ownedId)) return ownedHideCache.get(ownedId);
-        let hide = false;
-        const idxV2 = index['v2:' + ownedId];
-        if (!(idxV2 && idxV2.v2Empty)) {
-          try {
-            const conv = v2b.notebook.getConversation(ownedId);
-            if (conv && (conv.archived || v2b.canSeeConversation(identity, conv))) hide = true;
-          } catch {}
-        }
-        ownedHideCache.set(ownedId, hide);
-        return hide;
-      };
-      for (const pair of Object.entries(index)) {
-        const [k, e] = pair;
-        if (e.hiddenFanout || e.importCopyOf || e.v2Empty) continue;
-        if (blankAgentRun(e) && !liveStates.has(k)) continue;
-        if (chains.nextOf(k) && index[chains.nextOf(k)]) continue; // shown as part of the newer one
-        if (k.startsWith('v2:')) {
-          if (!visibleV2Ids.has(k.slice(3))) continue;
-        } else {
-          if (!all && !keyVisible(identity, k)) continue;
-          // Deduplicate raw native files already owned by a unified v2 conversation
-          // (including archived v2 chats and chats mid-hydration on a cold cache).
-          const ownedByV1 = v2b.v2IdForV1Key(k);
-          if (shouldHideOwnedNative(ownedByV1)) continue;
-          const base = SOURCES[e.source];
-          if (base) {
-            const abs = path.resolve(base, k.slice(e.source.length + 1));
-            const ownedByPath = v2b.isNativePathOwnedByV2(abs);
-            if (shouldHideOwnedNative(ownedByPath)) continue;
-          }
-        }
-        visibleEntries.push(pair);
-        n++;
-        if ((e.lastTs || '') > last) last = e.lastTs || '';
-        if ((e.mtimeMs || 0) > mt) mt = e.mtimeMs || 0;
-      }
-      // The rules, project folds, v2 native-ownership, and person are part of
-      // the list's identity: any change invalidates both 304 and the response cache.
-      const etag = '"' + n + '-' + last + '-' + mt + '-' + (identity.user ? identity.user.id : '') + '-' + accessRulesVersion + '-' + projectSharingVersion + '-' + projectStructRevision + '-' + v2b.getOwnedNativeRevision() + '-' + BOOT_ID + '.' + indexRevision + '"';
-      if (req.headers['if-none-match'] === etag) {
+      const uid = identity.user ? identity.user.id : '';
+      const liveSig = liveStates.size ? [...liveStates.keys()].join(',') : '';
+      const stateKey = `${uid}|${identity.tier || ''}|${accessRulesVersion}|${projectSharingVersion}|${projectStructRevision}|${v2b.getOwnedNativeRevision()}|${indexRevision}|${liveSig}`;
+      let etag = sessionsStateEtagCache.get(stateKey) || null;
+      let cached = etag ? sessionsResponseCache.get(etag) : null;
+      if (etag && req.headers['if-none-match'] === etag) {
         res.writeHead(304, { ETag: etag });
         return res.end();
       }
-      let cached = sessionsResponseCache.get(etag);
       if (!cached) {
-        const fam = groupFamilies(visibleEntries, keyForSessionPath);
-        const list = visibleEntries.map(([key, e]) => {
-          const f = fam.get(key);
-          // family fields appear only on multi-member families: less payload.
-          const project = projectNameOf(e.cwd, key);
-          const mirror = syncLib.isMirrorKey(key) ? mirrorInfoFor(key) : null;
-          return f && f.size > 1 ? { key, ...e, project, family: f.primary, familySize: f.size, ...(mirror ? { mirror } : {}) } : { key, ...e, project, ...(mirror ? { mirror } : {}) };
-        });
-        list.sort((a, b) => (b.lastTs || '').localeCompare(a.lastTs || ''));
-        cached = { raw: Buffer.from(JSON.stringify(list)), gz: null };
-        sessionsResponseCache.set(etag, cached);
-        while (sessionsResponseCache.size > 4) sessionsResponseCache.delete(sessionsResponseCache.keys().next().value);
+        // Temporary fan-out files do not enlarge the visible fork family.
+        let n = 0, last = '', mt = 0;
+        const visibleEntries = [];
+        const all = accessLib.seesAll(identity);
+        const visibleV2Ids = new Set();
+        for (const [k, e] of Object.entries(index)) {
+          if (!k.startsWith('v2:') || !e || e.v2Empty) continue;
+          if (keyVisible(identity, k)) visibleV2Ids.add(k.slice(3));
+        }
+        const ownedHideCache = new Map();
+        const shouldHideOwnedNative = ownedId => {
+          if (!ownedId) return false;
+          if (visibleV2Ids.has(ownedId)) return true;
+          if (ownedHideCache.has(ownedId)) return ownedHideCache.get(ownedId);
+          let hide = false;
+          const idxV2 = index['v2:' + ownedId];
+          if (!(idxV2 && idxV2.v2Empty)) {
+            try {
+              const conv = v2b.notebook.getConversation(ownedId);
+              if (conv && (conv.archived || v2b.canSeeConversation(identity, conv))) hide = true;
+            } catch {}
+          }
+          ownedHideCache.set(ownedId, hide);
+          return hide;
+        };
+        for (const pair of Object.entries(index)) {
+          const [k, e] = pair;
+          if (e.hiddenFanout || e.importCopyOf || e.v2Empty) continue;
+          if (blankAgentRun(e) && !liveStates.has(k)) continue;
+          if (chains.nextOf(k) && index[chains.nextOf(k)]) continue; // shown as part of the newer one
+          if (k.startsWith('v2:')) {
+            if (!visibleV2Ids.has(k.slice(3))) continue;
+          } else {
+            if (!all && !keyVisible(identity, k)) continue;
+            // Deduplicate raw native files already owned by a unified v2 conversation
+            // (including archived v2 chats and chats mid-hydration on a cold cache).
+            const ownedByV1 = v2b.v2IdForV1Key(k);
+            if (shouldHideOwnedNative(ownedByV1)) continue;
+            const base = SOURCES[e.source];
+            if (base) {
+              const abs = path.resolve(base, k.slice(e.source.length + 1));
+              const ownedByPath = v2b.isNativePathOwnedByV2(abs);
+              if (shouldHideOwnedNative(ownedByPath)) continue;
+            }
+          }
+          visibleEntries.push(pair);
+          n++;
+          if ((e.lastTs || '') > last) last = e.lastTs || '';
+          if ((e.mtimeMs || 0) > mt) mt = e.mtimeMs || 0;
+        }
+        // The rules, project folds, v2 native-ownership, and person are part of
+        // the list's identity: any change invalidates both 304 and the response cache.
+        etag = '"' + n + '-' + last + '-' + mt + '-' + uid + '-' + accessRulesVersion + '-' + projectSharingVersion + '-' + projectStructRevision + '-' + v2b.getOwnedNativeRevision() + '-' + BOOT_ID + '.' + indexRevision + '"';
+        sessionsStateEtagCache.set(stateKey, etag);
+        while (sessionsStateEtagCache.size > 16) sessionsStateEtagCache.delete(sessionsStateEtagCache.keys().next().value);
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(304, { ETag: etag });
+          return res.end();
+        }
+        cached = sessionsResponseCache.get(etag);
+        if (!cached) {
+          const fam = groupFamilies(visibleEntries, keyForSessionPath);
+          const list = visibleEntries.map(([key, e]) => {
+            const f = fam.get(key);
+            // family fields appear only on multi-member families: less payload.
+            const project = projectNameOf(e.cwd, key);
+            const mirror = syncLib.isMirrorKey(key) ? mirrorInfoFor(key) : null;
+            return f && f.size > 1 ? { key, ...e, project, family: f.primary, familySize: f.size, ...(mirror ? { mirror } : {}) } : { key, ...e, project, ...(mirror ? { mirror } : {}) };
+          });
+          list.sort((a, b) => {
+            const x = a.lastTs || '', y = b.lastTs || '';
+            return x < y ? 1 : x > y ? -1 : 0;
+          });
+          cached = { raw: Buffer.from(JSON.stringify(list)), gz: null };
+          sessionsResponseCache.set(etag, cached);
+          while (sessionsResponseCache.size > 4) sessionsResponseCache.delete(sessionsResponseCache.keys().next().value);
+        }
       }
       const headers = { 'Content-Type': 'application/json; charset=utf-8', ETag: etag, Vary: 'Accept-Encoding' };
       if (acceptsGzip(req) && cached.raw.length >= COMPRESS_MIN && req.method !== 'HEAD') {
@@ -36364,12 +36529,8 @@ function syncV2ConversationToIndex(convId, snapshot, { silent = false } = {}) {
     if (!(conv.meta && conv.meta.forkedFrom)) maybeAutoRetitle(key, prevEntry, entry);
   }
   if (searchIdx && messages.length > 0) {
-    try {
-      searchIdx.putConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages);
-      if (v1Key) searchIdx.removeConversation(v1Key);
-      if (v2NativeKey && v2NativeKey !== v1Key) searchIdx.removeConversation(v2NativeKey);
-      scheduleSemanticSync(10000);
-    } catch (e) { console.error('[v2] search index:', key, e.message); }
+    const removeKeys = [v1Key, v2NativeKey].filter(k => k && k !== key);
+    scheduleSearchConversation(key, { ...entry, project: projectNameOf(entry.cwd, key) }, messages, { removeKeys });
   }
   const shadowedKeys = [...new Set([v1Key, v2NativeKey].filter(k => k && k !== key))];
   if (!silent && shadowedKeys.length) {
@@ -36870,8 +37031,10 @@ function getTeamAdminRoutes() {
     getAiReadiness: async identity => {
       const providerSet = new Set();
       try {
-        const sum = await aiAccounts.summary();
-        for (const p of (sum && Array.isArray(sum.providers) ? sum.providers : [])) {
+        // Use aiAccounts.list() rather than summary() so setup-status does not
+        // wait on 700 ms local-model-server port probes whose results it ignores.
+        const listed = await aiAccounts.list();
+        for (const p of (listed && Array.isArray(listed.providers) ? listed.providers : [])) {
           if (p && p.configured && p.id) providerSet.add(p.id);
         }
       } catch {}

@@ -411,7 +411,7 @@
   }
 
   function onServerEvent() {
-    if (rootEl && rootEl.querySelector('.rn-pane')) {
+    if (rootEl && rootEl.isConnected && rootEl.querySelector('.rn-pane')) {
       refresh();
     }
     try {

@@ -20,6 +20,11 @@ import { WorkspacePanel } from './workspace-panel.js';
 import { TraceStudioController } from './trace-view.js';
 
 const THEMES = ['light', 'dark', 'eink'];
+const WORKSPACE_RESOLVE_TTL_MS = 60 * 1000;
+const _resolvedWorkspaceCache = new Map(); // cwd -> { at, info }
+const _resolvedWorkspaceInflight = new Map(); // cwd -> Promise<info|null>
+const WATCH_STATE_TTL_MS = 30 * 1000;
+const _watchStateCache = new Map(); // convId -> { at, watching, notifyOnReply, notifyOnArtifact, watcherCount }
 
 function buildEmbeddedHtml() {
   return `
@@ -511,17 +516,36 @@ export function mountV2Chat(rootEl, {
     const clean = String(cwd || '').trim();
     if (!clean) { resolvedWorkspace = null; resolvedWorkspaceCwd = ''; return null; }
     if (!force && resolvedWorkspace && resolvedWorkspaceCwd === clean) return resolvedWorkspace;
-    try {
-      const info = await api(`/api/v2/projects/resolve?cwd=${encodeURIComponent(clean)}`);
-      if (!destroyed) {
-        resolvedWorkspace = info;
+    if (!force) {
+      const hit = _resolvedWorkspaceCache.get(clean);
+      if (hit && (Date.now() - hit.at) < WORKSPACE_RESOLVE_TTL_MS) {
+        resolvedWorkspace = hit.info;
         resolvedWorkspaceCwd = clean;
-        renderHeader();
+        return hit.info;
       }
-      return info;
-    } catch {
-      return null;
     }
+    let req = !force ? _resolvedWorkspaceInflight.get(clean) : null;
+    if (!req) {
+      req = api(`/api/v2/projects/resolve?cwd=${encodeURIComponent(clean)}`)
+        .then(info => {
+          _resolvedWorkspaceCache.set(clean, { at: Date.now(), info });
+          if (_resolvedWorkspaceCache.size > 64) _resolvedWorkspaceCache.delete(_resolvedWorkspaceCache.keys().next().value);
+          return info;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (_resolvedWorkspaceInflight.get(clean) === req) _resolvedWorkspaceInflight.delete(clean);
+        });
+      _resolvedWorkspaceInflight.set(clean, req);
+    }
+    const info = await req;
+    if (!destroyed && info) {
+      const changed = resolvedWorkspaceCwd !== clean || resolvedWorkspace !== info;
+      resolvedWorkspace = info;
+      resolvedWorkspaceCwd = clean;
+      if (changed) renderHeader();
+    }
+    return info;
   }
 
   async function applyWorkspaceChoice(cwd, projectId = '', area = undefined) {
@@ -1791,16 +1815,20 @@ export function mountV2Chat(rootEl, {
       if (hasConv) {
         const watching = Boolean(watchState.watching && watchState.convId === conv.id);
         const count = watchState.convId === conv.id ? Number(watchState.watcherCount || 0) : 0;
-        els.watchBtn.classList.toggle('is-watching', watching);
-        els.watchBtn.setAttribute('aria-pressed', String(watching));
-        els.watchBtn.disabled = Boolean(watchState.busy);
-        const countHtml = count > 1 ? `<span class="v2-watch-count">${count}</span>` : '';
-        els.watchBtn.innerHTML = `<span class="v2-watch-ico" aria-hidden="true">${watching ? '★' : '☆'}</span><span>${watching ? 'Watching' : 'Watch'}</span>${countHtml}`;
-        const countNote = count > 1 ? ` · ${count} people watching` : (count === 1 ? ' · 1 person watching' : '');
-        els.watchBtn.title = watching
-          ? `Watching this conversation${countNote} — click to stop notifications on new replies and artifacts`
-          : `Watch this conversation${countNote} — get notified on new replies and artifacts`;
-        els.watchBtn.setAttribute('aria-label', watching ? 'Watching conversation — click to stop watching' : 'Watch conversation');
+        const sig = `${watching ? 1 : 0}|${count}|${watchState.busy ? 1 : 0}`;
+        if (els.watchBtn.dataset.watchSig !== sig) {
+          els.watchBtn.dataset.watchSig = sig;
+          els.watchBtn.classList.toggle('is-watching', watching);
+          els.watchBtn.setAttribute('aria-pressed', String(watching));
+          els.watchBtn.disabled = Boolean(watchState.busy);
+          const countHtml = count > 1 ? `<span class="v2-watch-count">${count}</span>` : '';
+          els.watchBtn.innerHTML = `<span class="v2-watch-ico" aria-hidden="true">${watching ? '★' : '☆'}</span><span>${watching ? 'Watching' : 'Watch'}</span>${countHtml}`;
+          const countNote = count > 1 ? ` · ${count} people watching` : (count === 1 ? ' · 1 person watching' : '');
+          els.watchBtn.title = watching
+            ? `Watching this conversation${countNote} — click to stop notifications on new replies and artifacts`
+            : `Watch this conversation${countNote} — get notified on new replies and artifacts`;
+          els.watchBtn.setAttribute('aria-label', watching ? 'Watching conversation — click to stop watching' : 'Watch conversation');
+        }
       }
     }
     if (els.moreMenu) {
@@ -1808,7 +1836,8 @@ export function mountV2Chat(rootEl, {
       if (item) {
         item.hidden = !hasConv;
         const watching = Boolean(hasConv && watchState.watching && watchState.convId === conv.id);
-        item.textContent = watching ? '★ Watching (stop watching)' : '☆ Watch conversation';
+        const nextTxt = watching ? '★ Watching (stop watching)' : '☆ Watch conversation';
+        if (item.textContent !== nextTxt) item.textContent = nextTxt;
       }
     }
   }
@@ -1821,18 +1850,37 @@ export function mountV2Chat(rootEl, {
       renderWatchControl();
       return;
     }
+    const cached = _watchStateCache.get(convId);
+    if (cached && (Date.now() - cached.at) < WATCH_STATE_TTL_MS) {
+      watchState.convId = convId;
+      watchState.watching = cached.watching;
+      watchState.notifyOnReply = cached.notifyOnReply;
+      watchState.notifyOnArtifact = cached.notifyOnArtifact;
+      watchState.watcherCount = cached.watcherCount;
+      renderWatchControl();
+      return;
+    }
     const seq = ++watchState.reqSeq;
     watchState.convId = convId;
-    watchState.watching = false;
-    watchState.watcherCount = 0;
+    watchState.watching = cached ? cached.watching : false;
+    watchState.watcherCount = cached ? cached.watcherCount : 0;
     renderWatchControl();
     try {
       const data = await api(`/api/v2/conversations/${encodeURIComponent(convId)}/watch`);
+      const next = {
+        at: Date.now(),
+        watching: Boolean(data && data.watching),
+        notifyOnReply: data ? data.notifyOnReply !== false : true,
+        notifyOnArtifact: data ? data.notifyOnArtifact !== false : true,
+        watcherCount: Number((data && data.watcherCount) || 0),
+      };
+      _watchStateCache.set(convId, next);
+      if (_watchStateCache.size > 64) _watchStateCache.delete(_watchStateCache.keys().next().value);
       if (seq !== watchState.reqSeq || store.activeConvId !== convId) return;
-      watchState.watching = Boolean(data && data.watching);
-      watchState.notifyOnReply = data ? data.notifyOnReply !== false : true;
-      watchState.notifyOnArtifact = data ? data.notifyOnArtifact !== false : true;
-      watchState.watcherCount = Number((data && data.watcherCount) || 0);
+      watchState.watching = next.watching;
+      watchState.notifyOnReply = next.notifyOnReply;
+      watchState.notifyOnArtifact = next.notifyOnArtifact;
+      watchState.watcherCount = next.watcherCount;
       renderWatchControl();
     } catch {
       if (seq !== watchState.reqSeq) return;
@@ -1861,6 +1909,13 @@ export function mountV2Chat(rootEl, {
       watchState.notifyOnReply = data ? data.notifyOnReply !== false : true;
       watchState.notifyOnArtifact = data ? data.notifyOnArtifact !== false : true;
       watchState.watcherCount = Number((data && data.watcherCount) || 0);
+      _watchStateCache.set(convId, {
+        at: Date.now(),
+        watching: watchState.watching,
+        notifyOnReply: watchState.notifyOnReply,
+        notifyOnArtifact: watchState.notifyOnArtifact,
+        watcherCount: watchState.watcherCount,
+      });
       toast(watchState.watching
         ? 'Watching — you’ll be notified on new replies and artifacts'
         : 'Stopped watching this conversation');

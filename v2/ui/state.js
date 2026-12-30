@@ -28,6 +28,7 @@ export async function api(path, { method = 'GET', body = null, signal = null } =
 
 const SNAPSHOT_CACHE_MAX = 20;
 const BOOTSTRAP_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const BOOTSTRAP_FRESH_MS = 30 * 1000;
 const BOOTSTRAP_STORAGE_KEY = 'ch2_boot_cache_v1';
 const SNAPSHOT_STORAGE_KEY = 'ch2_snap_cache_v1';
 const SNAPSHOT_STORAGE_MAX_CHARS = 512 * 1024;
@@ -56,12 +57,15 @@ const _snapshotCache = new Map(); // convId -> snapshot (LRU order)
 const _v1KeyToConvId = new Map(); // v1Key -> convId
 const _bootstrapCache = {
   at: 0,
+  memAt: 0,
   agents: [],
   accessModes: [],
   effortLevels: [],
   projects: [],
   modes: [],
   planLimits: null,
+  remoteNodes: [],
+  lastPersistSig: '',
 };
 
 function readStorageJson(key) {
@@ -93,9 +97,17 @@ function hydrateBootstrapFromStorage() {
   _bootstrapCache.projects = Array.isArray(saved.projects) ? saved.projects : [];
   _bootstrapCache.modes = Array.isArray(saved.modes) ? saved.modes : [];
   _bootstrapCache.planLimits = saved.planLimits || null;
+  _bootstrapCache.remoteNodes = Array.isArray(saved.remoteNodes) ? saved.remoteNodes : [];
+}
+
+function bootstrapSig(b) {
+  return `${(b.agents || []).length}|${(b.projects || []).length}|${(b.modes || []).length}|${(b.remoteNodes || []).length}|${b.planLimits ? Object.keys(b.planLimits).length : 0}`;
 }
 
 function persistBootstrapToStorage() {
+  const sig = bootstrapSig(_bootstrapCache);
+  if (sig && sig === _bootstrapCache.lastPersistSig) return;
+  _bootstrapCache.lastPersistSig = sig;
   writeStorageJson(BOOTSTRAP_STORAGE_KEY, {
     at: _bootstrapCache.at,
     agents: _bootstrapCache.agents,
@@ -104,6 +116,7 @@ function persistBootstrapToStorage() {
     projects: _bootstrapCache.projects,
     modes: _bootstrapCache.modes,
     planLimits: _bootstrapCache.planLimits,
+    remoteNodes: _bootstrapCache.remoteNodes,
   });
 }
 
@@ -211,6 +224,9 @@ export function clearClientCaches() {
   _snapshotCache.clear();
   _v1KeyToConvId.clear();
   _bootstrapCache.at = 0;
+  _bootstrapCache.memAt = 0;
+  _bootstrapCache.remoteNodes = [];
+  _bootstrapCache.lastPersistSig = '';
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(BOOTSTRAP_STORAGE_KEY);
@@ -525,11 +541,17 @@ export class Store {
     }
   }
 
-  async bootstrap({ cwd = '', projectId = '' } = {}) {
+  async bootstrap({ cwd = '', projectId = '', force = false } = {}) {
     this.connectWs();
     hydrateBootstrapFromStorage();
+    const now = Date.now();
     const hasWarmCache = _bootstrapCache.at > 0
-      && (Date.now() - _bootstrapCache.at) < BOOTSTRAP_CACHE_TTL_MS
+      && (now - _bootstrapCache.at) < BOOTSTRAP_CACHE_TTL_MS
+      && _bootstrapCache.agents.length > 0;
+    const isFreshInMem = !force
+      && this.embedded
+      && _bootstrapCache.memAt > 0
+      && (now - _bootstrapCache.memAt) < BOOTSTRAP_FRESH_MS
       && _bootstrapCache.agents.length > 0;
     if (hasWarmCache) {
       this.agents = _bootstrapCache.agents;
@@ -538,24 +560,33 @@ export class Store {
       this.projects = _bootstrapCache.projects;
       this.modes = _bootstrapCache.modes;
       this.planLimits = _bootstrapCache.planLimits;
+      this.remoteNodes = _bootstrapCache.remoteNodes;
       this._ensureValidTargets();
       if (this.activeConvId) this._syncSelectionFromConversation();
       this.emit('bootstrap');
+      if (isFreshInMem) return;
     }
 
+    const prevSig = bootstrapSig(this);
     const agentQs = new URLSearchParams();
     if (cwd) agentQs.set('cwd', cwd);
     if (projectId) agentQs.set('projectId', projectId);
     const agentUrl = agentQs.toString() ? `/api/v2/agents?${agentQs.toString()}` : '/api/v2/agents';
-    const [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes, nodesRes] = await Promise.all([
-      api(agentUrl).catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
-      api('/api/v2/projects').catch(() => ({ projects: [] })),
-      this.embedded ? Promise.resolve({ conversations: [] }) : api('/api/v2/conversations').catch(() => ({ conversations: [] })),
-      this.embedded ? Promise.resolve({ items: [] }) : api('/api/v2/imported').catch(() => ({ items: [] })),
-      api('/api/v2/modes').catch(() => ({ modes: [] })),
-      api('/api/v2/plan-limits').catch(() => ({ planLimits: null })),
-      api('/api/v2/remote-nodes').catch(() => ({ nodes: [] })),
-    ]);
+    this._bootstrapInflight = true;
+    let agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes, nodesRes;
+    try {
+      [agentsRes, projectsRes, convsRes, impRes, modesRes, limitsRes, nodesRes] = await Promise.all([
+        api(agentUrl).catch(() => ({ connections: [], accessModes: [], effortLevels: [] })),
+        api('/api/v2/projects').catch(() => ({ projects: [] })),
+        this.embedded ? Promise.resolve({ conversations: [] }) : api('/api/v2/conversations').catch(() => ({ conversations: [] })),
+        this.embedded ? Promise.resolve({ items: [] }) : api('/api/v2/imported').catch(() => ({ items: [] })),
+        api('/api/v2/modes').catch(() => ({ modes: [] })),
+        api('/api/v2/plan-limits').catch(() => ({ planLimits: null })),
+        api('/api/v2/remote-nodes').catch(() => ({ nodes: [] })),
+      ]);
+    } finally {
+      this._bootstrapInflight = false;
+    }
     if (this.disposed) return;
 
     this.agents = agentsRes.connections || [];
@@ -589,19 +620,24 @@ export class Store {
     }
 
     if (this.agents.length) {
-      _bootstrapCache.at = Date.now();
+      const doneAt = Date.now();
+      _bootstrapCache.at = doneAt;
+      _bootstrapCache.memAt = doneAt;
       _bootstrapCache.agents = this.agents;
       _bootstrapCache.accessModes = this.accessModes;
       _bootstrapCache.effortLevels = this.effortLevels;
       _bootstrapCache.projects = this.projects;
       _bootstrapCache.modes = this.modes;
       _bootstrapCache.planLimits = this.planLimits;
+      _bootstrapCache.remoteNodes = this.remoteNodes;
       persistBootstrapToStorage();
     }
 
     this._ensureValidTargets();
     if (this.activeConvId) this._syncSelectionFromConversation();
-    this.emit('bootstrap');
+    if (!hasWarmCache || bootstrapSig(this) !== prevSig) {
+      this.emit('bootstrap');
+    }
   }
 
   async refreshAgents(refresh = true) {
@@ -747,7 +783,7 @@ export class Store {
     } else if (!this.computeGraphs.length && snap.conversation && snap.conversation.projectId) {
       this.loadComputeGraphs({ projectId: snap.conversation.projectId, forConvId: snap.conversation.id }).catch(() => {});
     }
-    if (!this.agents.length && this.canAct) {
+    if (!this.agents.length && this.canAct && !this._bootstrapInflight) {
       this.refreshAgents(false).catch(() => {});
     }
     this._syncSelectionFromConversation();

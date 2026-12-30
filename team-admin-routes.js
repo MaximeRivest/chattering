@@ -16,8 +16,10 @@ const usersLib = require('./users.js');
 const MAX_BODY_BYTES = 128 * 1024;
 const WAL_WARN_BYTES = 128 * 1024 * 1024; // 128 MiB WAL warning threshold
 const MAX_SCAN_FILES = 4000;
-const BACKUP_INFO_CACHE_MS = 10 * 1000;
-const HUB_STATUS_CACHE_MS = 15 * 1000;
+const BACKUP_INFO_CACHE_MS = 60 * 1000;
+const HUB_STATUS_CACHE_MS = 60 * 1000;
+const DRIVERS_CACHE_MS = 60 * 1000;
+const SWR_MAX_AGE_MS = 10 * 60 * 1000;
 
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
@@ -219,6 +221,7 @@ async function scanHubDirAsync(rootDir, { findDatabases = false } = {}) {
           });
         }
       }));
+      await new Promise(r => setImmediate(r));
     }
     if (result.truncated) break;
   }
@@ -360,14 +363,21 @@ function createTeamAdminRoutes({
   let backupInfoCache = null; // { at, value }
   let backupInfoInflight = null;
   let hubStatusCache = null; // { at, value }
+  let hubStatusRefreshing = false;
   let aiReadinessCache = null; // { at, value }
   let aiReadinessInflight = null;
+  const driversCache = new Map(); // key -> { at, value }
+  const driversInflight = new Map(); // key -> Promise
 
-  async function getCachedAiReadiness(identity, { refresh = false } = {}) {
-    if (!refresh && aiReadinessCache && (Date.now() - aiReadinessCache.at) < BACKUP_INFO_CACHE_MS) {
-      return aiReadinessCache.value;
-    }
-    if (!refresh && aiReadinessInflight) return aiReadinessInflight;
+  function invalidateCaches() {
+    backupInfoCache = null;
+    hubStatusCache = null;
+    aiReadinessCache = null;
+    driversCache.clear();
+  }
+
+  function startAiReadinessRefresh(identity) {
+    if (aiReadinessInflight) return aiReadinessInflight;
     const p = Promise.resolve()
       .then(() => getAiReadiness(identity))
       .then(val => {
@@ -375,7 +385,7 @@ function createTeamAdminRoutes({
         aiReadinessCache = { at: Date.now(), value: normalized };
         return normalized;
       })
-      .catch(() => ({ configured: false, modelProviders: [], services: {} }))
+      .catch(() => (aiReadinessCache ? aiReadinessCache.value : { configured: false, modelProviders: [], services: {} }))
       .finally(() => {
         if (aiReadinessInflight === p) aiReadinessInflight = null;
       });
@@ -383,11 +393,21 @@ function createTeamAdminRoutes({
     return p;
   }
 
-  async function getCachedBackupInfo({ refresh = false } = {}) {
-    if (!refresh && backupInfoCache && (Date.now() - backupInfoCache.at) < BACKUP_INFO_CACHE_MS) {
-      return backupInfoCache.value;
+  async function getCachedAiReadiness(identity, { refresh = false } = {}) {
+    const now = Date.now();
+    if (!refresh && aiReadinessCache) {
+      const age = now - aiReadinessCache.at;
+      if (age < BACKUP_INFO_CACHE_MS) return aiReadinessCache.value;
+      if (age < SWR_MAX_AGE_MS) {
+        startAiReadinessRefresh(identity).catch(() => {});
+        return aiReadinessCache.value;
+      }
     }
-    if (!refresh && backupInfoInflight) return backupInfoInflight;
+    return startAiReadinessRefresh(identity);
+  }
+
+  function startBackupInfoRefresh() {
+    if (backupInfoInflight) return backupInfoInflight;
     const p = inspectHubBackupInfoAsync({ dirs: getDirs(), hubDir: getHubDir() })
       .then(val => {
         backupInfoCache = { at: Date.now(), value: val };
@@ -400,9 +420,72 @@ function createTeamAdminRoutes({
     return p;
   }
 
+  async function getCachedBackupInfo({ refresh = false } = {}) {
+    const now = Date.now();
+    if (!refresh && backupInfoCache) {
+      const age = now - backupInfoCache.at;
+      if (age < BACKUP_INFO_CACHE_MS) return backupInfoCache.value;
+      if (age < SWR_MAX_AGE_MS) {
+        startBackupInfoRefresh().catch(() => {});
+        return backupInfoCache.value;
+      }
+    }
+    return startBackupInfoRefresh();
+  }
+
+  function driversKeyFor(identity) {
+    return (identity && identity.user && (identity.user.account || identity.user.id)) || 'local';
+  }
+
+  function startProjectEnvDriversRefresh(identity, key) {
+    if (driversInflight.has(key)) return driversInflight.get(key);
+    const p = Promise.race([
+      Promise.resolve().then(() => getProjectEnvDrivers(identity)).catch(() => null),
+      new Promise(resolve => setTimeout(() => resolve(null), 4000)),
+    ])
+      .then(val => {
+        if (val != null || !driversCache.has(key)) {
+          driversCache.set(key, { at: Date.now(), value: val });
+        }
+        return val;
+      })
+      .finally(() => {
+        if (driversInflight.get(key) === p) driversInflight.delete(key);
+      });
+    driversInflight.set(key, p);
+    return p;
+  }
+
+  async function getCachedProjectEnvDrivers(identity, { refresh = false } = {}) {
+    const key = driversKeyFor(identity);
+    const now = Date.now();
+    const hit = driversCache.get(key);
+    if (!refresh && hit) {
+      const age = now - hit.at;
+      if (age < DRIVERS_CACHE_MS) return hit.value;
+      if (age < SWR_MAX_AGE_MS) {
+        startProjectEnvDriversRefresh(identity, key).catch(() => {});
+        return hit.value;
+      }
+    }
+    return startProjectEnvDriversRefresh(identity, key);
+  }
+
   function getCachedHubStatus({ refresh = false } = {}) {
-    if (!refresh && hubStatusCache && (Date.now() - hubStatusCache.at) < HUB_STATUS_CACHE_MS) {
-      return hubStatusCache.value;
+    const now = Date.now();
+    if (!refresh && hubStatusCache) {
+      const age = now - hubStatusCache.at;
+      if (age < HUB_STATUS_CACHE_MS) return hubStatusCache.value;
+      if (age < SWR_MAX_AGE_MS) {
+        if (!hubStatusRefreshing) {
+          hubStatusRefreshing = true;
+          setImmediate(() => {
+            try { hubStatusCache = { at: Date.now(), value: getHubStatus() }; } catch {}
+            finally { hubStatusRefreshing = false; }
+          });
+        }
+        return hubStatusCache.value;
+      }
     }
     let val = null;
     try { val = getHubStatus(); } catch {}
@@ -429,10 +512,7 @@ function createTeamAdminRoutes({
 
     const [aiRes, driversRes, backup] = await Promise.all([
       getCachedAiReadiness(identity, { refresh }),
-      Promise.race([
-        Promise.resolve().then(() => getProjectEnvDrivers(identity)).catch(() => null),
-        new Promise(resolve => setTimeout(() => resolve(null), 4000)),
-      ]),
+      getCachedProjectEnvDrivers(identity, { refresh }),
       getCachedBackupInfo({ refresh }),
     ]);
 
@@ -836,6 +916,7 @@ function createTeamAdminRoutes({
         if (unprivilegedHubEnvLocked) patch.unprivilegedHub = true;
         const normalized = settingsLib.normalizeSettings(patch);
         await Promise.resolve(saveSettings(normalized));
+        invalidateCaches();
         try { onSettingsChanged(normalized); } catch {}
 
         auditLog.record({
@@ -877,6 +958,7 @@ function createTeamAdminRoutes({
           revokeSyncPeers: body.revokeSyncPeers !== false,
           purgeToolCredentials: body.purgeToolCredentials === true,
         });
+        invalidateCaches();
         return sendJson(res, 200, receipt);
       }
 
@@ -1088,6 +1170,7 @@ function createTeamAdminRoutes({
     handleMobileQr,
     buildMobileQrPayload,
     buildSetupStatus,
+    invalidateCaches,
     inspectHubBackupInfo: () => inspectHubBackupInfo({ dirs: getDirs(), hubDir: getHubDir() }),
   };
 }
