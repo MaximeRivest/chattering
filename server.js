@@ -10134,11 +10134,20 @@ function loadAppSettings() {
   let raw = null, exists = false, unreadable = null;
   try { raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); exists = true; }
   catch (e) { if (e.code !== 'ENOENT') { exists = true; unreadable = e; } }
-  // Folders do not count: this very start already made the notes and
-  // epics folders above. Only files a previous run wrote do.
+  // Folders do not count: this very start already made empty notes/epics and
+  // frog/memory folders above. Only files a previous run actually wrote do.
   const notesHaveData = () => {
-    try { return fs.readdirSync(NOTES_DIR).some(n => n !== 'epics') || fs.readdirSync(EPICS_DIR).length > 0; }
-    catch { return false; }
+    // hub-own: checks whether hub NOTES_DIR already contains files from a prior install
+    const hasFile = dir => {
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+      for (const e of entries) {
+        if (e.isFile()) return true;
+        if (e.isDirectory() && hasFile(path.join(dir, e.name))) return true;
+      }
+      return false;
+    };
+    return hasFile(NOTES_DIR);
   };
   const priorInstall = exists || fs.existsSync(INDEX_FILE)
     || fs.existsSync(path.join(CONFIG_DIR, 'users.json')) || notesHaveData();
@@ -11796,6 +11805,26 @@ const aiAccounts = require('./ai-accounts.js').createAiAccounts({
     listPiModels(true).catch(() => {}).finally(() => broadcast({ type: 'ai-accounts' }));
     broadcast({ type: 'ai-accounts' });
   },
+});
+
+// Safe one-click harness installer (design/131): installs allowlisted CLIs
+// (`claude`, `codex`) into hub-managed DATA_DIR/harnesses without sudo and
+// refreshes v2/Classic discovery immediately on completion.
+const harnessInstaller = require('./harness-installer.js').createHarnessInstaller({
+  dataDir: DATA_DIR,
+  nodePath: runtimeLib.nodePath(),
+  getEnv: () => process.env,
+  onProgress: ev => {
+    broadcast({ type: 'harnesses', ...ev });
+  },
+  onInstalled: ({ harness, version }) => {
+    agentsInstalledAt = 0;
+    if (v2BridgeInstance && typeof v2BridgeInstance.invalidateDiscovery === 'function') {
+      v2BridgeInstance.invalidateDiscovery(null);
+    }
+    broadcast({ type: 'harnesses', harness, status: 'done', version: version || null });
+  },
+  log: m => console.log(m),
 });
 // The small JSON body of an AI-accounts request (a key fits; a file does not).
 async function aiBody(req) {
@@ -17802,10 +17831,16 @@ function keyForLaunchedTitle(title) {
 // `<node> <cli.js>`, from the one runtime answer (runtime.js).
 function piArgv(args = []) { return runtimeLib.piArgv(args); }
 
-// Codex (design/87): the person's own installed CLI.
+// Codex (design/87): the person's own installed CLI or Chattering-managed install.
 function codexBin() {
   return process.env.CHATTERING_CODEX
-    || firstExisting([path.join(os.homedir(), '.nix-profile/bin/codex'), path.join(os.homedir(), '.local/bin/codex'), '/usr/local/bin/codex', '/run/current-system/sw/bin/codex'])
+    || firstExisting([
+      path.join(harnessInstaller.managedBinDir(), platform.IS_WIN ? 'codex.cmd' : 'codex'),
+      path.join(os.homedir(), '.nix-profile/bin/codex'),
+      path.join(os.homedir(), '.local/bin/codex'),
+      '/usr/local/bin/codex',
+      '/run/current-system/sw/bin/codex',
+    ])
     || 'codex';
 }
 // Antigravity CLI and Muse Code: an override (CHATTERING_AGY,
@@ -19369,6 +19404,7 @@ async function recoverLiveTerminals() {
 function claudeBin() {
   return process.env.CHATTERING_CLAUDE
     || firstExisting([
+      path.join(harnessInstaller.managedBinDir(), platform.IS_WIN ? 'claude.cmd' : 'claude'),
       path.join(os.homedir(), '.local/bin/claude'),
       '/usr/local/bin/claude',
     ])
@@ -19394,6 +19430,8 @@ function agentEnv(principal = null) {
     HOME: os.homedir(),
     ...(platform.IS_LINUX && !platform.IS_WSL ? { DISPLAY: process.env.DISPLAY || ':0', ...(xauthority ? { XAUTHORITY: xauthority } : {}) } : {}),
     PI_DELEGATION_ROOT: DELEGATION_ROOT,
+    // Where this install's managed data and harnesses live (design/131).
+    CHATTERING_DATA_DIR: DATA_DIR,
     // Where this install's token is, for the owner's own tools (records, CLI).
     CHATTERING_TOKEN_FILE: LAN_TOKEN_FILE,
     CHATTERING_PORT: String(PORT),
@@ -19402,7 +19440,9 @@ function agentEnv(principal = null) {
   // Put in this process's environment for FunctAI's Jev wire only.
   if (typeof TYPESAFE_KEY_FROM_BOOT !== 'undefined' && !TYPESAFE_KEY_FROM_BOOT) delete env.TYPESAFE_API_KEY;
 
-  return platform.withPath(env, agentPath(platform.pathEntries(process.env).join(path.delimiter)).split(path.delimiter));
+  const managedBin = harnessInstaller.managedBinDirIfExists();
+  const entries = agentPath(platform.pathEntries(process.env).join(path.delimiter)).split(path.delimiter);
+  return platform.withPath(env, managedBin ? [managedBin, ...entries] : entries);
 }
 
 // The one place a command is wrapped for whoever is driving: the owner's
@@ -24990,7 +25030,14 @@ async function createProject(body, identity = null) {
       const expanded = expandFor(body.parent);
       if (!path.isAbsolute(expanded)) throw new Error('Use a full parent folder path, starting with / or ~/');
       const parent = path.resolve(expanded);
-      if (!await isDir(parent)) throw new Error('parent must be an existing directory');
+      if (!await isDir(parent)) {
+        const actorHome = actor.mine ? actor.home : os.homedir();
+        if (body.createParent === true && actorHome && platform.isInside(parent, actorHome) && !platform.samePath(parent, actorHome)) {
+          await actor.op('fs.mkdir', parent, { recursive: true });
+        } else {
+          throw new Error('parent must be an existing directory');
+        }
+      }
       cwd = path.join(parent, rawName.replace(/\s+/g, '-'));
     }
     const raw = foldsLib.rawProjectOf(cwd);
@@ -29534,6 +29581,8 @@ const APP_FILES = {
     '/ai-gateway-ui.js': { file: 'ai-gateway-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ai-gateway.css': { file: 'ai-gateway.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/welcome.js': { file: 'welcome.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/solo-onboarding-ui.js': { file: 'solo-onboarding-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/solo-onboarding.css': { file: 'solo-onboarding.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/tokens.css': { file: 'design/tokens.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/surfaces.css': { file: 'design/surfaces.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/recent-files.js': { file: 'recent-files.js', type: 'application/javascript; charset=utf-8', cache: 'no-cache' },
@@ -33166,6 +33215,39 @@ async function handleRequest(req, res) {
       appSettings = settingsLib.normalizeSettings({ ...appSettings, welcome: { doneAt: p.done ? new Date().toISOString() : null } });
       saveAppSettings();
       json(res, 200, settingsResponse(identity));
+    } else if (u.pathname === '/api/settings/solo-onboarding' && req.method === 'POST') {
+      // 60-second solo first-run wizard state (design/131): owner/admin only.
+      if (!usersLib.canManageUsers(identity)) return json(res, 403, { error: 'only the owner or an admin can update solo onboarding state' });
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 1024) return json(res, 413, { error: 'too large' }); }
+      let p;
+      try { p = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
+      if (typeof p.done !== 'boolean') return json(res, 400, { error: 'done must be true or false' });
+      const patch = { soloOnboardingDone: p.done };
+      if (p.done && p.markWelcome === true && !(appSettings.welcome && appSettings.welcome.doneAt)) {
+        patch.welcome = { doneAt: new Date().toISOString() };
+      }
+      appSettings = settingsLib.normalizeSettings({ ...appSettings, ...patch });
+      saveAppSettings();
+      json(res, 200, settingsResponse(identity));
+    } else if (u.pathname === '/api/harnesses/catalog' && req.method === 'GET') {
+      // Safe one-click harness installer catalog (design/131): owner/admin only.
+      if (!usersLib.canManageUsers(identity)) return json(res, 403, { error: 'only the owner or an admin can manage coding harnesses' });
+      try {
+        const refresh = u.searchParams.get('refresh') === '1';
+        json(res, 200, await harnessInstaller.catalog({ refresh }));
+      } catch (e) { json(res, e.status || 500, { error: e.message }); }
+    } else if (u.pathname === '/api/harnesses/install' && req.method === 'POST') {
+      // Safe one-click harness installer execution (design/131): strict allowlist, owner/admin only.
+      if (!usersLib.canManageUsers(identity)) return json(res, 403, { error: 'only the owner or an admin can install coding harnesses' });
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 4096) return json(res, 413, { error: 'too large' }); }
+      let p;
+      try { p = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
+      try {
+        const out = await harnessInstaller.install(p.harness, { force: p.force === true });
+        json(res, out.alreadyInstalled ? 200 : 202, out);
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/machines/connect' && req.method === 'POST') {
       if (!usersLib.canManageUsers(identity)) return json(res, 403, { error: 'only the owner or an admin can connect machines' });
       let body = '';

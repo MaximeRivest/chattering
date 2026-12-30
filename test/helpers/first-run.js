@@ -15,7 +15,8 @@ function answerFirstRun(home) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ settingsVersion: SETTINGS_VERSION, ...current,
     backgroundAi: current.backgroundAi || { decidedAt: '2026-09-26T00:00:00Z', names: false, memory: false },
-    welcome: current.welcome || { doneAt: '2026-09-26T00:00:00Z' } }));
+    welcome: current.welcome || { doneAt: '2026-09-26T00:00:00Z' },
+    soloOnboardingDone: current.soloOnboardingDone !== undefined ? current.soloOnboardingDone : true }));
 }
 
 module.exports = { answerFirstRun };

@@ -7,6 +7,7 @@ const agy = require('./agy.js');
 const claude = require('./claude.js');
 const codex = require('./codex.js');
 const muse = require('./muse.js');
+const { managedHarnessBinDirs, withManagedHarnessPath } = require('../sandbox.js');
 
 const ADAPTERS = new Map([
   ['agy', agy],
@@ -21,9 +22,10 @@ function getAdapter(agentId) {
 }
 
 async function discoverAll({ cwd = null, env = process.env, refresh = false } = {}) {
+  const effectiveEnv = withManagedHarnessPath(env);
   const list = [...ADAPTERS.values()];
   const settled = await Promise.allSettled(
-    list.map(adapter => adapter.discover({ cwd, env, refresh }))
+    list.map(adapter => adapter.discover({ cwd, env: effectiveEnv, refresh }))
   );
   const connections = [];
   for (let i = 0; i < settled.length; i++) {
@@ -52,4 +54,6 @@ module.exports = {
   ADAPTERS,
   getAdapter,
   discoverAll,
+  managedHarnessBinDirs,
+  withManagedHarnessPath,
 };

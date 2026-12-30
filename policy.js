@@ -38,6 +38,11 @@ const ROUTES = {
   'POST /api/settings': 'owner',
   '/api/settings/background-ai': 'owner',
   '/api/settings/welcome': 'owner',
+  'POST /api/settings/solo-onboarding': 'owner',
+  // Safe one-click harness installer (design/131): installs allowlisted CLIs
+  // into hub DATA_DIR/harnesses without sudo; owner/admin tier only.
+  'GET /api/harnesses/catalog': 'owner',
+  'POST /api/harnesses/install': 'owner',
   'GET /api/users': 'guest',
   'POST /api/users/*': 'guest', // a person edits their own profile; roster changes are checked in the handler
   '/api/users/avatar': 'guest',
@@ -980,6 +985,8 @@ const EVENTS = {
   'team-relay': () => () => false,
   // The AI accounts changed (design/73): a ping, the browser refetches.
   'ai-accounts': () => () => true,
+  // Safe one-click harness installer progress/completion (design/131): owner tier only.
+  harnesses: () => () => false,
   // A reading list changed (design/111): sent to its person only
   // (broadcastToPerson), an item's id at most; the page refetches.
   'reading-list': () => () => true,

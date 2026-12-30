@@ -9,24 +9,57 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const platform = require('../../platform.js');
 
 function homeDir(env = process.env) {
   return (env && env.HOME) || process.env.HOME || os.homedir();
 }
 
+function managedHarnessBinDirs(env = process.env) {
+  const e = env || process.env;
+  const dirs = [];
+  if (e && e.CHATTERING_HARNESS_BIN_DIR && String(e.CHATTERING_HARNESS_BIN_DIR).trim()) {
+    dirs.push(path.resolve(String(e.CHATTERING_HARNESS_BIN_DIR).trim()));
+  }
+  try {
+    const dataDir = platform.appDirs(e, homeDir(e)).data;
+    if (dataDir) {
+      dirs.push(path.join(dataDir, 'harnesses', 'node_modules', '.bin'));
+      dirs.push(path.join(dataDir, 'harnesses', 'bin'));
+    }
+  } catch {}
+  return [...new Set(dirs)];
+}
+
+function managedHarnessBinCandidates(name, env = process.env) {
+  if (!name) return [];
+  const exts = platform.IS_WIN && !path.extname(name) ? ['.cmd', '.exe', '.bat', ''] : [''];
+  const out = [];
+  for (const dir of managedHarnessBinDirs(env)) {
+    for (const ext of exts) out.push(path.join(dir, name + ext));
+  }
+  return out;
+}
+
+function withManagedHarnessPath(env = process.env) {
+  const baseEnv = env || process.env;
+  const existing = managedHarnessBinDirs(baseEnv).filter(d => {
+    try { return fs.statSync(d).isDirectory(); } catch { return false; }
+  });
+  if (!existing.length) return baseEnv;
+  return platform.withPath(baseEnv, [...existing, ...platform.pathEntries(baseEnv)]);
+}
+
 function findBin(name, env = process.env, extraCandidates = []) {
   if (!name) return null;
-  if (name.includes('/')) {
-    try { fs.accessSync(name, fs.constants.X_OK); return name; } catch { return null; }
+  if (name.includes('/') || (platform.IS_WIN && name.includes('\\'))) {
+    return platform.isExecutable(name) ? name : null;
   }
-  const pathDirs = String((env && env.PATH) || process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    const p = path.join(dir, name);
-    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
-  }
+  const foundOnPath = platform.findOnPath(name, env || process.env);
+  if (foundOnPath) return foundOnPath;
   for (const cand of extraCandidates) {
     if (!cand) continue;
-    try { fs.accessSync(cand, fs.constants.X_OK); return cand; } catch {}
+    if (platform.isExecutable(cand)) return cand;
   }
   return null;
 }
@@ -242,6 +275,9 @@ function cleanChildEnv(env = process.env, extra = {}) {
 
 module.exports = {
   homeDir,
+  managedHarnessBinDirs,
+  managedHarnessBinCandidates,
+  withManagedHarnessPath,
   findBin,
   findBwrap,
   stateDirsForAgent,

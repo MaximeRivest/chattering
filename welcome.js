@@ -35,6 +35,9 @@
   // The welcome was done: remembered for the install, and home is home again.
   W.finish = async function finish() {
     forced = false;
+    if (window.SoloOnboardingUI && SoloOnboardingUI.isOpen && SoloOnboardingUI.isOpen()) {
+      SoloOnboardingUI.close({ markDone: true });
+    }
     if (owner() && !done()) {
       const out = await postJson('/api/settings/welcome', { done: true });
       if (out && !out.error) settingsState = out;

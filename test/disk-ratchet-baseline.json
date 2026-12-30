@@ -1,6 +1,6 @@
 {
  "about": "design/106: places in the hub that touch files or start programs directly. May only go down. Update: node scripts/disk-ratchet.js --update",
- "total": 868,
+ "total": 866,
  "places": {
   "account-manager.js › prepare": 2,
   "account-manager.js › runJson": 1,
@@ -323,7 +323,6 @@
   "server.js › madeDraft": 1,
   "server.js › mkdir": 1,
   "server.js › notebookPath": 1,
-  "server.js › notesHaveData": 2,
   "server.js › onImported": 2,
   "server.js › onPath": 1,
   "server.js › openFilesChanged": 2,
