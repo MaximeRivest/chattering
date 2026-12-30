@@ -965,8 +965,9 @@ function createProjectEnvManager({
         });
         return updated;
       } catch (err) {
-        const errMsg = (err && err.message) || String(err);
-        const failLogs = (err && err.logs) || errMsg;
+        const secretValues = Object.values((resolvedSecrets && resolvedSecrets.secrets) || {});
+        const errMsg = redactSecrets((err && err.message) || String(err), secretValues);
+        const failLogs = redactSecrets((err && err.logs) || errMsg, secretValues);
         transitionState(wsId, 'error', {
           actorId: ownerId,
           reason: 'create-failed',
@@ -979,6 +980,10 @@ function createProjectEnvManager({
             },
           },
         });
+        if (err && typeof err.message === 'string' && secretValues.length) {
+          err.message = errMsg;
+          if (typeof err.logs === 'string') err.logs = failLogs;
+        }
         throw err;
       }
     });
@@ -1024,10 +1029,12 @@ function createProjectEnvManager({
       const drv = getDriver(ws.driver);
       const ctx = resolveExecCtx(executor, ws);
       transitionState(wsId, 'waking', { actorId, reason });
+      let wakeSecretValues = [];
       try {
         const resolvedSecrets = vault
           ? vault.resolveForRuntime(ws.projectId, (ws.spec && ws.spec.requiredSecrets) || [])
           : { secrets: {}, missingRequired: [] };
+        wakeSecretValues = Object.values((resolvedSecrets && resolvedSecrets.secrets) || {});
         const res = await drv.wake(ctx, ws, { secrets: resolvedSecrets.secrets });
         return transitionState(wsId, 'ready', {
           actorId,
@@ -1039,14 +1046,18 @@ function createProjectEnvManager({
           },
         });
       } catch (err) {
+        const errMsg = redactSecrets((err && err.message) || String(err), wakeSecretValues);
         transitionState(wsId, 'error', {
           actorId,
           reason: 'wake-failed',
           patch: {
-            errorText: (err && err.message) || String(err),
-            appendLogs: `[lifecycle error] wake failed: ${(err && err.message) || err}`,
+            errorText: errMsg,
+            appendLogs: `[lifecycle error] wake failed: ${errMsg}`,
           },
         });
+        if (err && typeof err.message === 'string' && wakeSecretValues.length) {
+          err.message = errMsg;
+        }
         throw err;
       }
     });
@@ -1303,6 +1314,7 @@ function createProjectEnvManager({
     projectPath = '',
     ownerId = '',
     ownerAccount = '',
+    isAdmin = false,
     executor = null,
     autoCreate = true,
   } = {}) {
@@ -1313,6 +1325,16 @@ function createProjectEnvManager({
 
     let ws = null;
     if (target.workspaceId) {
+      const existingWs = getWorkspace(target.workspaceId);
+      if (!existingWs) {
+        throw Object.assign(new Error(`Workspace not found: ${target.workspaceId}`), { status: 404, code: 'WORKSPACE_NOT_FOUND' });
+      }
+      if (!isAdmin && existingWs.ownerId && ownerId && existingWs.ownerId !== ownerId) {
+        throw Object.assign(
+          new Error('You cannot attach to another person’s project environment workspace; fork it instead.'),
+          { status: 403, code: 'WORKSPACE_FORBIDDEN' }
+        );
+      }
       ws = await ensureWorkspaceReady(target.workspaceId, {
         actorId: ownerId,
         reason: 'conversation-run',

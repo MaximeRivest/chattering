@@ -437,12 +437,15 @@ function createV2Bridge({
         ? async ({ conv, runId, executionTarget }) => {
             if (!executionTarget || executionTarget.kind !== 'project-env') return null;
             const activeIdentity = entry.latestIdentity || identity;
+            const callerOwnerId = ownerIdOf(activeIdentity) || conv.ownerId || '';
+            const callerIsAdmin = Boolean(activeIdentity && (activeIdentity.tier === 'owner' || activeIdentity.tier === 'admin' || activeIdentity.tier === 'console'));
             const resolved = await projectEnvManager.resolveExecutionTargetForRun({
               executionTarget,
               projectId: conv.projectId || syncProjectName(conv.cwd, conv.projectId, conv),
               projectPath: (conv.meta && conv.meta.projectPath) || executionTarget.projectPath || conv.cwd || '',
-              ownerId: conv.ownerId || ownerIdOf(activeIdentity),
+              ownerId: callerOwnerId,
               ownerAccount: entry.accountName,
+              isAdmin: callerIsAdmin,
               executor: handsExecutorForEntry(),
             });
             if (resolved && resolved.workspace) {

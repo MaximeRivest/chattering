@@ -709,7 +709,7 @@ function createShareGate(deps) {
     let initialText;
     if (!deps.collab.has(docName)) {
       if (typeof r.readText === 'function') initialText = await r.readText();
-      else if (r.io) initialText = (await r.io.readFile(r.abs)).toString('utf8');
+      else if (r.io) initialText = (await (r.io.readFileNoFollow || r.io.readFile)(r.abs)).toString('utf8');
       else throw httpError(500, 'Document reader is not available.');
       if (initialText.includes('\0')) throw httpError(415, 'Unsupported Media Type');
     }

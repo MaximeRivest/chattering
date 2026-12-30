@@ -14,16 +14,52 @@
 const crypto = require('crypto');
 
 const STATE_TTL_MS = 10 * 60 * 1000;
+const LOGOUT_MAX_AGE_S = 3600;
+const LOGOUT_JTI_MAX = 4096;
 const SKEW_S = 120;
 const b64url = buf => Buffer.from(buf).toString('base64url');
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function isBlockedMetadataHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (['169.254.169.254', '169.254.170.2', '100.100.100.200', 'metadata.google.internal', 'metadata.goog', 'metadata.azure.internal', 'fd00:ec2::254'].includes(h)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h) || /^::ffff:169\.254\./.test(h) || /^::ffff:a9fe:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h)) return true;
+  return false;
+}
+
+function assertSafeOidcUrl(rawUrl, label = 'OIDC URL') {
+  let u;
+  try { u = new URL(String(rawUrl || '').trim()); } catch {
+    throw new Error(`${label} is not a valid URL`);
+  }
+  if (u.username || u.password) {
+    throw new Error(`${label} must not contain embedded credentials`);
+  }
+  if (isBlockedMetadataHost(u.hostname)) {
+    throw new Error(`${label} points to a blocked metadata address`);
+  }
+  if (u.protocol === 'https:') return u.href;
+  if (u.protocol === 'http:' && isLoopbackHost(u.hostname)) return u.href;
+  throw new Error(`${label} must use https://`);
+}
 
 function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
   const discovery = new Map(); // issuer → { at, doc }
   const keys = new Map();      // jwks_uri → { at, keys }
   const pending = new Map();   // state → { nonce, verifier, redirectUri, next, at, issuer }
+  const seenLogoutJti = new Map(); // jti → seenAtMs (replay prevention)
 
   async function getJson(url, init) {
-    const r = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(15000) });
+    assertSafeOidcUrl(url, 'OIDC endpoint');
+    const r = await fetchImpl(url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(15000) });
+    if (r && (r.type === 'opaqueredirect' || (Number(r.status) >= 300 && Number(r.status) < 400))) {
+      throw new Error(`${url} answered redirect ${r.status || 302}; redirects are refused for OIDC requests`);
+    }
     const text = await r.text();
     let body = null;
     try { body = JSON.parse(text); } catch {}
@@ -32,12 +68,16 @@ function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {
     return body;
   }
   async function discover(issuer, { refresh = false } = {}) {
+    assertSafeOidcUrl(issuer, 'OIDC issuer');
     const hit = discovery.get(issuer);
     if (hit && !refresh && now() - hit.at < 3600e3) return hit.doc;
     const doc = await getJson(issuer + '/.well-known/openid-configuration');
     // The document must speak for the issuer it was fetched for (OIDC Discovery §4.3).
     if (String(doc.issuer || '').replace(/\/+$/, '') !== issuer) throw new Error('the provider says it is ' + doc.issuer + ', not ' + issuer);
-    for (const k of ['authorization_endpoint', 'token_endpoint', 'jwks_uri']) if (typeof doc[k] !== 'string') throw new Error('the provider has no ' + k);
+    for (const k of ['authorization_endpoint', 'token_endpoint', 'jwks_uri']) {
+      if (typeof doc[k] !== 'string') throw new Error('the provider has no ' + k);
+      assertSafeOidcUrl(doc[k], k);
+    }
     discovery.set(issuer, { at: now(), doc });
     return doc;
   }
@@ -92,6 +132,9 @@ function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {
     let header, claims;
     try { header = JSON.parse(Buffer.from(parts[0], 'base64url')); claims = JSON.parse(Buffer.from(parts[1], 'base64url')); }
     catch { throw new Error('the ID token cannot be read'); }
+    if (!header || typeof header !== 'object' || Array.isArray(header) || !claims || typeof claims !== 'object' || Array.isArray(claims)) {
+      throw new Error('the ID token cannot be read');
+    }
     const alg = String(header.alg || '');
     const algo = ALGS[alg];
     if (!algo) throw new Error('the ID token is signed with ' + (alg || 'nothing') + ', which is not accepted'); // never "none"
@@ -171,6 +214,9 @@ function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {
     let header, claims;
     try { header = JSON.parse(Buffer.from(parts[0], 'base64url')); claims = JSON.parse(Buffer.from(parts[1], 'base64url')); }
     catch { throw new Error('the logout token cannot be read'); }
+    if (!header || typeof header !== 'object' || Array.isArray(header) || !claims || typeof claims !== 'object' || Array.isArray(claims)) {
+      throw new Error('the logout token cannot be read');
+    }
     const alg = String(header.alg || '');
     const algo = ALGS[alg];
     if (!algo) throw new Error('the logout token algorithm is not accepted');
@@ -190,13 +236,33 @@ function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {
     if (!aud.includes(config.clientId)) throw new Error('the logout token is for another application');
     if (typeof claims.exp === 'number' && claims.exp + SKEW_S < t) throw new Error('the logout token has expired');
     if (typeof claims.iat !== 'number' || claims.iat - SKEW_S > t) throw new Error('the logout token iat is invalid');
+    if (typeof claims.exp !== 'number' && (t - claims.iat) > LOGOUT_MAX_AGE_S) {
+      throw new Error('the logout token is too old');
+    }
     if ('nonce' in claims) throw new Error('a logout token must not contain a nonce');
-    const ev = claims.events && typeof claims.events === 'object' ? claims.events['http://schemas.openid.net/event/backchannel-logout'] : null;
-    if (!ev || typeof ev !== 'object') throw new Error('missing backchannel-logout event claim');
+    const ev = claims.events && typeof claims.events === 'object' && !Array.isArray(claims.events)
+      ? claims.events['http://schemas.openid.net/event/backchannel-logout']
+      : null;
+    if (!ev || typeof ev !== 'object' || Array.isArray(ev)) throw new Error('missing backchannel-logout event claim');
     const sub = typeof claims.sub === 'string' && claims.sub ? claims.sub : null;
     const sid = typeof claims.sid === 'string' && claims.sid ? claims.sid : null;
     if (!sub && !sid) throw new Error('the logout token names neither sub nor sid');
-    return { sub, sid, jti: typeof claims.jti === 'string' ? claims.jti : null, iss: config.issuer };
+    const jti = typeof claims.jti === 'string' && claims.jti.trim() ? claims.jti.trim() : null;
+    if (jti) {
+      const nowMs = now();
+      for (const [k, seenAt] of seenLogoutJti) {
+        if (nowMs - seenAt > LOGOUT_MAX_AGE_S * 1000) seenLogoutJti.delete(k);
+      }
+      const jtiKey = `${config.issuer}\u0000${jti}`;
+      if (seenLogoutJti.has(jtiKey)) {
+        throw new Error('the logout token jti was already processed (replay rejected)');
+      }
+      if (seenLogoutJti.size >= LOGOUT_JTI_MAX) {
+        seenLogoutJti.delete(seenLogoutJti.keys().next().value);
+      }
+      seenLogoutJti.set(jtiKey, nowMs);
+    }
+    return { sub, sid, jti, iss: config.issuer };
   }
 
   return { discover, jwks, probeDiscovery, start, finish, verifyIdToken, verifyLogoutToken, _pending: pending };

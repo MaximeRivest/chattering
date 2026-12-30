@@ -96,6 +96,9 @@ const FORBIDDEN_ENV_KEYS = new Set([
   'CHATTERING_SESSION',
   'CHATTERING_DELEGATION',
   'CHATTERING_ENV_VAULT_KEY',
+  '__proto__',
+  'constructor',
+  'prototype',
 ]);
 
 // Sensitive system paths that must never be targeted by cache mounts or bind mounts.
@@ -381,6 +384,10 @@ function inspectRunArgs(rawArgs, errors, privilegeReasons) {
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = String(rawArgs[i] || '').trim();
     if (!arg) continue;
+    if (/[\0\r\n]/.test(arg)) {
+      errors.push('Unsafe runArg rejected: control characters are forbidden.');
+      continue;
+    }
     const next = i + 1 < rawArgs.length ? String(rawArgs[i + 1] || '').trim() : '';
     const low = arg.toLowerCase();
 
@@ -394,8 +401,12 @@ function inspectRunArgs(rawArgs, errors, privilegeReasons) {
       continue;
     }
     if (low === '--cap-add' || low.startsWith('--cap-add=')) {
-      const cap = low.includes('=') ? arg.slice(arg.indexOf('=') + 1) : next;
-      privilegeReasons.push(`cap:${String(cap || 'UNKNOWN').toUpperCase()}`);
+      const cap = String(low.includes('=') ? arg.slice(arg.indexOf('=') + 1) : next).trim().toUpperCase();
+      if (!CAP_NAME_RE.test(cap)) {
+        errors.push(`Invalid --cap-add value "${cap}".`);
+      } else {
+        privilegeReasons.push(`cap:${cap}`);
+      }
       if (low === '--cap-add') i++;
       continue;
     }
@@ -404,8 +415,11 @@ function inspectRunArgs(rawArgs, errors, privilegeReasons) {
       if (low === '-v' || low === '--volume' || low === '--mount') i++;
       continue;
     }
-    if (low === '--pid=host' || low === '--ipc=host' || low === '--uts=host' || low === '--userns=host' || low === '--cgroupns=host') {
-      errors.push(`Unsafe runArg rejected: host namespace sharing "${arg}" is forbidden.`);
+    if (low === '--pid' || low.startsWith('--pid=') || low === '--ipc' || low.startsWith('--ipc=')
+      || low === '--uts' || low.startsWith('--uts=') || low === '--userns' || low.startsWith('--userns=')
+      || low === '--cgroupns' || low.startsWith('--cgroupns=')) {
+      errors.push(`Unsafe runArg rejected: host namespace flag "${arg}" is forbidden.`);
+      if (!low.includes('=')) i++;
       continue;
     }
     if (low === '--device' || low.startsWith('--device=')) {
@@ -413,13 +427,22 @@ function inspectRunArgs(rawArgs, errors, privilegeReasons) {
       if (low === '--device') i++;
       continue;
     }
-    if (low.includes('seccomp=unconfined') || low.includes('apparmor=unconfined') || low.includes('label=disable')) {
-      errors.push(`Unsafe runArg rejected: disabling kernel security profiles ("${arg}") is forbidden.`);
+    if (low === '--security-opt' || low.startsWith('--security-opt=')
+      || low.includes('seccomp=') || low.includes('apparmor=') || low.includes('label=') || low.includes('no-new-privileges')) {
+      errors.push(`Unsafe runArg rejected: overriding kernel security profiles ("${arg}") is forbidden.`);
+      if (low === '--security-opt') i++;
       continue;
     }
-    if (low === '-u' || low === '--user' || low.startsWith('--user=')) {
-      const u = low.includes('=') ? arg.slice(arg.indexOf('=') + 1) : next;
-      if (u === '0' || u === 'root' || u.startsWith('0:') || u.startsWith('root:')) {
+    if (low === '-e' || low === '--env' || low.startsWith('--env=') || low.startsWith('-e=') || low === '--env-file' || low.startsWith('--env-file=')) {
+      errors.push(`Unsafe runArg rejected: raw container env/env-file flag "${arg}" is forbidden. Declare env/requiredSecrets in .chattering/env.json.`);
+      if (low === '-e' || low === '--env' || low === '--env-file') i++;
+      continue;
+    }
+    if (low === '-u' || low === '--user' || low.startsWith('--user=') || low.startsWith('-u=')) {
+      const u = String(low.includes('=') ? arg.slice(arg.indexOf('=') + 1) : next).trim().toLowerCase();
+      const parts = u.split(':');
+      const isRootPart = p => p === 'root' || /^[+]?0+$/.test(p);
+      if (parts.some(isRootPart)) {
         privilegeReasons.push('user:root');
       }
       if (low === '-u' || low === '--user') i++;
@@ -602,6 +625,17 @@ function parseChatteringEnvJson(raw, errors, warnings, privilegeReasons) {
   if (raw.mounts !== undefined) inspectRawMounts(raw.mounts, errors);
   if (raw.volumes !== undefined) inspectRawMounts(raw.volumes, errors);
   if (raw.runArgs !== undefined) inspectRunArgs(raw.runArgs, errors, privilegeReasons);
+  if (raw.securityOpt !== undefined || raw.security_opt !== undefined) {
+    errors.push('Unsafe recipe option rejected: overriding container securityOpt is forbidden.');
+  }
+  if (raw.devices !== undefined) {
+    errors.push('Unsafe recipe option rejected: direct host device passthrough is forbidden.');
+  }
+  for (const nsKey of ['pidMode', 'ipcMode', 'utsMode', 'usernsMode', 'cgroupnsMode']) {
+    if (raw[nsKey] !== undefined) {
+      errors.push(`Unsafe recipe option rejected: "${nsKey}" host namespace override is forbidden.`);
+    }
+  }
 
   const driverRaw = String(raw.driver || 'auto').trim().toLowerCase();
   const driver = DRIVERS.includes(driverRaw) ? driverRaw : (errors.push(`Invalid driver "${driverRaw}".`), 'auto');
@@ -760,9 +794,19 @@ function parseDevcontainerJson(raw, sourcePath, errors, warnings, privilegeReaso
   }
   if (Array.isArray(raw.securityOpt)) {
     for (const opt of raw.securityOpt) {
-      if (/unconfined|disable/i.test(String(opt || ''))) {
+      const s = String(opt || '').trim();
+      if (!s) continue;
+      if (/unconfined|disable|no-new-privileges\s*[:=]\s*false|seccomp\s*[:=]|apparmor\s*[:=]/i.test(s)) {
         errors.push(`Unsafe devcontainer securityOpt rejected: "${opt}".`);
       }
+    }
+  }
+  if (raw.devices !== undefined) {
+    errors.push('Unsafe devcontainer option rejected: direct host device passthrough is forbidden.');
+  }
+  for (const nsKey of ['pidMode', 'ipcMode', 'utsMode', 'usernsMode', 'cgroupnsMode']) {
+    if (raw[nsKey] !== undefined) {
+      errors.push(`Unsafe devcontainer option rejected: "${nsKey}" is forbidden.`);
     }
   }
 
@@ -797,11 +841,15 @@ function parseDevcontainerJson(raw, sourcePath, errors, warnings, privilegeReaso
   }
   if (buildObj && buildObj.args && typeof buildObj.args === 'object') {
     for (const [k, v] of Object.entries(buildObj.args)) {
-      if (!ENV_KEY_RE.test(k)) {
+      if (!ENV_KEY_RE.test(k) || FORBIDDEN_ENV_KEYS.has(k)) {
         errors.push(`Invalid build.args name "${k}".`);
         continue;
       }
       const val = String(v == null ? '' : v);
+      if (/[\0\r\n]/.test(val)) {
+        errors.push(`Invalid build.args.${k}: control characters are forbidden.`);
+        continue;
+      }
       if (looksLikeInlineSecret(k, val)) {
         errors.push(`Inline secret detected in devcontainer build.args.${k}.`);
         continue;
@@ -1184,7 +1232,10 @@ function buildContainerCreateArgs({
   }
   args.push('--network', netMode);
 
-  // Scoped workspace bind mount
+  // Scoped workspace bind mount (reject commas/control chars that could inject docker --mount sub-options)
+  if (/[\0\r\n,]/.test(String(worktreePath)) || /[\0\r\n,]/.test(String(workspaceFolder))) {
+    throw Object.assign(new Error('Mount paths must not contain commas or control characters.'), { status: 400 });
+  }
   args.push('--workdir', workspaceFolder);
   args.push('--mount', `type=bind,src=${worktreePath},dst=${workspaceFolder}`);
 

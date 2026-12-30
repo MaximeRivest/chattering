@@ -241,6 +241,18 @@ function requestUrl(req) {
   try { return new URL('http://x' + (raw.startsWith('/') ? raw : '/' + raw)); }
   catch { return new URL('http://x/'); }
 }
+// Reject malformed raw request paths (`//api/...`, `/api/v2//...`, backslashes,
+// NUL/control bytes, or raw/percent-encoded dot-segments `.`/`..`) BEFORE any
+// route matching or `new URL` normalization can alter or skip `/api/` gating.
+function isMalformedRawRequestPath(req) {
+  const raw = String((req && req.url) || '/');
+  const rawPath = raw.split(/[?#]/, 1)[0];
+  if (!rawPath.startsWith('/')) return true;
+  if (rawPath.includes('//') || rawPath.includes('\\') || /[\x00-\x1f\x7f]/.test(rawPath)) return true;
+  if (/%(?:00|5c)/i.test(rawPath)) return true;
+  if (/(?:^|\/)(?:\.|%2e)(?:\.|%2e)?(?:\/|$)/i.test(rawPath)) return true;
+  return false;
+}
 function isLocalRequest(req) {
   const ip = requestIp(req);
   if (ip !== '127.0.0.1' && ip !== '::1') return false;
@@ -269,7 +281,7 @@ function cookieValue(req, name) {
     const at = part.indexOf('=');
     if (at < 0) continue;
     if (part.slice(0, at).trim() !== name) continue;
-    return decodeURIComponent(part.slice(at + 1).trim());
+    try { return decodeURIComponent(part.slice(at + 1).trim()); } catch { return ''; }
   }
   return '';
 }
@@ -29578,6 +29590,9 @@ function allowedHostOptions() {
   return { hostnames: [os.hostname(), HOST_NAME], extra };
 }
 async function handleRequest(req, res) {
+  if (isMalformedRawRequestPath(req)) {
+    return json(res, 400, { error: 'Malformed request path.' });
+  }
   const u = requestUrl(req);
   if (!authGuard.hostAllowed(req.headers.host, allowedHostOptions())) {
     res.writeHead(421, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -29939,6 +29954,7 @@ async function handleRequest(req, res) {
     }
     if (u.pathname === '/auth/sso/backchannel-logout' && req.method === 'POST') {
       if (!ssoConfigured() || !appSettings.sso.backchannelLogout) return json(res, 404, { error: 'back-channel logout is not enabled' });
+      if (!(await gate())) return;
       let body = '';
       for await (const chunk of req) { body += chunk; if (body.length > 32 * 1024) return json(res, 413, { error: 'too large' }); }
       try {
@@ -29970,7 +29986,7 @@ async function handleRequest(req, res) {
       }
       if (req.method === 'POST' && u.pathname === '/invite/claim') {
         let body = '';
-        for await (const chunk of req) body += chunk;
+        for await (const chunk of req) { body += chunk; if (body.length > 16 * 1024) return json(res, 413, { error: 'too large' }); }
         const form = new URLSearchParams(body);
         const secret = form.get('invite') || '';
         if (!(await gate())) return;
@@ -30030,7 +30046,7 @@ async function handleRequest(req, res) {
       }
       if (req.method === 'POST' && u.pathname === '/login') {
         let body = '';
-        for await (const chunk of req) body += chunk;
+        for await (const chunk of req) { body += chunk; if (body.length > 16 * 1024) return json(res, 413, { error: 'too large' }); }
         const form = new URLSearchParams(body);
         const posted = form.get('token') || '';
         const postedLink = form.get('link') || '';
@@ -30136,7 +30152,9 @@ async function handleRequest(req, res) {
     const viewerVendor = /^\/vendor\/(pdfjs\/6\.3\.289|dompurify\/3\.4\.15|readability\/0\.6\.0)\/(.+)$/.exec(u.pathname);
     if (viewerVendor && (req.method === 'GET' || req.method === 'HEAD')) {
       const root = path.join(__dirname, 'vendor', viewerVendor[1]);
-      const file = path.resolve(root, decodeURIComponent(viewerVendor[2]));
+      let decodedRel;
+      try { decodedRel = decodeURIComponent(viewerVendor[2]); } catch { return json(res, 400, { error: 'bad path' }); }
+      const file = path.resolve(root, decodedRel);
       if (!file.startsWith(root + path.sep)) return json(res, 404, { error: 'not found' });
       const type = ({ '.mjs': 'text/javascript', '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html',
         '.svg': 'image/svg+xml', '.gif': 'image/gif', '.json': 'application/json', '.ftl': 'text/plain',
@@ -30577,7 +30595,7 @@ async function handleRequest(req, res) {
           out.health = { ok: true, model: cfg.model || 'embeddings', device: 'local-sqlite-vectors', units: st.units, dim: st.dim, spaces: st.spaces };
         } else {
           try { out.health = await semFetch('/health', undefined, 4000); }
-          catch (e) { out.error = e.message; }
+          catch (e) { out.error = aiProviders.scrubSecretText((e && e.message) || 'unreachable'); }
         }
       }
       json(res, 200, out);
@@ -35706,6 +35724,16 @@ function getTeamLifecycle() {
       const reg = remoteHandsRegistryInstance || getRemoteHandsRegistry();
       return reg ? reg.revokeAllForUser(uid, reason) : 0;
     },
+    revokeGatewayGrantsForUser: (uid, reason) => {
+      return aiGatewaySystemInstance && aiGatewaySystemInstance.proxy
+        ? aiGatewaySystemInstance.proxy.revokeGrantsForUser(uid, reason)
+        : 0;
+    },
+    purgeToolCredentialsForUser: uid => {
+      const sys = aiGatewaySystemInstance || getAiGatewaySystem();
+      const res = sys && sys.vault ? sys.vault.purgeUserToolCredentials(uid) : null;
+      return res ? Number(res.purged || 0) : 0;
+    },
     revokeHotkeysForUser: uid => hotkeyStore.forgetPerson(uid),
     revokeAnywhereForUser: uid => {
       const st = anywhere.status();
@@ -35822,26 +35850,72 @@ function getProjectEnvSystem() {
       if (policy.isOwnerTier(identity)) return true;
       const u = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
       if (!u) return false;
+      const rule = projectId && accessRules && accessRules.rules && accessRules.rules['project:' + projectId];
+      if (rule && Array.isArray(rule.owners) && rule.owners.includes(u.id)) return true;
+      const creator = projectId ? projectCreatorOf(projectId) : null;
+      if (creator) return creator === u.id;
+      const meta = projectId ? projectMetaFor(projectId) : null;
+      if (meta && meta.cwd) {
+        if (!projectPath) return false;
+        const absMeta = path.resolve(meta.cwd);
+        const absPath = path.resolve(projectPath);
+        if (absPath !== absMeta && !absPath.startsWith(absMeta + path.sep)) return false;
+        if (ownAccountOf(u)) {
+          const pathOwner = accountPersonOfPath(absMeta);
+          return Boolean(pathOwner && pathOwner.id === u.id);
+        }
+        return false;
+      }
+      // Unregistered ad-hoc project path: only grant path-based ownership when the
+      // path belongs to the caller's own account AND matches the named projectId
+      // AND does not collide with another user's existing workspaces for projectId.
       if (projectPath && ownAccountOf(u)) {
         const pathOwner = accountPersonOfPath(projectPath);
-        if (pathOwner && pathOwner.id === u.id) return true;
+        if (!pathOwner || pathOwner.id !== u.id) return false;
+        if (projectId) {
+          const derived = projectNameOf(projectPath, '');
+          const cleanDerived = derived && derived !== '?' && derived !== LOOSE_PROJECT ? derived : path.basename(projectPath);
+          if (cleanDerived !== projectId) return false;
+          const existingWs = manager.listWorkspaces({ projectId, includeDestroyed: true });
+          if (existingWs.some(w => w.ownerId && w.ownerId !== u.id && path.resolve(w.projectPath || '') !== path.resolve(projectPath))) {
+            return false;
+          }
+        }
+        return true;
       }
-      const creator = projectId ? projectCreatorOf(projectId) : null;
-      return Boolean(creator && creator === u.id);
+      return false;
     },
     canAccessProject: (identity, projectId, projectPath, right = 'see') => {
       if (policy.isOwnerTier(identity)) return true;
       if (projectPath) {
-        try { assertPathAccess(identity, projectPath, right); return true; } catch { return false; }
+        try { assertPathAccess(identity, projectPath, right); } catch { return false; }
       }
-      return canDo(identity, right, { project: projectId, creator: projectCreatorOf(projectId) });
+      if (projectId) {
+        if (!canDo(identity, right, { project: projectId, creator: projectCreatorOf(projectId) })) return false;
+      }
+      return Boolean(projectPath || projectId);
     },
     resolveProjectTarget: ({ project, projectPath }) => {
       const name = String(project || '').trim();
       const rawPath = String(projectPath || '').trim();
       if (rawPath) {
-        const resolvedId = name || projectNameOf(rawPath, '') || path.basename(rawPath);
-        return { projectId: resolvedId !== '?' && resolvedId !== LOOSE_PROJECT ? resolvedId : path.basename(rawPath), projectPath: rawPath };
+        const absPath = path.resolve(rawPath);
+        if (name) {
+          const meta = projectMetaFor(name);
+          if (meta && meta.cwd) {
+            const absMeta = path.resolve(meta.cwd);
+            if (absPath !== absMeta && !absPath.startsWith(absMeta + path.sep)) {
+              throw Object.assign(new Error(`Project "${name}" does not match the provided projectPath.`), { status: 403, code: 'PROJECT_PATH_MISMATCH' });
+            }
+          }
+          const derived = projectNameOf(absPath, '');
+          if (derived && derived !== '?' && derived !== LOOSE_PROJECT && derived !== name) {
+            throw Object.assign(new Error(`Project "${name}" does not match path project "${derived}".`), { status: 403, code: 'PROJECT_PATH_MISMATCH' });
+          }
+          return { projectId: name, projectPath: absPath };
+        }
+        const resolvedId = projectNameOf(absPath, '') || path.basename(absPath);
+        return { projectId: resolvedId !== '?' && resolvedId !== LOOSE_PROJECT ? resolvedId : path.basename(absPath), projectPath: absPath };
       }
       if (name) {
         const meta = projectMetaFor(name);
@@ -35888,6 +35962,10 @@ function getAiGatewaySystem() {
     resolveUserGroups: uid => {
       const u = usersLib.findUser(roster, usersLib.resolveId(roster, uid));
       return (u && Array.isArray(u.groups)) ? u.groups : [];
+    },
+    isUserDisabled: uid => {
+      const u = usersLib.findUser(roster, usersLib.resolveId(roster, uid));
+      return !u || Boolean(u.disabled);
     },
     onAlert: ev => {
       const recipients = new Set();
@@ -38099,14 +38177,31 @@ function upgradeRequest(req, socket, head) {
   catch (e) { console.error('[upgrade] ' + String(req.url).slice(0, 200) + ': ' + (e && e.message)); try { socket.destroy(); } catch {} }
 }
 function upgradeRequestInner(req, socket, head) {
+  if (isMalformedRawRequestPath(req)) return refuseUpgrade(socket, 400, 'Bad Request');
   const u = requestUrl(req);
   if (!authGuard.hostAllowed(req.headers.host, allowedHostOptions())) return refuseUpgrade(socket, 421, 'Misdirected Request');
   // Networked Remote Hands Bridge (design/122): outbound node daemon authenticates via chn_... bearer token.
   if (u.pathname === '/api/v2/remote-hands/ws') return getRemoteHandsRoutes().handleWsUpgrade(req, socket, head);
   const identity = identifyRequest(req);
   if (!identity) return refuseUpgrade(socket, 401, 'Unauthorized');
+  // Cross-Site WebSocket Hijacking (CSWSH) protection for cookie-authenticated browsers:
+  // refuse same-site (e.g. artifact preview port) and cross-site origins, and verify Origin host === Host.
+  if (identity.via !== 'bearer') {
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (fetchSite === 'same-site' || fetchSite === 'cross-site') {
+      return refuseUpgrade(socket, 403, 'Forbidden');
+    }
+    const origin = req.headers.origin;
+    if (origin) {
+      let originHost = '';
+      try { originHost = new URL(String(origin)).host; } catch {}
+      if (!originHost || originHost !== String(req.headers.host || '')) {
+        return refuseUpgrade(socket, 403, 'Forbidden');
+      }
+    }
+  }
   const gate = policy.checkRoute(identity, 'GET', u.pathname, u.searchParams, (key, right) => !index[key] || canDo(identity, right, targetOf(key)), { unprivilegedHub: isUnprivilegedHub() });
-  if (!gate.ok) return refuseUpgrade(socket, 403, 'Forbidden');
+  if (!gate.ok) return refuseUpgrade(socket, gate.status === 400 ? 400 : 403, gate.status === 400 ? 'Bad Request' : 'Forbidden');
   if (u.pathname.startsWith('/api/collab/')) return collabUpgrade(req, socket, head).catch(() => { try { socket.destroy(); } catch {} });
   if (u.pathname === '/api/ink/live') return inkUpgrade(req, socket, head, u, identity).catch(() => socket.destroy());
   if (u.pathname === '/api/v2/ws') return getV2Bridge().handleUpgrade(req, socket, head, identity);
@@ -38123,8 +38218,11 @@ function upgradeRequestInner(req, socket, head) {
     if (conn) lt.attach(lt.sessions.has(key) ? key : real, conn, { name: identity.user.name || 'a page', watchOnly: liveWatchOnly(identity, index[real] ? real : null, pend) });
     return;
   }
-  noteChatteringVoice(identity, socket);
-  return speechStreamUpgrade(req, socket, head);
+  if (u.pathname === '/api/speech/stream') {
+    noteChatteringVoice(identity, socket);
+    return speechStreamUpgrade(req, socket, head);
+  }
+  return refuseUpgrade(socket, 404, 'Not Found');
 }
 server.on('upgrade', upgradeRequest);
 // A failed bind at startup (port taken) ends the process as before, so the

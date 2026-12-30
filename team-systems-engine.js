@@ -22,10 +22,15 @@ const CC = require('./company-connectors.js');
 const DEFAULT_TICK_MS = 30 * 1000;
 const MIN_JUSTIFICATION_LEN = 8;
 
-// Neutralize closing/opening fence tags inside untrusted external text so adversarial
-// emails, issues, or Slack messages cannot break out of `<untrusted_signal>`.
+// Neutralize closing/opening fence tags inside untrusted external text (including
+// case variants, whitespace around `/` or tag name, `<signal>`, and Unicode
+// fullwidth/mathematical angle-bracket lookalikes) so adversarial emails, issues,
+// or Slack messages cannot break out of `<untrusted_signal>`.
 function escapeFenceTags(text) {
-  return String(text || '').replace(/<(\/?(?:untrusted_signal|related_context|team_project_signals|untrusted_webhook)\b)/gi, '&lt;$1');
+  return String(text || '').replace(
+    /[<\uFF1C\u27E8](\s*\/?\s*(?:untrusted_signal|signal|related_context|team_project_signals|untrusted_webhook)\b)/gi,
+    '&lt;$1'
+  );
 }
 
 function renderTeamSignalContext(signal, { maxBodyChars = 8000 } = {}) {
@@ -154,12 +159,31 @@ function normalizeTeamSystem(input = {}, existing = null, { isAdmin = false } = 
     }
   }
 
-  const cwd = S.cleanStr(input.cwd !== undefined ? input.cwd : (existing && existing.cwd) || '', 500);
+  const rawCwd = S.cleanStr(input.cwd !== undefined ? input.cwd : (existing && existing.cwd) || '', 500);
+  const prevCwd = S.cleanStr((existing && existing.cwd) || '', 500);
+  if (!isAdmin && rawCwd && rawCwd !== prevCwd) {
+    throw S.fail('Only administrators can configure a custom host cwd on team automations.', 403);
+  }
+  const cwd = rawCwd;
   const project = S.cleanStr(input.project !== undefined ? (input.project || '') : (existing && existing.project) || '', 120) || null;
+  const rawTargetIn = execIn.executionTarget !== undefined ? execIn.executionTarget : execEx.executionTarget;
   const executionTarget = normalizeTeamExecutionTarget(
-    execIn.executionTarget !== undefined ? execIn.executionTarget : execEx.executionTarget,
+    rawTargetIn,
     { fallbackProjectPath: cwd }
   );
+  // Prevent non-admin privilege escalation via arbitrary remote nodes, other users' workspaces, or custom host paths!
+  if (!isAdmin && execIn.executionTarget !== undefined) {
+    const prevTarget = normalizeTeamExecutionTarget(execEx.executionTarget, { fallbackProjectPath: prevCwd });
+    const targetChanged = JSON.stringify(executionTarget) !== JSON.stringify(prevTarget);
+    if (targetChanged) {
+      if (executionTarget.kind === 'remote-node') {
+        throw S.fail('Only administrators can bind a team automation to a remote compute node.', 403);
+      }
+      if (executionTarget.workspaceId || (executionTarget.projectPath && executionTarget.projectPath !== prevTarget.projectPath)) {
+        throw S.fail('Only administrators can specify a custom workspaceId or projectPath on team automations.', 403);
+      }
+    }
+  }
 
   const gateIn = (input.gate && typeof input.gate === 'object') ? input.gate : (existing && existing.gate) || {};
   const limitsIn = (input.limits && typeof input.limits === 'object') ? input.limits : (existing && existing.limits) || {};
@@ -169,6 +193,31 @@ function normalizeTeamSystem(input = {}, existing = null, { isAdmin = false } = 
     : (existing && existing.approvalRouting) || {};
 
   const prompt = String(input.prompt !== undefined ? input.prompt : (existing && existing.prompt) || '').trim();
+
+  // Security invariant: if a non-admin modifies prompt, triggers, project, cwd,
+  // gate, executionTarget, or accessMode on an automation that previously held
+  // admin-approved `allowExternalFull`, NEVER allow silently keeping the override!
+  let effectiveAllowExtFull = nextAllowExtFull;
+  let effectiveJustification = nextAllowExtFull ? justification : '';
+  if (!isAdmin && prevAllowExtFull && existing) {
+    const prevTarget = normalizeTeamExecutionTarget(execEx.executionTarget, { fallbackProjectPath: prevCwd });
+    const sensitiveChanged =
+      prompt !== String(existing.prompt || '').trim()
+      || project !== (existing.project || null)
+      || cwd !== prevCwd
+      || JSON.stringify(triggers) !== JSON.stringify(existing.triggers || [])
+      || JSON.stringify(executionTarget) !== JSON.stringify(prevTarget)
+      || accessRaw !== S.cleanStr(execEx.accessMode || 'ask', 20).toLowerCase()
+      || Boolean(gateIn.enabled) !== Boolean(existing.gate && existing.gate.enabled)
+      || S.cleanStr(gateIn.condition || '', 600) !== S.cleanStr((existing.gate && existing.gate.condition) || '', 600);
+    if (sensitiveChanged) {
+      if (execIn.allowExternalFull === true) {
+        throw S.fail('Modifying prompt, triggers, project, or execution settings on an allowExternalFull team automation requires administrator re-approval.', 403);
+      }
+      effectiveAllowExtFull = false;
+      effectiveJustification = '';
+    }
+  }
   const notifyPol = S.cleanStr(notifyIn.policy || 'noteworthy', 20).toLowerCase();
   const defaultSummary = triggers.length
     ? `${Sys.summarizeTrigger(triggers[0])} → ${prompt.split('\n')[0].slice(0, 90) || name}`
@@ -197,9 +246,9 @@ function normalizeTeamSystem(input = {}, existing = null, { isAdmin = false } = 
       modelId: S.cleanStr(execIn.modelId !== undefined ? execIn.modelId : (execEx.modelId || ''), 160) || null,
       effort: ['quick', 'normal', 'deep', 'max'].includes(execIn.effort || execEx.effort) ? (execIn.effort || execEx.effort) : 'normal',
       accessMode: Sys.ACCESS_MODES.includes(accessRaw) ? accessRaw : 'ask',
-      allowExternalFull: nextAllowExtFull,
-      allowExternalFullJustification: nextAllowExtFull ? justification : '',
-      allowExternalFullApprovedBy: nextAllowExtFull
+      allowExternalFull: effectiveAllowExtFull,
+      allowExternalFullJustification: effectiveAllowExtFull ? effectiveJustification : '',
+      allowExternalFullApprovedBy: effectiveAllowExtFull
         ? (execIn.allowExternalFullApprovedBy || execEx.allowExternalFullApprovedBy || null)
         : null,
       sessionPolicy: Sys.SESSION_POLICIES.includes(sessionRaw) ? sessionRaw : 'fresh',
@@ -504,14 +553,27 @@ function createTeamSystemsEngine({
     } else if (connectorIdOrDraft && typeof connectorIdOrDraft === 'object') {
       const existing = connectorIdOrDraft.id ? store.getConnectorWithSecrets(connectorIdOrDraft.id) : null;
       const split = CC.splitConnectorConfigSecrets(connectorIdOrDraft.config || {});
+      const prevCfg = (existing && existing.connector.config) || {};
+      const mergedCfg = { ...prevCfg, ...split.publicConfig };
       connector = {
         id: (existing && existing.connector.id) || connectorIdOrDraft.id || 'tcon_probe',
         kind: CC.normalizeCompanyConnectorKind(connectorIdOrDraft.kind || (existing && existing.connector.kind)),
         name: connectorIdOrDraft.name || (existing && existing.connector.name) || 'probe',
         account: connectorIdOrDraft.account || (existing && existing.connector.account) || '',
-        config: { ...((existing && existing.connector.config) || {}), ...split.publicConfig },
+        config: mergedCfg,
       };
-      secrets = { ...((existing && existing.secrets) || {}), ...split.secretUpdates };
+      // Never leak stored connector vault secrets to a different custom API origin during draft test!
+      const originOf = u => { try { return u ? new URL(String(u)).origin : ''; } catch { return ''; } };
+      let originChanged = false;
+      for (const urlKey of ['apiBase', 'apiUrl', 'gmailApiBase', 'calendarApiBase', 'driveApiBase', 'graphApiBase', 'tokenUri']) {
+        if (split.publicConfig[urlKey] !== undefined) {
+          const nextOrig = originOf(split.publicConfig[urlKey]);
+          const prevOrig = originOf(prevCfg[urlKey]);
+          if (nextOrig && nextOrig !== prevOrig) originChanged = true;
+        }
+      }
+      const baseSecrets = originChanged ? {} : ((existing && existing.secrets) || {});
+      secrets = { ...baseSecrets, ...split.secretUpdates };
       for (const clr of split.clearSecrets) delete secrets[clr];
     } else {
       throw S.fail('connector id or draft config required');
@@ -737,9 +799,10 @@ function createTeamSystemsEngine({
       executionTarget,
     });
 
-    // 6. Gather ONLY shared team project signals (NEVER personal signals!)
+    // 6. Gather ONLY shared team project signals visible to this system's group scope (NEVER personal or narrower-group signals!)
     const relatedSignals = effectiveProject
-      ? store.getTeamSignalsForProject(effectiveProject, { limit: 10 }).items.filter(s => !triggerCtx.signal || s.id !== triggerCtx.signal.id)
+      ? store.getTeamSignalsForProject(effectiveProject, { limit: 10, maxGroups: system.allowedGroups || [] }).items
+          .filter(s => !triggerCtx.signal || s.id !== triggerCtx.signal.id)
       : [];
 
     const prompt = buildTeamSystemTurnPrompt(system, triggerCtx, {

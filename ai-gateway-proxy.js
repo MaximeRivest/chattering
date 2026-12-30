@@ -578,12 +578,14 @@ function createAiGatewayProxy({
   getConfig = () => gw.normalizeAiGatewayConfig({}),
   getLegacyBudgets = () => null,
   resolveUserGroups = () => [],
+  isUserDisabled = () => false,
   onAlert = () => {},
   onRunTrip = () => {},
   recordAuditEvent = () => {},
   log = () => {},
   host = '127.0.0.1',
   port = 0,
+  maxConcurrentPerRun = 8,
   nowFn = () => Date.now(),
 } = {}) {
   if (!vault) throw new Error('createAiGatewayProxy requires vault.');
@@ -598,6 +600,52 @@ function createAiGatewayProxy({
   const softWarnEmitted = new Set(); // dedup keys for soft warning alerts
   const activeSocketsByGrant = new Map(); // grantId -> Set<net.Socket>
   const activeSocketsByRun = new Map();   // runId -> Set<net.Socket>
+  // Synchronous in-flight reservation ledger closing concurrent budget TOCTOU races.
+  const inFlightScopes = new Map();       // scopeKey -> { count, reservedUsd }
+
+  function scopeKeysForGrant(grant) {
+    const keys = ['company'];
+    if (grant && grant.userId) keys.push('person:' + grant.userId);
+    if (grant && grant.projectId) keys.push('project:' + grant.projectId);
+    for (const g of (grant && grant.groups) || []) keys.push('group:' + g);
+    if (grant && grant.runId) keys.push('run:' + grant.runId);
+    return keys;
+  }
+
+  function getScopeInFlight(key) {
+    return inFlightScopes.get(key) || { count: 0, reservedUsd: 0 };
+  }
+
+  function reserveInFlight(grant, runState, reserveUsd) {
+    const amt = Math.max(0, Number(reserveUsd) || 0);
+    const keys = scopeKeysForGrant(grant);
+    for (const k of keys) {
+      const cur = inFlightScopes.get(k) || { count: 0, reservedUsd: 0 };
+      cur.count += 1;
+      cur.reservedUsd = Math.round((cur.reservedUsd + amt) * 1e8) / 1e8;
+      inFlightScopes.set(k, cur);
+    }
+    if (runState) {
+      runState.inFlightRequests = (runState.inFlightRequests || 0) + 1;
+      runState.reservedUsd = Math.round(((runState.reservedUsd || 0) + amt) * 1e8) / 1e8;
+    }
+    let released = false;
+    return function release() {
+      if (released) return;
+      released = true;
+      for (const k of keys) {
+        const cur = inFlightScopes.get(k);
+        if (!cur) continue;
+        cur.count = Math.max(0, cur.count - 1);
+        cur.reservedUsd = Math.max(0, Math.round((cur.reservedUsd - amt) * 1e8) / 1e8);
+        if (cur.count === 0 && cur.reservedUsd === 0) inFlightScopes.delete(k);
+      }
+      if (runState) {
+        runState.inFlightRequests = Math.max(0, (runState.inFlightRequests || 0) - 1);
+        runState.reservedUsd = Math.max(0, Math.round(((runState.reservedUsd || 0) - amt) * 1e8) / 1e8);
+      }
+    };
+  }
 
   let server = null;
   let listenPromise = null;
@@ -691,6 +739,8 @@ function createAiGatewayProxy({
         groups: [...grant.groups],
         costUsd: 0,
         requests: 0,
+        inFlightRequests: 0,
+        reservedUsd: 0,
         totalTokens: 0,
         requestTimestamps: [],
         recentErrors: [],
@@ -784,6 +834,16 @@ function createAiGatewayProxy({
     if (now >= rec.expiresAt) {
       grantsByHashHex.delete(hex);
       return { ok: false, status: 401, code: 'GRANT_EXPIRED', error: 'Company AI Gateway grant has expired.' };
+    }
+    if (typeof isUserDisabled === 'function') {
+      try {
+        if (isUserDisabled(rec.userId)) {
+          revokeGrant(rec.grantId, 'user_disabled');
+          return { ok: false, status: 401, code: 'USER_DISABLED', error: 'User account has been disabled; AI Gateway grant revoked.' };
+        }
+      } catch {
+        return { ok: false, status: 503, code: 'AUTH_CHECK_FAILED', error: 'Could not verify user account status.' };
+      }
     }
     return { ok: true, grant: rec };
   }
@@ -930,14 +990,55 @@ function createAiGatewayProxy({
     return trip;
   }
 
-  function evaluateStandingForContext({ userId, userName = '', projectId = null, groups = null, runId = null, now = nowFn() } = {}) {
+  function evaluateStandingForContext({ userId, userName = '', projectId = null, groups = null, runId = null, now = nowFn(), includeInFlight = false } = {}) {
     const cfg = gw.normalizeAiGatewayConfig(getConfig());
     const legacyBudgets = typeof getLegacyBudgets === 'function' ? getLegacyBudgets() : null;
     const gList = Array.isArray(groups)
       ? groups
       : (typeof resolveUserGroups === 'function' && userId ? (resolveUserGroups(userId) || []) : []);
-    const spend = ledger.getWindowSpend({ now, userId, projectId, groups: gList });
-    const runState = runId ? activeRunStats.get(String(runId)) || null : null;
+    const rawSpend = ledger.getWindowSpend({ now, userId, projectId, groups: gList });
+    const rawRunState = runId ? activeRunStats.get(String(runId)) || null : null;
+
+    let spend = rawSpend;
+    let runState = rawRunState;
+    if (includeInFlight) {
+      const compRes = getScopeInFlight('company').reservedUsd;
+      const usrRes = userId ? getScopeInFlight('person:' + userId).reservedUsd : 0;
+      const prjRes = projectId ? getScopeInFlight('project:' + projectId).reservedUsd : 0;
+      const grpSpend = {};
+      for (const g of gList) {
+        const base = (rawSpend.groups && rawSpend.groups[g]) || { dailyUsd: 0, monthlyUsd: 0 };
+        const gRes = getScopeInFlight('group:' + g).reservedUsd;
+        grpSpend[g] = {
+          dailyUsd: Math.round(((base.dailyUsd || 0) + gRes) * 1e8) / 1e8,
+          monthlyUsd: Math.round(((base.monthlyUsd || 0) + gRes) * 1e8) / 1e8,
+        };
+      }
+      spend = {
+        ...rawSpend,
+        company: {
+          dailyUsd: Math.round(((rawSpend.company?.dailyUsd || 0) + compRes) * 1e8) / 1e8,
+          monthlyUsd: Math.round(((rawSpend.company?.monthlyUsd || 0) + compRes) * 1e8) / 1e8,
+        },
+        person: {
+          dailyUsd: Math.round(((rawSpend.person?.dailyUsd || 0) + usrRes) * 1e8) / 1e8,
+          monthlyUsd: Math.round(((rawSpend.person?.monthlyUsd || 0) + usrRes) * 1e8) / 1e8,
+        },
+        project: {
+          dailyUsd: Math.round(((rawSpend.project?.dailyUsd || 0) + prjRes) * 1e8) / 1e8,
+          monthlyUsd: Math.round(((rawSpend.project?.monthlyUsd || 0) + prjRes) * 1e8) / 1e8,
+        },
+        groups: grpSpend,
+      };
+      if (rawRunState) {
+        runState = {
+          ...rawRunState,
+          requests: (rawRunState.requests || 0) + (rawRunState.inFlightRequests || 0),
+          costUsd: Math.round(((rawRunState.costUsd || 0) + (rawRunState.reservedUsd || 0)) * 1e8) / 1e8,
+        };
+      }
+    }
+
     const evaluation = gw.evaluateBudgetStanding({
       config: cfg,
       legacyBudgets,
@@ -949,7 +1050,7 @@ function createAiGatewayProxy({
     return { ...evaluation, spend };
   }
 
-  function preflightCheck(grant, providerId, requestFingerprint, now = nowFn()) {
+  function preflightCheck(grant, providerId, requestFingerprint, now = nowFn(), { requestBytes = 0, model = '', reserve = false } = {}) {
     const cfg = gw.normalizeAiGatewayConfig(getConfig());
     const provider = cfg.providers[providerId];
     if (!provider || !provider.enabled) {
@@ -1024,7 +1125,7 @@ function createAiGatewayProxy({
       };
     }
 
-    // 2. Multi-dimensional spend & active-run budgets (fail closed on any evaluation error)
+    // 2. Multi-dimensional spend & active-run budgets (including in-flight reservations; fail closed on error)
     let standing;
     try {
       standing = evaluateStandingForContext({
@@ -1034,6 +1135,7 @@ function createAiGatewayProxy({
         groups: grant.groups,
         runId: grant.runId,
         now,
+        includeInFlight: true,
       });
     } catch (e) {
       log('[ai-gateway] budget evaluation error (failing closed): ' + e.message);
@@ -1076,7 +1178,64 @@ function createAiGatewayProxy({
       };
     }
 
-    return { ok: true, provider, runState, cfg };
+    // 3. Concurrency & near-limit serialization guard against parallel budget TOCTOU bursts.
+    if (reserve) {
+      if ((runState.inFlightRequests || 0) >= maxConcurrentPerRun) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'CONCURRENT_LIMIT_EXCEEDED',
+          type: 'rate_limit_error',
+          message: `Company AI Gateway: too many concurrent in-flight requests for run (${runState.inFlightRequests}/${maxConcurrentPerRun}).`,
+          provider,
+          runState,
+          cfg,
+        };
+      }
+      // Use evaluated `standing.checks` directly (zero schema drift!) to detect
+      // any constrained scope already near its cap (>= softWarnPct or <=$0.50
+      // remaining) while another request on that scope is in flight.
+      const scopeKeyOfCheck = c => {
+        if (!c) return '';
+        if (c.dimension === 'company') return 'company';
+        if (c.dimension === 'person') return 'person:' + c.scopeId;
+        if (c.dimension === 'project') return 'project:' + c.scopeId;
+        if (c.dimension === 'group') return 'group:' + c.scopeId;
+        if (c.dimension === 'run') return 'run:' + c.scopeId;
+        return '';
+      };
+      const tight = (standing.checks || []).some(c => {
+        const sk = scopeKeyOfCheck(c);
+        if (!sk || getScopeInFlight(sk).count <= 0) return false;
+        return c.status === 'warning' || c.status === 'exceeded' || (Number.isFinite(c.remainingUsd) && c.remainingUsd <= 0.50);
+      });
+      if (tight) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'BUDGET_CONCURRENCY_LIMITED',
+          type: 'budget_exceeded',
+          message: 'Company AI Gateway: budget is near its limit while another request is in flight; retry after the current request settles.',
+          provider,
+          runState,
+          cfg,
+        };
+      }
+
+      const est = gw.estimateRequestCost({
+        providerType: provider.type,
+        model: model || provider.defaultModel || '',
+        usage: {},
+        pricingOverrides: cfg.pricingOverrides,
+        requestBytes,
+        responseBytes: 0,
+      });
+      const reserveUsd = Math.max(0.0001, Number(est && est.totalUsd) || 0.0001);
+      const releaseReservation = reserveInFlight(grant, runState, reserveUsd);
+      return { ok: true, provider, runState, cfg, standing, releaseReservation };
+    }
+
+    return { ok: true, provider, runState, cfg, standing, releaseReservation: () => {} };
   }
 
   async function handleHttpRequest(req, res) {
@@ -1124,7 +1283,11 @@ function createAiGatewayProxy({
     const requestedModel = gw.extractModelFromRequest(parsedPath.restPath, bodyText);
     const fingerprint = gw.fingerprintRequest(parsedPath.providerId, parsedPath.restPath, payload);
 
-    const check = preflightCheck(grant, parsedPath.providerId, fingerprint, t0);
+    const check = preflightCheck(grant, parsedPath.providerId, fingerprint, t0, {
+      requestBytes: payload.length,
+      model: requestedModel,
+      reserve: true,
+    });
     if (!check.ok) {
       try {
         ledger.recordSpendEvent({
@@ -1151,12 +1314,13 @@ function createAiGatewayProxy({
       return sendGatewayError(res, check.status, check);
     }
 
-    const { provider, runState } = check;
+    const { provider, runState, releaseReservation } = check;
     let upstreamSecret = '';
     if (provider.authMode !== 'none') {
       try {
         upstreamSecret = vault.resolveProviderSecret(provider.id) || '';
       } catch (e) {
+        releaseReservation();
         log('[ai-gateway] vault decrypt error for ' + provider.id + ': ' + e.message);
         return sendGatewayError(res, 502, {
           code: 'VAULT_ERROR',
@@ -1164,6 +1328,7 @@ function createAiGatewayProxy({
         });
       }
       if (!upstreamSecret) {
+        releaseReservation();
         return sendGatewayError(res, 502, {
           code: 'PROVIDER_KEY_MISSING',
           message: `Company AI Gateway: no API key stored in vault for provider "${provider.id}".`,
@@ -1175,6 +1340,7 @@ function createAiGatewayProxy({
     try {
       targetUrl = gw.resolveUpstreamUrl(provider, parsedPath.restPath, parsedPath.search);
     } catch (e) {
+      releaseReservation();
       return sendGatewayError(res, e.status || 502, { code: e.code || 'INVALID_UPSTREAM', message: e.message });
     }
 
@@ -1236,6 +1402,7 @@ function createAiGatewayProxy({
         const doneAt = nowFn();
         try {
           const tapped = await tap.finish();
+          releaseReservation();
           const finalModel = tapped.usage.model || requestedModel || provider.defaultModel || 'unknown';
           const cost = statusCode < 400
             ? gw.estimateRequestCost({
@@ -1322,17 +1489,20 @@ function createAiGatewayProxy({
             }
           }
         } catch (e) {
+          releaseReservation();
           log('[ai-gateway] post-response accounting error: ' + gw.redactGatewaySecrets(e.message));
         }
       });
 
       upRes.on('error', e => {
+        releaseReservation();
         if (!res.writableEnded) res.end();
         log('[ai-gateway] upstream stream error: ' + gw.redactGatewaySecrets(e.message));
       });
     });
 
     upReq.on('error', e => {
+      releaseReservation();
       sendGatewayError(res, 502, {
         code: 'UPSTREAM_ERROR',
         type: 'api_error',
@@ -1342,6 +1512,7 @@ function createAiGatewayProxy({
 
     req.on('close', () => {
       if (!res.writableEnded) {
+        releaseReservation();
         try { upReq.destroy(); } catch {}
       }
     });

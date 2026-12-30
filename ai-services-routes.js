@@ -41,8 +41,9 @@ function validateServicePatch(kind, patch) {
   for (const field of ['url', 'baseUrl']) {
     if (patch[field] !== undefined) {
       const v = String(patch[field] || '').trim();
-      if (v && !SERVICE_URL_RE.test(v)) {
-        return `${kind}.${field} must start with http:// or https://`;
+      if (v) {
+        const check = providers.validateServiceUrl(v);
+        if (!check.ok) return `${kind}.${field} ${check.error}`;
       }
     }
   }
@@ -251,9 +252,28 @@ function createAiServicesRoutes({
           [kind]: { ...mergedSettings.aiServices[kind], ...body.config },
         });
       }
+      const savedResolved = providers.resolveServiceConfig(kind, settings, {}, env);
       const secrets = { ...secretsStore.getAllSecrets() };
-      if (body.clearApiKey === true) delete secrets[kind];
-      else if (typeof body.apiKey === 'string' && body.apiKey.trim()) secrets[kind] = body.apiKey.trim();
+      const suppliedFreshKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
+      if (body.clearApiKey === true) {
+        delete secrets[kind];
+      } else if (suppliedFreshKey) {
+        secrets[kind] = body.apiKey.trim();
+      } else if (body.config && typeof body.config === 'object' && (body.config.baseUrl !== undefined || body.config.url !== undefined)) {
+        // Never send a stored vault API key to a DIFFERENT custom origin in a test draft!
+        const draftResolved = providers.resolveServiceConfig(kind, mergedSettings, {}, env);
+        const meta = providers.providerMeta(kind, draftResolved.provider);
+        const savedTarget = savedResolved.baseUrl || savedResolved.url || '';
+        const draftTarget = draftResolved.baseUrl || draftResolved.url || '';
+        const defaultTarget = (meta && (meta.defaultBaseUrl || meta.defaultUrl)) || '';
+        const originOf = u => { try { return u ? new URL(u).origin : ''; } catch { return ''; } };
+        const draftOrigin = originOf(draftTarget);
+        const allowedOrigins = new Set([originOf(savedTarget), originOf(defaultTarget)].filter(Boolean));
+        if (draftOrigin && !allowedOrigins.has(draftOrigin)) {
+          delete secrets[kind];
+          if (meta && meta.sharedSecretSlot) delete secrets[meta.sharedSecretSlot];
+        }
+      }
 
       const effective = providers.resolveServiceConfig(kind, mergedSettings, secrets, env);
       const result = await providers.probeService(kind, effective, { timeoutMs: 8000, fetchImpl });

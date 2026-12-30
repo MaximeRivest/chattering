@@ -439,10 +439,20 @@ function createRemoteHandsRegistry({
     }
   }
 
-  function startPairing(raw = {}) {
+  function startPairing(raw = {}, { clientIp = '' } = {}) {
     prunePending();
     if (pending.size >= PAIR_PENDING_MAX) {
       throw fail('Too many nodes are currently waiting to pair; try again in a few minutes.', 429, 'PAIRING_BUSY');
+    }
+    const normIp = String(clientIp || '').trim();
+    if (normIp) {
+      let fromIp = 0;
+      for (const p of pending.values()) {
+        if (p.clientIp === normIp && !p.approved && !p.denied) fromIp++;
+      }
+      if (fromIp >= 4) {
+        throw fail('Too many pending pairing requests from this address; approve or wait for existing codes to expire.', 429, 'PAIRING_RATE_LIMITED');
+      }
     }
     const mode = NODE_MODES.includes(String(raw.mode || '').toLowerCase())
       ? String(raw.mode).toLowerCase()
@@ -465,6 +475,7 @@ function createRemoteHandsRegistry({
 
     pending.set(sha256(pairing), {
       code,
+      clientIp: normIp,
       name,
       mode,
       requestedScope,
@@ -722,7 +733,16 @@ function createRemoteHandsRegistry({
     if (!tok.startsWith(NODE_TOKEN_PREFIX) || tok.length < 20) return null;
     const h = sha256(tok);
     for (const node of state.nodes) {
-      if (safeEqual(node.tokenHash, h)) return node;
+      if (safeEqual(node.tokenHash, h)) {
+        // Fail closed for personal nodes whose owner has been disabled or removed.
+        if (node.scope === 'personal' && node.ownerUserId && typeof resolveUser === 'function') {
+          try {
+            const owner = resolveUser(node.ownerUserId);
+            if (!owner || owner.disabled) return null;
+          } catch { return null; }
+        }
+        return node;
+      }
     }
     return null;
   }

@@ -365,6 +365,18 @@ function redactGatewaySecrets(input) {
   return s;
 }
 
+function isBlockedMetadataHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if ([
+    '169.254.169.254', '169.254.170.2', '169.254.169.253',
+    '100.100.100.200', 'metadata.google.internal', 'metadata.goog',
+    'metadata.azure.internal', 'fd00:ec2::254',
+  ].includes(h)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h) || /^::ffff:169\.254\./.test(h) || /^::ffff:a9fe:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h)) return true;
+  return false;
+}
+
 function normalizeHttpUrl(raw) {
   const s = cleanStr(raw, 500).replace(/\/+$/, '');
   if (!s || !HTTP_URL_RE.test(s)) return '';
@@ -372,6 +384,7 @@ function normalizeHttpUrl(raw) {
     const u = new URL(s);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
     if (u.username || u.password) return '';
+    if (isBlockedMetadataHost(u.hostname)) return '';
     return (u.origin + u.pathname).replace(/\/+$/, '');
   } catch {
     return '';
@@ -937,21 +950,26 @@ function defaultProviderForPath(pathname, providers) {
 
 function parseGatewayRequestPath(rawUrl, providers = {}) {
   const s = String(rawUrl || '/');
-  // Refuse absolute-URI proxy smuggling (`http://evil.com/...`) or protocol-relative (`//evil.com/...`)
-  if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\') || s.includes('\0')) {
+  // Refuse absolute-URI proxy smuggling (`http://evil.com/...`), protocol-relative (`//evil.com/...`), or CR/LF/NUL/tab
+  if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\') || /[\0\r\n\t]/.test(s)) {
     return { ok: false, status: 400, code: 'INVALID_PATH', error: 'Malformed gateway request path.' };
   }
-  // Inspect raw AND percent-decoded path BEFORE WHATWG URL normalization can collapse `/%2e%2e/`!
+  // Inspect raw AND percent-decoded path (including double-encoded) BEFORE WHATWG URL normalization can collapse `/%2e%2e/`!
   const rawPathOnly = s.split(/[?#]/, 1)[0];
   let decodedRaw = rawPathOnly;
   try { decodedRaw = decodeURIComponent(rawPathOnly); } catch {
     return { ok: false, status: 400, code: 'INVALID_PATH', error: 'Invalid percent-encoding in path.' };
   }
+  let doubleDecoded = decodedRaw;
+  try { doubleDecoded = decodeURIComponent(decodedRaw); } catch {}
   if (
     /(?:^|\/)\.\.(?:\/|$)/.test(rawPathOnly)
     || /(?:^|\/)\.\.(?:\/|$)/.test(decodedRaw)
+    || /(?:^|\/)\.\.(?:\/|$)/.test(doubleDecoded)
     || decodedRaw.includes('\0')
     || decodedRaw.includes('\\')
+    || doubleDecoded.includes('\0')
+    || doubleDecoded.includes('\\')
   ) {
     return { ok: false, status: 400, code: 'PATH_TRAVERSAL', error: 'Path traversal is forbidden.' };
   }
@@ -1048,12 +1066,15 @@ function resolveUpstreamUrl(provider, restPath = '/', search = '') {
 const STRIP_INBOUND_HEADERS = new Set([
   'host',
   'connection',
+  'proxy-connection',
   'keep-alive',
   'proxy-authenticate',
   'proxy-authorization',
   'te',
   'trailer',
+  'trailers',
   'transfer-encoding',
+  'upgrade',
   'content-length',
   'authorization',
   'x-api-key',
@@ -1064,12 +1085,23 @@ const STRIP_INBOUND_HEADERS = new Set([
 
 function buildUpstreamHeaders(inboundHeaders, provider, upstreamSecret, { forUpgrade = false } = {}) {
   const out = {};
+  // Honor RFC 7230 §6.1: strip any custom headers named in the inbound `Connection:` header.
+  const dynamicHop = new Set();
+  const connRaw = inboundHeaders && (inboundHeaders.connection || inboundHeaders.Connection);
+  if (connRaw) {
+    const connList = Array.isArray(connRaw) ? connRaw.join(',') : String(connRaw);
+    for (const tok of connList.split(',')) {
+      const name = tok.trim().toLowerCase();
+      if (name && !(forUpgrade && name === 'upgrade')) dynamicHop.add(name);
+    }
+  }
   for (const [rawKey, val] of Object.entries(inboundHeaders || {})) {
     const k = String(rawKey).toLowerCase();
     if (val === undefined) continue;
+    if (dynamicHop.has(k)) continue;
     if (STRIP_INBOUND_HEADERS.has(k)) {
-      if (forUpgrade && k === 'connection') {
-        out.connection = val;
+      if (forUpgrade && (k === 'connection' || k === 'upgrade')) {
+        out[k] = val;
       }
       continue;
     }

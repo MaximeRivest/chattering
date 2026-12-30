@@ -78,6 +78,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Validate operator-supplied CLI arguments before interpolating them into
+# systemd units, /etc/chattering/env, or Caddyfile.
+if [[ -n "$DOMAIN" ]] && ! [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+  die "Invalid --domain value: must be a valid FQDN without spaces or control characters."
+fi
+if [[ -n "$CADDY_EMAIL" ]] && ! [[ "$CADDY_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+  die "Invalid --email value."
+fi
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1024 || PORT > 65533 )); then
+  die "Invalid --port value: must be an integer between 1024 and 65533."
+fi
+
 run_cmd() {
   if [[ "$DRY_RUN" == "1" ]]; then
     printf '[dry-run] %q' "$1"
@@ -353,13 +365,17 @@ EOF
       local vault_key secrets_key
       vault_key="$(openssl rand -hex 32)"
       secrets_key="$(openssl rand -hex 32)"
-      cat > "${ENV_FILE}" <<EOF
+      (
+        umask 0077
+        install -o root -g "${SERVICE_GROUP}" -m 0640 /dev/null "${ENV_FILE}"
+        cat > "${ENV_FILE}" <<EOF
 # Chattering Team Hub runtime secrets & overrides (mode 0640 root:${SERVICE_GROUP})
 CHATTERING_ENV_VAULT_KEY=${vault_key}
 CHATTERING_SECRETS_KEY=${secrets_key}
 ${DOMAIN:+CHATTERING_PUBLIC_URL=https://${DOMAIN}}
 ${DOMAIN:+CHATTERING_ALLOWED_HOSTS=${DOMAIN}}
 EOF
+      )
       chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
       chmod 0640 "${ENV_FILE}"
     fi

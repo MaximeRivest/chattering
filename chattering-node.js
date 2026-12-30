@@ -49,6 +49,7 @@ Options:
   --config <path>               Path to remote-node.json config file
   --socket <path>               Path to local control Unix socket / named pipe
   --paused                      Start the agent paused locally
+  --insecure-ws                 Explicitly allow plaintext http:// / ws:// to a non-loopback Hub
   --no-browser                  Do not auto-open the approval URL during pair
 
 Examples:
@@ -127,6 +128,7 @@ async function runCli(argv = process.argv.slice(2)) {
       tags: opts.tags,
       allowedDirs: opts.allowDir,
       maxAccess: opts.maxAccess || null,
+      insecureWs: Boolean(opts.insecureWs),
       configPath,
       onCode: ({ code, approveUrl, expiresIn }) => {
         console.log(`\nPair this ${mode === 'laptop' ? 'laptop' : 'compute node'} with Chattering.\n`);
@@ -169,6 +171,7 @@ async function runCli(argv = process.argv.slice(2)) {
       maxAccess,
       tags,
       paused: Boolean(opts.paused),
+      insecureWs: Boolean(opts.insecureWs || cfg.insecureWs),
       controlSocketPath: socketPath,
     });
 

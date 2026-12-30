@@ -217,9 +217,89 @@ function trimSlash(s) {
   return String(s || '').trim().replace(/\/+$/, '');
 }
 
-function cleanUrl(raw) {
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  '169.254.169.253',
+  '100.100.100.200',
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.internal',
+  'fd00:ec2::254',
+]);
+
+function isBlockedMetadataHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (BLOCKED_METADATA_HOSTS.has(h)) return true;
+  // IPv4 link-local 169.254.0.0/16 (AWS/GCP/Azure IMDS) and IPv4-mapped IPv6
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^::ffff:169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^::ffff:a9fe:[0-9a-f]{1,4}$/.test(h)) return true;
+  // IPv6 link-local fe80::/10
+  if (/^fe[89ab][0-9a-f]:/.test(h)) return true;
+  return false;
+}
+
+function validateServiceUrl(raw) {
   const s = trimSlash(raw);
-  return s && SERVICE_URL_RE.test(s) ? s : '';
+  if (!s) return { ok: true, url: '' };
+  if (/[\s\u0000-\u001f\u007f]/.test(s) || !SERVICE_URL_RE.test(s)) {
+    return { ok: false, error: 'must start with http:// or https:// and contain no spaces' };
+  }
+  let u;
+  try { u = new URL(s); } catch {
+    return { ok: false, error: 'must be a valid http:// or https:// URL' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { ok: false, error: 'only http:// and https:// URLs are allowed' };
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: 'must not include embedded username or password credentials' };
+  }
+  if (isBlockedMetadataHost(u.hostname)) {
+    return { ok: false, error: 'cloud metadata and link-local addresses are blocked' };
+  }
+  return { ok: true, url: trimSlash(u.toString()), origin: u.origin };
+}
+
+function cleanUrl(raw) {
+  const v = validateServiceUrl(raw);
+  return v.ok ? v.url : '';
+}
+
+function scrubSecretText(text, secrets = []) {
+  let out = String(text || '');
+  for (const s of secrets) {
+    const k = String(s || '').trim();
+    if (k.length >= 6) out = out.split(k).join('[REDACTED]');
+  }
+  out = out
+    .replace(/\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]')
+    .replace(/\b((?:xi|dg|gsk|xoxb|xoxp|ghp|ghs|cgw|chn)_[A-Za-z0-9_-]{10,})\b/g, '[REDACTED]')
+    .replace(/(Bearer|Token)\s+[A-Za-z0-9._~+/=-]{12,}/gi, '$1 [REDACTED]')
+    .replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@');
+  return out;
+}
+
+// Safe outbound fetch for all pluggable AI services:
+//   - Re-validates URL scheme, credentials, and cloud-metadata SSRF blocklist.
+//   - Forces `redirect: 'manual'` and REFUSES 3xx redirects so Authorization /
+//     x-api-key / xi-api-key headers can NEVER be exfiltrated cross-origin or
+//     redirected onto 169.254.169.254!
+async function safeProviderFetch(fetchImpl, url, opts = {}) {
+  const v = validateServiceUrl(url);
+  if (!v.ok || !v.url) {
+    throw Object.assign(new Error(`Blocked outbound AI service URL: ${v.error || 'invalid URL'}`), { code: 'SSRF_BLOCKED' });
+  }
+  const res = await fetchImpl(url, { ...opts, redirect: 'manual' });
+  if (res && (res.type === 'opaqueredirect' || (Number(res.status) >= 300 && Number(res.status) < 400))) {
+    throw Object.assign(
+      new Error(`Upstream answered HTTP ${res.status || 302} redirect; redirects are refused to prevent credential leakage and SSRF.`),
+      { code: 'REDIRECT_BLOCKED' }
+    );
+  }
+  return res;
 }
 
 function cleanToken(raw, max = 160) {
@@ -666,13 +746,13 @@ function buildDeepgramStreamUrl(cfg, { interim = true, diarize = false } = {}) {
   return `${wsBase}/v1/listen?${qs.toString()}`;
 }
 
-function formatHttpError(label, status, bodyText) {
+function formatHttpError(label, status, bodyText, secretValues = []) {
   let detail = '';
   try {
     const j = JSON.parse(bodyText);
     detail = (j && ((j.error && (j.error.message || j.error)) || j.err_msg || j.detail && (j.detail.message || j.detail) || j.message)) || '';
   } catch {}
-  detail = String(detail || bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  detail = scrubSecretText(String(detail || bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 220), secretValues);
   if (status === 401) return `${label} rejected credentials (HTTP 401${detail ? ': ' + detail : ' — check API key'})`;
   if (status === 403) return `${label} refused access (HTTP 403${detail ? ': ' + detail : ''})`;
   if (status === 429) return `${label} rate-limited (HTTP 429${detail ? ': ' + detail : ''})`;
@@ -700,16 +780,18 @@ async function transcribeAudio(cfg, pcm, {
   const buf = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm || []);
   const totalSecs = buf.length / (sampleRate * 2);
   const lang = cleanToken(language || cfg.language || '', 24);
+  const doFetch = (u, o) => safeProviderFetch(fetchImpl, u, o);
+  const secrets = cfg.apiKey ? [cfg.apiKey] : [];
 
   if (cfg.provider === 'local-parakeet') {
-    const res = await fetchImpl(trimSlash(cfg.url) + '/transcribe', {
+    const res = await doFetch(trimSlash(cfg.url) + '/transcribe', {
       method: 'POST',
       headers: { 'Content-Type': `audio/L16;rate=${sampleRate};channels=1` },
       body: buf,
       signal: AbortSignal.timeout(timeoutMs),
     });
     const raw = await res.text();
-    if (!res.ok) throw new Error(formatHttpError('Parakeet STT', res.status, raw));
+    if (!res.ok) throw new Error(formatHttpError('Parakeet STT', res.status, raw, secrets));
     let text = raw.trim();
     const ct = String(res.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('json')) {
@@ -731,7 +813,7 @@ async function transcribeAudio(cfg, pcm, {
       channels: '1',
     });
     if (lang) qs.set('language', lang);
-    const res = await fetchImpl(`${base}/v1/listen?${qs.toString()}`, {
+    const res = await doFetch(`${base}/v1/listen?${qs.toString()}`, {
       method: 'POST',
       headers: {
         Authorization: 'Token ' + cfg.apiKey,
@@ -741,7 +823,7 @@ async function transcribeAudio(cfg, pcm, {
       signal: AbortSignal.timeout(timeoutMs),
     });
     const raw = await res.text();
-    if (!res.ok) throw new Error(formatHttpError('Deepgram STT', res.status, raw));
+    if (!res.ok) throw new Error(formatHttpError('Deepgram STT', res.status, raw, secrets));
     const json = JSON.parse(raw);
     const parsed = parseDeepgramResponse(json, totalSecs);
     return { ...parsed, provider: 'deepgram', model: cfg.model || 'nova-3' };
@@ -766,14 +848,14 @@ async function transcribeAudio(cfg, pcm, {
     );
     const headers = { 'Content-Type': contentType };
     if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
-    const res = await fetchImpl(endpoint, {
+    const res = await doFetch(endpoint, {
       method: 'POST',
       headers,
       body,
       signal: AbortSignal.timeout(timeoutMs),
     });
     const raw = await res.text();
-    if (!res.ok) throw new Error(formatHttpError(cfg.label || 'OpenAI STT', res.status, raw));
+    if (!res.ok) throw new Error(formatHttpError(cfg.label || 'OpenAI STT', res.status, raw, secrets));
     let data = raw;
     try { data = JSON.parse(raw); } catch {}
     const parsed = parseOpenAiTranscriptionResponse(data, totalSecs);
@@ -801,7 +883,7 @@ async function diarizeAudio(cfg, pcm, {
   const secs = buf.length / (sampleRate * 2);
 
   if (cfg.provider === 'local-speaker') {
-    const res = await fetchImpl(trimSlash(cfg.url) + '/diarize', {
+    const res = await safeProviderFetch(fetchImpl, trimSlash(cfg.url) + '/diarize', {
       method: 'POST',
       headers: { 'Content-Type': `audio/L16;rate=${sampleRate};channels=1` },
       body: buf,
@@ -843,7 +925,7 @@ async function diarizeAudio(cfg, pcm, {
 async function embedVoice(cfg, pcm, { sampleRate = 16000, timeoutMs = 20000, fetchImpl = fetch } = {}) {
   if (!cfg || !cfg.configured || cfg.provider !== 'local-speaker') return null;
   const buf = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm || []);
-  const res = await fetchImpl(trimSlash(cfg.url) + '/embed', {
+  const res = await safeProviderFetch(fetchImpl, trimSlash(cfg.url) + '/embed', {
     method: 'POST',
     headers: { 'Content-Type': `audio/L16;rate=${sampleRate};channels=1` },
     body: buf,
@@ -875,8 +957,11 @@ async function synthesizeSpeechChunk(cfg, text, {
   const chosenVoice = cleanToken(voice || cfg.voice || '', 120);
   const clampedSpeed = Math.max(0.5, Math.min(2.0, Number(speed) || 1.0));
 
+  const doFetch = (u, o) => safeProviderFetch(fetchImpl, u, o);
+  const secrets = cfg.apiKey ? [cfg.apiKey] : [];
+
   if (cfg.provider === 'local-kokoro') {
-    const res = await fetchImpl(trimSlash(cfg.url) + '/tts', {
+    const res = await doFetch(trimSlash(cfg.url) + '/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: spoken, ...(chosenVoice ? { voice: chosenVoice } : {}), speed: clampedSpeed }),
@@ -884,7 +969,7 @@ async function synthesizeSpeechChunk(cfg, text, {
     });
     const rawBuf = Buffer.from(await res.arrayBuffer());
     if (!res.ok || !rawBuf.length) {
-      throw new Error(formatHttpError('Kokoro TTS', res.status, rawBuf.toString('utf8')));
+      throw new Error(formatHttpError('Kokoro TTS', res.status, rawBuf.toString('utf8'), secrets));
     }
     const headerRate = Number(res.headers.get('x-sample-rate') || 24000);
     const decoded = decodePcmOrWav(rawBuf, headerRate);
@@ -898,7 +983,7 @@ async function synthesizeSpeechChunk(cfg, text, {
     const v = chosenVoice || 'alloy';
     const headers = { 'Content-Type': 'application/json' };
     if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
-    const res = await fetchImpl(endpoint, {
+    const res = await doFetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -912,7 +997,7 @@ async function synthesizeSpeechChunk(cfg, text, {
     });
     const rawBuf = Buffer.from(await res.arrayBuffer());
     if (!res.ok || !rawBuf.length) {
-      throw new Error(formatHttpError(cfg.label || 'OpenAI TTS', res.status, rawBuf.toString('utf8')));
+      throw new Error(formatHttpError(cfg.label || 'OpenAI TTS', res.status, rawBuf.toString('utf8'), secrets));
     }
     const headerRate = Number(res.headers.get('x-sample-rate') || 24000);
     const decoded = decodePcmOrWav(rawBuf, headerRate);
@@ -924,7 +1009,7 @@ async function synthesizeSpeechChunk(cfg, text, {
     const voiceId = chosenVoice || '21m00Tcm4TlvDq8ikWAM';
     const modelId = cfg.model || 'eleven_flash_v2_5';
     const endpoint = `${base}/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=pcm_24000`;
-    const res = await fetchImpl(endpoint, {
+    const res = await doFetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -943,7 +1028,7 @@ async function synthesizeSpeechChunk(cfg, text, {
     });
     const rawBuf = Buffer.from(await res.arrayBuffer());
     if (!res.ok || !rawBuf.length) {
-      throw new Error(formatHttpError('ElevenLabs TTS', res.status, rawBuf.toString('utf8')));
+      throw new Error(formatHttpError('ElevenLabs TTS', res.status, rawBuf.toString('utf8'), secrets));
     }
     const decoded = decodePcmOrWav(rawBuf, 24000);
     return { pcm: decoded.pcm, sampleRate: decoded.sampleRate, provider: 'elevenlabs', model: modelId, voice: voiceId };
@@ -970,14 +1055,14 @@ async function embedTexts(cfg, texts, { timeoutMs = 60000, fetchImpl = fetch } =
   const headers = { 'Content-Type': 'application/json' };
   if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
 
-  const res = await fetchImpl(endpoint, {
+  const res = await safeProviderFetch(fetchImpl, endpoint, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
   });
   const raw = await res.text();
-  if (!res.ok) throw new Error(formatHttpError(cfg.label || 'Embeddings API', res.status, raw));
+  if (!res.ok) throw new Error(formatHttpError(cfg.label || 'Embeddings API', res.status, raw, cfg.apiKey ? [cfg.apiKey] : []));
   const json = JSON.parse(raw);
   const rows = Array.isArray(json && json.data) ? [...json.data].sort((a, b) => (a.index || 0) - (b.index || 0)) : [];
   if (rows.length !== list.length) {
@@ -1044,10 +1129,13 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
     };
   }
 
+  const doFetch = (u, o) => safeProviderFetch(fetchImpl, u, o);
+  const secrets = cfg.apiKey ? [cfg.apiKey] : [];
+
   try {
     if (cfg.provider === 'local-parakeet') {
       const base = trimSlash(cfg.url);
-      let res = await fetchImpl(base + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+      let res = await doFetch(base + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
       if (res.ok) {
         const raw = await res.text();
         let info = null;
@@ -1064,7 +1152,7 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
         };
       }
       // Older Parakeet bridges may not expose /health; verify HTTP endpoint responds rather than refusing connection.
-      res = await fetchImpl(base + '/transcribe', { method: 'OPTIONS', signal: AbortSignal.timeout(timeoutMs) });
+      res = await doFetch(base + '/transcribe', { method: 'OPTIONS', signal: AbortSignal.timeout(timeoutMs) });
       return {
         ok: true,
         status: 'ok',
@@ -1077,9 +1165,9 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
     }
 
     if (cfg.provider === 'local-speaker') {
-      const res = await fetchImpl(trimSlash(cfg.url) + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+      const res = await doFetch(trimSlash(cfg.url) + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
       const raw = await res.text();
-      if (!res.ok) throw new Error(formatHttpError('Speaker service', res.status, raw));
+      if (!res.ok) throw new Error(formatHttpError('Speaker service', res.status, raw, secrets));
       const info = JSON.parse(raw);
       return {
         ok: true,
@@ -1095,7 +1183,7 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
 
     if (cfg.provider === 'local-kokoro') {
       const base = trimSlash(cfg.url);
-      let res = await fetchImpl(base + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+      let res = await doFetch(base + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
       if (res.ok) {
         let info = null;
         try { info = await res.json(); } catch {}
@@ -1111,7 +1199,7 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
         };
       }
       // Some Kokoro HTTP servers only implement POST /tts and return 405 on GET /tts
-      res = await fetchImpl(base + '/tts', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+      res = await doFetch(base + '/tts', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
       if (res.status < 500) {
         return {
           ok: true,
@@ -1123,13 +1211,13 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
           message: `Reachable (${ms()} ms · HTTP ${res.status})`,
         };
       }
-      throw new Error(formatHttpError('Kokoro TTS', res.status, await res.text()));
+      throw new Error(formatHttpError('Kokoro TTS', res.status, await res.text(), secrets));
     }
 
     if (cfg.provider === 'local-colbert') {
-      const res = await fetchImpl(trimSlash(cfg.url) + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
+      const res = await doFetch(trimSlash(cfg.url) + '/health', { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
       const raw = await res.text();
-      if (!res.ok) throw new Error(formatHttpError('ColBERT semantic service', res.status, raw));
+      if (!res.ok) throw new Error(formatHttpError('ColBERT semantic service', res.status, raw, secrets));
       const info = JSON.parse(raw);
       return {
         ok: true,
@@ -1145,13 +1233,13 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
 
     if (cfg.provider === 'deepgram') {
       const base = trimSlash(cfg.baseUrl || 'https://api.deepgram.com');
-      const res = await fetchImpl(base + '/v1/projects', {
+      const res = await doFetch(base + '/v1/projects', {
         method: 'GET',
         headers: { Authorization: 'Token ' + cfg.apiKey },
         signal: AbortSignal.timeout(timeoutMs),
       });
       const raw = await res.text();
-      if (!res.ok) throw new Error(formatHttpError('Deepgram', res.status, raw));
+      if (!res.ok) throw new Error(formatHttpError('Deepgram', res.status, raw, secrets));
       let info = null;
       try { info = JSON.parse(raw); } catch {}
       const nProj = info && Array.isArray(info.projects) ? info.projects.length : null;
@@ -1168,13 +1256,13 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
 
     if (cfg.provider === 'elevenlabs') {
       const base = trimSlash(cfg.baseUrl || 'https://api.elevenlabs.io');
-      const res = await fetchImpl(base + '/v1/user', {
+      const res = await doFetch(base + '/v1/user', {
         method: 'GET',
         headers: { 'xi-api-key': cfg.apiKey },
         signal: AbortSignal.timeout(timeoutMs),
       });
       const raw = await res.text();
-      if (!res.ok) throw new Error(formatHttpError('ElevenLabs', res.status, raw));
+      if (!res.ok) throw new Error(formatHttpError('ElevenLabs', res.status, raw, secrets));
       let info = null;
       try { info = JSON.parse(raw); } catch {}
       const tier = info && info.subscription && info.subscription.tier;
@@ -1196,7 +1284,7 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
       // For semantic embeddings on OpenAI-compatible servers that don't expose /models,
       // test /models first and fall back to /health or a tiny 1-token /embeddings probe.
       const modelsUrl = base.replace(/\/(audio\/transcriptions|audio\/speech|embeddings)$/i, '') + '/models';
-      const res = await fetchImpl(modelsUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+      const res = await doFetch(modelsUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
       const raw = await res.text();
       if (res.ok) {
         let count = null;
@@ -1212,7 +1300,7 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
         };
       }
       if (res.status === 401 || res.status === 403) {
-        throw new Error(formatHttpError(cfg.label || 'API', res.status, raw));
+        throw new Error(formatHttpError(cfg.label || 'API', res.status, raw, secrets));
       }
       if (cfg.provider === 'openai-compatible' && kind === 'semantic') {
         const emb = await embedTexts(cfg, ['ping'], { timeoutMs, fetchImpl });
@@ -1228,7 +1316,7 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
       }
       if (cfg.provider === 'openai-compatible') {
         const healthUrl = base.replace(/\/v1$/i, '') + '/health';
-        const hres = await fetchImpl(healthUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+        const hres = await doFetch(healthUrl, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
         if (hres.ok) {
           return {
             ok: true,
@@ -1241,20 +1329,21 @@ async function probeService(kind, cfg, { timeoutMs = 8000, fetchImpl = fetch } =
           };
         }
       }
-      throw new Error(formatHttpError(cfg.label || 'API', res.status, raw));
+      throw new Error(formatHttpError(cfg.label || 'API', res.status, raw, secrets));
     }
 
     return { ok: false, status: 'error', kind, provider: cfg.provider, latencyMs: ms(), message: 'Unknown provider: ' + cfg.provider };
   } catch (e) {
     const timedOut = e && (e.name === 'TimeoutError' || /timeout|aborted/i.test(String(e.message || '')));
     const cause = e && e.cause && e.cause.code ? ` (${e.cause.code})` : '';
+    const safeMsg = scrubSecretText((e && e.message) || 'Connection failed', secrets);
     return {
       ok: false,
       status: 'error',
       kind,
       provider: cfg.provider,
       latencyMs: ms(),
-      message: timedOut ? `Timed out after ${timeoutMs} ms` : `${e.message || 'Connection failed'}${cause}`,
+      message: timedOut ? `Timed out after ${timeoutMs} ms` : `${safeMsg}${cause}`,
     };
   }
 }
@@ -1265,6 +1354,9 @@ module.exports = {
   DEFAULT_AI_SERVICES,
   providerMeta,
   isValidProvider,
+  isBlockedMetadataHost,
+  validateServiceUrl,
+  scrubSecretText,
   normalizeAiServices,
   maskSecret,
   resolveServiceConfig,
