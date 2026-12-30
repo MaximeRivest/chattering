@@ -1,0 +1,1572 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Self-Hosting Chattering for Startups &amp; Teams — Rockfrog</title>
+  <meta name="description" content="Operator and founder guide to deploying a self-hosted Chattering Team Hub with OIDC SSO, Company AI Gateway, Cloud Project Environments, Remote Hands, Two-Lane Team Signals, AI Services, instant offboarding, backups, and drained upgrades.">
+  <style>
+    /* Rockfrog editorial tokens (aligned with design/tokens.css) */
+    :root {
+      --bg: #f3f5f1;
+      --surface-1: #fbfcfa;
+      --surface-2: #eceee9;
+      --surface-3: #e1e5df;
+      --border: #dce2db;
+      --border-strong: #b7beb6;
+
+      --text: #101412;
+      --text-dim: #4f5751;
+      --text-faint: #6c756e;
+
+      --accent: #377a4c;
+      --accent-strong: #2f6c42;
+      --accent-soft: #e6f0e9;
+      --accent-ink: #ffffff;
+
+      --warn: #85650f;
+      --warn-soft: #f6f0dc;
+      --danger: #a4443a;
+      --danger-soft: #f8e8e6;
+
+      --code-bg: #eef1ec;
+      --pre-bg: #151a17;
+      --pre-text: #dce3dd;
+      --pre-border: #2a322d;
+      --pre-dim: #98a29a;
+
+      --shadow: 0 1px 2px rgba(16, 20, 18, 0.04), 0 8px 24px rgba(16, 20, 18, 0.05);
+      --r: 10px;
+      --r-sm: 6px;
+      --r-pill: 999px;
+
+      --font: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+      --toc-w: 248px;
+      --prose-w: 760px;
+      --t: 110ms ease;
+      color-scheme: light;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root[data-theme="auto"] {
+        --bg: #101412;
+        --surface-1: #1a1f1b;
+        --surface-2: #232824;
+        --surface-3: #2d332e;
+        --border: #3a423c;
+        --border-strong: #5a635c;
+
+        --text: #e1e6e1;
+        --text-dim: #c2cac3;
+        --text-faint: #98a19a;
+
+        --accent: #99d1a4;
+        --accent-strong: #377a4c;
+        --accent-soft: #1d2e22;
+        --accent-ink: #ffffff;
+
+        --warn: #dbc183;
+        --warn-soft: #2a2518;
+        --danger: #f9b2a7;
+        --danger-soft: #2e1d1b;
+
+        --code-bg: #222824;
+        --pre-bg: #141916;
+        --pre-text: #e1e6e1;
+        --pre-border: #353e37;
+        --pre-dim: #9ba59d;
+
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.32);
+        color-scheme: dark;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #101412;
+      --surface-1: #1a1f1b;
+      --surface-2: #232824;
+      --surface-3: #2d332e;
+      --border: #3a423c;
+      --border-strong: #5a635c;
+
+      --text: #e1e6e1;
+      --text-dim: #c2cac3;
+      --text-faint: #98a19a;
+
+      --accent: #99d1a4;
+      --accent-strong: #377a4c;
+      --accent-soft: #1d2e22;
+      --accent-ink: #ffffff;
+
+      --warn: #dbc183;
+      --warn-soft: #2a2518;
+      --danger: #f9b2a7;
+      --danger-soft: #2e1d1b;
+
+      --code-bg: #222824;
+      --pre-bg: #141916;
+      --pre-text: #e1e6e1;
+      --pre-border: #353e37;
+      --pre-dim: #9ba59d;
+
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.32);
+      color-scheme: dark;
+    }
+
+    :root[data-theme="eink"] {
+      --bg: #ffffff;
+      --surface-1: #ffffff;
+      --surface-2: #ffffff;
+      --surface-3: #ffffff;
+      --border: #000000;
+      --border-strong: #000000;
+
+      --text: #000000;
+      --text-dim: #000000;
+      --text-faint: #000000;
+
+      --accent: #000000;
+      --accent-strong: #000000;
+      --accent-soft: #ffffff;
+      --accent-ink: #ffffff;
+
+      --warn: #000000;
+      --warn-soft: #ffffff;
+      --danger: #000000;
+      --danger-soft: #ffffff;
+
+      --code-bg: #ffffff;
+      --pre-bg: #ffffff;
+      --pre-text: #000000;
+      --pre-border: #000000;
+      --pre-dim: #000000;
+
+      --shadow: none;
+      --r: 0px;
+      --r-sm: 0px;
+      --r-pill: 0px;
+      --t: 0ms linear;
+      color-scheme: light;
+    }
+
+    @media (monochrome), (prefers-contrast: more) {
+      :root[data-theme="auto"] {
+        --bg: #ffffff;
+        --surface-1: #ffffff;
+        --surface-2: #ffffff;
+        --surface-3: #ffffff;
+        --border: #000000;
+        --border-strong: #000000;
+        --text: #000000;
+        --text-dim: #000000;
+        --text-faint: #000000;
+        --accent: #000000;
+        --accent-strong: #000000;
+        --accent-soft: #ffffff;
+        --accent-ink: #ffffff;
+        --warn: #000000;
+        --warn-soft: #ffffff;
+        --danger: #000000;
+        --danger-soft: #ffffff;
+        --code-bg: #ffffff;
+        --pre-bg: #ffffff;
+        --pre-text: #000000;
+        --pre-border: #000000;
+        --pre-dim: #000000;
+        --shadow: none;
+        --r: 0px;
+        --r-sm: 0px;
+        --r-pill: 0px;
+        --t: 0ms linear;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    :root[data-theme="eink"] *,
+    :root[data-theme="eink"] *::before,
+    :root[data-theme="eink"] *::after {
+      transition: none !important;
+      animation: none !important;
+      box-shadow: none !important;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 15.5px;
+      line-height: 1.68;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-decoration-thickness: 1px;
+      text-underline-offset: 2px;
+    }
+    a:hover { text-decoration-thickness: 2px; }
+
+    /* Top chrome */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: calc(var(--toc-w) + var(--prose-w) + 96px);
+      margin: 0 auto;
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+    :root[data-theme="eink"] .brand-dot {
+      border-radius: 0;
+      border: 1.5px solid #000000;
+    }
+    .brand-sub {
+      color: var(--text-faint);
+      font-weight: 400;
+    }
+    .theme-switch {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: var(--r-pill);
+      background: var(--surface-1);
+      padding: 2px;
+      gap: 2px;
+    }
+    .theme-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: var(--font);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: var(--r-pill);
+      cursor: pointer;
+      transition: background var(--t), color var(--t);
+    }
+    .theme-btn:hover { color: var(--text); }
+    .theme-btn[aria-pressed="true"] {
+      background: var(--accent-strong);
+      color: var(--accent-ink);
+    }
+    :root[data-theme="eink"] .theme-btn[aria-pressed="true"] {
+      background: #000000;
+      color: #ffffff;
+    }
+
+    /* Main two-column editorial layout */
+    .shell {
+      max-width: calc(var(--toc-w) + var(--prose-w) + 96px);
+      margin: 0 auto;
+      padding: 36px 24px 96px;
+      display: grid;
+      grid-template-columns: var(--toc-w) minmax(0, var(--prose-w));
+      gap: 48px;
+      align-items: start;
+    }
+
+    /* Desktop Sticky TOC */
+    .toc-aside {
+      position: sticky;
+      top: 68px;
+      max-height: calc(100vh - 92px);
+      overflow-y: auto;
+      padding-right: 8px;
+    }
+    .toc-heading {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-faint);
+      margin: 0 0 10px;
+    }
+    .toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      border-left: 1px solid var(--border);
+    }
+    .toc-list a {
+      display: block;
+      padding: 5px 0 5px 14px;
+      margin-left: -1px;
+      border-left: 2px solid transparent;
+      font-size: 13px;
+      line-height: 1.4;
+      color: var(--text-dim);
+      text-decoration: none;
+      transition: color var(--t), border-color var(--t);
+    }
+    .toc-list a:hover {
+      color: var(--text);
+      border-left-color: var(--border-strong);
+    }
+    .toc-list a.active {
+      color: var(--accent);
+      border-left-color: var(--accent);
+      font-weight: 600;
+    }
+    .toc-meta {
+      margin-top: 20px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-faint);
+      line-height: 1.5;
+    }
+
+    /* Mobile Collapsible TOC */
+    .toc-mobile {
+      display: none;
+      margin: 0 0 28px;
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+    }
+    .toc-mobile summary {
+      padding: 12px 16px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .toc-mobile summary::-webkit-details-marker { display: none; }
+    .toc-mobile summary::after {
+      content: "▾";
+      color: var(--text-faint);
+    }
+    .toc-mobile[open] summary::after { content: "▴"; }
+    .toc-mobile .toc-list {
+      border-left: none;
+      border-top: 1px solid var(--border);
+      padding: 8px 16px 14px;
+    }
+    .toc-mobile .toc-list a {
+      border-left: none;
+      padding: 5px 0;
+      margin-left: 0;
+    }
+
+    /* Article Typography */
+    .article { min-width: 0; }
+
+    .hero {
+      padding-bottom: 24px;
+      margin-bottom: 32px;
+      border-bottom: 1px solid var(--border);
+    }
+    .eyebrow {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin: 0 0 10px;
+    }
+    .hero h1 {
+      font-size: clamp(28px, 4vw, 38px);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      margin: 0 0 14px;
+      font-weight: 700;
+    }
+    .hero-lead {
+      font-size: 17px;
+      line-height: 1.6;
+      color: var(--text-dim);
+      margin: 0 0 18px;
+    }
+    .hero-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-dim);
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: var(--r-pill);
+      padding: 3px 11px;
+    }
+
+    section.step {
+      scroll-margin-top: 72px;
+      margin-bottom: 52px;
+    }
+    h2 {
+      font-size: 23px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+      margin: 0 0 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-weight: 700;
+    }
+    section.step:first-of-type h2 {
+      border-top: none;
+      padding-top: 0;
+    }
+    h3 {
+      font-size: 17px;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
+      margin: 26px 0 10px;
+      font-weight: 650;
+    }
+    p { margin: 0 0 14px; }
+    ul, ol {
+      margin: 0 0 16px;
+      padding-left: 22px;
+    }
+    li { margin-bottom: 6px; }
+    li > ul, li > ol { margin-top: 6px; margin-bottom: 6px; }
+
+    /* Inline code & UI labels */
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--code-bg);
+      padding: 1.5px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      word-break: break-word;
+    }
+    :root[data-theme="eink"] code {
+      border-radius: 0;
+      border: 1px solid #000000;
+    }
+    .ui {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    /* Code blocks with Copy button */
+    .code-wrap {
+      margin: 14px 0 18px;
+      border: 1px solid var(--pre-border);
+      border-radius: var(--r);
+      background: var(--pre-bg);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--pre-border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--pre-dim);
+    }
+    .copy-btn {
+      font-family: var(--font);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--pre-text);
+      background: transparent;
+      border: 1px solid var(--pre-border);
+      border-radius: var(--r-sm);
+      padding: 3px 9px;
+      cursor: pointer;
+      transition: background var(--t), border-color var(--t);
+    }
+    .copy-btn:hover {
+      border-color: var(--accent);
+    }
+    .copy-btn.copied {
+      background: var(--accent-strong);
+      border-color: var(--accent-strong);
+      color: var(--accent-ink);
+    }
+    :root[data-theme="eink"] .copy-btn.copied {
+      background: #000000;
+      color: #ffffff;
+    }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--pre-text);
+      tab-size: 2;
+    }
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: inherit;
+      color: inherit;
+      word-break: normal;
+    }
+
+    /* Callouts */
+    .callout {
+      margin: 18px 0;
+      padding: 14px 16px;
+      border-radius: var(--r);
+      border: 1px solid var(--border);
+      border-left: 3.5px solid var(--accent);
+      background: var(--surface-1);
+      font-size: 14.5px;
+    }
+    .callout.warn {
+      border-left-color: var(--warn);
+      background: var(--warn-soft);
+    }
+    .callout.privacy {
+      border-left-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .callout.danger {
+      border-left-color: var(--danger);
+      background: var(--danger-soft);
+    }
+    .callout-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      margin: 0 0 6px;
+      color: var(--text);
+    }
+    .callout p:last-child, .callout ul:last-child, .callout ol:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Tables */
+    .table-wrap {
+      margin: 16px 0 20px;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      background: var(--surface-1);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.8px;
+      line-height: 1.5;
+    }
+    th, td {
+      padding: 10px 13px;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      font-size: 12px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-dim);
+      background: var(--surface-2);
+    }
+    tr:last-child td { border-bottom: none; }
+
+    /* Visual Architecture Diagram (pure HTML/CSS — crisp in light, dark & e-ink) */
+    .arch-diagram {
+      margin: 18px 0 24px;
+      padding: 18px;
+      border: 1px solid var(--border);
+      border-radius: var(--r);
+      background: var(--surface-1);
+      box-shadow: var(--shadow);
+    }
+    .arch-edge {
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-dim);
+      padding: 6px 12px;
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--r-sm);
+      background: var(--surface-2);
+      margin-bottom: 10px;
+    }
+    .arch-arrow {
+      text-align: center;
+      font-size: 14px;
+      line-height: 1;
+      color: var(--text-faint);
+      margin: 4px 0 8px;
+    }
+    .arch-hub {
+      border: 1.5px solid var(--accent);
+      border-radius: var(--r);
+      padding: 14px 16px;
+      background: var(--accent-soft);
+      margin-bottom: 12px;
+    }
+    .arch-hub-title {
+      font-weight: 700;
+      font-size: 14.5px;
+      margin: 0 0 6px;
+    }
+    .arch-hub ul {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13.5px;
+    }
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .arch-box {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-sm);
+      padding: 12px 13px;
+      background: var(--bg);
+      font-size: 13px;
+    }
+    .arch-box h4 {
+      margin: 0 0 6px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .arch-box ul {
+      margin: 0;
+      padding-left: 16px;
+    }
+    .arch-box li { margin-bottom: 4px; }
+
+    /* Two-lane privacy wall visual */
+    .lanes {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin: 16px 0 20px;
+    }
+    .lane-card {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r);
+      padding: 14px 16px;
+      background: var(--surface-1);
+      font-size: 14px;
+    }
+    .lane-badge {
+      display: inline-block;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: var(--r-pill);
+      border: 1px solid var(--border-strong);
+      margin-bottom: 8px;
+    }
+    .lane-card.team .lane-badge {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .lane-card.personal .lane-badge {
+      background: var(--surface-2);
+    }
+
+    /* Footer */
+    .doc-footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--text-faint);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    @media (max-width: 1040px) {
+      .shell {
+        display: block;
+        max-width: calc(var(--prose-w) + 48px);
+        padding-top: 24px;
+      }
+      .toc-aside { display: none; }
+      .toc-mobile { display: block; }
+    }
+
+    @media (max-width: 720px) {
+      .topbar-inner { padding: 10px 16px; }
+      .shell { padding: 20px 16px 72px; }
+      .arch-grid, .lanes { grid-template-columns: 1fr; }
+      .brand-sub { display: none; }
+    }
+
+    @media print {
+      .topbar, .toc-aside, .toc-mobile, .copy-btn { display: none !important; }
+      .shell { display: block; max-width: 100%; padding: 0; }
+      .code-wrap, .callout, .table-wrap, .arch-diagram { break-inside: avoid; box-shadow: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Chattering <span class="brand-sub">by Rockfrog · Teams Guide</span></span>
+      </a>
+      <div class="theme-switch" role="group" aria-label="Color theme">
+        <button type="button" class="theme-btn" data-set-theme="auto" aria-pressed="true">Auto</button>
+        <button type="button" class="theme-btn" data-set-theme="light" aria-pressed="false">Light</button>
+        <button type="button" class="theme-btn" data-set-theme="dark" aria-pressed="false">Dark</button>
+        <button type="button" class="theme-btn" data-set-theme="eink" aria-pressed="false">E-Ink</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="shell" id="top">
+    <aside class="toc-aside" aria-label="Table of contents">
+      <p class="toc-heading">On this page</p>
+      <ul class="toc-list" id="tocDesktop">
+        <li><a href="#mental-model">Architecture &amp; Mental Model</a></li>
+        <li><a href="#step-1">1. Launch Your Team Hub</a></li>
+        <li><a href="#step-2">2. First Sign-In &amp; Setup Wizard</a></li>
+        <li><a href="#step-3">3. AI Gateway &amp; Tool Vault</a></li>
+        <li><a href="#step-4">4. Cloud Project Environments</a></li>
+        <li><a href="#step-5">5. GPU Servers &amp; Laptop Bridges</a></li>
+        <li><a href="#step-6">6. Signals &amp; Team Automations</a></li>
+        <li><a href="#step-7">7. Voice, Meetings &amp; Search</a></li>
+        <li><a href="#step-8">8. Day-2 Ops &amp; Upgrades</a></li>
+        <li><a href="#security">Security &amp; Trade-Offs</a></li>
+        <li><a href="#sandbox">Appendix: 5-Min Local Sandbox</a></li>
+      </ul>
+      <div class="toc-meta">
+        Built for teams of <strong>3–50 people</strong> on one self-hosted Hub. Apache 2.0.
+      </div>
+    </aside>
+
+    <main class="article">
+      <header class="hero">
+        <p class="eyebrow">Chattering by Rockfrog · Operator &amp; Founder Guide</p>
+        <h1>Self-Hosting Chattering for Startups &amp; Teams</h1>
+        <p class="hero-lead">Go from a fresh Linux VM to an HTTPS-protected Team Hub with company SSO, pooled AI keys and mid-run spend caps, reproducible cloud project environments, zero-SSH GPU and laptop bridges, official Slack/GitHub/email connectors, voice and meetings, instant offboarding, online backups, and drained upgrades.</p>
+        <div class="hero-chips">
+          <span class="chip">3–50 person sweet spot</span>
+          <span class="chip">Zero external databases</span>
+          <span class="chip">Day-1 zero GPUs → Day-30 own GPU</span>
+          <span class="chip">5 native agent harnesses</span>
+        </div>
+      </header>
+
+      <details class="toc-mobile">
+        <summary>Table of contents</summary>
+        <ul class="toc-list">
+          <li><a href="#mental-model">Architecture &amp; Mental Model</a></li>
+          <li><a href="#step-1">1. Launch Your Team Hub (15 Minutes)</a></li>
+          <li><a href="#step-2">2. First Sign-In &amp; Team Setup Wizard</a></li>
+          <li><a href="#step-3">3. Company AI Gateway, Budgets &amp; Tool Vault</a></li>
+          <li><a href="#step-4">4. Standardized Cloud Project Environments</a></li>
+          <li><a href="#step-5">5. GPU Servers &amp; Optional Laptop Bridges</a></li>
+          <li><a href="#step-6">6. Company Slack, GitHub, Email &amp; Automations</a></li>
+          <li><a href="#step-7">7. Voice, Meetings &amp; Semantic Search</a></li>
+          <li><a href="#step-8">8. Day-2 Ops: Offboarding, Audit, Backups, Upgrades</a></li>
+          <li><a href="#security">Security Prerequisites &amp; Honest Trade-Offs</a></li>
+          <li><a href="#sandbox">Appendix: Try Locally in 5 Minutes</a></li>
+        </ul>
+      </details>
+
+      <!-- ================================================================ -->
+      <section class="step" id="mental-model">
+        <h2>Architecture &amp; Mental Model</h2>
+        <p>A team Chattering deployment separates control-plane state, compute execution, and auxiliary AI services into three clean layers:</p>
+
+        <div class="arch-diagram" role="region" aria-label="Three-layer Chattering Team Hub architecture">
+          <div class="arch-edge">HTTPS / WSS Termination (Caddy · ports 80 &amp; 443 · unbuffered SSE &amp; WebSockets)</div>
+          <div class="arch-arrow" aria-hidden="true">▼</div>
+          <div class="arch-hub">
+            <div class="arch-hub-title">1. Team Hub (“Brain”) — Single Node.js + SQLite WAL Control Plane</div>
+            <ul>
+              <li>OIDC SSO + live group sync + one-click instant offboarding + append-only secret-scrubbed audit log</li>
+              <li>Company AI Gateway (short-lived <code>cgw_...</code> grants, live multi-dimensional budgets &amp; runaway circuit breakers)</li>
+              <li>Write-only AES-256-GCM vaults (company AI keys, strictly private personal tool tokens, project dev secrets)</li>
+              <li>Two-lane Signals &amp; Automations with a hard wall between <strong>Personal · Private</strong> and <strong>Team · Shared</strong></li>
+            </ul>
+          </div>
+          <div class="arch-arrow" aria-hidden="true">▼ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ▼ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ▼</div>
+          <div class="arch-grid">
+            <div class="arch-box">
+              <h4>2a. Cloud Compute (“Hands”)</h4>
+              <ul>
+                <li>Git-tracked <code>.chattering/env.json</code> / Devcontainer / Dockerfile / Nix recipes</li>
+                <li>Isolated worktrees in Docker, Podman, or Linux <code>bwrap</code></li>
+                <li>Optional per-person Linux OS accounts on bare-metal VMs</li>
+              </ul>
+            </div>
+            <div class="arch-box">
+              <h4>2b. Remote Hands (Optional)</h4>
+              <ul>
+                <li>Outbound WSS, zero SSH, zero open inbound ports</li>
+                <li>Shared GPU/build boxes (<code>--mode server</code>, group-scoped)</li>
+                <li>Opt-in employee laptops (<code>--mode laptop</code>, invisible to admins)</li>
+              </ul>
+            </div>
+            <div class="arch-box">
+              <h4>3. Pluggable AI Services</h4>
+              <ul>
+                <li>STT, Diarization, TTS &amp; Semantic Search</li>
+                <li>Day 1 (0 GPUs): OpenAI, Deepgram, ElevenLabs</li>
+                <li>Day 30 (1 GPU): <code>deploy/gpu-services/</code> (~3.1 GB resident VRAM)</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <h3>Choose Your Hub Topology First</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Topology</th>
+                <th>Setup Time</th>
+                <th>Isolation Model</th>
+                <th>Best For</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Path A: Docker Compose + Caddy</strong><br><code>deploy/server/docker-compose.yml</code></td>
+                <td>~5–15 min</td>
+                <td>Non-root container user (<code>chattering</code>, UID 990, <code>cap_drop: ALL</code>) + <code>isolation: per-person</code> + <code>workspace-only</code> + Cloud Project Envs &amp; Remote Hands</td>
+                <td>Fastest cloud VM deployment with zero host package management</td>
+              </tr>
+              <tr>
+                <td><strong>Path B: Bare-Metal / Linux VM systemd</strong><br><code>deploy/server/install-server.sh</code></td>
+                <td>~10–15 min</td>
+                <td>Full <strong>Unprivileged Hub</strong> (<code>CHATTERING_UNPRIVILEGED_HUB=1</code>): dedicated <code>chattering</code> system user, root-owned <code>chattering-as</code>, per-person Linux OS accounts (<code>%chattering-people</code>)</td>
+                <td>Strict OS-level multi-tenant filesystem walls where the Hub process cannot read any <code>/home/*</code></td>
+              </tr>
+              <tr>
+                <td><strong>Path C: One-Paste Cloud-Init</strong><br><code>deploy/server/cloud-init.yaml</code></td>
+                <td>~5 min hands-off</td>
+                <td>Same as Path B + UFW firewall + automated daily verified backups</td>
+                <td>Fresh Ubuntu 24.04 AWS EC2, GCP Compute Engine, or Hetzner Cloud VMs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <div class="callout-title">Honest trade-off: Docker vs. Bare-Metal OS accounts</div>
+          <p>Inside Docker Compose (<code>CHATTERING_UNPRIVILEGED_HUB=0</code>), an unprivileged container (<code>no-new-privileges:true</code>) cannot run host <code>sudo chattering-as</code> across multiple Linux users. Docker isolates Hub state from host homes and isolates per-person compute via Cloud Project Environments and Remote Hands. Choose <strong>Path B</strong> or <strong>Path C</strong> if you want per-person kernel UID isolation on the Hub host itself.</p>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-1">
+        <h2>Step 1 — Launch Your Team Hub (15 Minutes)</h2>
+        <h3>Prerequisites (All Paths)</h3>
+        <ul>
+          <li>A Linux VM or bare-metal server (Ubuntu 24.04 LTS / Debian 12+, x86_64 or arm64; 2–4 vCPU and 4–8 GB RAM to start).</li>
+          <li>A DNS <code>A</code> / <code>AAAA</code> record pointing your chosen domain (e.g. <code>chattering.yourcompany.com</code>) to the server's public IP.</li>
+          <li><strong>Firewall / Security Group:</strong> allow <code>80/tcp</code>, <code>443/tcp</code>, <code>443/udp</code>, and <code>22/tcp</code> (or VPN). <strong>Never expose port <code>7433</code> or <code>7435</code> directly to the public internet.</strong></li>
+        </ul>
+
+        <h3>Path A — Docker Compose + Caddy Automatic HTTPS (Fastest)</h3>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — clone &amp; initialize .env</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>git clone https://github.com/MaximeRivest/chattering.git
+cd chattering/deploy/server
+cp .env.example .env
+chmod 0600 .env
+
+# Generate 4 distinct 32-byte hex vault master keys
+for k in CHATTERING_ENV_VAULT_KEY CHATTERING_SECRETS_KEY CHATTERING_AI_GATEWAY_KEY CHATTERING_CONNECTORS_KEY; do
+  printf '%s=%s\n' "$k" "$(openssl rand -hex 32)"
+done</code></pre>
+        </div>
+
+        <p>Edit <code>.env</code> with your domain, email, vault keys, and optional Day-1 cloud API keys:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>deploy/server/.env</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>CHATTERING_DOMAIN=chattering.yourcompany.com
+CADDY_EMAIL=ops@yourcompany.com
+CHATTERING_PUBLIC_URL=https://chattering.yourcompany.com
+CHATTERING_ALLOWED_HOSTS=chattering.yourcompany.com
+CHATTERING_DRAIN_GRACE_MS=3000
+
+# Back up .env separately in your team password manager or KMS
+CHATTERING_ENV_VAULT_KEY=&lt;64-hex&gt;
+CHATTERING_SECRETS_KEY=&lt;64-hex&gt;
+CHATTERING_AI_GATEWAY_KEY=&lt;64-hex&gt;
+CHATTERING_CONNECTORS_KEY=&lt;64-hex&gt;
+
+# Optional Day-1 Cloud AI Services (can also be added in Settings -> AI services)
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+DEEPGRAM_API_KEY=
+ELEVENLABS_API_KEY=</code></pre>
+        </div>
+
+        <p>Launch the stack, verify <code>/health</code> and <code>/ready</code> on loopback, and read your bootstrap owner token:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — start &amp; verify</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>docker compose up -d --build
+docker compose ps
+curl -fsS http://127.0.0.1:7433/health   # -> {"ok":true}
+curl -fsS http://127.0.0.1:7433/ready    # -> {"ok":true,"ready":true,"draining":false,"activeRuns":0}
+docker compose exec chattering cat /var/lib/chattering/cache/lan-token</code></pre>
+        </div>
+
+        <h3>Path B — Bare-Metal / Linux VM systemd (<code>install-server.sh</code>, Unprivileged Hub)</h3>
+        <p><code>deploy/server/install-server.sh</code> idempotently creates the dedicated <code>chattering</code> system account (UID &lt; 1000, <code>/usr/sbin/nologin</code>, excluded from <code>chattering-people</code> and <code>sudo</code>), provisions <code>/var/lib/chattering/{config,data,cache,notes,people,runtime}</code>, installs root-owned <code>/usr/local/bin/chattering-as</code> and a <code>visudo</code>-validated <code>/etc/sudoers.d/chattering</code> rule, writes <code>/etc/chattering/env</code> (<code>0640 root:chattering</code>), enables <code>chattering.service</code> with <code>CHATTERING_UNPRIVILEGED_HUB=1</code>, configures Caddy with <code>flush_interval -1</code> for unbuffered SSE and WebSockets, and runs <code>node scripts/hub-status.js</code>.</p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — bare-metal systemd install</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>git clone https://github.com/MaximeRivest/chattering.git /opt/chattering
+cd /opt/chattering
+
+# Optional preview first:
+sudo bash deploy/server/install-server.sh \
+  --app-dir /opt/chattering --hub-dir /var/lib/chattering \
+  --domain chattering.yourcompany.com --email ops@yourcompany.com \
+  --with-caddy --dry-run
+
+# Real install:
+sudo bash deploy/server/install-server.sh \
+  --app-dir /opt/chattering --hub-dir /var/lib/chattering \
+  --domain chattering.yourcompany.com --email ops@yourcompany.com \
+  --with-caddy</code></pre>
+        </div>
+
+        <p>Verify liveness, readiness, unprivileged-hub status, and read the owner token:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — verify &amp; read bootstrap token</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>curl -fsS http://127.0.0.1:7433/health
+curl -fsS http://127.0.0.1:7433/ready
+sudo -u chattering env \
+  HOME=/var/lib/chattering \
+  CHATTERING_UNPRIVILEGED_HUB=1 \
+  CHATTERING_HUB_DIR=/var/lib/chattering \
+  CHATTERING_PEOPLE_DIR=/var/lib/chattering/people \
+  CHATTERING_RUNTIME_DIR=/var/lib/chattering/runtime \
+  CHATTERING_AS=/usr/local/bin/chattering-as \
+  node /opt/chattering/scripts/hub-status.js
+sudo cat /var/lib/chattering/cache/lan-token</code></pre>
+        </div>
+
+        <p>To add a per-person Linux OS account (including the owner in Unprivileged Hub mode) and grant the Hub read-only ACL access to their transcript dropbox:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — provision Linux OS account</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>sudo useradd -m -G chattering-people alice
+sudo install -d -o alice -g alice -m 0750 /var/lib/chattering/people/alice/sessions
+sudo setfacl -m u:chattering:rX /var/lib/chattering/people/alice /var/lib/chattering/people/alice/sessions</code></pre>
+        </div>
+        <p>Then link <code>alice</code> under <span class="ui">Settings → people</span> (or automate via <code>provisioningMode: os-account-helper</code> in Step 2).</p>
+
+        <h3>Path C — One-Paste Cloud-Init (AWS / GCP / Hetzner)</h3>
+        <p>Edit <code>deploy/server/cloud-init.yaml</code> to replace <code>chattering.example.com</code> and <code>ops@example.com</code>, then paste it into EC2 User Data, GCP <code>user-data</code>, or Hetzner Cloud-Init on a fresh Ubuntu 24.04 VM. It configures UFW (<code>22</code>, <code>80</code>, <code>443</code> only), runs <code>install-server.sh --with-caddy</code>, and enables daily verified backups via <code>chattering-backup.timer</code> at <code>03:15 UTC</code>.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — inspect cloud-init result (~3–5 min after boot)</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>sudo systemctl status chattering caddy chattering-backup.timer --no-pager
+sudo cat /var/lib/chattering/cache/lan-token</code></pre>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-2">
+        <h2>Step 2 — First Sign-In &amp; Team Setup Wizard</h2>
+        <ol>
+          <li>Open <code>https://chattering.yourcompany.com</code>, paste the bootstrap token into <span class="ui">token</span>, and click <span class="ui">open Chattering</span>.</li>
+          <li>Open <span class="ui">Settings</span> (press <code>,</code> or click your initials) and choose <span class="ui">team</span> in the left sidebar.</li>
+          <li>Inspect the 6-card <span class="ui">Deployment &amp; readiness checklist</span> at the top (<code>Public domain &amp; HTTPS</code>, <code>Hub &amp; tenant isolation</code>, <code>Company SSO (OIDC)</code>, <code>AI model providers &amp; auxiliary services</code>, <code>Cloud project environments</code>, <code>Backups &amp; SQLite WAL health</code>).</li>
+        </ol>
+
+        <h3>Connect Your Identity Provider (OIDC)</h3>
+        <p>In the <span class="ui">Team setup wizard</span> card:</p>
+        <ol>
+          <li>Confirm <span class="ui">Public HTTPS URL</span> (locked if <code>CHATTERING_PUBLIC_URL</code> is set in env) and click <span class="ui">Copy</span> beside <span class="ui">OIDC Redirect URI</span> (<code>https://chattering.yourcompany.com/auth/sso/callback</code>).</li>
+          <li>Register that Redirect URI in your IdP:
+            <ul>
+              <li><strong>Google Workspace:</strong> OAuth 2.0 Web Client · Issuer <code>https://accounts.google.com</code></li>
+              <li><strong>Okta:</strong> OIDC Web App · Issuer <code>https://&lt;your-org&gt;.okta.com/oauth2/default</code></li>
+              <li><strong>Microsoft Entra ID:</strong> App Registration · Issuer <code>https://login.microsoftonline.com/&lt;tenant-id&gt;/v2.0</code></li>
+              <li><strong>Keycloak / Authentik:</strong> Standard OIDC client with <code>openid email profile</code> + group claim</li>
+            </ul>
+          </li>
+          <li>Set <span class="ui">Tenant isolation</span> to <span class="ui">Per-person walls (sandboxed non-admins)</span> and optionally set a <span class="ui">Default monthly limit ($ est.)</span>.</li>
+          <li>Fill in <span class="ui">SSO button label</span> (e.g. <code>Acme SSO</code>), <span class="ui">OIDC issuer URL</span>, <span class="ui">Client ID</span>, <span class="ui">Client secret</span> (leave blank only for PKCE public clients), <span class="ui">Allowed email domains</span> (e.g. <code>yourcompany.com</code>), <span class="ui">Session lifetime (hours)</span> (default <code>12</code>), <span class="ui">Groups claim name</span> (default <code>groups</code>), and <span class="ui">Admin groups</span>.</li>
+          <li>Pick <span class="ui">SSO provisioning mode</span>:
+            <ul>
+              <li><code>workspace-only</code> <em>(default)</em> — Best for Docker Compose &amp; Cloud Project Envs; no Linux OS account needed.</li>
+              <li><code>manual-link</code> — Flags new users as <code>OS account needed</code> until an admin links them in <span class="ui">Settings → people</span>.</li>
+              <li><code>os-account-helper</code> — Invokes a root-vetted executable (<code>CHATTERING_OS_PROVISION_HELPER</code>) via <code>execFile</code> (no shell, 15s timeout).</li>
+            </ul>
+          </li>
+          <li>Check <span class="ui">Auto-provision new teammates on first SSO sign-in</span>, keep <span class="ui">Sync OIDC groups claim into Chattering team groups on every sign-in</span> checked, and check <span class="ui">Enable OIDC Back-Channel Logout endpoint</span> (<code>/auth/sso/backchannel-logout</code>) if supported by your IdP.</li>
+          <li>Click <span class="ui">Test SSO Discovery</span> to run a live uncached <code>.well-known/openid-configuration</code> + JWKS signing key verification, then click <span class="ui">Save Team Configuration</span>.</li>
+        </ol>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-3">
+        <h2>Step 3 — Company AI Gateway, Budgets &amp; Personal Tool Credentials</h2>
+        <h3>Admin Path: Settings → company AI gateway</h3>
+        <ol>
+          <li>Under <span class="ui">Pooled company AI providers</span>, pick a <span class="ui">Provider type</span> (<code>Anthropic</code>, <code>OpenAI</code>, <code>Google Gemini API</code>, <code>Google Vertex AI</code>, <code>OpenRouter</code>, <code>AWS Bedrock (Compatible)</code>, <code>OpenAI-Compatible Endpoint</code>, or <code>Anthropic-Compatible Endpoint</code>), paste the company API key, click <span class="ui">Test connection</span>, and click <span class="ui">Save provider</span>. Use <span class="ui">Test</span>, <span class="ui">Edit / Rotate</span>, or <span class="ui">Remove</span> on saved rows later.</li>
+          <li>Under <span class="ui">Billing mode &amp; multi-dimensional budgets</span>, select <span class="ui">Default billing mode</span>:
+            <ul>
+              <li><code>byo-own</code> — Teammates use personal harness logins untouched (default on fresh installs).</li>
+              <li><code>hybrid</code> — Company-pooled gateway for allowed providers, while personal BYO plans still coexist.</li>
+              <li><code>company-pool</code> — Company-pooled gateway across all 5 harnesses (<code>pi</code>, <code>claude</code>, <code>codex</code>, <code>agy</code>, <code>muse</code>).</li>
+            </ul>
+            Set Company, Default person, and Default project daily/monthly USD caps and click <span class="ui">Save budgets &amp; billing policy</span>. (Per-person, per-project, and per-group overrides are also enforced via <code>PUT /api/ai-gateway/budgets</code>.)
+          </li>
+          <li>Under <span class="ui">Mid-run circuit breakers</span>, keep <span class="ui">Enable live mid-run circuit breakers &amp; runaway-loop protection</span> checked (defaults: 80% soft warning, $15/run, 120 calls/run, 30 calls/min, 5 identical errors, 8 identical requests/min) and click <span class="ui">Save circuit breakers</span>.</li>
+        </ol>
+
+        <div class="callout privacy">
+          <div class="callout-title">Agents never see raw company API keys</div>
+          <p>For each eligible turn, the Hub mints a short-lived, memory-only scoped grant (<code>cgw_&lt;48-char base64url&gt;</code>, 288 bits of entropy) bound to the user, project, groups, run, and harness. Only <code>cgw_...</code> enters the agent's environment. The Hub loopback proxy swaps it for the real key strictly in memory, taps SSE/WebSocket usage into <code>DATA_DIR/ai-gateway/spend.db</code>, aborts runaway loops with HTTP <code>429</code>, and revokes the grant when the turn settles or the user is offboarded.</p>
+        </div>
+
+        <h3>Teammate Path: Settings → my tool credentials</h3>
+        <p>Every engineer configures their own attribution and private tokens once:</p>
+        <ul>
+          <li>Under <span class="ui">Git author identity</span>, enter <span class="ui">Git user.name</span> and <span class="ui">Git user.email</span> → <span class="ui">Save git identity</span> (injected as <code>GIT_AUTHOR_*</code> / <code>GIT_COMMITTER_*</code>).</li>
+          <li>Under <span class="ui">Your personal work tokens</span>, add private tokens for <code>GitHub PAT / OAuth Token</code> (<code>GH_TOKEN</code>, <code>GITHUB_TOKEN</code>), <code>GitLab Personal Access Token</code> (<code>GITLAB_TOKEN</code>, <code>GL_TOKEN</code>), <code>Linear Personal API Key</code> (<code>LINEAR_API_KEY</code>), <code>Jira Personal Token</code> (<code>JIRA_API_TOKEN</code> + email &amp; base URL), or <code>MCP Bearer Token</code> → <span class="ui">Save personal credential</span>.</li>
+        </ul>
+
+        <div class="callout privacy">
+          <div class="callout-title">Hard privacy guarantee: invisible even to Hub admins</div>
+          <p>Personal tool credentials are encrypted with per-user AES-256-GCM AAD (<code>chattering-ai-gateway:v1:person:&lt;userId&gt;:&lt;toolKind&gt;:&lt;credId&gt;</code>). The write-only <code>/api/tool-credentials</code> API binds unconditionally to the signed-in caller; passing another <code>userId</code> — even as a Hub owner or admin — returns <code>403 PERSONAL_CREDENTIALS_PRIVATE</code>.</p>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-4">
+        <h2>Step 4 — Standardize Project Environments (Default Cloud Compute)</h2>
+        <p>Chattering auto-detects project compute recipes in priority order: <code>.chattering/env.json</code> → <code>.devcontainer/devcontainer.json</code> → <code>.devcontainer.json</code> → <code>Dockerfile</code> → <code>flake.nix</code> → automatic clean <code>worktree-bwrap</code> fallback.</p>
+
+        <h3>1. Drop a Copy-Pasteable <code>.chattering/env.json</code> in Your Repo</h3>
+        <div class="code-wrap">
+          <div class="code-head"><span>.chattering/env.json (JSONC supported)</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>{
+  "name": "Acme Web App",
+  "driver": "auto",                     // "auto" | "docker" | "podman" | "worktree-bwrap"
+  "image": "node:24-bookworm-slim",     // or "dockerfile": "Dockerfile", "buildContext": "."
+  "setupCommands": [
+    "npm ci"
+  ],
+  "env": {
+    "NODE_ENV": "development",
+    "APP_REGION": "us-east-1"
+  },
+  // List NAMES only — inline secret values in git are rejected at validation time
+  "requiredSecrets": [
+    "STAGING_API_KEY",
+    "DATABASE_URL"
+  ],
+  "forwardedPorts": [
+    { "port": 3000, "label": "web", "protocol": "http" }
+  ],
+  "resources": {
+    "cpuCores": 2,
+    "memoryMb": 4096,
+    "diskGb": 20,
+    "pidsLimit": 512
+  },
+  "cacheMounts": [
+    { "name": "npm-cache", "target": "/workspace/.npm-cache" }
+  ],
+  "idleTimeoutMinutes": 30,
+  "networkMode": "bridge"               // "bridge" | "none" | "host" (host needs admin approval)
+}</code></pre>
+        </div>
+
+        <p>Recipes are strictly validated: host bind mounts, <code>docker.sock</code>, path traversal, inline secret values, and reserved env overrides (<code>PATH</code>, <code>LD_PRELOAD</code>, <code>NODE_OPTIONS</code>, <code>CHATTERING_TOKEN</code>, etc.) are rejected. Privileged options (<code>privileged: true</code>, <code>networkMode: "host"</code>, <code>capabilities</code>) require explicit admin approval (<span class="ui">Approve for #&lt;shortHash&gt;</span>) cryptographically bound to the recipe's SHA-256 fingerprint.</p>
+
+        <h3>2. Add Write-Only Project Dev Secrets</h3>
+        <p>On the project's <span class="ui">Project Overview</span> page, open the <span class="ui">environment</span> card and expand <span class="ui">Project dev secrets</span>. Project owners and admins enter <code>SECRET_NAME</code> (e.g. <code>STAGING_API_KEY</code>) and <span class="ui">Secret value (write-only)</span> and click <span class="ui">Save secret</span>. Values live encrypted in <code>DATA_DIR/project-envs/secrets.enc.json</code> (<code>0600</code>), are redacted from logs, and enter containers solely via an ephemeral <code>0600</code> <code>--env-file</code> (never CLI <code>argv</code> or <code>--build-arg</code>).</p>
+
+        <h3>3. Launch, Auto-Sleep, Auto-Wake &amp; Non-Destructive Forking</h3>
+        <ul>
+          <li>Click <span class="ui">+ Launch workspace</span>, then <span class="ui">Open chat</span> to start a conversation pinned to that isolated branch/worktree (the composer target chip shows <code>⬡ Env ▾</code>).</li>
+          <li><strong>Auto-sleep &amp; auto-wake:</strong> After <code>idleTimeoutMinutes</code> (default 30 min) with no active run, containers sleep automatically while preserving the git worktree and uncommitted edits; the next message transparently wakes the workspace. Manual <span class="ui">Sleep</span>, <span class="ui">Wake</span>, <span class="ui">Logs</span>, and <span class="ui">Destroy</span> buttons are always on the card.</li>
+          <li><strong>Teammate Fork:</strong> Clicking <span class="ui">Fork</span> on Teammate A's workspace snapshots both committed <em>and</em> uncommitted/untracked files using a temporary <code>GIT_INDEX_FILE</code> (<code>refs/chattering-envs/snapshots/&lt;wsId&gt;/&lt;ts&gt;</code>) without touching Teammate A's working tree, handing Teammate B an identical clean workspace.</li>
+        </ul>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-5">
+        <h2>Step 5 — Plug In GPU Servers &amp; Optional Laptop Bridges (Zero SSH)</h2>
+        <p>The Remote Hands Bridge connects <strong>outbound</strong> over WebSocket (<code>wss://&lt;hub&gt;/api/v2/remote-hands/ws</code>) — zero SSH keys and zero open inbound ports. Outside loopback, the CLI refuses plaintext <code>http://</code> / <code>ws://</code> unless <code>--insecure-ws</code> is explicitly passed (never use <code>--insecure-ws</code> on untrusted networks).</p>
+
+        <h3>Part A — Shared Team GPU / Build Server (<code>--mode server</code>)</h3>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — run on the GPU / build server</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Pair (prints an 8-char code valid for 10 min; use `node chattering-node.js` if `chattering` is not on PATH)
+chattering node pair https://chattering.yourcompany.com \
+  --mode server \
+  --name gpu-01 \
+  --tags gpu,cuda,docker \
+  --no-browser</code></pre>
+        </div>
+        <ol>
+          <li>As a <strong>Hub admin</strong>, open <span class="ui">Settings → compute nodes</span>, enter the 8-character code, and click <span class="ui">Inspect code</span>.</li>
+          <li>Choose <span class="ui">Ownership scope</span> → <span class="ui">Team — shared compute node (admin-managed)</span>.</li>
+          <li>To scope the server to an SSO-synced team group (e.g. <code>ml-eng</code>), uncheck <span class="ui">Allow everyone on team (non-guests)</span> and enter <code>ml-eng</code> under <span class="ui">Or restrict to groups (comma-separated)</span>.</li>
+          <li>Click <span class="ui">Approve &amp; Enroll</span>, then start the daemon on the GPU server:</li>
+        </ol>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — start the compute node daemon</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>chattering node run</code></pre>
+        </div>
+        <p>Authorized members select the node directly from the composer's execution target chip (<code>◎ Hub ▾</code> → <code>● gpu-01</code>).</p>
+
+        <h3>Part B — Optional Employee Laptop Escape Hatch (<code>--mode laptop</code>)</h3>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — run on the employee's own laptop</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Pair with strict client-side folder allowlist &amp; approval cap
+chattering node pair https://chattering.yourcompany.com \
+  --mode laptop \
+  --allow-dir ~/Projects/app \
+  --max-access ask
+
+# After approving in Settings -> compute nodes (Scope: Personal — exclusively yours):
+chattering node run
+
+# Instant local controls (talk to local 0600 control socket, even if Hub is unreachable):
+chattering node status
+chattering node pause
+chattering node resume
+chattering node allow-dir ~/Projects/other</code></pre>
+        </div>
+
+        <div class="callout privacy">
+          <div class="callout-title">Ironclad Laptop Privacy &amp; Client-Side Rails</div>
+          <ul>
+            <li><strong>Only the laptop owner can see or reach their laptop:</strong> Hub admins and teammates receive <code>403 PERSONAL_NODE_FORBIDDEN</code> across listing, inspection, pausing, editing, revoking, and execution.</li>
+            <li><strong>Fail-closed allowlist:</strong> <code>--mode laptop</code> with zero <code>--allow-dir</code> denies all path operations. Symlinks, broken symlinks, <code>..</code> traversal, and enclosing <code>.git</code> roots outside <code>--allow-dir</code> are blocked on the laptop itself.</li>
+            <li><strong>Client-enforced access cap:</strong> <code>--max-access look</code> or <code>ask</code> clamps every incoming request on the laptop before reaching the worker.</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-6">
+        <h2>Step 6 — Connect Company Slack, GitHub, Email &amp; Safe Team Automations</h2>
+        <p>Open <span class="ui">Automations</span> in the space bar (shortcut <code>Shift+Y</code>, hash <code>#systems</code>). A lane bar at the top enforces an unmistakable privacy wall:</p>
+
+        <div class="lanes">
+          <div class="lane-card personal">
+            <span class="lane-badge">Personal · Private</span>
+            <p>Stored strictly in each person's own <code>~/notes/chattering/signals/signals.sqlite</code>. Holds personal email, Slack DMs, Android/Desktop notifications, and personal meetings. <strong>Never enters team memory or team automations.</strong></p>
+          </div>
+          <div class="lane-card team">
+            <span class="lane-badge">Team · Shared</span>
+            <p>Stored in Hub-owned <code>DATA_DIR/team-signals/signals.sqlite</code> (<code>0600</code>). Filtered per viewer's groups and project permissions; guests and walled accounts are always denied. <strong>Slack DMs (<code>im</code>, <code>mpim</code>, <code>D*</code>) are hard-blocked.</strong></p>
+          </div>
+        </div>
+
+        <h3>Configure Official Company Connectors</h3>
+        <p>Switch to <span class="ui">Team · Shared</span> → <span class="ui">Company Connectors</span> (tokens are stored write-only in an AES-256-GCM vault):</p>
+        <ul>
+          <li><strong><span class="ui">+ Slack App</span>:</strong> Enter Bot OAuth Token (<code>xoxb-…</code>, scopes <code>channels:read</code>, <code>groups:read</code>, <code>channels:history</code>, <code>groups:history</code>, <code>chat:write</code>) and Signing Secret → <span class="ui">Test Connection</span> → <span class="ui">Save (AES-256-GCM Vault)</span>. Copy the card's signed webhook URL (<code>/api/webhooks/slack/&lt;connectorId&gt;</code>) into Slack Event Subscriptions.</li>
+          <li><strong><span class="ui">+ GitHub App / Org</span>:</strong> Enter Org/App token, Webhook Secret (<code>X-Hub-Signature-256</code>), Organization, and Repos → save and point GitHub Webhooks to <code>/api/webhooks/github/&lt;connectorId&gt;</code>.</li>
+          <li><strong><span class="ui">+ Google Workspace</span> &amp; <span class="ui">+ Microsoft 365</span>:</strong> Connect shared inboxes (e.g. <code>support@yourcompany.com</code>), calendars, and Drive via official OAuth2 / Microsoft Graph polling (deduplicated by RFC <code>Message-ID</code>).</li>
+          <li><strong><span class="ui">+ Linear</span> &amp; <span class="ui">+ Jira</span>:</strong> Linear supports both GraphQL polling and signed webhooks (<code>/api/webhooks/linear/&lt;connectorId&gt;</code>, <code>Linear-Signature</code> + 5-min replay guard); Jira polls via REST <code>/rest/api/3/search/jql</code>.</li>
+        </ul>
+
+        <div class="callout warn">
+          <div class="callout-title">Crucial Slack setup tip: click “Sync Now” once after saving</div>
+          <p>Slack Events API webhooks deliver opaque channel IDs (<code>C01234567</code>) rather than <code>#channel-name</code>. Click <span class="ui">Sync Now</span> once on your saved Slack connector card so Chattering caches channel IDs → <code>#name</code> mappings (<code>cursor.channelNames</code>) and immediately matches your <code>#channel</code> project maps and automation filters.</p>
+        </div>
+
+        <h3>Create a Safe Team Automation</h3>
+        <ol>
+          <li>Open <span class="ui">Team Automations</span> and click <span class="ui">+ New Team Automation</span> (or expand any item in <span class="ui">Team Feed</span> and click <span class="ui">Automate in Cloud Env →</span>).</li>
+          <li>Choose <span class="ui">Project</span>, write <span class="ui">Instructions</span>, and set <span class="ui">Trigger Sources</span>, <span class="ui">Channels / Repos Filter</span>, and optional <span class="ui">Contains Keywords</span>.</li>
+          <li>Keep <span class="ui">Execution Environment</span> on <span class="ui">Standardized Cloud Project Env (Recommended)</span> and <span class="ui">Access Mode</span> on <span class="ui">Human Approval (ask)</span>. External signals are automatically fenced in <code>&lt;untrusted_signal&gt;</code> (escaping breakout tags) and clamped to <code>ask</code> even if set to <code>full</code> unless an admin explicitly checks <span class="ui">Allow unchecked full access on external signals (audited)</span> with a recorded justification (≥ 8 chars).</li>
+          <li>Set <span class="ui">Slack Approval / Digest Channel</span> (e.g. <code>#eng-alerts</code>) and <span class="ui">Approver Groups</span> (e.g. <code>oncall, engineering</code>), then click <span class="ui">Save &amp; Enable</span>. Approvers receive Slack notifications linking directly to one-click <span class="ui">Approve</span> / <span class="ui">Deny</span> controls inside Chattering.</li>
+        </ol>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-7">
+        <h2>Step 7 — Voice, Meetings &amp; Semantic Search (Day-1 Cloud → Day-30 Own GPU)</h2>
+        <h3>Day 1 — Zero GPUs (Settings → AI services)</h3>
+        <p>Open <span class="ui">Settings → AI services</span>. Each card switches cleanly between <span class="ui">Off</span>, <span class="ui">Cloud API</span> (or <span class="ui">Provider-Native</span> for Diarization), and <span class="ui">Self-Hosted GPU</span>:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Service Card</th>
+                <th>Day-1 Cloud Providers</th>
+                <th>Day-30 Self-Hosted GPU (<code>deploy/gpu-services/</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Speech-to-Text</strong></td>
+                <td><code>OpenAI Audio</code> (<code>gpt-4o-mini-transcribe</code>), <code>Deepgram</code> (<code>nova-3</code>), <code>OpenAI-Compatible</code></td>
+                <td><code>parakeet-stt</code> (<code>:8078</code> · Parakeet TDT 0.6B v3 · ~1.4 GB VRAM)</td>
+              </tr>
+              <tr>
+                <td><strong>Speaker Diarization</strong></td>
+                <td><code>Off (Dual-Track Me / Remote)</code> or <code>Provider-Native Diarization</code></td>
+                <td><code>speaker-diarization</code> (<code>:8079</code> · TitaNet-large + lazy Sortformer v2.1 · ~0.35 GB idle)</td>
+              </tr>
+              <tr>
+                <td><strong>Text-to-Speech (Read Aloud)</strong></td>
+                <td><code>OpenAI Speech</code> (<code>gpt-4o-mini-tts</code>), <code>ElevenLabs</code> (<code>eleven_flash_v2_5</code>), <code>OpenAI-Compatible</code></td>
+                <td><code>kokoro-tts</code> (<code>:8880</code> · Kokoro-82M · ~0.4 GB VRAM)</td>
+              </tr>
+              <tr>
+                <td><strong>Semantic Search</strong></td>
+                <td><code>OpenAI Embeddings + Local Vectors</code> (<code>text-embedding-3-small</code>), <code>OpenAI-Compatible</code></td>
+                <td><code>colbert-semantic</code> (<code>:8090</code> · GTE-ModernColBERT-v1 · ~0.9 GB VRAM)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Enter API keys (or rely on <code>OPENAI_API_KEY</code> / <code>DEEPGRAM_API_KEY</code> / <code>ELEVENLABS_API_KEY</code> in your Hub <code>.env</code>), click <span class="ui">Test</span> to verify latency, then click <span class="ui">Save</span>.</p>
+
+        <h3>Day 30 — Cut Over to Your Own GPU Box (4 Commands)</h3>
+        <p>All four GPU services total <strong>~3.1 GB resident / ~5.6 GB peak VRAM</strong> (fits on a single 8–12 GB NVIDIA GPU). On your Linux GPU host with NVIDIA Container Toolkit:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — deploy GPU stack &amp; switch Hub in one command</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>cd chattering/deploy/gpu-services
+cp .env.example .env    # Set BIND_HOST to your private Tailscale / LAN IP (never public 0.0.0.0)
+docker compose --profile all up -d --build
+node register-hub.js --host 100.x.y.z --hub https://chattering.yourcompany.com --token "$CHATTERING_TOKEN"</code></pre>
+        </div>
+        <p>Probe without changing Hub settings via <code>--check-only</code>, or run selective profiles like <code>--profile speech --profile speaker</code>. Switching semantic search to <code>local-colbert</code> automatically resets the sync ledger and re-indexes cleanly.</p>
+
+        <h3>Bot-Free Cross-Platform Meeting Capture</h3>
+        <p>Local dual-track capture runs on <strong>Linux</strong> (PipeWire <code>pw-cat</code>), <strong>macOS</strong> (CoreAudio Process Tap / <code>audiotee</code> / <code>CHATTERING_MACOS_AUDIO_HELPER</code> or <code>ffmpeg</code> + <code>blackhole-2ch</code>), and <strong>Windows</strong> (<code>CHATTERING_WIN_AUDIO_HELPER</code> or <code>ffmpeg</code> WASAPI loopback / DirectShow + VB-Audio Virtual Cable / Stereo Mix). Diagnose any laptop with one command:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — check meeting audio &amp; Hub AI services</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>chattering meetings doctor</code></pre>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="step-8">
+        <h2>Step 8 — Day-2 Operations: Offboarding, Audit Logs, Backups &amp; Upgrades</h2>
+
+        <h3>1. One-Click Instant Offboarding</h3>
+        <p>In <span class="ui">Settings → team</span> under <span class="ui">Team roster &amp; instant offboarding</span>, click <span class="ui">Revoke sessions</span> to kick sessions without disabling, or <span class="ui">Offboard…</span> → enter a reason → <span class="ui">Offboard member now</span>. Atomically:</p>
+        <ol>
+          <li>Marks account <code>disabled: true</code>, revokes all <code>session</code>/<code>invite</code> credentials and open invites they created, and persists <code>users.json</code> <strong>first</strong>.</li>
+          <li>Closes all live <code>/api/events</code> SSE streams, Yjs collaborative editor WebSockets (<code>4003</code>), and <code>/api/v2/ws</code> sockets.</li>
+          <li>Aborts active Classic &amp; v2 runs, delegations, goals, compute graphs, sandboxes, and live terminals, and forgets their <code>account-host.js</code> process.</li>
+          <li>Disconnects and revokes all personal Remote Hands laptop bridges (<code>4003 REVOKED</code>).</li>
+          <li>Revokes all active Company AI Gateway <code>cgw_...</code> grants and tears down upstream WebSocket tunnels.</li>
+          <li>Revokes paired hotkeys helpers, browser extensions, Anywhere phones, push subscriptions, and sync peers.</li>
+          <li>Transitions owned Cloud Project Env workspaces to <code>sleeping</code> by default (preserving uncommitted worktrees for teammate handoff), or destroys them permanently if you check <span class="ui">Also permanently destroy their cloud project-env workspaces</span>.</li>
+          <li>Writes an append-only <code>user.offboarded</code> audit receipt. Re-running (<span class="ui">Sweep / Destroy…</span>) is idempotent. <em>(To also wipe their encrypted personal tool vault, call <code>POST /api/team/offboard</code> with <code>{"userId":"&lt;id&gt;","purgeToolCredentials":true}</code>.)</em></li>
+        </ol>
+
+        <h3>2. Filter &amp; Export the Team Audit Log</h3>
+        <p>Under <span class="ui">Team audit log</span> in <span class="ui">Settings → team</span>, filter by actor, target, action, IP, action prefix, or outcome (<span class="ui">Success only</span> / <span class="ui">Failures only</span>) and click <span class="ui">Filter</span>. Export via <span class="ui">Download JSON</span> or <span class="ui">Download CSV</span> (<code>/api/team/audit/export?format=json|csv</code>) — automatically deep-scrubbed of tokens/keys/PEMs and protected against CSV formula injection.</p>
+
+        <h3>3. Consistent Online SQLite Backups &amp; Restore</h3>
+        <p><code>deploy/server/backup-restore.sh</code> safely snapshots live SQLite WAL databases (<code>sqlite3 .backup</code> / <code>node:sqlite VACUUM INTO</code>), runs <code>PRAGMA integrity_check</code>, writes <code>SHA256SUMS</code> + <code>backup-manifest.json</code>, excludes rebuildable <code>cache/</code> and <code>runtime/</code>, guards against Tar-Slip/symlinks, and reports status to <span class="ui">Settings → team</span> via <code>DATA_DIR/last-backup.json</code>.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — backup, verify &amp; restore</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Online backup (safe while Hub is running; retains newest 14 archives)
+sudo bash /opt/chattering/deploy/server/backup-restore.sh backup \
+  --hub-dir /var/lib/chattering --out /var/backups/chattering --keep 14
+
+# Verify checksums &amp; SQLite PRAGMA integrity_check
+sudo bash /opt/chattering/deploy/server/backup-restore.sh verify \
+  /var/backups/chattering/chattering-backup-&lt;timestamp&gt;.tar.gz
+
+# Restore (stop Hub first; saves previous state in .pre-restore-&lt;ts&gt; automatically)
+sudo systemctl stop chattering
+sudo bash /opt/chattering/deploy/server/backup-restore.sh restore \
+  /var/backups/chattering/chattering-backup-&lt;timestamp&gt;.tar.gz \
+  --hub-dir /var/lib/chattering --force
+sudo chown -R chattering:chattering /var/lib/chattering/{config,data,notes}
+sudo systemctl start chattering</code></pre>
+        </div>
+
+        <h3>4. Zero-Drop Drained Upgrades (<code>deploy/server/upgrade.sh</code>)</h3>
+        <p><code>upgrade.sh</code> probes <code>/health</code> and <code>/ready</code>, takes and verifies a pre-upgrade SQLite backup, waits for <code>activeRuns == 0</code> via <code>GET /ready</code> before restarting, applies the systemd or Docker update, verifies <code>/health</code> + <code>/ready</code> + <code>scripts/hub-status.js</code>, and prints exact rollback commands if anything fails.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — dry-run &amp; drained production upgrades</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Preview every step without changing anything
+bash /opt/chattering/deploy/server/upgrade.sh \
+  --dry-run --hub-dir /var/lib/chattering --url http://127.0.0.1:7433
+
+# Bare-metal systemd upgrade (drains active runs up to 5 min)
+sudo bash /opt/chattering/deploy/server/upgrade.sh \
+  --mode systemd --app-dir /opt/chattering --hub-dir /var/lib/chattering --wait-idle 300
+
+# Docker Compose upgrade
+bash deploy/server/upgrade.sh \
+  --mode docker --compose-dir deploy/server --hub-dir /var/lib/chattering --wait-idle 300</code></pre>
+        </div>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="security">
+        <h2>Security Prerequisites &amp; Honest Trade-Offs</h2>
+        <p>Grounded directly in Chattering's adversarial security audit (<code>design/127</code>) and 25-user concurrency hardening report (<code>design/128</code>):</p>
+
+        <div class="callout danger">
+          <div class="callout-title">Check these 5 items before inviting your full team</div>
+          <ol>
+            <li><strong>Mandatory HTTPS/WSS &amp; Host pinning:</strong> Set <code>CHATTERING_PUBLIC_URL=https://&lt;fqdn&gt;</code>, <code>CHATTERING_ALLOWED_HOSTS=&lt;fqdn&gt;</code>, OIDC <code>allowedDomains</code>, and <code>backchannelLogout: true</code>. Never use <code>--insecure-ws</code> outside localhost/VPN.</li>
+            <li><strong>Separate vault master keys from backups:</strong> Supply all four 64-hex keys (<code>CHATTERING_ENV_VAULT_KEY</code>, <code>CHATTERING_SECRETS_KEY</code>, <code>CHATTERING_AI_GATEWAY_KEY</code>, <code>CHATTERING_CONNECTORS_KEY</code>) via <code>/etc/chattering/env</code>, <code>.env</code>, systemd <code>LoadCredential=</code>, or KMS — backed up separately from <code>HUB_DIR</code> tarballs. Encrypt off-host backup archives.</li>
+            <li><strong>Cloud IMDS firewalling:</strong> Outbound clients block <code>169.254.0.0/16</code>, <code>metadata.google.internal</code>, <code>fd00:ec2::254</code>, and <code>3xx</code> redirects, while intentionally permitting private RFC 1918 / Tailscale URLs for self-hosted GPUs. Restrict admin roles to trusted ops and enforce AWS IMDSv2 (hop limit = 1) or host egress blocking to <code>169.254.169.254</code>.</li>
+            <li><strong>Edge rate limiting:</strong> Add Caddy or Cloudflare rate limiting in front of unauthenticated <code>BEFORE_SIGN_IN</code> routes (<code>/api/v2/remote-hands/pair*</code>, <code>/api/webhooks/*</code>, <code>/auth/sso/backchannel-logout</code>), because Chattering's built-in limiters live in memory.</li>
+            <li><strong>Provider-side billing backstop:</strong> Set hard monthly spend caps directly at Anthropic, OpenAI, and Google alongside Chattering's gateway caps to bound the single in-flight request completion cost at the 100% boundary.</li>
+          </ol>
+        </div>
+
+        <h3>Explicit Operational Trade-Offs</h3>
+        <ul>
+          <li><strong>Single-Hub scale sweet spot (3–50 people):</strong> Profiled under 25 concurrent users (25 live SSE streams, 926 mixed requests, concurrent gateway writes, signed Slack webhooks, encrypted Tool Vault writes, and real v2 turns) with <strong>0% error rate, zero <code>SQLITE_BUSY</code>, ~89–110 ms p95 HTTP latency, ~230–315 MB RSS, and 546 ms graceful drain</strong>. Beyond ~50 heavy concurrent users, deploy separate Hubs per group rather than clustering SQLite.</li>
+          <li><strong>Container kernel sharing:</strong> Cloud Project Environments drop all capabilities and set <code>no-new-privileges:true</code>, but containers share the host kernel. Prefer rootless Podman or a dedicated compute VM over rootful Docker on shared hubs.</li>
+          <li><strong>Loopback-only AI Gateway:</strong> Local and Cloud Project Env runs route through the loopback Company AI Gateway directly; <code>remote-node</code> runs skip injecting an unreachable loopback URL (and never receive raw company keys).</li>
+          <li><strong>Cold start &amp; cache TTLs:</strong> First agent turn after a Hub restart pays ~6–8s for coalesced CLI catalog discovery. Setup/backup/driver endpoints cache metadata for 10–30s; click <span class="ui">Refresh</span> / <span class="ui">Refresh checks</span> (or append <code>?refresh=1</code>) for immediate post-change inspection.</li>
+        </ul>
+      </section>
+
+      <!-- ================================================================ -->
+      <section class="step" id="sandbox">
+        <h2>Appendix — Try the Whole Stack Locally in 5 Minutes</h2>
+        <p>Rehearse every Team screen, pair a local Remote Hands laptop bridge, and run <code>backup-restore.sh</code> + <code>upgrade.sh --dry-run</code> on port <code>7488</code> with <strong>zero impact</strong> on any existing Chattering installation (each Hub gets its own state directory and install-specific browser cookie).</p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — Terminal 1: install runtime once &amp; boot isolated sandbox Hub</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Once per fresh git checkout (requires Node.js &gt;= 22.19):
+npm ci --prefix runtime --omit=dev --no-audit --no-fund
+
+SANDBOX=/tmp/chattering-startup-sandbox
+rm -rf "$SANDBOX"
+mkdir -p "$SANDBOX/home" "$SANDBOX/hub" "$SANDBOX/backups"
+
+env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME \
+    -u CHATTERING_DELEGATION -u CHATTERING_CONV_ID -u CHATTERING_NODE_ID -u CHATTERING_SESSION \
+  HOME="$SANDBOX/home" \
+  CHATTERING_HUB_DIR="$SANDBOX/hub" \
+  CHATTERING_UNPRIVILEGED_HUB=0 \
+  CHATTERING_HOST=127.0.0.1 \
+  PORT=7488 \
+  CHATTERING_TLS_PORT=0 \
+  CHATTERING_PREVIEW_PORT=0 \
+  CHATTERING_PREVIEW_TLS_PORT=0 \
+  CHATTERING_NO_SYNC=1 \
+  CHATTERING_NO_WATCH=1 \
+  CHATTERING_DISABLE_DELEGATION_CALLBACKS=1 \
+  CHATTERING_DRAIN_GRACE_MS=350 \
+  node server.js</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>bash — Terminal 2: verify health &amp; print signed-in browser link</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code>SANDBOX=/tmp/chattering-startup-sandbox
+curl -fsS http://127.0.0.1:7488/health &amp;&amp; echo ""
+curl -fsS http://127.0.0.1:7488/ready &amp;&amp; echo ""
+TOKEN="$(cat "$SANDBOX/hub/cache/lan-token")"
+echo "Open in browser: http://127.0.0.1:7488/?token=$TOKEN"</code></pre>
+        </div>
+
+        <h3>5-Minute Walkthrough Checklist</h3>
+        <ol>
+          <li>Open the printed URL and explore <span class="ui">Settings → team</span>, <span class="ui">company AI gateway</span>, <span class="ui">my tool credentials</span>, <span class="ui">AI services</span>, <span class="ui">compute nodes</span>, and <span class="ui">Automations</span> (<code>Shift+Y</code>, <span class="ui">Team · Shared</span> lane).</li>
+          <li>Pair a sandbox Remote Hands node on loopback (no <code>--insecure-ws</code> needed on <code>127.0.0.1</code>) and test live pause/resume:
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — Terminal 3: pair, run &amp; pause a local node</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>SANDBOX=/tmp/chattering-startup-sandbox
+node chattering-node.js pair http://127.0.0.1:7488 \
+  --mode laptop --name sandbox-laptop --allow-dir /tmp --max-access ask \
+  --config "$SANDBOX/remote-node.json" --no-browser
+
+# Approve code in Settings -> compute nodes, then connect:
+node chattering-node.js run \
+  --config "$SANDBOX/remote-node.json" --socket "$SANDBOX/remote-node.sock"
+
+# In another shell, toggle pause live:
+node chattering-node.js pause --socket "$SANDBOX/remote-node.sock"
+node chattering-node.js resume --socket "$SANDBOX/remote-node.sock"</code></pre>
+            </div>
+          </li>
+          <li>Exercise verified online backup &amp; upgrade dry-run, then click <span class="ui">Refresh checks</span> in <span class="ui">Settings → team</span>:
+            <div class="code-wrap">
+              <div class="code-head"><span>bash — backup, verify &amp; upgrade dry-run</span><button type="button" class="copy-btn">Copy</button></div>
+              <pre><code>SANDBOX=/tmp/chattering-startup-sandbox
+bash deploy/server/backup-restore.sh backup --hub-dir "$SANDBOX/hub" --out "$SANDBOX/backups"
+bash deploy/server/backup-restore.sh verify "$SANDBOX/backups"/chattering-backup-*.tar.gz
+bash deploy/server/upgrade.sh --dry-run --hub-dir "$SANDBOX/hub" --url http://127.0.0.1:7488</code></pre>
+            </div>
+          </li>
+          <li>Press <code>Ctrl+C</code> in Terminal 1 to watch graceful drain exit cleanly, then remove the sandbox: <code>rm -rf /tmp/chattering-startup-sandbox</code>.</li>
+        </ol>
+      </section>
+
+      <footer class="doc-footer">
+        <span>Chattering by <a href="https://rockfrog.ai" target="_blank" rel="noopener">Rockfrog</a> · Apache 2.0</span>
+        <span>Canonical Markdown: <code>docs/self-hosting-for-teams.md</code></span>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var root = document.documentElement;
+      var STORAGE_KEY = 'chattering.teamsGuide.theme';
+      var themeBtns = Array.prototype.slice.call(document.querySelectorAll('[data-set-theme]'));
+
+      function applyTheme(mode) {
+        var valid = (mode === 'light' || mode === 'dark' || mode === 'eink') ? mode : 'auto';
+        root.setAttribute('data-theme', valid);
+        themeBtns.forEach(function (btn) {
+          btn.setAttribute('aria-pressed', btn.getAttribute('data-set-theme') === valid ? 'true' : 'false');
+        });
+        try {
+          if (valid === 'auto') localStorage.removeItem(STORAGE_KEY);
+          else localStorage.setItem(STORAGE_KEY, valid);
+        } catch (_) {}
+      }
+
+      try {
+        var saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) applyTheme(saved);
+      } catch (_) {}
+
+      themeBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          applyTheme(btn.getAttribute('data-set-theme'));
+        });
+      });
+
+      // One-click Copy buttons on code blocks
+      var copyBtns = Array.prototype.slice.call(document.querySelectorAll('.copy-btn'));
+      copyBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var wrap = btn.closest('.code-wrap');
+          var codeEl = wrap && wrap.querySelector('pre code');
+          var text = codeEl ? codeEl.textContent : '';
+          if (!text) return;
+
+          function markCopied() {
+            btn.textContent = 'Copied';
+            btn.classList.add('copied');
+            setTimeout(function () {
+              btn.textContent = 'Copy';
+              btn.classList.remove('copied');
+            }, 1500);
+          }
+
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+              fallbackCopy(text, markCopied);
+            });
+          } else {
+            fallbackCopy(text, markCopied);
+          }
+        });
+      });
+
+      function fallbackCopy(text, done) {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          done();
+        } catch (_) {}
+        document.body.removeChild(ta);
+      }
+
+      // Close mobile TOC after choosing a section
+      var mobileToc = document.querySelector('.toc-mobile');
+      if (mobileToc) {
+        Array.prototype.slice.call(mobileToc.querySelectorAll('a')).forEach(function (a) {
+          a.addEventListener('click', function () { mobileToc.open = false; });
+        });
+      }
+
+      // Active section highlight in desktop sticky TOC
+      var desktopLinks = Array.prototype.slice.call(document.querySelectorAll('#tocDesktop a'));
+      var sections = desktopLinks
+        .map(function (a) {
+          var id = (a.getAttribute('href') || '').slice(1);
+          var el = id ? document.getElementById(id) : null;
+          return el ? { link: a, el: el } : null;
+        })
+        .filter(Boolean);
+
+      function setActive(id) {
+        sections.forEach(function (item) {
+          item.link.classList.toggle('active', item.el.id === id);
+        });
+      }
+
+      if (sections.length && typeof IntersectionObserver === 'function') {
+        var visible = {};
+        var io = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            visible[entry.target.id] = entry.isIntersecting;
+          });
+          for (var i = 0; i < sections.length; i++) {
+            if (visible[sections[i].el.id]) {
+              setActive(sections[i].el.id);
+              return;
+            }
+          }
+        }, { rootMargin: '-12% 0px -70% 0px', threshold: 0 });
+        sections.forEach(function (item) { io.observe(item.el); });
+        setActive(sections[0].el.id);
+      }
+    })();
+  </script>
+</body>
+</html>
