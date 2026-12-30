@@ -654,8 +654,10 @@ button[type="submit"]:hover {
 </style>
 </head>
 <body>
+<div class="landing-grid">
 <main data-hosted-login="1">
   <div>
+    <p class="card-kicker">Chat online</p>
     <div class="brand">
       <span class="dot" aria-hidden="true"></span>
       <h1>Chattering <small>by Rockfrog</small></h1>
@@ -685,6 +687,46 @@ button[type="submit"]:hover {
     </form>
   </details>
 </main>
+<aside class="download-card" aria-label="Download Chattering">
+  <div>
+    <p class="card-kicker">Download now</p>
+    <h2 class="dl-title">Run on your own computer</h2>
+    <p class="lead">Double-click to install Chattering Companion on your laptop or desktop. Run parallel coding agents on your own files and CPU for free, and steer them from your phone.</p>
+  </div>
+  <div class="auth-stack">
+    <a class="oauth-btn primary" id="dlPrimary" href="https://github.com/MaximeRivest/chattering/releases/download/companion-latest/Chattering-Companion-mac-arm64.dmg">Download for Mac (Apple Silicon)</a>
+    <a class="oauth-btn" href="https://github.com/MaximeRivest/chattering/releases/download/android/Chattering-android.apk">Download for Android (.apk)</a>
+  </div>
+  <div class="dl-alt">
+    <span>All platforms:</span>
+    <a href="https://github.com/MaximeRivest/chattering/releases/download/companion-latest/Chattering-Companion-mac-arm64.dmg">Mac (Apple Silicon)</a>
+    <a href="https://github.com/MaximeRivest/chattering/releases/download/companion-latest/Chattering-Companion-mac-x64.dmg">Mac (Intel)</a>
+    <a href="https://github.com/MaximeRivest/chattering/releases/download/companion-latest/Chattering-Companion-win-x64.exe">Windows</a>
+    <a href="https://github.com/MaximeRivest/chattering/releases/download/companion-latest/Chattering-Companion-linux-x64.tar.gz">Linux</a>
+  </div>
+  <ul class="pillars">
+    <li>No terminal or Node.js setup required</li>
+    <li>Encrypted outbound link — works behind any Wi-Fi or firewall</li>
+    <li>iPhone works right in Safari (Add to Home Screen)</li>
+  </ul>
+  <p class="dl-foot">Setting up for a startup or team? <a href="https://github.com/MaximeRivest/chattering/blob/master/docs/self-hosting-for-teams.md" target="_blank" rel="noopener">Read the Self-Hosting Guide</a>.</p>
+</aside>
+</div>
+<script>
+(() => {
+  const ua = navigator.userAgent || '';
+  const el = document.getElementById('dlPrimary');
+  if (!el) return;
+  const base = 'https://github.com/MaximeRivest/chattering/releases/download/companion-latest/';
+  if (/Windows/i.test(ua)) {
+    el.href = base + 'Chattering-Companion-win-x64.exe';
+    el.textContent = 'Download for Windows (.exe)';
+  } else if (/Linux/i.test(ua) && !/Android/i.test(ua)) {
+    el.href = base + (/aarch64|arm64/i.test(ua) ? 'Chattering-Companion-linux-arm64.tar.gz' : 'Chattering-Companion-linux-x64.tar.gz');
+    el.textContent = 'Download for Linux (.tar.gz)';
+  }
+})();
+</script>
 </body>
 </html>`;
 }
