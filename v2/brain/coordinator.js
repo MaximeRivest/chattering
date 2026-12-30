@@ -138,6 +138,8 @@ class AgentCoordinator {
     resolveDefaultCwd = null,
     prepareExecutionTarget = null,
     releaseExecutionTarget = null,
+    prepareRunEnv = null,
+    releaseRunEnv = null,
     onUsage = null,
     onPlanEvent = null,
     onConversationSynced = null,
@@ -155,6 +157,8 @@ class AgentCoordinator {
     this.resolveDefaultCwd = resolveDefaultCwd;
     this.prepareExecutionTarget = prepareExecutionTarget;
     this.releaseExecutionTarget = releaseExecutionTarget;
+    this.prepareRunEnv = prepareRunEnv;
+    this.releaseRunEnv = releaseRunEnv;
     this.onUsage = onUsage;
     this.onPlanEvent = onPlanEvent;
     this.onConversationSynced = onConversationSynced;
@@ -1515,11 +1519,19 @@ class AgentCoordinator {
     };
 
     let executionLease = null;
+    let runEnvLease = null;
     const releaseExecution = () => {
-      if (!executionLease || executionLease.released) return;
-      executionLease.released = true;
-      if (typeof this.releaseExecutionTarget === 'function') {
-        try { this.releaseExecutionTarget({ conv, runId, lease: executionLease }); } catch {}
+      if (executionLease && !executionLease.released) {
+        executionLease.released = true;
+        if (typeof this.releaseExecutionTarget === 'function') {
+          try { this.releaseExecutionTarget({ conv, runId, lease: executionLease }); } catch {}
+        }
+      }
+      if (runEnvLease && !runEnvLease.released) {
+        runEnvLease.released = true;
+        if (typeof this.releaseRunEnv === 'function') {
+          try { this.releaseRunEnv({ conv, runId, lease: runEnvLease }); } catch {}
+        }
       }
     };
 
@@ -1555,12 +1567,15 @@ class AgentCoordinator {
       const rawFinalStatus = (outcome && outcome.status) || (runState.aborted ? 'cancelled' : 'completed');
       const isShutdownAbort = runState.abortReason === 'shutdown' && rawFinalStatus !== 'completed';
       const isStallAbort = runState.abortReason === 'stall' && rawFinalStatus !== 'completed';
-      const finalStatus = isShutdownAbort ? 'incomplete' : (isStallAbort ? 'failed' : rawFinalStatus);
+      const isGatewayAbort = (runState.abortReason === 'budget' || runState.abortReason === 'circuit-breaker') && rawFinalStatus !== 'completed';
+      const finalStatus = isShutdownAbort ? 'incomplete' : ((isStallAbort || isGatewayAbort) ? 'failed' : rawFinalStatus);
       const finalErrorText = isShutdownAbort
         ? 'Server restarted while this reply was in progress.'
         : isStallAbort
           ? 'Model stream stalled with no activity; run was stopped automatically.'
-          : (outcome && outcome.errorText ? providerErrorText(outcome.errorText) : null);
+          : isGatewayAbort
+            ? (runState.abortMessage || 'Stopped by Company AI Gateway budget/circuit breaker.')
+            : (outcome && outcome.errorText ? providerErrorText(outcome.errorText) : null);
       const finalCleanText = (fullText || (outcome && outcome.text) || '').replace(/\n+$/, '');
       if (latestUsage || textChars > 0) {
         const timing = buildTimingMeta(Date.now(), latestUsage);
@@ -1684,12 +1699,15 @@ class AgentCoordinator {
 
       const isShutdownAbort = runState.abortReason === 'shutdown';
       const isStallAbort = runState.abortReason === 'stall';
-      const errStatus = isShutdownAbort ? 'incomplete' : (isStallAbort ? 'failed' : (runState.aborted ? 'cancelled' : 'failed'));
+      const isGatewayAbort = runState.abortReason === 'budget' || runState.abortReason === 'circuit-breaker';
+      const errStatus = isShutdownAbort ? 'incomplete' : ((isStallAbort || isGatewayAbort) ? 'failed' : (runState.aborted ? 'cancelled' : 'failed'));
       const errMsg = isShutdownAbort
         ? 'Server restarted while this reply was in progress.'
         : isStallAbort
           ? 'Model stream stalled with no activity; run was stopped automatically.'
-          : (runState.aborted ? 'Stopped by you.' : providerErrorText((err && err.message) || err || 'Run failed'));
+          : isGatewayAbort
+            ? (runState.abortMessage || 'Stopped by Company AI Gateway budget/circuit breaker.')
+            : (runState.aborted ? 'Stopped by you.' : providerErrorText((err && err.message) || err || 'Run failed'));
       for (const b of blocks) {
         if (b && b.kind === 'tool') {
           if (b.rawArgs !== undefined) delete b.rawArgs;
@@ -1758,6 +1776,21 @@ class AgentCoordinator {
           if (prepared.executionTarget) resolvedTarget = normalizeExecutionTarget(prepared.executionTarget, { strict: false });
           if (prepared.extraEnv && typeof prepared.extraEnv === 'object') extraEnv = prepared.extraEnv;
           if (prepared.lease) executionLease = prepared.lease;
+        }
+      }
+      if (typeof this.prepareRunEnv === 'function') {
+        const prepEnv = await this.prepareRunEnv({
+          conv,
+          runId,
+          target,
+          executionTarget: resolvedTarget,
+          isRemoteRun,
+        });
+        if (prepEnv) {
+          if (prepEnv.extraEnv && typeof prepEnv.extraEnv === 'object' && Object.keys(prepEnv.extraEnv).length) {
+            extraEnv = { ...(extraEnv || {}), ...prepEnv.extraEnv };
+          }
+          if (prepEnv.lease) runEnvLease = prepEnv.lease;
         }
       }
       const piSessionDir = !isRemoteRun && target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
@@ -1854,10 +1887,14 @@ class AgentCoordinator {
     return resolved;
   }
 
-  async abortRunById(runId) {
+  async abortRunById(runId, opts = null) {
     const r = this.activeRuns.get(runId);
     if (!r) return false;
     r.aborted = true;
+    if (opts && typeof opts === 'object') {
+      if (opts.reason) r.abortReason = String(opts.reason);
+      if (opts.message) r.abortMessage = String(opts.message);
+    }
     await (r.hands || this.hands).abortRun(runId);
     this.notebook.holdQueue(r.conversationId);
     return true;

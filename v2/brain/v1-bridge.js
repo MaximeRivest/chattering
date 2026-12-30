@@ -210,6 +210,8 @@ function createV2Bridge({
   onRunStateChange = null,
   projectEnvManager = null,
   remoteHandsRegistry = null,
+  prepareRunEnv = null,
+  releaseRunEnv = null,
   log = () => {},
 }) {
   const notebook = new MasterNotebook(dbPath);
@@ -476,6 +478,17 @@ function createV2Bridge({
               projectEnvManager.markWorkspaceIdle(lease.workspaceId, runId);
             }
           }
+        : null,
+      prepareRunEnv: typeof prepareRunEnv === 'function'
+        ? async ctx => prepareRunEnv({
+            ...ctx,
+            identity: entry.latestIdentity || identity,
+            accountName: entry.accountName || '',
+            projectId: (ctx.conv && ctx.conv.projectId) || syncProjectName(ctx.conv && ctx.conv.cwd, ctx.conv && ctx.conv.projectId, ctx.conv),
+          })
+        : null,
+      releaseRunEnv: typeof releaseRunEnv === 'function'
+        ? ctx => releaseRunEnv(ctx)
         : null,
       resolvePiSessionDir: typeof resolvePiSessionDir === 'function'
         ? cwd => resolvePiSessionDir(entry.latestPrincipal || principal, cwd)
@@ -3098,6 +3111,18 @@ function createV2Bridge({
     notebook.close();
   }
 
+  async function abortRunById(runId, opts = null) {
+    const rid = String(runId || '');
+    if (!rid) return false;
+    for (const p of pools.values()) {
+      if (p && p.coordinator && typeof p.coordinator.abortRunById === 'function') {
+        const stopped = await p.coordinator.abortRunById(rid, opts).catch(() => false);
+        if (stopped) return true;
+      }
+    }
+    return false;
+  }
+
   async function stopUser(userId, accountName = null) {
     if (!userId && !accountName) return 0;
     const uid = userId ? String(userId) : '';
@@ -3187,6 +3212,7 @@ function createV2Bridge({
     callHands,
     searchForUser,
     notifyExternalChange,
+    abortRunById,
     stopUser,
     invalidateDiscovery,
     hasActiveClaudeAccountRun,

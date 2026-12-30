@@ -2927,6 +2927,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <link rel="stylesheet" href="/folder-picker.css">
 <link rel="stylesheet" href="/ai-connect.css">
 <link rel="stylesheet" href="/ai-services.css">
+<link rel="stylesheet" href="/ai-gateway.css">
 <script src="/conversation-flow.js"></script>
 <script src="/reading-focus.js"></script>
 <script src="/conversation-tree.js"></script>
@@ -2960,6 +2961,7 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/conversation-draft.js"></script>
 <script src="/ai-connect.js"></script>
 <script src="/ai-services-ui.js"></script>
+<script src="/ai-gateway-ui.js"></script>
 <script src="/welcome.js"></script>
 <script src="/file-completion-ui.js"></script>
 <script src="/app-update-ui.js"></script>
@@ -20617,6 +20619,8 @@ const SETTINGS_PANES = [
   ['profile', 'your profile', 'Your name, initials and picture.'],
   ['ai', 'AI accounts', 'Sign in with a Claude or ChatGPT plan, add a key, or use a model on your computer.'],
   ['services', 'AI services', 'Cloud APIs or self-hosted GPU for speech-to-text, diarization, read-aloud, and semantic search.'],
+  ['gateway', 'company AI gateway', 'Pooled company AI keys, live spend budgets, and mid-run circuit breakers.'],
+  ['tool-creds', 'my tool credentials', 'Your private GitHub, GitLab, Linear, Jira, MCP tokens and git author identity.'],
   ['plans', 'plans', 'What each subscription still allows: its five hours, its week, a model\u2019s own limit, and when each resets.'],
   ['agents', 'agents', 'Continue Claude Code, Pi and Codex conversations in their own programs, shown here.'],
   ['model', 'model', 'Which model writes notes, titles, epics, and memory.'],
@@ -21672,6 +21676,8 @@ const SETTINGS_PANE_RENDER = {
   compute: [() => window.RemoteNodesUI ? RemoteNodesUI.settingsHtml() : '', root => window.RemoteNodesUI && RemoteNodesUI.bindSettings(root)],
   ai: [paneAi, bindPaneAi],
   services: [() => window.AiServicesUI ? AiServicesUI.paneHtml() : '', root => window.AiServicesUI && AiServicesUI.bindPane(root)],
+  gateway: [() => window.AiGatewayUI ? AiGatewayUI.gatewayPaneHtml() : '', root => window.AiGatewayUI && AiGatewayUI.bindGatewayPane(root)],
+  'tool-creds': [() => window.AiGatewayUI ? AiGatewayUI.toolCredsPaneHtml() : '', root => window.AiGatewayUI && AiGatewayUI.bindToolCredsPane(root)],
   plans: [() => window.PlanLimits ? PlanLimits.paneHtml() : '', root => window.PlanLimits && PlanLimits.bindPane(root)],
   agents: [() => window.LiveTerminal ? LiveTerminal.settingsHtml(settingsState && settingsState.canEditSettings !== false) : '', root => window.LiveTerminal && LiveTerminal.bindSettings(root)],
   machines: [paneMachines, bindPaneMachines],
@@ -21694,7 +21700,7 @@ function renderSettings() {
       <button type="button" data-go="usage" title="Tokens, cost estimates, and subscription value">usage and cost →</button>
       <div class="brand">Chattering, by <a href="https://rockfrog.ai" target="_blank" rel="noopener">Rockfrog</a></div>
     </nav>
-    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
+    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute', 'gateway', 'tool-creds'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
   </div>`;
   const root = $('settingsRoot');
   root.querySelectorAll('.settings-nav [data-pane]').forEach(b => b.onclick = () => showSettingsPane(b.dataset.pane));
@@ -24407,6 +24413,16 @@ live.onmessage = ev => {
     return;
   }
   if (d.type === 'plan-notice') { if (window.PlanLimits) PlanLimits.notice(d); return; }
+  if (d.type === 'ai-gateway-alert') {
+    if (typeof toast === 'function' && d.message) toast(d.message, d.severity === 'tripped' ? 'error' : 'info');
+    return;
+  }
+  if (d.type === 'ai-gateway') {
+    if (settingsOpen && settingsPane === 'gateway' && window.AiGatewayUI && $('settingsRoot')) {
+      AiGatewayUI.bindGatewayPane($('settingsRoot'));
+    }
+    return;
+  }
   // The reading list changed (a save from the browser, a mark on another device).
   if (d.type === 'reading-list') {
     spaceProjectCounts.reading = null;
