@@ -254,6 +254,8 @@ test('Embedded app.html Chromium E2E: conversation switch landing, collapsed too
     `http://127.0.0.1:${port}/?token=test-tok`
   );
   await waitFor(`typeof open === 'function' && document.querySelector('#view')`, 20000);
+  // Explicitly select classic step list so this test verifies classic .v2-steps collapse behavior.
+  await evalJs(`localStorage.setItem('ch2_step_display', 'classic')`);
   await evalJs(`open('v2:' + ${JSON.stringify(A.conv.id)})`);
 
   await waitFor(`window._v2ChatHandle && window._v2ChatHandle.store.activeConvId === ${JSON.stringify(A.conv.id)}`);

@@ -122,9 +122,10 @@ const DEFAULT_SETTINGS = {
   plainSteps: { on: false, provider: '', model: '' },
   // Step Ribbon (v2/brain/step-ribbon.js): minimalist 1-to-1 colored step
   // ribbon with two-pass plain-English story, AI checkup tag, and annotated
-  // diffs. Off until the owner turns it on (individuals can still toggle it
-  // in any v2 conversation). Empty model follows the model above.
-  stepRibbon: { on: false, provider: '', model: '', thinking: 'low' },
+  // diffs. On by default (can be toggled off in Settings -> Model or per
+  // device in Settings -> Appearance / conversation menu). Empty model follows
+  // the model above.
+  stepRibbon: { on: true, provider: '', model: '', thinking: 'low' },
   // Ranked favorite targets for cross-harness delegation ("best model",
   // "best 3 models", etc.). Each entry: { agent, account, model, effort, label }.
   delegationFavorites: [],
@@ -578,7 +579,7 @@ function normalizeStepRibbon(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const choice = normalizeModelChoice(src, { allowThinking: true });
   const thinking = THINKING_LEVELS.includes(src.thinking) ? src.thinking : (choice.thinking || 'low');
-  return { on: src.on === true, ...choice, thinking };
+  return { on: src.on !== false, ...choice, thinking };
 }
 
 function normalizeAiCommands(raw) {

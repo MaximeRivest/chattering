@@ -303,10 +303,13 @@ test('step-ribbon normalizer enforces shell=run ground truth, parses all diff fo
 // ---------------------------------------------------------------------------
 // 3. Settings normalization (`stepRibbon`)
 // ---------------------------------------------------------------------------
-test('settings.js defaults stepRibbon.on=false and normalizes dedicated model selection', () => {
+test('settings.js defaults stepRibbon.on=true, allows opt-out, and normalizes dedicated model selection', () => {
   const fresh = settingsMod.normalizeSettings({});
-  assert.equal(fresh.stepRibbon.on, false, 'fresh installs keep Step Ribbon auto-narration off');
+  assert.equal(fresh.stepRibbon.on, true, 'fresh installs enable Step Ribbon by default');
   assert.equal(fresh.stepRibbon.thinking, 'low');
+
+  const offCfg = settingsMod.normalizeSettings({ stepRibbon: { on: false } });
+  assert.equal(offCfg.stepRibbon.on, false, 'explicit stepRibbon.on=false disables Step Ribbon');
 
   const piCfg = settingsMod.normalizeSettings({
     stepRibbon: {
@@ -915,24 +918,9 @@ test('Embedded app.html + server.js Chromium E2E: Settings Appearance & Model co
   const { evalJs, waitFor, pageErrors } = await launchCdpPage(t, `http://127.0.0.1:${port}/?token=emb-srib-tok`);
   await waitFor(`typeof window.open === 'function' && typeof showSettings === 'function' && document.querySelector('#view')`, 'embedded app.html ready', 15000);
 
-  // Open seeded conversation -> starts in Classic default
+  // Open seeded conversation -> starts in Step Ribbon by default with cached SQLite Pass 2 narration!
   await evalJs(`window.open(${JSON.stringify('v2:' + conv.id)})`);
-  await waitFor(`document.querySelector('[data-node-id="${a1.id}"] details.v2-steps')`, 'embedded classic steps', 15000);
-
-  // Open Settings -> Appearance and select Step Ribbon
-  await evalJs(`showSettings('appearance')`);
-  await waitFor(`document.querySelector('input[name="setStepDisplay"][value="ribbon"]')`, 'Settings Appearance step display picker', 10000);
-  await evalJs(`(() => {
-    const inp = document.querySelector('input[name="setStepDisplay"][value="ribbon"]');
-    inp.click();
-  })()`);
-
-  const prefAfterAppear = await evalJs(`localStorage.getItem('ch2_step_display')`);
-  assert.equal(prefAfterAppear, 'ribbon', 'Settings -> Appearance saves ch2_step_display=ribbon');
-
-  // Re-open conversation -> immediately paints Step Ribbon with cached SQLite Pass 2 narration!
-  await evalJs(`window.open(${JSON.stringify('v2:' + conv.id)})`);
-  await waitFor(`document.querySelector('[data-node-id="${a1.id}"] .v2-srib-host .v2-srib-health')`, 'embedded Step Ribbon with cached Pass 2', 15000);
+  await waitFor(`document.querySelector('[data-node-id="${a1.id}"] .v2-srib-host .v2-srib-health')`, 'embedded Step Ribbon default with cached Pass 2', 15000);
 
   const embRibbon = await evalJs(`(() => {
     const host = document.querySelector('[data-node-id="${a1.id}"] .v2-srib-host');
@@ -944,9 +932,49 @@ test('Embedded app.html + server.js Chromium E2E: Settings Appearance & Model co
   assert.equal(embRibbon.s2Kind, 'run');
   assert.equal(embRibbon.tickCount, 6);
 
-  // Open Settings -> Model -> enable Step Ribbon default + set thinking=medium -> verify PUT /api/settings persists it!
+  // Open Settings -> Appearance and switch to Classic, then back to Step Ribbon
+  await evalJs(`showSettings('appearance')`);
+  await waitFor(`document.querySelector('input[name="setStepDisplay"][value="classic"]')`, 'Settings Appearance step display picker', 10000);
+  await evalJs(`(() => {
+    const inp = document.querySelector('input[name="setStepDisplay"][value="classic"]');
+    inp.click();
+  })()`);
+  assert.equal(await evalJs(`localStorage.getItem('ch2_step_display')`), 'classic', 'Settings -> Appearance saves ch2_step_display=classic');
+  await evalJs(`window.open(${JSON.stringify('v2:' + conv.id)})`);
+  await waitFor(`document.querySelector('[data-node-id="${a1.id}"] details.v2-steps')`, 'embedded classic steps after flip', 15000);
+
+  await evalJs(`showSettings('appearance')`);
+  await waitFor(`document.querySelector('input[name="setStepDisplay"][value="ribbon"]')`, 'Settings Appearance ribbon option', 10000);
+  await evalJs(`(() => {
+    const inp = document.querySelector('input[name="setStepDisplay"][value="ribbon"]');
+    inp.click();
+  })()`);
+  assert.equal(await evalJs(`localStorage.getItem('ch2_step_display')`), 'ribbon', 'Settings -> Appearance saves ch2_step_display=ribbon');
+
+  // Open Settings -> Model -> verify Step Ribbon defaults on, toggle off then back on -> verify PUT /api/settings persists!
   await evalJs(`showSettings('model')`);
   await waitFor(`document.querySelector('#setStepRibbon')`, 'Settings Model Step Ribbon checkbox', 10000);
+  assert.equal(await evalJs(`document.querySelector('#setStepRibbon').checked`), true, '#setStepRibbon starts checked by default');
+  await evalJs(`(() => {
+    const cb = document.querySelector('#setStepRibbon');
+    cb.checked = false;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  let persistedOff = null;
+  const t0Off = Date.now();
+  while (Date.now() - t0Off < 6000) {
+    const sr = await fetch(`http://127.0.0.1:${port}/api/settings`, {
+      headers: { Authorization: 'Bearer emb-srib-tok' },
+    });
+    const sj = await sr.json();
+    if (sj.settings && sj.settings.stepRibbon && sj.settings.stepRibbon.on === false) {
+      persistedOff = sj.settings.stepRibbon;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 80));
+  }
+  assert.ok(persistedOff && persistedOff.on === false, 'PUT /api/settings persisted stepRibbon.on = false');
+
   await evalJs(`(() => {
     const cb = document.querySelector('#setStepRibbon');
     cb.checked = true;
