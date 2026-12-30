@@ -8,6 +8,7 @@ const { spawn } = require('node:child_process');
 const net = require('node:net');
 
 const { registerConsole, consoleFetch: fetch } = require('./helpers/console-fetch.js');
+const { homeEnv } = require('./helpers/home-env.js');
 const { chromiumAvailable, chromiumBinary } = require('./helpers/chromium.js');
 const { ArtifactIndex, parseGalleryQuery, deriveTitleAndSubtitle } = require('../artifact-index.js');
 const personOps = require('../person-ops.js');
@@ -245,9 +246,13 @@ test('end-to-end Artifact Gallery API, Chromium thumbnails, Mini-Gallery, Live S
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
     env: {
       ...process.env,
-      HOME: home,
+      ...homeEnv(home),
       PORT: String(port),
       CHATTERING_HOST: '127.0.0.1',
+      CHATTERING_LAN: '',
+      CHATTERING_PUBLIC_URL: '',
+      CHATTERING_DATA_DIR: path.join(home, '.local', 'share', 'chattering'),
+      CHATTERING_TOKEN_FILE: '',
       CHATTERING_PREVIEW_PORT: String(previewPort),
       CHATTERING_TLS_PORT: '0',
       AICONVO_TLS_PORT: '0',
@@ -364,6 +369,7 @@ test('end-to-end Artifact Gallery API, Chromium thumbnails, Mini-Gallery, Live S
   });
 
   const ws = new WebSocket(wsUrl);
+  t.after(() => { try { ws.close(); } catch {} });
   await new Promise(r => ws.addEventListener('open', r, { once: true }));
   let seq = 0;
   const pend = new Map();
@@ -506,6 +512,107 @@ test('ArtifactIndex sync honors liveness TTL, batches checkpoints, scopes area r
     assert.deepEqual(idx.listUninspectedIds({ project: 'demo', limit: 10 }), [], 'inspected files with no headings are NOT re-selected');
 
     idx.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactIndex attributes moved-folder files, widgets, and promoted files via accountOfPath/accountOfUserId and self-heals existing rows', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch-artacct-'));
+  try {
+    const oldRoot = path.join(dir, 'home-owner', 'Projects', 'segbench');
+    const newRoot = path.join(dir, 'home-lilly', 'Projects', 'segbench');
+    const sharedRoot = path.join(dir, 'home-owner', 'Projects', 'chattering');
+    fs.mkdirSync(newRoot, { recursive: true });
+    fs.mkdirSync(sharedRoot, { recursive: true });
+
+    const movedPng = path.join(newRoot, 'plot.png');
+    const sharedHtml = path.join(sharedRoot, 'lilly-demo.html');
+    const ownerHtml = path.join(sharedRoot, 'owner-demo.html');
+    const promotedMd = path.join(newRoot, 'pinned.md');
+    fs.writeFileSync(movedPng, TINY_PNG);
+    fs.writeFileSync(sharedHtml, '<h1>Lilly demo in shared repo</h1>');
+    fs.writeFileSync(ownerHtml, '<h1>Owner demo in shared repo</h1>');
+    fs.writeFileSync(promotedMd, '# Lilly pinned note\n');
+
+    const moveFn = p => (p === oldRoot || p.startsWith(oldRoot + path.sep) ? newRoot + p.slice(oldRoot.length) : p);
+    const mockIndex = {
+      // Pre-move Classic session: source has no @lilly, cwd still points at oldRoot
+      'pi:--old-segbench--/s1.jsonl': {
+        source: 'pi',
+        cwd: oldRoot,
+        title: 'Pre-move segbench',
+        lastTs: '2026-11-01T10:00:00Z',
+        artifacts: [
+          { path: path.join(oldRoot, 'plot.png'), title: 'Segbench Plot', type: 'image', eid: 'e1', call: 'c1', ts: '2026-11-01T10:00:00Z' },
+          { widget: true, title: 'Segbench Chart', eid: 'e2', call: 'w1', ts: '2026-11-01T10:01:00Z' },
+        ],
+      },
+      // Lilly's own session inside shared chattering folder (path is owner's, key is lilly's)
+      'pi@lilly:--chattering--/s2.jsonl': {
+        source: 'pi@lilly',
+        cwd: sharedRoot,
+        title: 'Lilly in chattering',
+        lastTs: '2026-12-01T10:00:00Z',
+        artifacts: [
+          { path: sharedHtml, title: 'Lilly Shared Demo', type: 'web', eid: 'e3', call: 'c3', ts: '2026-12-01T10:00:00Z' },
+        ],
+      },
+      // Owner's session inside shared chattering folder
+      'pi:--chattering--/s3.jsonl': {
+        source: 'pi',
+        cwd: sharedRoot,
+        title: 'Owner in chattering',
+        lastTs: '2026-12-02T10:00:00Z',
+        artifacts: [
+          { path: ownerHtml, title: 'Owner Shared Demo', type: 'web', eid: 'e4', call: 'c4', ts: '2026-12-02T10:00:00Z' },
+        ],
+      },
+    };
+
+    const dbPath = path.join(dir, 'artifacts.db');
+    const metaPath = path.join(dir, 'artifacts-meta.json');
+    const acctOfKey = (k, e) => (String(e.source || '').includes('@lilly') ? 'lilly' : 'owner');
+    const acctOfPath = p => (String(p || '').startsWith(path.join(dir, 'home-lilly')) ? 'lilly' : 'owner');
+
+    // First sync WITHOUT accountOfPath simulates legacy artifacts.db where moved rows were mis-tagged 'owner'
+    const legacyIdx = new ArtifactIndex({
+      dbPath,
+      metaPath,
+      getIndex: () => mockIndex,
+      getProjectName: e => path.basename(moveFn(e.cwd)),
+      movedFolder: moveFn,
+      accountOfKey: acctOfKey,
+      statBatchByPath: paths => personOps.call('artifact.statBatch', paths),
+    });
+    legacyIdx.promoteFile('u_lilly', { absPath: promotedMd, project: 'segbench', title: 'Lilly Pinned' });
+    await legacyIdx.sync(1, { force: true, checkLiveness: true });
+    const before = legacyIdx.list({ userId: 'u_lilly' }).items;
+    assert.equal(before.find(i => i.path === movedPng).sourceAccount, 'owner', 'legacy sync mis-tagged moved row as owner');
+    legacyIdx.close();
+
+    // Next sync WITH accountOfPath + accountOfUserId self-heals existing rows even with identical timestamps/content_sig
+    const healedIdx = new ArtifactIndex({
+      dbPath,
+      metaPath,
+      getIndex: () => mockIndex,
+      getProjectName: e => path.basename(moveFn(e.cwd)),
+      movedFolder: moveFn,
+      accountOfKey: acctOfKey,
+      accountOfPath: acctOfPath,
+      accountOfUserId: uid => (uid === 'u_lilly' ? 'lilly' : 'owner'),
+      statBatchByPath: paths => personOps.call('artifact.statBatch', paths),
+    });
+    await healedIdx.sync(2, { force: true, checkLiveness: true });
+    const after = healedIdx.list({ userId: 'u_lilly' }).items;
+    assert.equal(after.find(i => i.path === movedPng).sourceAccount, 'lilly', 'moved file self-heals to lilly');
+    assert.equal(after.find(i => i.widget).sourceAccount, 'lilly', 'widget from pre-move moved-folder chat attributes to lilly');
+    assert.equal(after.find(i => i.path === sharedHtml).sourceAccount, 'lilly', 'lilly session inside shared owner folder stays lilly');
+    assert.equal(after.find(i => i.path === ownerHtml).sourceAccount, 'owner', 'owner session inside shared owner folder stays owner');
+    const promo = after.find(i => i.path === promotedMd);
+    assert.equal(promo.sourceAccount, 'lilly', 'promoted file attributes to promoting user account');
+    assert.equal(promo.promotedBy, 'u_lilly');
+    healedIdx.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

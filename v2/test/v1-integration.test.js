@@ -613,6 +613,9 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const streamCheck = await evalJs(`(async () => {
     const h = window.__chatteringV2;
     const s = h.store;
+    // Exercise the classic .toolgroup.v2-steps surface here (Step Ribbon is on by default
+    // and tested in v2/test/step-ribbon.test.js).
+    s.setStepDisplayMode('classic');
     s.activeConvId = 'sim_conv';
     s.conversation = { id: 'sim_conv', title: 'Sim', cwd: '/tmp', headNodeId: 'a2' };
     s.nodes = new Map([

@@ -11351,6 +11351,15 @@ function ownAccountCanSeePath(identity, rawPath) {
   if (pathOwner === viewerAcct) return true;
   const sharing = projectSharingFor(resolved, identity);
   if (sharing && (sharing.mine || (sharing.with || []).some(w => w.me))) return true;
+  // Also honor an explicit Chattering project access rule when the path itself
+  // lives inside that project's folder (never leaking paths outside it like ~/.gemini/brain).
+  const pathProj = projectOfPath(resolved);
+  const rules = (accessRules && accessRules.rules) || {};
+  if (pathProj && rules['project:' + pathProj]) {
+    if (accessLib.can(accessRules, identity, 'see', { project: pathProj, creator: projectCreatorOf(pathProj) })) {
+      return true;
+    }
+  }
   return false;
 }
 // The file system work of sharing, as the right accounts (folder-shares.js).
@@ -12222,13 +12231,22 @@ function projectFolders() {
   const cache = getProjectIndexCache();
   if (cache.folders) return cache.folders;
   const seen = new Set(), out = [];
-  const add = (cwd, name) => {
+  const add = (rawCwd, nameFn) => {
+    if (!rawCwd) return;
+    const cwd = movedFolder(rawCwd);
     if (!cwd || seen.has(cwd)) return;
+    const name = nameFn();
+    if (!name || name === '?' || name === LOOSE_PROJECT) return;
     seen.add(cwd);
-    out.push({ cwd, at: platform.comparablePath(cwd), name: name() });
+    out.push({ cwd, at: platform.comparablePath(cwd), name });
   };
   for (const [name, rec] of Object.entries(createdProjects)) add(rec.cwd, () => canonicalProjectName(name));
-  for (const [key, e] of Object.entries(index)) add(e.cwd, () => projectNameOf(e.cwd, key));
+  for (const [key, e] of Object.entries(index)) {
+    const name = projectNameOf(e.cwd, key);
+    add(e.cwd, () => name);
+    const root = e.cwd ? areasLib.projectRootOfCwd(e.cwd) : null;
+    if (root && root !== e.cwd) add(root, () => name);
+  }
   cache.folders = out;
   return out;
 }

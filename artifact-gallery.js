@@ -322,7 +322,7 @@
     return `<div class="ag-badges-tl">${tl.join('')}</div>` + (tr.length ? `<div class="ag-badges-tr">${tr.join('')}</div>` : '');
   }
 
-  function cardHtml(it, { selected = false, showProject = false, terms = [], deepSnippet = '' } = {}) {
+  function cardHtml(it, { selected = false, showProject = false, showOwner = false, isMine = true, terms = [], deepSnippet = '' } = {}) {
     const hasRaster = supportsRasterThumb(it) && (it.thumbHash || ['image', 'svg', 'pdf', 'video', 'audio'].includes(it.kind) || (it.kind === 'markdown' && it.meta && it.meta.heroImage));
     const thumbInner = hasRaster
       ? `<img class="ag-thumb-img" src="${esc(thumbUrlOf(it))}" alt="" loading="lazy" decoding="async" data-thumb-id="${esc(it.id)}">` +
@@ -331,6 +331,7 @@
 
     const where = [
       showProject && it.project ? it.project : '',
+      showOwner && !isMine && it.ownerName ? it.ownerName : '',
       it.area || (it.relFolder ? it.relFolder.split('/').slice(-2).join('/') : ''),
       it.conversation && it.conversation !== 'Pinned from Files' ? it.conversation : '',
     ].filter(Boolean).slice(0, 2).join(' · ');
@@ -362,8 +363,80 @@
       `</div></article>`;
   }
 
+  // ---- Per-person filter helpers (matches Gantt #ganttWho behavior) ----
+  const AG_WHO_KEY = 'chattering.ag.who';
+  function agWhoSaved() { try { return localStorage.getItem(AG_WHO_KEY) || ''; } catch { return ''; } }
+  function saveAgWho(val) { try { localStorage.setItem(AG_WHO_KEY, val); } catch {} }
+  function canonicalPersonId(id) {
+    if (!id) return '';
+    return typeof peopleCanonicalId === 'function' ? peopleCanonicalId(id) : String(id);
+  }
+  function viewerInfoOf(data) {
+    const me = typeof peopleState !== 'undefined' && peopleState && peopleState.me;
+    return {
+      id: (data && data.viewer && data.viewer.id) || (me && me.id) || '',
+      account: (data && data.viewer && data.viewer.account) || (me && me.account) || 'owner',
+    };
+  }
+  function activePeopleOf(data) {
+    if (data && Array.isArray(data.people) && data.people.length) return data.people;
+    if (typeof peopleState !== 'undefined' && peopleState && Array.isArray(peopleState.users)) {
+      return peopleState.users.filter(u => u && !u.disabled);
+    }
+    return [];
+  }
+  function itemIsMine(it, data) {
+    if (!it) return true;
+    const v = viewerInfoOf(data);
+    const meId = canonicalPersonId(v.id);
+    if (meId && it.ownerId) return canonicalPersonId(it.ownerId) === meId;
+    return (it.sourceAccount || 'owner') === (v.account || 'owner');
+  }
+  function computeFacetsForItems(items) {
+    const kinds = {};
+    const areaCounts = new Map();
+    const clusterCounts = new Map();
+    const tagCounts = new Map();
+    const projCounts = new Map();
+    let pinnedCount = 0, publishedCount = 0, missingCount = 0, planCount = 0;
+    for (const it of items) {
+      if (!it || it.unlisted) continue;
+      if (it.liveness === 'missing') missingCount++;
+      else {
+        kinds[it.kind] = (kinds[it.kind] || 0) + 1;
+        if (it.pinned) pinnedCount++;
+        if (it.share) publishedCount++;
+        if (it.isPlan || it.origin === 'scratch') planCount++;
+        if (it.area) areaCounts.set(it.area, (areaCounts.get(it.area) || 0) + 1);
+        if (it.relFolder) {
+          const seg = it.relFolder.split('/').slice(0, 2).join('/');
+          if (seg && seg !== it.area) clusterCounts.set(seg, (clusterCounts.get(seg) || 0) + 1);
+        }
+        for (const t of (it.tags || [])) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+        if (it.project) projCounts.set(it.project, (projCounts.get(it.project) || 0) + 1);
+      }
+    }
+    const baseCount = items.filter(i => i && !i.unlisted).length;
+    return {
+      kinds,
+      areas: [...areaCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([name, count]) => ({ name, count })),
+      clusters: [...clusterCounts.entries()].filter(([, c]) => c >= 2).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([name, count]) => ({ name, count })),
+      tags: [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16).map(([name, count]) => ({ name, count })),
+      projects: [...projCounts.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => ({ name, count })),
+      counts: { total: baseCount, live: baseCount - missingCount, pinned: pinnedCount, published: publishedCount, missing: missingCount, plans: planCount },
+    };
+  }
+
   // ---- Core reusable Gallery Controller (powers Modal AND Project Page) ----
   const activeControllers = new Set();
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('chattering:identity', () => {
+      for (const c of activeControllers) {
+        if (c.data) c.render();
+        else c._renderWhoBar();
+      }
+    });
+  }
 
   class GalleryController {
     constructor(hostEl, { mode = 'modal', project = '', initialQuery = '', initialKind = '', present = false, onClose = null } = {}) {
@@ -375,6 +448,7 @@
       this.kind = initialKind || '';
       this.area = '';
       this.tag = '';
+      this.who = agWhoSaved() || 'mine'; // 'mine' | <userId> | 'all'
       this.onlyPinned = false;
       this.onlyPublished = false;
       this.recentDays = 0; // 0 | 7 | 30
@@ -403,6 +477,76 @@
       this.load();
     }
 
+    _otherPeople() {
+      const meId = canonicalPersonId(viewerInfoOf(this.data).id);
+      const list = activePeopleOf(this.data);
+      const seen = new Set();
+      const others = [];
+      for (const u of list) {
+        if (!u || u.disabled) continue;
+        const cid = canonicalPersonId(u.id);
+        if (meId && cid === meId) continue;
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        others.push({ id: u.id, canonicalId: cid, name: u.name || u.id });
+      }
+      // Also include any distinct non-viewer owner present on visible items.
+      for (const it of (this.data && this.data.items) || []) {
+        if (!it || !it.ownerId || itemIsMine(it, this.data)) continue;
+        const cid = canonicalPersonId(it.ownerId);
+        if (!cid || seen.has(cid)) continue;
+        seen.add(cid);
+        others.push({ id: it.ownerId, canonicalId: cid, name: it.ownerName || it.ownerId });
+      }
+      return others;
+    }
+
+    _effectiveWho() {
+      const others = this._otherPeople();
+      if (!others.length) return 'all';
+      if (this.who === 'all' || this.who === 'mine') return this.who;
+      const wantCid = canonicalPersonId(this.who);
+      const hit = others.find(o => o.canonicalId === wantCid);
+      return hit ? hit.id : 'mine';
+    }
+
+    _matchesWho(it, who) {
+      if (!who || who === 'all') return true;
+      if (who === 'mine') return itemIsMine(it, this.data);
+      const wantCid = canonicalPersonId(who);
+      return it && it.ownerId ? canonicalPersonId(it.ownerId) === wantCid : false;
+    }
+
+    _renderWhoBar() {
+      const host = this.hostEl.querySelector('[data-ag-who-bar]');
+      if (!host) return;
+      const others = this._otherPeople();
+      if (!others.length) {
+        host.hidden = true;
+        host.innerHTML = '';
+        return;
+      }
+      host.hidden = false;
+      const active = this._effectiveWho();
+      const activeCid = active === 'mine' || active === 'all' ? active : canonicalPersonId(active);
+      // Count live items per person so we only list relevant people when a household is large.
+      const countsByCid = new Map();
+      for (const it of (this.data && this.data.items) || []) {
+        if (!it || it.liveness === 'missing' || !it.ownerId) continue;
+        const cid = canonicalPersonId(it.ownerId);
+        countsByCid.set(cid, (countsByCid.get(cid) || 0) + 1);
+      }
+      const listedOthers = others.length <= 3
+        ? others
+        : others.filter(o => (countsByCid.get(o.canonicalId) || 0) > 0 || o.canonicalId === activeCid);
+      const btn = (val, label, title, pressed) =>
+        `<button type="button" class="ag-who-btn${pressed ? ' on' : ''}" data-ag-who="${esc(val)}" aria-pressed="${pressed}" title="${esc(title)}">${esc(label)}</button>`;
+      host.innerHTML =
+        btn('mine', 'Mine', 'Artifacts from your own conversations and files', active === 'mine') +
+        listedOthers.map(o => btn(o.id, o.name, `Artifacts from ${o.name} shared with you`, activeCid === o.canonicalId)).join('') +
+        btn('all', 'Everyone', 'Every artifact you can see', active === 'all');
+    }
+
     _buildShell() {
       const scopeProj = this.project || activeProjectContext();
       this.hostEl.innerHTML = `<div class="ag-shell">
@@ -412,6 +556,7 @@
             <select class="ag-scope-select" aria-label="Project"></select>
             <button type="button" class="ag-scope-all${this.allProjects ? ' on' : ''}" data-ag-all>All</button>
           </div>
+          <div class="ag-who" data-ag-who-bar role="group" aria-label="Whose artifacts" hidden></div>
           <div class="ag-search-box">
             <input type="search" class="ag-search-input" placeholder="Filter by title, area, content, or is:web area:… tag:…" aria-label="Filter artifacts" value="${esc(this.query)}" autocomplete="off" spellcheck="false">
             <button type="button" class="ag-search-clear" title="Clear search" aria-label="Clear search" ${this.query ? '' : 'hidden'}>✕</button>
@@ -434,6 +579,7 @@
         </div>
       </div>`;
       this._populateProjectSelect(scopeProj);
+      this._renderWhoBar();
     }
 
     _populateProjectSelect(preferredProj = '') {
@@ -498,10 +644,12 @@
     }
 
     _filtered() {
-      if (!this.data) return { pinned: [], main: [], deepOnly: [], totalLive: 0, terms: [] };
+      if (!this.data) return { pinned: [], main: [], deepOnly: [], totalLive: 0, totalLiveAllPeople: 0, terms: [], who: 'all' };
       const parsed = parseQuery(this.query);
       const { filters } = parsed;
-      const items = [...(this.data.items || []), ...(this.includeUnlisted ? (this.data.unlisted || []) : [])];
+      const who = this._effectiveWho();
+      const allItems = [...(this.data.items || []), ...(this.includeUnlisted ? (this.data.unlisted || []) : [])];
+      const items = who === 'all' ? allItems : allItems.filter(it => this._matchesWho(it, who));
       const byId = new Map(items.map(i => [i.id, i]));
       const now = Date.now();
       const sinceIso = this.recentDays ? new Date(now - this.recentDays * 86400e3).toISOString() : filters.after;
@@ -574,10 +722,17 @@
         }
       }
 
-      return { pinned, main, deepOnly, terms: [...parsed.terms, ...parsed.phrases], totalLive: items.filter(i => i.liveness !== 'missing').length };
+      return {
+        pinned, main, deepOnly,
+        terms: [...parsed.terms, ...parsed.phrases],
+        totalLive: items.filter(i => i.liveness !== 'missing').length,
+        totalLiveAllPeople: allItems.filter(i => i.liveness !== 'missing').length,
+        who,
+      };
     }
 
     render() {
+      this._renderWhoBar();
       this._renderFacets();
       this.renderBody();
     }
@@ -586,7 +741,10 @@
       const kindsHost = this.hostEl.querySelector('[data-ag-kinds]');
       const filtersHost = this.hostEl.querySelector('[data-ag-filters]');
       if (!kindsHost || !filtersHost) return;
-      const f = (this.data && this.data.facets) || { kinds: {}, areas: [], clusters: [], tags: [], counts: {} };
+      const who = this._effectiveWho();
+      const f = who === 'all'
+        ? ((this.data && this.data.facets) || { kinds: {}, areas: [], clusters: [], tags: [], counts: {} })
+        : computeFacetsForItems(((this.data && this.data.items) || []).filter(it => this._matchesWho(it, who)));
       const counts = f.counts || {};
 
       const kindChips = [`<button type="button" class="ag-chip${!this.kind ? ' on' : ''}" data-k="">All <span class="ag-n">${counts.live || 0}</span></button>`];
@@ -662,7 +820,7 @@
         return;
       }
 
-      const { pinned, main, deepOnly, terms } = this._filtered();
+      const { pinned, main, deepOnly, terms, totalLiveAllPeople, who } = this._filtered();
       const allOrdered = [...pinned, ...main, ...deepOnly.map(x => x.it)];
       this.visibleItems = allOrdered;
       if (!allOrdered.some(i => i.id === this.selectedId)) {
@@ -671,10 +829,26 @@
 
       const wrapCls = this.density === 'list' ? 'ag-list' : 'ag-grid';
       const showProject = this.allProjects;
+      const showOwner = who !== 'mine' && this._otherPeople().length > 0;
+      const renderCard = (it, deepSnippet = '') => cardHtml(it, {
+        selected: it.id === this.selectedId,
+        showProject,
+        showOwner,
+        isMine: itemIsMine(it, this.data),
+        terms,
+        deepSnippet,
+      });
 
       if (!allOrdered.length) {
         const hasAnyFilter = !!(this.query || this.kind || this.area || this.tag || this.onlyPinned || this.onlyPublished || this.recentDays || this.hidePlans);
-        body.innerHTML = `<div class="ag-empty">${hasAnyFilter ? 'No artifacts match these filters. <button type="button" class="ghost" data-ag-reset>Clear filters</button>' : 'No artifacts in this project yet. When an agent makes a page, plot, video, slides, or document, it appears here.'}</div>`;
+        if (hasAnyFilter) {
+          body.innerHTML = `<div class="ag-empty">No artifacts match these filters. <button type="button" class="ghost" data-ag-reset>Clear filters</button>${who !== 'all' && totalLiveAllPeople > 0 ? ` <button type="button" class="ghost" data-ag-who="all">Show everyone\u2019s</button>` : ''}</div>`;
+        } else if (who !== 'all' && totalLiveAllPeople > 0) {
+          const scopeLabel = !this.allProjects && this.project ? ` in ${esc(this.project)}` : '';
+          body.innerHTML = `<div class="ag-empty">No artifacts of ${who === 'mine' ? 'yours' : 'theirs'}${scopeLabel} yet (${totalLiveAllPeople} shared here). <button type="button" class="ghost" data-ag-who="all">Show everyone\u2019s (${totalLiveAllPeople})</button></div>`;
+        } else {
+          body.innerHTML = `<div class="ag-empty">No artifacts in this project yet. When an agent makes a page, plot, video, slides, or document, it appears here.</div>`;
+        }
         if (status) status.textContent = '0 artifacts';
         return;
       }
@@ -685,7 +859,7 @@
         const totalPages = Math.max(1, Math.ceil(allOrdered.length / perPage));
         this.einkPage = Math.max(0, Math.min(totalPages - 1, this.einkPage));
         const slice = allOrdered.slice(this.einkPage * perPage, (this.einkPage + 1) * perPage);
-        body.innerHTML = `<div class="${wrapCls}">${slice.map(it => cardHtml(it, { selected: it.id === this.selectedId, showProject, terms, deepSnippet: (this.deepHits.get(it.id) || {}).snippet || '' })).join('')}</div>` +
+        body.innerHTML = `<div class="${wrapCls}">${slice.map(it => renderCard(it, (this.deepHits.get(it.id) || {}).snippet || '')).join('')}</div>` +
           (totalPages > 1 ? `<div class="ag-pager"><button type="button" data-ag-page="${this.einkPage - 1}"${this.einkPage <= 0 ? ' disabled' : ''}>‹ Previous</button><span>Page ${this.einkPage + 1} of ${totalPages}</span><button type="button" data-ag-page="${this.einkPage + 1}"${this.einkPage >= totalPages - 1 ? ' disabled' : ''}>Next ›</button></div>` : '');
         if (status) status.textContent = `${allOrdered.length} artifact${allOrdered.length === 1 ? '' : 's'} · page ${this.einkPage + 1}/${totalPages}`;
         this._observeThumbs();
@@ -695,7 +869,7 @@
       const chunks = [];
       if (pinned.length) {
         chunks.push(`<div class="ag-sec-head"><span>★ Pinned for calls</span><span class="ag-sec-meta">${pinned.length}</span></div>`);
-        chunks.push(`<div class="${wrapCls}">${pinned.map(it => cardHtml(it, { selected: it.id === this.selectedId, showProject, terms, deepSnippet: (this.deepHits.get(it.id) || {}).snippet || '' })).join('')}</div>`);
+        chunks.push(`<div class="${wrapCls}">${pinned.map(it => renderCard(it, (this.deepHits.get(it.id) || {}).snippet || '')).join('')}</div>`);
       }
 
       if (main.length) {
@@ -714,17 +888,17 @@
           }
           for (const [label, list] of groups.entries()) {
             chunks.push(`<div class="ag-sec-head"><span>${esc(label)}</span><span class="ag-sec-meta">${list.length}</span></div>`);
-            chunks.push(`<div class="${wrapCls}">${list.map(it => cardHtml(it, { selected: it.id === this.selectedId, showProject, terms, deepSnippet: (this.deepHits.get(it.id) || {}).snippet || '' })).join('')}</div>`);
+            chunks.push(`<div class="${wrapCls}">${list.map(it => renderCard(it, (this.deepHits.get(it.id) || {}).snippet || '')).join('')}</div>`);
           }
         } else {
           if (pinned.length) chunks.push(`<div class="ag-sec-head"><span>Recent</span><span class="ag-sec-meta">${main.length}</span></div>`);
-          chunks.push(`<div class="${wrapCls}">${main.map(it => cardHtml(it, { selected: it.id === this.selectedId, showProject, terms, deepSnippet: (this.deepHits.get(it.id) || {}).snippet || '' })).join('')}</div>`);
+          chunks.push(`<div class="${wrapCls}">${main.map(it => renderCard(it, (this.deepHits.get(it.id) || {}).snippet || '')).join('')}</div>`);
         }
       }
 
       if (deepOnly.length) {
         chunks.push(`<div class="ag-sec-head"><span>Matched in content &amp; meaning</span><span class="ag-sec-meta">${deepOnly.length}${this.data.semantic ? ' · FTS5 + semantic' : ' · FTS5'}</span></div>`);
-        chunks.push(`<div class="${wrapCls}">${deepOnly.map(({ it, hit }) => cardHtml(it, { selected: it.id === this.selectedId, showProject, terms, deepSnippet: hit.snippet || '' })).join('')}</div>`);
+        chunks.push(`<div class="${wrapCls}">${deepOnly.map(({ it, hit }) => renderCard(it, hit.snippet || '')).join('')}</div>`);
       }
 
       body.innerHTML = chunks.join('');
@@ -910,6 +1084,15 @@
           if (!this.project) this.allProjects = true;
           this.area = ''; this.tag = ''; this.einkPage = 0; this.deepHits.clear(); this.data = null;
           this.load();
+          return;
+        }
+
+        const whoBtn = e.target.closest('[data-ag-who]');
+        if (whoBtn) {
+          this.who = whoBtn.dataset.agWho || 'mine';
+          saveAgWho(this.who);
+          this.einkPage = 0;
+          this.render();
           return;
         }
 

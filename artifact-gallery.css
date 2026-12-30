@@ -124,6 +124,36 @@
 }
 .ag-scope-all.on { background: var(--surface-2); color: var(--text); font-weight: 600; }
 
+.ag-who {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg);
+  padding: 2px;
+  gap: 2px;
+}
+.ag-who[hidden] { display: none; }
+.ag-who-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--fs-meta);
+  padding: 3px 9px;
+  min-height: 26px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ag-who-btn:hover { color: var(--text); }
+.ag-who-btn.on, .ag-who-btn[aria-pressed="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+}
+.ag-who-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .ag-search-box {
   flex: 1 1 240px;
   min-width: 160px;
@@ -955,6 +985,7 @@ body.ag-present .ag-page {
   .ag-card-acts { opacity: 1; }
   .ag-foot { display: none; }
   .ag-chip, .ag-icon-btn, .ag-stage-btn { min-height: 38px; }
+  .ag-who-btn { min-height: 34px; }
   .ag-search-input { min-height: 40px; }
 }
 @media (pointer: coarse) {
@@ -971,11 +1002,14 @@ body.ag-present .ag-page {
 :root[data-theme-mode="binary"] .ag-card,
 :root[data-theme-mode="binary"] .ag-chip,
 :root[data-theme-mode="binary"] .ag-pill,
+:root[data-theme-mode="binary"] .ag-who,
 :root[data-theme-mode="binary"] .ag-stage-btn {
   border-color: var(--text);
   transition: none;
 }
 :root[data-theme-mode="binary"] .ag-chip.on,
+:root[data-theme-mode="binary"] .ag-who-btn.on,
+:root[data-theme-mode="binary"] .ag-who-btn[aria-pressed="true"],
 :root[data-theme-mode="binary"] .ag-stage-btn.primary {
   background: var(--text);
   color: var(--bg);

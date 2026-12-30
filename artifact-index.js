@@ -451,6 +451,8 @@ class ArtifactIndex {
     const isShadowed = this.deps.isShadowed || (() => false);
     const getProjectName = this.deps.getProjectName || ((e) => e.v2Project || '');
     const accountOfKey = this.deps.accountOfKey || (() => 'owner');
+    const accountOfPath = typeof this.deps.accountOfPath === 'function' ? this.deps.accountOfPath : null;
+    const accountOfUserId = typeof this.deps.accountOfUserId === 'function' ? this.deps.accountOfUserId : null;
 
     // Pass 1: collect all declared file directories so we can collapse dir/index.html & dir/deck.json into dir.
     const declaredDirs = new Set();
@@ -461,15 +463,16 @@ class ArtifactIndex {
       const project = getProjectName(entry, key) || '';
       const convTitle = String(entry.timelineTitle || entry.title || 'conversation').replace(/\s+/g, ' ').slice(0, 100);
       const acct = accountOfKey(key, entry) || 'owner';
+      const cwdAcct = entry.cwd && accountOfPath ? accountOfPath(movedFolder(entry.cwd)) : 'owner';
       for (const a of entry.artifacts) {
         if (!a) continue;
         if (!a.widget && a.path) {
           const moved = movedFolder(a.path);
           const np = normPath(moved);
           if (!path.extname(np) || a.type === 'slides' || a.type === 'folder') declaredDirs.add(np);
-          rawItems.push({ a, key, entry, project, convTitle, acct, movedPath: np });
+          rawItems.push({ a, key, entry, project, convTitle, acct, cwdAcct, movedPath: np });
         } else if (a.widget) {
-          rawItems.push({ a, key, entry, project, convTitle, acct, movedPath: '' });
+          rawItems.push({ a, key, entry, project, convTitle, acct, cwdAcct, movedPath: '' });
         }
       }
     }
@@ -477,19 +480,20 @@ class ArtifactIndex {
     // Pass 2: deduplicate into canonical artifacts map.
     const byId = new Map();
     for (const item of rawItems) {
-      const { a, key, entry, project, convTitle, acct } = item;
+      const { a, key, entry, project, convTitle, acct, cwdAcct } = item;
       const ts = typeof a.ts === 'number' ? new Date(a.ts).toISOString() : String(a.ts || entry.lastTs || entry.firstTs || '');
       if (a.widget) {
         const wKey = normTitleKey(a.title);
         const id = 'w_' + shaId(`${key}|${wKey}`);
         const ver = { call: a.call || '', eid: a.eid || '', ts };
+        const widgetAcct = (acct && acct !== 'owner') ? acct : (cwdAcct || 'owner');
         const cur = byId.get(id);
         if (!cur) {
           byId.set(id, {
             id, isWidget: true, path: '', declaredType: 'widget',
             project, rawTitle: String(a.title || 'Widget').slice(0, 140),
             convKey: key, convTitle, widgetCall: a.call || '', widgetEid: a.eid || '',
-            firstTs: ts, updatedTs: ts, sourceAccount: acct,
+            firstTs: ts, updatedTs: ts, sourceAccount: widgetAcct,
             isPlan: false, promotedBy: '',
             convs: [{ key, title: convTitle, ts, call: a.call || '', eid: a.eid || '', agent: entry.v2Agent || String(entry.source || '').split('@')[0] }],
             versions: [ver],
@@ -500,6 +504,7 @@ class ArtifactIndex {
             cur.updatedTs = ts;
             cur.widgetCall = a.call || cur.widgetCall;
             cur.widgetEid = a.eid || cur.widgetEid;
+            cur.sourceAccount = widgetAcct;
             if (a.title) cur.rawTitle = String(a.title).slice(0, 140);
           }
           if (ts && (!cur.firstTs || ts < cur.firstTs)) cur.firstTs = ts;
@@ -514,6 +519,8 @@ class ArtifactIndex {
         canonical = path.dirname(canonical);
       }
       const id = 'f_' + shaId(canonical);
+      const pathAcct = canonical && accountOfPath ? accountOfPath(canonical) : 'owner';
+      const itemAcct = (acct && acct !== 'owner') ? acct : ((pathAcct && pathAcct !== 'owner') ? pathAcct : (cwdAcct || 'owner'));
       const isGenericTitle = !a.title || GENERIC_FILENAMES.has(String(a.title).trim().toLowerCase());
       const convRef = {
         key, title: convTitle, ts, call: a.call || '', eid: a.eid || '',
@@ -525,7 +532,7 @@ class ArtifactIndex {
           id, isWidget: false, path: canonical, declaredType: a.type || 'auto',
           project, rawTitle: String(a.title || '').slice(0, 140),
           convKey: key, convTitle, widgetCall: a.call || '', widgetEid: a.eid || '',
-          firstTs: String(a.first || ts), updatedTs: ts, sourceAccount: acct,
+          firstTs: String(a.first || ts), updatedTs: ts, sourceAccount: itemAcct,
           isPlan: isPlanArtifact(canonical, a.title, a.requestFeedback), promotedBy: '',
           convs: [convRef], versions: [],
         });
@@ -541,6 +548,7 @@ class ArtifactIndex {
           cur.convTitle = convTitle;
           cur.widgetCall = a.call || cur.widgetCall;
           cur.widgetEid = a.eid || cur.widgetEid;
+          cur.sourceAccount = itemAcct;
           if (project) cur.project = project;
           if (!isGenericTitle) cur.rawTitle = String(a.title).slice(0, 140);
         } else if (GENERIC_FILENAMES.has(cur.rawTitle.toLowerCase()) && !isGenericTitle) {
@@ -553,6 +561,7 @@ class ArtifactIndex {
 
     // Pass 3: include user-promoted files (from Files/Made).
     for (const [uid, bucket] of Object.entries(this.meta.users || {})) {
+      const uAcct = accountOfUserId ? accountOfUserId(uid) : 'owner';
       for (const p of (bucket && bucket.promoted) || []) {
         if (!p || !p.path) continue;
         const canonical = normPath(movedFolder(p.path));
@@ -561,11 +570,13 @@ class ArtifactIndex {
           byId.get(id).promotedBy = byId.get(id).promotedBy || uid;
           continue;
         }
+        const pAcct = accountOfPath ? accountOfPath(canonical) : 'owner';
+        const promotedAcct = (uAcct && uAcct !== 'owner') ? uAcct : (pAcct || 'owner');
         byId.set(id, {
           id, isWidget: false, path: canonical, declaredType: 'auto',
           project: p.project || '', rawTitle: p.title || path.basename(canonical),
           convKey: '', convTitle: 'Pinned from Files', widgetCall: '', widgetEid: '',
-          firstTs: p.addedAt || '', updatedTs: p.addedAt || '', sourceAccount: 'owner',
+          firstTs: p.addedAt || '', updatedTs: p.addedAt || '', sourceAccount: promotedAcct,
           isPlan: false, promotedBy: uid, convs: [], versions: [],
         });
       }
@@ -697,7 +708,8 @@ class ArtifactIndex {
           || prev.project !== it.project || prev.area !== area || prev.rel_folder !== relFolder
           || prev.liveness !== liveness || prev.updated_ts !== it.updatedTs
           || prev.conv_count !== Math.max(1, it.convs.length) || prev.version_count !== versionCount
-          || prev.content_sig !== contentSig || prev.meta_json !== metaJson;
+          || prev.content_sig !== contentSig || prev.meta_json !== metaJson
+          || prev.source_account !== it.sourceAccount || prev.promoted_by !== it.promotedBy;
 
         if (!changed) continue;
 
@@ -956,6 +968,7 @@ class ArtifactIndex {
       openCount: Number(uMeta.openCount) || 0,
       lastOpenedAt: Number(uMeta.lastOpenedAt) || 0,
       promoted: !!row.promoted_by,
+      promotedBy: row.promoted_by || '',
       thumbHash,
       thumbMime,
       hasSprite: !!row.has_sprite,
