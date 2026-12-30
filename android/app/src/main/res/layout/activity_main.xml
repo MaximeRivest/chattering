@@ -52,7 +52,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:paddingBottom="16dp"
-                android:text="Connect to one Chattering server by its address: its Tailscale address works at home and away (the app turns Tailscale on when needed), a home-network address only at home."
+                android:text="Connect to a company Chattering Hub (HTTPS with SSO/OIDC) or a personal server by its Tailscale or home-network address."
                 android:textColor="#000000"
                 android:textSize="16sp" />
 
@@ -68,7 +68,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="12dp"
-                android:hint="http://100.x.y.z:7433"
+                android:hint="https://acme.rockfrog.team or http://100.x.y.z:7433"
                 android:inputType="textUri"
                 android:textColor="#000000"
                 android:textColorHint="#666666" />
@@ -76,7 +76,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="token"
+                android:text="token (optional — leave blank for company SSO / OIDC)"
                 android:textColor="#000000"
                 android:textSize="14sp" />
 
@@ -85,7 +85,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="16dp"
-                android:hint="from ~/.cache/chattering/lan-token"
+                android:hint="leave blank for SSO, or paste lan-token"
                 android:inputType="textVisiblePassword|textNoSuggestions"
                 android:textColor="#000000"
                 android:textColorHint="#666666" />

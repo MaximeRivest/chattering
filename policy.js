@@ -49,6 +49,8 @@ const ROUTES = {
   // and Zero-DNS Rockfrog Team Relay (/api/team/relay, /api/team/relay/claim, /api/team/relay/disconnect; design/129).
   '/api/team': 'owner',
   '/api/team/*': 'owner',
+  // Unified Team & Personal Mobile QR + Desktop Companion onboarding (design/133): any non-guest member.
+  'GET /api/team/mobile-qr': 'member',
   // Rockfrog Stateless One-Click OAuth Broker client routes (design/130): owner/admin only.
   'GET /api/team/connectors/oauth/providers': 'owner',
   'POST /api/team/connectors/oauth/start': 'owner',
@@ -683,6 +685,7 @@ const ACCOUNT_ROUTES = {
   'GET /api/ai-services': 'index',
   '/api/team': 'index',
   '/api/team/*': 'index',
+  'GET /api/team/mobile-qr': 'index',
   'GET /api/ai-gateway/my-standing': 'index',
   '/api/tool-credentials': 'index',
   '/api/tool-credentials/*': 'index',

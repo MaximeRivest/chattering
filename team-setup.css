@@ -181,6 +181,91 @@
   font-weight: 600;
 }
 
+/* Unified Phone & Laptop QR Onboarding card (design/133) */
+.tsw-qr-grid {
+  display: grid;
+  grid-template-columns: minmax(170px, 210px) 1fr;
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 640px) {
+  .tsw-qr-grid { grid-template-columns: 1fr; }
+}
+.tsw-qr-col {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  text-align: center;
+}
+.tsw-qr-frame {
+  width: 176px;
+  height: 176px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm, 6px);
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.tsw-qr-frame svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.tsw-qr-loading {
+  color: #444;
+  font-size: 12px;
+}
+.tsw-qr-caption {
+  display: grid;
+  gap: 2px;
+  font-size: 12px;
+  word-break: break-all;
+}
+.tsw-qr-info {
+  display: grid;
+  gap: 12px;
+}
+.tsw-qr-block {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm, 6px);
+  background: var(--bg);
+}
+.tsw-qr-block h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+.tsw-qr-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tsw-qr-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+.tsw-qr-pwa {
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.45;
+}
+.tsw-qr-pwa ol {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+  color: var(--text-dim);
+}
+
 .tsw-actions {
   display: flex;
   align-items: center;
@@ -352,5 +437,21 @@
 }
 :root[data-theme="eink"] .tsw-relay-url,
 :root[data-theme-mode="binary"] .tsw-relay-url {
+  color: var(--text);
+}
+:root[data-theme="eink"] .tsw-qr-frame,
+:root[data-theme-mode="binary"] .tsw-qr-frame {
+  background: #ffffff;
+  border: 2px solid #000000;
+}
+:root[data-theme="eink"] .tsw-qr-block,
+:root[data-theme-mode="binary"] .tsw-qr-block {
+  background: var(--bg);
+  border: 1.5px solid var(--text);
+}
+:root[data-theme="eink"] .tsw-qr-hint,
+:root[data-theme-mode="binary"] .tsw-qr-hint,
+:root[data-theme="eink"] .tsw-qr-pwa ol,
+:root[data-theme-mode="binary"] .tsw-qr-pwa ol {
   color: var(--text);
 }

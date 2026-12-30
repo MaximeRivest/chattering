@@ -1,0 +1,1316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="companion-token" content="__COMPANION_TOKEN__">
+<title>Chattering Desktop Companion</title>
+<style>
+  /* Chattering design tokens — Light, Dark, and Binary E-Ink (design/133) */
+  :root {
+    --bg: #101412;
+    --surface-1: #171c19;
+    --surface-2: #1f2521;
+    --border: #343c36;
+    --border-strong: #4d564f;
+    --text: #dce3dd;
+    --text-dim: #98a29a;
+    --accent-strong: #7dd492;
+    --accent-ink: #0a130c;
+    --success: #7dd492;
+    --warn: #d3ba54;
+    --danger: #f79d94;
+    --r: 8px;
+    --r-sm: 5px;
+    --r-pill: 999px;
+    --font: system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    color-scheme: dark;
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]):not([data-theme="eink"]) {
+      --bg: #f3f5f1;
+      --surface-1: #fbfcfa;
+      --surface-2: #eceee9;
+      --border: #dce2db;
+      --border-strong: #b7beb6;
+      --text: #101412;
+      --text-dim: #4f5751;
+      --accent-strong: #2f6c42;
+      --accent-ink: #ffffff;
+      --success: #1d7d3e;
+      --warn: #85650f;
+      --danger: #a4443a;
+      --shadow: 0 1px 2px rgba(16, 20, 18, 0.05);
+      color-scheme: light;
+    }
+  }
+
+  :root[data-theme="light"] {
+    --bg: #f3f5f1;
+    --surface-1: #fbfcfa;
+    --surface-2: #eceee9;
+    --border: #dce2db;
+    --border-strong: #b7beb6;
+    --text: #101412;
+    --text-dim: #4f5751;
+    --accent-strong: #2f6c42;
+    --accent-ink: #ffffff;
+    --success: #1d7d3e;
+    --warn: #85650f;
+    --danger: #a4443a;
+    --shadow: 0 1px 2px rgba(16, 20, 18, 0.05);
+    color-scheme: light;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
+
+  :root[data-theme="eink"],
+  :root[data-theme-mode="binary"] {
+    --bg: #ffffff;
+    --surface-1: #ffffff;
+    --surface-2: #ffffff;
+    --border: #000000;
+    --border-strong: #000000;
+    --text: #000000;
+    --text-dim: #000000;
+    --accent-strong: #000000;
+    --accent-ink: #ffffff;
+    --success: #000000;
+    --warn: #000000;
+    --danger: #000000;
+    --r: 0px;
+    --r-sm: 0px;
+    --r-pill: 0px;
+    --shadow: none;
+    color-scheme: light;
+  }
+
+  :root[data-theme="eink"] *,
+  :root[data-theme-mode="binary"] * {
+    animation: none !important;
+    transition: none !important;
+    box-shadow: none !important;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  .shell {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 20px 16px 48px;
+    display: grid;
+    gap: 16px;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 4px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand-mark {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--accent-strong);
+    display: inline-block;
+    flex: 0 0 auto;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand small {
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .theme-group {
+    display: inline-flex;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    overflow: hidden;
+    background: var(--surface-1);
+  }
+  .theme-group button {
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+    padding: 4px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .theme-group button + button {
+    border-left: 1px solid var(--border);
+  }
+  .theme-group button.on {
+    background: var(--accent-strong);
+    color: var(--accent-ink);
+    font-weight: 650;
+  }
+
+  .card {
+    background: var(--surface-1);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r);
+    padding: 16px 18px;
+    display: grid;
+    gap: 14px;
+    box-shadow: var(--shadow);
+  }
+  :root[data-theme="eink"] .card,
+  :root[data-theme-mode="binary"] .card {
+    border-width: 2px;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .card-head h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .card-head p {
+    margin: 2px 0 0;
+    color: var(--text-dim);
+    font-size: 12.5px;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+  }
+  .pill.ok { color: var(--text); border-color: var(--success); }
+  .pill.ok::before { background: var(--success); }
+  .pill.warn { color: var(--text); border-color: var(--warn); }
+  .pill.warn::before { background: var(--warn); }
+  .pill.danger { color: var(--danger); border-color: var(--danger); }
+  .pill.danger::before { background: var(--danger); }
+  :root[data-theme="eink"] .pill,
+  :root[data-theme-mode="binary"] .pill {
+    border: 1.5px solid #000;
+    background: #fff;
+    color: #000;
+  }
+  :root[data-theme="eink"] .pill.warn::before,
+  :root[data-theme="eink"] .pill.danger::before,
+  :root[data-theme-mode="binary"] .pill.warn::before,
+  :root[data-theme-mode="binary"] .pill.danger::before {
+    background: #fff;
+    border: 1.5px solid #000;
+  }
+
+  .field {
+    display: grid;
+    gap: 5px;
+  }
+  .field label {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--text);
+  }
+  .field small {
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+
+  input[type="text"],
+  input[type="url"] {
+    width: 100%;
+    min-height: 36px;
+    padding: 7px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13.5px;
+  }
+  input.mono, code, pre {
+    font-family: var(--font-mono);
+  }
+  code {
+    font-size: 12px;
+    background: var(--surface-2);
+    padding: 1px 5px;
+    border-radius: 3px;
+  }
+  :root[data-theme="eink"] input[type="text"],
+  :root[data-theme="eink"] input[type="url"] {
+    border: 1.5px solid #000;
+  }
+
+  .row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .row input {
+    flex: 1 1 220px;
+  }
+
+  button, .btn-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 6px 13px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  button.primary, .btn-link.primary {
+    background: var(--accent-strong);
+    color: var(--accent-ink);
+    border-color: transparent;
+  }
+  button.danger {
+    background: transparent;
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+  button.sm {
+    min-height: 28px;
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+  button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+  :root[data-theme="eink"] button,
+  :root[data-theme="eink"] .btn-link {
+    border: 1.5px solid #000;
+  }
+  :root[data-theme="eink"] button.primary,
+  :root[data-theme="eink"] .btn-link.primary {
+    background: #000;
+    color: #fff;
+    border: 2px solid #000;
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    word-break: break-all;
+  }
+  .chip button {
+    min-height: 20px;
+    padding: 0 5px;
+    font-size: 12px;
+    border: none;
+    background: transparent;
+    color: var(--text-dim);
+  }
+
+  .radio-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+    gap: 8px;
+  }
+  .radio-card {
+    display: grid;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    cursor: pointer;
+    align-content: start;
+  }
+  .radio-card.selected {
+    border-color: var(--accent-strong);
+    box-shadow: inset 0 0 0 1px var(--accent-strong);
+  }
+  :root[data-theme="eink"] .radio-card.selected {
+    border: 2.5px solid #000;
+    box-shadow: none;
+  }
+  .radio-card-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .radio-card span {
+    font-size: 12px;
+    color: var(--text-dim);
+    line-height: 1.35;
+  }
+
+  .pair-box {
+    border: 1.5px solid var(--accent-strong);
+    border-radius: var(--r);
+    background: var(--bg);
+    padding: 16px;
+    display: grid;
+    gap: 12px;
+    text-align: center;
+  }
+  .pair-code {
+    font-family: var(--font-mono);
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    padding: 10px 14px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--surface-1);
+    user-select: all;
+  }
+  .pair-actions {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .kv-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 8px 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    font-size: 12.5px;
+  }
+  .kv-label {
+    font-size: 11px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .kv-val {
+    font-weight: 600;
+    word-break: break-word;
+  }
+
+  .folder-browser {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    padding: 10px;
+    display: grid;
+    gap: 8px;
+  }
+  .folder-list {
+    max-height: 190px;
+    overflow-y: auto;
+    display: grid;
+    gap: 4px;
+  }
+  .folder-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-1);
+    font-size: 12.5px;
+  }
+  .folder-name {
+    font-family: var(--font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .checks {
+    display: grid;
+    gap: 8px;
+  }
+  .check-item {
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    padding: 9px 11px;
+    display: grid;
+    gap: 3px;
+  }
+  .check-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .check-detail { font-size: 12px; color: var(--text-dim); }
+  .check-fix { font-size: 12px; color: var(--text); }
+
+  .notice {
+    font-size: 12.5px;
+    padding: 8px 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+  }
+  .notice.ok { border-color: var(--success); }
+  .notice.warn { border-color: var(--warn); }
+  .notice.error { border-color: var(--danger); color: var(--danger); }
+
+  details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--text-dim);
+    user-select: none;
+  }
+  pre.manifest {
+    margin: 8px 0 0;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    background: var(--bg);
+    font-size: 11.5px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .footer-note {
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>Chattering Desktop Companion</h1>
+        <small id="hostSub">Local laptop bridge &amp; meeting capture helper</small>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="topBadge" class="pill">Loading…</span>
+      <div class="theme-group" role="group" aria-label="Theme">
+        <button type="button" data-theme-choice="auto">Auto</button>
+        <button type="button" data-theme-choice="light">Light</button>
+        <button type="button" data-theme-choice="dark">Dark</button>
+        <button type="button" data-theme-choice="eink">E-Ink</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="card" id="connectionCard">
+    <div class="card-head">
+      <div>
+        <h2>Connect this laptop to your Hub</h2>
+        <p>Outbound encrypted WebSocket — zero SSH, zero open inbound ports, client-enforced folder walls.</p>
+      </div>
+    </div>
+    <div id="connectionBody">Loading status…</div>
+  </section>
+
+  <section class="card" id="meetingCard">
+    <div class="card-head">
+      <div>
+        <h2>Bot-free meeting capture readiness</h2>
+        <p>Verify local microphone, system call-audio loopback, and call detection — no meeting bot joins your calls.</p>
+      </div>
+      <button type="button" id="runDoctorBtn">Run Readiness Check</button>
+    </div>
+    <div id="meetingBody"><small style="color:var(--text-dim)">Click <b>Run Readiness Check</b> to inspect audio capture tools and permissions on this computer.</small></div>
+  </section>
+
+  <section class="card" id="autostartCard">
+    <div class="card-head">
+      <div>
+        <h2>Start on Login (optional)</h2>
+        <p>Keep this laptop connected quietly in the background after you sign in. Previewable and 1-click reversible.</p>
+      </div>
+      <span id="autostartBadge" class="pill">Checking…</span>
+    </div>
+    <div id="autostartBody">Loading…</div>
+  </section>
+
+  <p class="footer-note">Running strictly on <code>127.0.0.1</code> · Credentials stored locally with <code>0600</code> permissions · Zero external npm dependencies.</p>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  const csrfMeta = document.querySelector('meta[name="companion-token"]');
+  const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
+
+  const THEME_KEY = 'chattering.companion.theme';
+  function applyTheme(choice) {
+    const mode = ['auto', 'light', 'dark', 'eink'].includes(choice) ? choice : 'auto';
+    const root = document.documentElement;
+    if (mode === 'auto') {
+      delete root.dataset.theme;
+      delete root.dataset.themeMode;
+    } else if (mode === 'eink') {
+      root.dataset.theme = 'eink';
+      root.dataset.themeMode = 'binary';
+    } else {
+      root.dataset.theme = mode;
+      delete root.dataset.themeMode;
+    }
+    try { localStorage.setItem(THEME_KEY, mode); } catch {}
+    document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+      btn.classList.toggle('on', btn.dataset.themeChoice === mode);
+    });
+  }
+
+  let savedTheme = 'auto';
+  try { savedTheme = localStorage.getItem(THEME_KEY) || 'auto'; } catch {}
+  applyTheme(savedTheme);
+  document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+    btn.addEventListener('click', () => applyTheme(btn.dataset.themeChoice));
+  });
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  async function api(method, url, body) {
+    const headers = {};
+    if (method !== 'GET' && method !== 'HEAD') {
+      headers['X-Companion-Token'] = CSRF_TOKEN;
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+    }
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
+    return data;
+  }
+
+  const ui = {
+    status: null,
+    draftInitialized: false,
+    hubUrl: '',
+    deviceName: '',
+    folders: [],
+    maxAccess: 'ask',
+    folderInput: '',
+    browsing: false,
+    browseData: null,
+    browseError: '',
+    editingPaired: false,
+    confirmForget: false,
+    busy: false,
+    notice: null, // { cls, text }
+    doctorBusy: false,
+    doctorError: '',
+    autostartBusy: false,
+    autostartNotice: null,
+    lastViewKey: '',
+  };
+
+  function badgeMeta(badge) {
+    if (badge === 'connected') return { cls: 'ok', label: 'Connected' };
+    if (badge === 'paused') return { cls: 'warn', label: 'Paused' };
+    if (badge === 'pairing') return { cls: 'warn', label: 'Waiting for approval…' };
+    if (badge === 'connecting') return { cls: 'warn', label: 'Connecting…' };
+    if (badge === 'revoked') return { cls: 'danger', label: 'Revoked on Hub' };
+    if (badge === 'disconnected') return { cls: '', label: 'Disconnected' };
+    return { cls: '', label: 'Not paired' };
+  }
+
+  function accessOptionHtml(value, title, desc, selected) {
+    const isOn = selected === value;
+    return '<label class="radio-card' + (isOn ? ' selected' : '') + '">'
+      + '<div class="radio-card-head"><input type="radio" name="accessLevel" value="' + esc(value) + '"' + (isOn ? ' checked' : '') + '> ' + esc(title) + '</div>'
+      + '<span>' + esc(desc) + '</span>'
+      + '</label>';
+  }
+
+  function renderFolderPickerHtml() {
+    const chips = ui.folders.length
+      ? '<div class="chips">' + ui.folders.map((dir, i) =>
+          '<span class="chip"><span>' + esc(dir) + '</span><button type="button" data-remove-dir="' + i + '" title="Remove folder" aria-label="Remove folder">&times;</button></span>'
+        ).join('') + '</div>'
+      : '<div class="notice warn">No allowed folders selected — laptop mode starts fail-closed until you add at least one folder.</div>';
+
+    let browserHtml = '';
+    if (ui.browsing) {
+      const b = ui.browseData;
+      browserHtml = '<div class="folder-browser">'
+        + '<div class="row" style="justify-content:space-between">'
+        + '<code style="flex:1;word-break:break-all">' + esc(b ? b.current : 'Loading…') + '</code>'
+        + '<div class="row">'
+        + (b && b.parent ? '<button type="button" class="sm" id="browseUpBtn">Up</button>' : '')
+        + (b ? '<button type="button" class="sm primary" id="browseAddCurBtn">Add this folder</button>' : '')
+        + '<button type="button" class="sm" id="browseCloseBtn">Close</button>'
+        + '</div></div>'
+        + (ui.browseError ? '<div class="notice error">' + esc(ui.browseError) + '</div>' : '')
+        + (b && b.dirs && b.dirs.length
+          ? '<div class="folder-list">' + b.dirs.map(d =>
+              '<div class="folder-row">'
+              + '<span class="folder-name">' + esc(d.name) + (d.isGit ? ' <small>(git)</small>' : '') + '</span>'
+              + '<div class="row">'
+              + '<button type="button" class="sm" data-browse-open="' + esc(d.path) + '">Open</button>'
+              + '<button type="button" class="sm" data-browse-pick="' + esc(d.path) + '">Add</button>'
+              + '</div></div>'
+            ).join('') + '</div>'
+          : '<small style="color:var(--text-dim)">No visible subfolders here.</small>')
+        + '</div>';
+    }
+
+    return '<div class="field">'
+      + '<label>Allowed local folders</label>'
+      + chips
+      + '<div class="row">'
+      + '<input type="text" id="addFolderInput" class="mono" placeholder="~/Projects or /path/to/repo" value="' + esc(ui.folderInput) + '">'
+      + '<button type="button" id="addFolderBtn">Add</button>'
+      + '<button type="button" id="browseFolderBtn">' + (ui.browsing ? 'Hide picker' : 'Browse…') + '</button>'
+      + '</div>'
+      + browserHtml
+      + '<small>Enforced locally on your laptop before any agent runs. Paths outside these folders are always refused.</small>'
+      + '</div>';
+  }
+
+  function renderAccessRadiosHtml() {
+    return '<div class="field">'
+      + '<label>Access level cap</label>'
+      + '<div class="radio-grid">'
+      + accessOptionHtml('ask', 'Ask first (recommended)', 'Agents read files in allowed folders and ask your approval before edits or commands.', ui.maxAccess)
+      + accessOptionHtml('look', 'Read-only', 'Agents can inspect and search allowed folders, never edit files or run commands.', ui.maxAccess)
+      + accessOptionHtml('full', 'Full access', 'Agents can read, edit, and run commands inside allowed folders without pausing.', ui.maxAccess)
+      + '</div></div>';
+  }
+
+  function renderConnectionBody() {
+    const st = ui.status;
+    if (!st) return 'Loading status…';
+    const noticeHtml = ui.notice ? '<div class="notice ' + esc(ui.notice.cls || '') + '">' + esc(ui.notice.text) + '</div>' : '';
+
+    // 1. Active TV-code pairing state
+    if (st.pairing && st.pairing.state === 'waiting') {
+      const p = st.pairing;
+      return noticeHtml
+        + '<div class="pair-box">'
+        + '<div><strong>Approve this code on your Hub</strong><br><small style="color:var(--text-dim)">' + esc(p.hubUrl) + '</small></div>'
+        + '<div class="pair-code" id="pairCodeText">' + esc(p.code) + '</div>'
+        + '<div class="pair-actions">'
+        + '<a class="btn-link primary" id="openApproveLink" href="' + esc(p.approveUrl) + '" target="_blank" rel="noopener noreferrer">Open Hub to Approve</a>'
+        + '<button type="button" id="copyCodeBtn">Copy code</button>'
+        + '<button type="button" id="cancelPairBtn">Cancel</button>'
+        + '</div>'
+        + '<small style="color:var(--text-dim)">Once you click Approve on your Hub, this laptop connects automatically.</small>'
+        + '</div>';
+    }
+
+    // 2. Paired dashboard
+    if (st.paired && st.config) {
+      const cfg = st.config;
+      const ag = st.agent || {};
+      const badge = badgeMeta(st.connectionBadge);
+      const harnesses = (ag.harnesses || []).filter(h => h.available).map(h => h.agentId).join(', ') || 'detecting…';
+      const dirsList = (cfg.allowedDirs && cfg.allowedDirs.length)
+        ? cfg.allowedDirs.map(d => '<code>' + esc(d) + '</code>').join(' ')
+        : '<em>none (fail-closed)</em>';
+
+      let html = noticeHtml;
+      if (ag.lastError) {
+        html += '<div class="notice error">' + esc(ag.lastError) + '</div>';
+      }
+      html += '<div class="kv-grid">'
+        + '<div><div class="kv-label">Status</div><div class="kv-val"><span class="pill ' + esc(badge.cls) + '">' + esc(badge.label) + '</span></div></div>'
+        + '<div><div class="kv-label">Hub</div><div class="kv-val"><code>' + esc(cfg.hubUrl) + '</code></div></div>'
+        + '<div><div class="kv-label">Device</div><div class="kv-val">' + esc(cfg.name) + ' <small style="color:var(--text-dim)">(' + esc(cfg.scope) + ')</small></div></div>'
+        + '<div><div class="kv-label">Access cap</div><div class="kv-val"><code>' + esc(cfg.maxAccess) + '</code> · ' + Number(ag.activeRuns || 0) + ' active run(s)</div></div>'
+        + '<div style="grid-column:1/-1"><div class="kv-label">Allowed folders</div><div class="kv-val">' + dirsList + '</div></div>'
+        + '<div style="grid-column:1/-1"><div class="kv-label">Local harnesses</div><div class="kv-val">' + esc(harnesses) + '</div></div>'
+        + '</div>';
+
+      html += '<div class="row">';
+      if (ag.running || ag.connected) {
+        html += '<button type="button" class="primary" id="togglePauseBtn"' + (ui.busy ? ' disabled' : '') + '>' + (ag.localPaused ? 'Resume Laptop' : 'Pause Laptop') + '</button>';
+        html += '<button type="button" id="disconnectBtn"' + (ui.busy ? ' disabled' : '') + '>Disconnect</button>';
+      } else {
+        html += '<button type="button" class="primary" id="reconnectBtn"' + (ui.busy ? ' disabled' : '') + '>Connect Now</button>';
+      }
+      html += '<button type="button" id="toggleEditBtn">' + (ui.editingPaired ? 'Close folder settings' : 'Edit folders & access') + '</button>';
+      if (ui.confirmForget) {
+        html += '<button type="button" class="danger" id="confirmForgetBtn"' + (ui.busy ? ' disabled' : '') + '>Confirm Forget</button>';
+        html += '<button type="button" class="sm" id="cancelForgetBtn">Keep</button>';
+      } else {
+        html += '<button type="button" class="danger" id="forgetBtn"' + (ui.busy ? ' disabled' : '') + '>Forget Laptop</button>';
+      }
+      html += '</div>';
+
+      if (ui.editingPaired) {
+        html += '<div style="display:grid;gap:12px;padding-top:10px;border-top:1px solid var(--border)">'
+          + '<div class="field"><label for="editDeviceName">Laptop display name</label><input id="editDeviceName" type="text" value="' + esc(ui.deviceName) + '"></div>'
+          + renderFolderPickerHtml()
+          + renderAccessRadiosHtml()
+          + '<div class="row"><button type="button" class="primary" id="saveConfigBtn"' + (ui.busy ? ' disabled' : '') + '>Save &amp; Apply</button></div>'
+          + '</div>';
+      }
+      return html;
+    }
+
+    // 3. Initial zero-CLI setup form
+    return noticeHtml
+      + '<div class="field">'
+      + '<label for="hubUrlInput">Company or personal Hub URL</label>'
+      + '<input id="hubUrlInput" class="mono" type="url" placeholder="https://acme.rockfrog.team or https://chattering.yourcompany.com" autocomplete="off" spellcheck="false" value="' + esc(ui.hubUrl) + '">'
+      + '<small>Paste your Hub address or a Team Invite link — only the Hub origin is kept.</small>'
+      + '</div>'
+      + '<div class="field">'
+      + '<label for="deviceNameInput">Laptop name</label>'
+      + '<input id="deviceNameInput" type="text" placeholder="My Laptop" value="' + esc(ui.deviceName) + '">'
+      + '</div>'
+      + renderFolderPickerHtml()
+      + renderAccessRadiosHtml()
+      + '<div class="row">'
+      + '<button type="button" class="primary" id="connectLaptopBtn"' + (ui.busy ? ' disabled' : '') + '>' + (ui.busy ? 'Starting pairing…' : 'Connect Laptop') + '</button>'
+      + '</div>';
+  }
+
+  function renderMeetingDoctor() {
+    const body = document.getElementById('meetingBody');
+    const btn = document.getElementById('runDoctorBtn');
+    if (btn) btn.disabled = ui.doctorBusy;
+    if (!body) return;
+    if (ui.doctorBusy) {
+      body.innerHTML = '<div class="notice">Checking microphone, loopback audio, and call-window detection…</div>';
+      return;
+    }
+    if (ui.doctorError) {
+      body.innerHTML = '<div class="notice error">' + esc(ui.doctorError) + '</div>';
+      return;
+    }
+    const r = ui.status && ui.status.meetingsDoctor;
+    if (!r) return;
+    const iconOf = s => (s === 'ok' ? 'OK' : s === 'warn' ? 'Note' : 'Needs setup');
+    const clsOf = s => (s === 'ok' ? 'ok' : s === 'warn' ? 'warn' : 'danger');
+    const mics = (r.devices && r.devices.mics) || [];
+    const loops = (r.devices && r.devices.loopbacks) || [];
+
+    body.innerHTML = '<div class="row" style="justify-content:space-between">'
+      + '<div><strong>' + esc(r.label || r.driver) + '</strong><br><small style="color:var(--text-dim)">' + esc(r.summary || '') + '</small></div>'
+      + '<span class="pill ' + (r.ok ? 'ok' : 'danger') + '">' + (r.ok ? 'Ready' : 'Needs setup') + '</span>'
+      + '</div>'
+      + '<div class="checks" style="margin-top:10px">'
+      + (r.checks || []).map(c =>
+          '<div class="check-item">'
+          + '<div class="check-top"><span>' + esc(c.name) + '</span><span class="pill ' + clsOf(c.status) + '">' + iconOf(c.status) + '</span></div>'
+          + '<div class="check-detail">' + esc(c.detail || '') + '</div>'
+          + (c.fix ? '<div class="check-fix">Fix: ' + esc(c.fix) + '</div>' : '')
+          + '</div>'
+        ).join('')
+      + '</div>'
+      + '<div style="margin-top:10px;font-size:12px;color:var(--text-dim)">'
+      + 'Microphones: ' + (mics.length ? esc(mics.map(d => d.name).join(', ')) : 'none detected')
+      + ' · System audio: ' + (loops.length ? esc(loops.map(d => d.name).join(', ')) : 'none detected')
+      + '</div>';
+  }
+
+  function renderAutostart() {
+    const badge = document.getElementById('autostartBadge');
+    const body = document.getElementById('autostartBody');
+    const auto = ui.status && ui.status.autostart;
+    if (!badge || !body || !auto) return;
+    if (!auto.supported) {
+      badge.className = 'pill';
+      badge.textContent = 'Unsupported OS';
+      body.innerHTML = '<small style="color:var(--text-dim)">' + esc(auto.label) + '</small>';
+      return;
+    }
+    badge.className = 'pill ' + (auto.installed ? 'ok' : '');
+    badge.textContent = auto.installed ? 'Enabled' : 'Not enabled';
+    const noteHtml = ui.autostartNotice
+      ? '<div class="notice ' + esc(ui.autostartNotice.cls || '') + '" style="margin-bottom:10px">' + esc(ui.autostartNotice.text) + '</div>'
+      : '';
+    body.innerHTML = noteHtml
+      + '<div class="row" style="justify-content:space-between">'
+      + '<div><strong>' + esc(auto.label) + '</strong><br><code style="word-break:break-all">' + esc(auto.filePath) + '</code></div>'
+      + '<div class="row">'
+      + (auto.installed
+        ? '<button type="button" class="danger" id="removeAutostartBtn"' + (ui.autostartBusy ? ' disabled' : '') + '>Remove Start on Login</button>'
+        : '<button type="button" id="installAutostartBtn"' + (ui.autostartBusy ? ' disabled' : '') + '>Enable Start on Login</button>')
+      + '</div></div>'
+      + '<details style="margin-top:10px"><summary>Preview startup file (' + esc(auto.filename) + ')</summary>'
+      + '<pre class="manifest">' + esc(auto.content) + '</pre>'
+      + '<small style="color:var(--text-dim);display:block;margin-top:6px">Manual command: <code>' + esc(auto.installed ? auto.removeHint : auto.activateHint) + '</code></small>'
+      + '</details>';
+
+    const instBtn = document.getElementById('installAutostartBtn');
+    if (instBtn) {
+      instBtn.onclick = async () => {
+        ui.autostartBusy = true;
+        ui.autostartNotice = null;
+        renderAutostart();
+        try {
+          const r = await api('POST', '/api/autostart/install', { activate: true });
+          ui.status.autostart = r.autostart;
+          ui.autostartNotice = {
+            cls: 'ok',
+            text: r.autostart.activated
+              ? 'Start on Login enabled and activated.'
+              : 'Startup file written to ' + r.autostart.filePath + '.',
+          };
+        } catch (err) {
+          ui.autostartNotice = { cls: 'error', text: err.message };
+        } finally {
+          ui.autostartBusy = false;
+          renderAutostart();
+        }
+      };
+    }
+
+    const remBtn = document.getElementById('removeAutostartBtn');
+    if (remBtn) {
+      remBtn.onclick = async () => {
+        ui.autostartBusy = true;
+        ui.autostartNotice = null;
+        renderAutostart();
+        try {
+          const r = await api('POST', '/api/autostart/remove', { deactivate: true });
+          ui.status.autostart = r.autostart;
+          ui.autostartNotice = { cls: 'ok', text: 'Start on Login removed cleanly.' };
+        } catch (err) {
+          ui.autostartNotice = { cls: 'error', text: err.message };
+        } finally {
+          ui.autostartBusy = false;
+          renderAutostart();
+        }
+      };
+    }
+  }
+
+  function syncDraftFromInputs() {
+    const h = document.getElementById('hubUrlInput');
+    if (h) ui.hubUrl = h.value;
+    const dn = document.getElementById('deviceNameInput') || document.getElementById('editDeviceName');
+    if (dn) ui.deviceName = dn.value;
+    const fi = document.getElementById('addFolderInput');
+    if (fi) ui.folderInput = fi.value;
+  }
+
+  function addFolderValue(raw) {
+    const val = String(raw || '').trim();
+    if (!val) return;
+    if (!ui.folders.includes(val)) ui.folders = ui.folders.concat([val]);
+    ui.folderInput = '';
+    paintConnection(true);
+  }
+
+  async function openBrowse(dirPath) {
+    ui.browsing = true;
+    ui.browseError = '';
+    paintConnection(true);
+    try {
+      const r = await api('POST', '/api/folders/browse', { path: dirPath || '' });
+      ui.browseData = r;
+    } catch (err) {
+      ui.browseError = err.message;
+    }
+    paintConnection(true);
+  }
+
+  function bindConnectionEvents() {
+    const hubIn = document.getElementById('hubUrlInput');
+    if (hubIn) hubIn.oninput = () => { ui.hubUrl = hubIn.value; };
+    const dnIn = document.getElementById('deviceNameInput') || document.getElementById('editDeviceName');
+    if (dnIn) dnIn.oninput = () => { ui.deviceName = dnIn.value; };
+    const fiIn = document.getElementById('addFolderInput');
+    if (fiIn) {
+      fiIn.oninput = () => { ui.folderInput = fiIn.value; };
+      fiIn.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); addFolderValue(fiIn.value); } };
+    }
+    const addBtn = document.getElementById('addFolderBtn');
+    if (addBtn) addBtn.onclick = () => addFolderValue(ui.folderInput);
+
+    const browseBtn = document.getElementById('browseFolderBtn');
+    if (browseBtn) {
+      browseBtn.onclick = () => {
+        if (ui.browsing) { ui.browsing = false; paintConnection(true); }
+        else openBrowse(ui.browseData && ui.browseData.current ? ui.browseData.current : '');
+      };
+    }
+    const upBtn = document.getElementById('browseUpBtn');
+    if (upBtn && ui.browseData && ui.browseData.parent) upBtn.onclick = () => openBrowse(ui.browseData.parent);
+    const addCurBtn = document.getElementById('browseAddCurBtn');
+    if (addCurBtn && ui.browseData && ui.browseData.current) addCurBtn.onclick = () => addFolderValue(ui.browseData.current);
+    const closeBtn = document.getElementById('browseCloseBtn');
+    if (closeBtn) closeBtn.onclick = () => { ui.browsing = false; paintConnection(true); };
+
+    document.querySelectorAll('[data-browse-open]').forEach(btn => {
+      btn.onclick = () => openBrowse(btn.dataset.browseOpen);
+    });
+    document.querySelectorAll('[data-browse-pick]').forEach(btn => {
+      btn.onclick = () => addFolderValue(btn.dataset.browsePick);
+    });
+    document.querySelectorAll('[data-remove-dir]').forEach(btn => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.removeDir);
+        ui.folders = ui.folders.filter((_, i) => i !== idx);
+        paintConnection(true);
+      };
+    });
+    document.querySelectorAll('input[name="accessLevel"]').forEach(radio => {
+      radio.onchange = () => {
+        ui.maxAccess = radio.value;
+        paintConnection(true);
+      };
+    });
+
+    const connectBtn = document.getElementById('connectLaptopBtn');
+    if (connectBtn) {
+      connectBtn.onclick = async () => {
+        syncDraftFromInputs();
+        ui.busy = true;
+        ui.notice = null;
+        paintConnection(true);
+        try {
+          const r = await api('POST', '/api/pair/start', {
+            hubUrl: ui.hubUrl,
+            name: ui.deviceName,
+            allowedDirs: ui.folders,
+            maxAccess: ui.maxAccess,
+            mode: 'laptop',
+          });
+          ui.status = r.status;
+          if (r.pairing && r.pairing.strippedInviteOrPath) {
+            ui.notice = { cls: 'ok', text: 'Extracted Hub URL ' + r.pairing.hubUrl + ' from pasted link.' };
+          }
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+        } finally {
+          ui.busy = false;
+          paintConnection(true);
+          updateHeader();
+        }
+      };
+    }
+
+    const copyCodeBtn = document.getElementById('copyCodeBtn');
+    if (copyCodeBtn) {
+      copyCodeBtn.onclick = () => {
+        const code = (ui.status && ui.status.pairing && ui.status.pairing.code) || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(code).then(() => {
+            copyCodeBtn.textContent = 'Copied';
+            setTimeout(() => { copyCodeBtn.textContent = 'Copy code'; }, 1400);
+          }).catch(() => {});
+        }
+      };
+    }
+
+    const cancelPairBtn = document.getElementById('cancelPairBtn');
+    if (cancelPairBtn) {
+      cancelPairBtn.onclick = async () => {
+        try {
+          const r = await api('POST', '/api/pair/cancel', {});
+          ui.status = r.status;
+          ui.notice = { cls: '', text: 'Pairing cancelled.' };
+          paintConnection(true);
+          updateHeader();
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+          paintConnection(true);
+        }
+      };
+    }
+
+    const pauseBtn = document.getElementById('togglePauseBtn');
+    if (pauseBtn) {
+      pauseBtn.onclick = async () => {
+        const paused = Boolean(ui.status && ui.status.agent && ui.status.agent.localPaused);
+        ui.busy = true;
+        paintConnection(true);
+        try {
+          const r = await api('POST', paused ? '/api/resume' : '/api/pause', {});
+          ui.status = r.status;
+          ui.notice = { cls: 'ok', text: r.paused ? 'Laptop paused locally (new runs rejected while staying paired).' : 'Laptop resumed.' };
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+        } finally {
+          ui.busy = false;
+          paintConnection(true);
+          updateHeader();
+        }
+      };
+    }
+
+    const discBtn = document.getElementById('disconnectBtn');
+    if (discBtn) {
+      discBtn.onclick = async () => {
+        ui.busy = true;
+        paintConnection(true);
+        try {
+          const r = await api('POST', '/api/disconnect', {});
+          ui.status = r.status;
+          ui.notice = { cls: '', text: 'Disconnected (pairing credentials kept).' };
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+        } finally {
+          ui.busy = false;
+          paintConnection(true);
+          updateHeader();
+        }
+      };
+    }
+
+    const reconBtn = document.getElementById('reconnectBtn');
+    if (reconBtn) {
+      reconBtn.onclick = async () => {
+        ui.busy = true;
+        paintConnection(true);
+        try {
+          const r = await api('POST', '/api/connect', {});
+          ui.status = r.status;
+          ui.notice = { cls: 'ok', text: 'Reconnecting to Hub…' };
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+        } finally {
+          ui.busy = false;
+          paintConnection(true);
+          updateHeader();
+        }
+      };
+    }
+
+    const editBtn = document.getElementById('toggleEditBtn');
+    if (editBtn) {
+      editBtn.onclick = () => {
+        ui.editingPaired = !ui.editingPaired;
+        if (ui.editingPaired && ui.status && ui.status.config) {
+          ui.deviceName = ui.status.config.name || ui.deviceName;
+          ui.folders = (ui.status.config.allowedDirs || []).slice();
+          ui.maxAccess = ui.status.config.maxAccess || 'ask';
+        }
+        paintConnection(true);
+      };
+    }
+
+    const saveCfgBtn = document.getElementById('saveConfigBtn');
+    if (saveCfgBtn) {
+      saveCfgBtn.onclick = async () => {
+        syncDraftFromInputs();
+        ui.busy = true;
+        paintConnection(true);
+        try {
+          const r = await api('POST', '/api/config', {
+            name: ui.deviceName,
+            allowedDirs: ui.folders,
+            maxAccess: ui.maxAccess,
+          });
+          ui.status = r.status;
+          ui.editingPaired = false;
+          ui.notice = { cls: 'ok', text: 'Folder allowlist & access settings saved and applied.' };
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+        } finally {
+          ui.busy = false;
+          paintConnection(true);
+          updateHeader();
+        }
+      };
+    }
+
+    const forgetBtn = document.getElementById('forgetBtn');
+    if (forgetBtn) forgetBtn.onclick = () => { ui.confirmForget = true; paintConnection(true); };
+    const cancelForgetBtn = document.getElementById('cancelForgetBtn');
+    if (cancelForgetBtn) cancelForgetBtn.onclick = () => { ui.confirmForget = false; paintConnection(true); };
+    const confirmForgetBtn = document.getElementById('confirmForgetBtn');
+    if (confirmForgetBtn) {
+      confirmForgetBtn.onclick = async () => {
+        ui.busy = true;
+        paintConnection(true);
+        try {
+          const r = await api('POST', '/api/forget', {});
+          ui.status = r.status;
+          ui.confirmForget = false;
+          ui.editingPaired = false;
+          ui.notice = { cls: 'ok', text: 'Removed saved credentials from this laptop.' };
+        } catch (err) {
+          ui.notice = { cls: 'error', text: err.message };
+        } finally {
+          ui.busy = false;
+          paintConnection(true);
+          updateHeader();
+        }
+      };
+    }
+  }
+
+  function updateHeader() {
+    const st = ui.status;
+    if (!st) return;
+    const sub = document.getElementById('hostSub');
+    if (sub) sub.textContent = st.hostname + ' · ' + st.platform + ' · v' + st.version;
+    const badge = document.getElementById('topBadge');
+    if (badge) {
+      const m = badgeMeta(st.connectionBadge);
+      badge.className = 'pill ' + m.cls;
+      badge.textContent = m.label;
+    }
+  }
+
+  function computeViewKey(st) {
+    if (!st) return 'loading';
+    if (st.pairing && st.pairing.state === 'waiting') return 'pair:' + st.pairing.code;
+    if (st.paired && st.config) {
+      return 'paired:' + st.connectionBadge + ':' + (st.agent ? st.agent.activeRuns : 0) + ':' + ((st.agent && st.agent.localPaused) ? 1 : 0) + ':' + (st.config.maxAccess || '') + ':' + (st.config.allowedDirs || []).join('|');
+    }
+    return 'setup:' + (st.pairing ? st.pairing.state : 'idle');
+  }
+
+  function paintConnection(force) {
+    const body = document.getElementById('connectionBody');
+    if (!body) return;
+    const nextKey = computeViewKey(ui.status);
+    // Avoid clobbering focused inputs during background status polls
+    const activeTag = document.activeElement ? document.activeElement.tagName : '';
+    const userTyping = !force && (activeTag === 'INPUT' || activeTag === 'TEXTAREA') && (!ui.status || !ui.status.paired || ui.editingPaired);
+    if (!force && (userTyping || nextKey === ui.lastViewKey)) return;
+    ui.lastViewKey = nextKey;
+    body.innerHTML = renderConnectionBody();
+    bindConnectionEvents();
+  }
+
+  async function refreshStatus(forcePaint) {
+    try {
+      const st = await api('GET', '/api/status');
+      const prevPairState = ui.status && ui.status.pairing && ui.status.pairing.state;
+      ui.status = st;
+      if (!ui.draftInitialized) {
+        ui.draftInitialized = true;
+        ui.hubUrl = st.initialHubUrl || (st.config && st.config.hubUrl) || '';
+        ui.deviceName = (st.config && st.config.name) || st.hostname || '';
+        ui.folders = (st.config && st.config.allowedDirs && st.config.allowedDirs.length)
+          ? st.config.allowedDirs.slice()
+          : (st.defaultProjectsDir ? [st.defaultProjectsDir] : []);
+        ui.maxAccess = (st.config && st.config.maxAccess) || 'ask';
+      }
+      if (prevPairState === 'waiting' && st.pairing && st.pairing.state === 'enrolled') {
+        ui.notice = { cls: 'ok', text: 'Approved! Connecting your laptop to ' + (st.config ? st.config.hubUrl : st.pairing.hubUrl) + '…' };
+        forcePaint = true;
+      } else if (prevPairState === 'waiting' && st.pairing && ['denied', 'expired', 'error'].includes(st.pairing.state)) {
+        ui.notice = { cls: 'error', text: st.pairing.error || ('Pairing ' + st.pairing.state + '.') };
+        forcePaint = true;
+      }
+      updateHeader();
+      paintConnection(Boolean(forcePaint));
+      renderMeetingDoctor();
+      renderAutostart();
+    } catch {}
+  }
+
+  const docBtn = document.getElementById('runDoctorBtn');
+  if (docBtn) {
+    docBtn.onclick = async () => {
+      ui.doctorBusy = true;
+      ui.doctorError = '';
+      renderMeetingDoctor();
+      try {
+        const r = await api('POST', '/api/meetings/doctor', {});
+        if (ui.status) ui.status.meetingsDoctor = r.report;
+      } catch (err) {
+        ui.doctorError = err.message;
+      } finally {
+        ui.doctorBusy = false;
+        renderMeetingDoctor();
+      }
+    };
+  }
+
+  async function pollLoop() {
+    await refreshStatus(false);
+    const fast = ui.status && (ui.status.connectionBadge === 'pairing' || ui.status.connectionBadge === 'connecting');
+    setTimeout(pollLoop, fast ? 1500 : 5000);
+  }
+
+  refreshStatus(true).then(() => {
+    setTimeout(pollLoop, 2000);
+  });
+})();
+</script>
+</body>
+</html>

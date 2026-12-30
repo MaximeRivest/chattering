@@ -35,6 +35,9 @@
 
   let setupData = null;
   let relayData = null;
+  let mobileQrData = null;
+  let mobileQrShowApk = false;
+  let mobileQrUseNpx = false;
   let auditData = { entries: [], total: 0 };
   let auditFilters = { q: '', actionPrefix: '', ok: '', limit: 50 };
   let lastReceipt = null;
@@ -59,13 +62,20 @@
   }
 
   async function loadAll() {
-    if (!canAdmin()) return;
-    const [setupRes, relayRes] = await Promise.all([
+    const qrPromise = fetchJson('/api/team/mobile-qr').catch(e => ({ _error: e.message }));
+    if (!canAdmin()) {
+      mobileQrData = await qrPromise;
+      if (activeRoot) paintInto(activeRoot);
+      return;
+    }
+    const [setupRes, relayRes, qrRes] = await Promise.all([
       fetchJson('/api/team/setup-status').catch(e => ({ _error: e.message })),
       fetchJson('/api/team/relay').catch(e => ({ _error: e.message })),
+      qrPromise,
     ]);
     setupData = setupRes;
     relayData = relayRes && !relayRes._error ? relayRes : (setupRes && setupRes.relay) || relayRes;
+    mobileQrData = qrRes;
     await loadAudit();
     if (activeRoot) paintInto(activeRoot);
   }
@@ -240,9 +250,109 @@
     </div>`;
   }
 
+  function safeSvgMarkup(raw) {
+    const s = String(raw || '').trim();
+    return s.startsWith('<svg ') && s.endsWith('</svg>') ? s : '';
+  }
+
+  function renderMobileQrCardHtml() {
+    const fallbackOrigin = (typeof location !== 'undefined' && location.origin) || '';
+    const d = mobileQrData && !mobileQrData._error && mobileQrData.hubUrl ? mobileQrData : null;
+    if (mobileQrData && mobileQrData._error) {
+      return `<section class="tsw-card" id="tswMobileQrCard">
+        <div class="tsw-card-head">
+          <div>
+            <h3>Get Chattering on your phone &amp; laptop</h3>
+            <small>Scan once to open this Hub on iPhone or Android, or launch the zero-CLI Desktop Companion.</small>
+          </div>
+        </div>
+        <div class="tsw-status error">Could not load mobile QR details: ${esc(mobileQrData._error)}</div>
+      </section>`;
+    }
+    const hubUrl = (d && d.hubUrl) || fallbackOrigin || 'https://chattering.yourcompany.com';
+    const oidcEnabled = Boolean(d && d.oidcEnabled);
+    const oidcLabel = oidcEnabled ? (d.oidcName ? `SSO · ${d.oidcName}` : 'Company SSO (OIDC)') : 'Token / Invite sign-in';
+    const android = (d && d.android) || {};
+    const apkUrl = (d && d.androidApkUrl) || android.apkUrl || 'https://github.com/MaximeRivest/chattering/releases/download/android/Chattering-android.apk';
+    const apkVer = (d && d.androidVersion) || android.version || '';
+    const hubQrSvg = safeSvgMarkup(d && d.qrSvg);
+    const apkQrSvg = safeSvgMarkup(android.apkQrSvg);
+    const showingApkQr = Boolean(mobileQrShowApk && apkQrSvg);
+    const activeSvg = showingApkQr ? apkQrSvg : hubQrSvg;
+    const iphoneSteps = (d && d.iphonePwa && Array.isArray(d.iphonePwa.steps) && d.iphonePwa.steps.length)
+      ? d.iphonePwa.steps
+      : [
+          'Scan the QR code with your iPhone Camera to open Chattering in Safari.',
+          'Tap Share (↑) → Add to Home Screen for the full-screen Chattering app.',
+        ];
+    const comp = (d && d.companion) || {};
+    const cliCmd = comp.command || `chattering companion --hub ${hubUrl}`;
+    const npxCmd = comp.npxCommand || `npx --yes github:MaximeRivest/chattering companion --hub ${hubUrl}`;
+    const shownCmd = mobileQrUseNpx ? npxCmd : cliCmd;
+
+    return `<section class="tsw-card" id="tswMobileQrCard">
+      <div class="tsw-card-head">
+        <div>
+          <h3>Get Chattering on your phone &amp; laptop</h3>
+          <small>Scan one QR code for iPhone (Safari PWA) or Android (APK + OIDC), or launch the zero-CLI Desktop Companion.</small>
+        </div>
+        <span class="tsw-pill ${oidcEnabled ? 'ok' : ''}">${esc(oidcLabel)}</span>
+      </div>
+
+      ${d && d.isLoopback ? `<div class="tsw-status warn">Currently pointing at a local address (<code>${esc(hubUrl)}</code>). Claim a <code>*.rockfrog.team</code> address or set a Public HTTPS URL so phones on Wi‑Fi or cellular can reach this Hub.</div>` : ''}
+
+      <div class="tsw-qr-grid">
+        <div class="tsw-qr-col">
+          <div class="tsw-qr-frame" id="tswMobileQrSvg">
+            ${activeSvg || '<span class="tsw-qr-loading">Loading QR…</span>'}
+          </div>
+          <div class="tsw-qr-caption">
+            <strong>${showingApkQr ? 'Android APK Download' : 'Open Chattering Hub'}</strong>
+            <code class="tsw-mono">${esc(showingApkQr ? apkUrl : hubUrl)}</code>
+          </div>
+          ${apkQrSvg ? `<button type="button" class="tsw-btn sm" id="tswQrToggleApk">${showingApkQr ? 'Back to Hub QR' : 'Show Android APK QR'}</button>` : ''}
+        </div>
+
+        <div class="tsw-qr-info">
+          <div class="tsw-qr-block">
+            <h4>Phone (Android &amp; iPhone)</h4>
+            <div class="tsw-qr-actions">
+              <a class="tsw-btn primary" id="tswAndroidApkBtn" style="text-decoration:none;display:inline-flex;align-items:center" href="${esc(apkUrl)}" target="_blank" rel="noopener noreferrer">Download Android APK${apkVer ? ' (v' + esc(apkVer) + ')' : ''}</a>
+              <button type="button" class="tsw-btn" id="tswCopyHubUrl">Copy Hub URL</button>
+            </div>
+            <p class="tsw-qr-hint"><strong>Android:</strong> Install the APK, open Chattering, and scan this Hub QR code${oidcEnabled ? ' to sign in with ' + esc(d.oidcName || 'company SSO') : ''}.</p>
+            <div class="tsw-qr-pwa">
+              <strong>iPhone (Safari · Add to Home Screen):</strong>
+              <ol>
+                ${iphoneSteps.map(step => `<li>${esc(step)}</li>`).join('')}
+              </ol>
+            </div>
+          </div>
+
+          <div class="tsw-qr-block">
+            <h4>Laptop (Desktop Companion)</h4>
+            <p class="tsw-qr-hint">Connect local laptop folders (ask / read-only / full) or run bot-free meeting capture via a local setup UI — zero CLI flags to memorize:</p>
+            <div class="tsw-code-box">
+              <code id="tswCompanionCmd">${esc(shownCmd)}</code>
+              <button type="button" class="tsw-btn sm" id="tswCopyCompanion">Copy</button>
+              <button type="button" class="tsw-btn sm" id="tswToggleNpx">${mobileQrUseNpx ? 'Use chattering CLI' : 'Use npx'}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>`;
+  }
+
   function renderBodyHtml() {
     if (!canAdmin()) {
-      return `<h2>team</h2><p class="tsw-lead">Only the hub owner or an administrator can configure SSO, offboard members, or inspect the team audit log.</p>`;
+      return `<div class="tsw-wrap">
+        <div>
+          <h2>team</h2>
+          <p class="tsw-lead">Open your team's Chattering Hub on your phone or connect your laptop with the Desktop Companion.</p>
+        </div>
+        ${renderMobileQrCardHtml()}
+        <p class="tsw-lead">Only the hub owner or an administrator can configure SSO, offboard members, or inspect the team audit log.</p>
+      </div>`;
     }
     if (!setupData) {
       return `<h2>team</h2><p class="tsw-lead">Loading team setup status, roster, and audit log…</p>`;
@@ -299,6 +409,9 @@
 
       <!-- 2. Zero-DNS Team Address (*.rockfrog.team) -->
       ${renderRelayCardHtml()}
+
+      <!-- 2b. Unified Phone & Laptop Onboarding Card (QR + Android APK + iPhone PWA + Desktop Companion) -->
+      ${renderMobileQrCardHtml()}
 
       <!-- 3. Guided Team Setup Wizard -->
       <section class="tsw-card">
@@ -561,6 +674,49 @@
 
     const refreshBtn = q('#tswRefreshStatus');
     if (refreshBtn) refreshBtn.onclick = () => loadAll();
+
+    // Unified Phone & Laptop QR card handlers
+    const toggleApkBtn = q('#tswQrToggleApk');
+    if (toggleApkBtn) {
+      toggleApkBtn.onclick = () => {
+        mobileQrShowApk = !mobileQrShowApk;
+        paintInto(root);
+      };
+    }
+
+    const copyHubBtn = q('#tswCopyHubUrl');
+    if (copyHubBtn) {
+      copyHubBtn.onclick = () => {
+        const txt = (mobileQrData && mobileQrData.hubUrl) || (typeof location !== 'undefined' && location.origin) || '';
+        if (navigator.clipboard && navigator.clipboard.writeText && txt) {
+          navigator.clipboard.writeText(txt).then(() => {
+            copyHubBtn.textContent = 'Copied';
+            setTimeout(() => { copyHubBtn.textContent = 'Copy Hub URL'; }, 1500);
+          }).catch(() => {});
+        }
+      };
+    }
+
+    const copyCompBtn = q('#tswCopyCompanion');
+    if (copyCompBtn) {
+      copyCompBtn.onclick = () => {
+        const txt = (q('#tswCompanionCmd') && q('#tswCompanionCmd').textContent) || '';
+        if (navigator.clipboard && navigator.clipboard.writeText && txt) {
+          navigator.clipboard.writeText(txt).then(() => {
+            copyCompBtn.textContent = 'Copied';
+            setTimeout(() => { copyCompBtn.textContent = 'Copy'; }, 1500);
+          }).catch(() => {});
+        }
+      };
+    }
+
+    const toggleNpxBtn = q('#tswToggleNpx');
+    if (toggleNpxBtn) {
+      toggleNpxBtn.onclick = () => {
+        mobileQrUseNpx = !mobileQrUseNpx;
+        paintInto(root);
+      };
+    }
 
     // Zero-DNS Team Relay card handlers
     const copyRelayBtn = q('#tswCopyRelayUrl');

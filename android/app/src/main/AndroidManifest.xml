@@ -70,6 +70,20 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="chattering" android:host="pair" />
             </intent-filter>
+            <!-- Direct Company Hub onboarding deep link (chattering://hub?url=https://...)
+                 and Zero-DNS Team Relay hubs (*.rockfrog.team) (design/133). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="chattering" android:host="hub" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="*.rockfrog.team" />
+            </intent-filter>
             <!-- Share → Chattering from any app: a link, some text or a PDF
                  goes to the reading list (design/111, ShareIngest.kt). -->
             <intent-filter android:label="@string/share_to_reading">

@@ -3,6 +3,10 @@
   "version": "0.1.7",
   "androidApp": "0.3.29",
   "private": true,
+  "bin": {
+    "chattering": "./chattering",
+    "chattering-companion": "./companion/desktop-companion.js"
+  },
   "description": "Chattering, by Rockfrog: a workspace for conversations with AI agents.",
   "license": "Apache-2.0",
   "engines": {

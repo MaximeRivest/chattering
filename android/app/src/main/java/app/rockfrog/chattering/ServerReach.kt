@@ -41,12 +41,44 @@ object ServerReach {
 
     @Volatile private var lastStartMs = 0L
 
-    /** "host:port" or "http://host:port/" become "http://host:port". */
+    /**
+     * Normalizes a server address entered by hand or scanned via QR:
+     * public hostnames without a scheme default to `https://` (required for OIDC);
+     * private LAN, loopback, and tailnet hosts default to `http://`.
+     */
     fun normalizeBase(raw: String): String {
         var s = raw.trim().trimEnd('/')
         if (s.isEmpty()) return s
-        if (!s.contains("://")) s = "http://$s"
+        if (!s.contains("://")) {
+            val hostPart = s.substringBefore('/').substringBefore('?').substringBefore('#')
+            val bareHost = if (hostPart.startsWith("[")) {
+                hostPart.substringAfter("[").substringBefore("]")
+            } else {
+                hostPart.substringBefore(':')
+            }
+            val scheme = if (isPrivateHost(bareHost)) "http" else "https"
+            s = "$scheme://$s"
+        }
         return s
+    }
+
+    /**
+     * Validates a direct Company Hub URL (from a scanned Hub QR or a
+     * `chattering://hub?url=...` deep link) and returns its canonical origin
+     * (`scheme://host[:port]`), or null if malformed or plaintext HTTP to a
+     * public host.
+     */
+    fun normalizeHubOrigin(raw: String): String? {
+        val candidate = normalizeBase(raw)
+        if (candidate.isEmpty()) return null
+        val parsed = try { URL(candidate) } catch (_: Exception) { return null }
+        val proto = parsed.protocol.lowercase()
+        val host = parsed.host?.lowercase() ?: ""
+        if (host.isEmpty() || parsed.userInfo != null) return null
+        if (proto != "https" && !(proto == "http" && isPrivateHost(host))) return null
+        val port = parsed.port
+        val defaultPort = (proto == "https" && port == 443) || (proto == "http" && port == 80)
+        return if (port == -1 || defaultPort) "$proto://$host" else "$proto://$host:$port"
     }
 
     fun host(base: String): String = try { URL(base).host ?: "" } catch (_: Exception) { "" }
