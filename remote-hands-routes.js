@@ -49,6 +49,7 @@ function createRemoteHandsRoutes({
   isOwnerTier = () => false,
   isGuestUser = () => false,
   listRosterGroups = () => [],
+  onAudit = () => {},
 } = {}) {
   async function handleBeforeSignIn(req, res, u) {
     const pathname = u.pathname;
@@ -129,6 +130,22 @@ function createRemoteHandsRoutes({
           allowEveryone: body.allowEveryone,
           tags: body.tags,
         });
+        try {
+          const denied = Boolean(body.deny || body.decision === 'deny');
+          onAudit({
+            action: denied ? 'remote_node.pairing_denied' : 'remote_node.enrolled',
+            actor: identity && identity.user,
+            targetType: 'remote-node',
+            targetId: (result && result.node && result.node.id) || String(body.code || ''),
+            ok: true,
+            detail: denied ? { denied: true } : {
+              name: result && result.node && result.node.name,
+              scope: result && result.node && result.node.scope,
+              mode: result && result.node && result.node.mode,
+              groups: result && result.node && result.node.groups,
+            },
+          });
+        } catch {}
         sendJson(res, 200, result);
         return true;
       }
@@ -185,7 +202,18 @@ function createRemoteHandsRoutes({
 
         if ((!sub && method === 'DELETE') || (sub === 'revoke' && method === 'POST')) {
           const body = method === 'POST' ? await readJsonBody(req, 16 * 1024) : {};
-          const result = registry.revokeNode(identity, nodeId, { reason: (body && body.reason) || 'Revoked by user' });
+          const reason = (body && body.reason) || 'Revoked by user';
+          const result = registry.revokeNode(identity, nodeId, { reason });
+          try {
+            onAudit({
+              action: 'remote_node.revoked',
+              actor: identity && identity.user,
+              targetType: 'remote-node',
+              targetId: nodeId,
+              ok: true,
+              detail: { name: result && result.name, scope: result && result.scope, reason },
+            });
+          } catch {}
           sendJson(res, 200, result);
           return true;
         }

@@ -215,6 +215,13 @@ processesLib.warm(); // Windows: the first process listing starts now, in the ba
 const frontDoor = require('./frontdoor.js');
 const signInLimiter = authGuard.createLimiter();
 const signInLog = authGuard.createAuthLog(path.join(DATA_DIR, 'sign-ins.jsonl'));
+// Team audit log (design/124): hub-owned append-only 0600 JSONL with deep secret scrubbing.
+const auditLog = require('./audit-log.js').createAuditLog({ file: path.join(DATA_DIR, 'audit-log.jsonl') });
+function recordAuditEvent(entry = {}) {
+  const store = typeof requestContext !== 'undefined' ? requestContext.getStore() : null;
+  const ip = entry.ip !== undefined ? entry.ip : (store && store.req ? authGuard.clientAddress(store.req) : '');
+  return auditLog.record({ ...entry, ip });
+}
 function requestIp(req) {
   return String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
 }
@@ -249,6 +256,7 @@ const isConsoleRequest = req => isLocalRequest(req) && !!req.identity && req.ide
 // machines land on a secure page where copy, microphone and offline mode
 // work, instead of the bare http LAN address.
 const PUBLIC_URL = String(process.env.CHATTERING_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+const effectivePublicUrl = () => PUBLIC_URL || (typeof appSettings !== 'undefined' && appSettings && appSettings.publicUrl) || '';
 // The preview origin (design/67): artifacts run here, never on the app's
 // address. Its own port on this machine; a Tailscale Serve port for the
 // tailnet; a TLS port beside the LAN one.
@@ -376,7 +384,8 @@ const ssoConfigured = () => !!(appSettings && appSettings.sso && appSettings.sso
 // Where the provider sends people back: the public address when there is
 // one (what the provider has registered), else the name this request used.
 function ssoRedirectUri(req) {
-  if (PUBLIC_URL) return PUBLIC_URL + '/auth/sso/callback';
+  const pub = effectivePublicUrl();
+  if (pub) return pub + '/auth/sso/callback';
   const proto = req.socket.encrypted || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ? 'https' : 'http';
   return proto + '://' + req.headers.host + '/auth/sso/callback';
 }
@@ -4083,6 +4092,7 @@ const aiServicesRoutes = require('./ai-services-routes.js').createAiServicesRout
     if (searchIdx) searchIdx.semanticResetSync();
     if (semanticEnabled()) scheduleSemanticSync(500);
   },
+  onAudit: ev => recordAuditEvent(ev),
   sendJson: json,
 });
 
@@ -11254,7 +11264,7 @@ function recordGuestUsage(u) {
 // The kill switch: stop every process a guest has running here, and take
 // their proxy grant away so a run already in flight loses its keys.
 const guestChildren = new Set(); // non-Pi children (exec, cells) per guest
-function stopGuestProcesses(userId) {
+function stopGuestProcesses(userId, { skipV2 = false, skipRemoteNodes = false } = {}) {
   let stopped = 0;
   for (const p of allProjectNames()) { const meta = projectMetaFor(p); if (meta && meta.cwd) stopped += pisdk.stopWalls('guest:' + userId + ':' + meta.cwd); }
   const token = guestProxyTokens.get(userId);
@@ -11274,10 +11284,10 @@ function stopGuestProcesses(userId) {
   // Their agents' own programs (design/91), and the hold on their files.
   if (liveTerminalsLib) stopped += liveTerminalsLib.stopUser(userId);
   // Chattering v2 pools, active runs, delegations, GoalManager loops, and WS clients.
-  if (v2BridgeInstance && typeof v2BridgeInstance.stopUser === 'function') {
+  if (!skipV2 && v2BridgeInstance && typeof v2BridgeInstance.stopUser === 'function') {
     v2BridgeInstance.stopUser(userId, own || null).catch(() => {});
   }
-  if (remoteHandsRegistryInstance) {
+  if (!skipRemoteNodes && remoteHandsRegistryInstance) {
     try { stopped += remoteHandsRegistryInstance.revokeAllForUser(userId, 'User access removed'); } catch {}
   }
   return stopped;
@@ -11465,7 +11475,7 @@ function mirrorInfoFor(key) {
   return { peer: m.peer, peerName: peer ? peer.name : 'another machine', originKey: m.originKey, host: m.host || (peer ? peer.name : null), projectId: m.projectId };
 }
 // Where an invite link points: the public https name when there is one.
-function inviteBaseUrl() { return PUBLIC_URL || (lanAddresses()[0] ? `http://${lanAddresses()[0]}:${PORT}` : `http://localhost:${PORT}`); }
+function inviteBaseUrl() { return effectivePublicUrl() || (lanAddresses()[0] ? `http://${lanAddresses()[0]}:${PORT}` : `http://localhost:${PORT}`); }
 function projectInviteLink(secret) { return inviteBaseUrl() + '/?invite=' + encodeURIComponent(secret); }
 // Write the grants an invite promised, once its person exists.
 function applyInviteGrants(invite, user) {
@@ -11582,7 +11592,7 @@ function composeCoauthorsOf(keyOrName, who) {
 }
 // An invite link: this install's best address plus the person's secret.
 function inviteLinkFor(secret) {
-  const base = PUBLIC_URL || (lanAddresses()[0] ? `http://${lanAddresses()[0]}:${PORT}` : `http://127.0.0.1:${PORT}`);
+  const base = effectivePublicUrl() || (lanAddresses()[0] ? `http://${lanAddresses()[0]}:${PORT}` : `http://127.0.0.1:${PORT}`);
   return base + '/?token=' + encodeURIComponent(secret);
 }
 // Presence goes to each live browser filtered by what that person may see:
@@ -11997,7 +12007,7 @@ let doorsCache = { at: 0, value: null };
 async function doorsResponse() {
   if (Date.now() - doorsCache.at < 5000 && doorsCache.value) return doorsCache.value;
   const state = await frontDoor.doorState({ exec: (f, a) => execText(f, a, { timeout: 8000 }), port: PORT });
-  const value = { ...state, wanted: !!appSettings.publicDoor, hasApiKey: !!appSettings.tailscaleApiKey, publicUrl: PUBLIC_URL || '' };
+  const value = { ...state, wanted: !!appSettings.publicDoor, hasApiKey: !!appSettings.tailscaleApiKey, publicUrl: effectivePublicUrl() };
   doorsCache = { at: Date.now(), value };
   return value;
 }
@@ -12012,7 +12022,7 @@ function settingsResponse(identity = ownerIdentity()) {
     // What this person has spent this month against their limit (design/72).
     budget: identity && identity.user ? budgetStatus(identity.user) : null,
     // The address company sign-in returns to, to register at the provider.
-    ssoRedirectUri: PUBLIC_URL ? PUBLIC_URL + '/auth/sso/callback' : null,
+    ssoRedirectUri: effectivePublicUrl() ? effectivePublicUrl() + '/auth/sso/callback' : null,
     me: usersLib.publicUser(identity.user),
     tier: identity.tier,
     users: publicUsers(),
@@ -29409,6 +29419,8 @@ const APP_FILES = {
     '/ai-connect.css': { file: 'ai-connect.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/ai-services-ui.js': { file: 'ai-services-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/ai-services.css': { file: 'ai-services.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/team-setup-ui.js': { file: 'team-setup-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/team-setup.css': { file: 'team-setup.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/welcome.js': { file: 'welcome.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/tokens.css': { file: 'design/tokens.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/surfaces.css': { file: 'design/surfaces.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
@@ -29526,7 +29538,7 @@ const server = http.createServer((req, res) => requestContext.run({ req }, () =>
 // in a Host header is a page that is not ours, even when the address is.
 function allowedHostOptions() {
   const extra = String(process.env.CHATTERING_ALLOWED_HOSTS || '').split(/[\s,]+/).filter(Boolean);
-  for (const u of [PUBLIC_URL, appSettings && appSettings.previewBase]) { try { if (u) extra.push(new URL(u).hostname); } catch {} }
+  for (const u of [effectivePublicUrl(), appSettings && appSettings.previewBase]) { try { if (u) extra.push(new URL(u).hostname); } catch {} }
   return { hostnames: [os.hostname(), HOST_NAME], extra };
 }
 async function handleRequest(req, res) {
@@ -29571,7 +29583,23 @@ async function handleRequest(req, res) {
     for (const [k, v] of Object.entries(authGuard.securityHeaders(req))) res.setHeader(k, v);
     const noteSignIn = (outcome, extra = {}, secret = null) => {
       signInLog.record({ ip: clientIp, door, outcome, ...extra });
-      if (outcome === 'ok') signInLimiter.succeed(clientIp); else signInLimiter.fail(clientIp, Date.now(), secret);
+      if (outcome === 'ok') signInLimiter.succeed(clientIp);
+      else {
+        signInLimiter.fail(clientIp, Date.now(), secret);
+        if (extra && extra.via !== 'sso') {
+          recordAuditEvent({
+            action: 'auth.signin_failed',
+            actorId: (extra.user && extra.user.id) || '',
+            actorName: (extra.user && extra.user.name) || '',
+            targetType: 'auth',
+            targetId: String((extra && extra.via) || 'unknown'),
+            ip: clientIp,
+            ok: false,
+            detail: { door, via: extra && extra.via, reason: extra && extra.reason },
+            extraSecrets: secret ? [String(secret)] : [],
+          });
+        }
+      }
     };
     // A proof is about to be checked: is this address still allowed to try?
     // Only where something was presented; the login page itself is free.
@@ -29859,15 +29887,33 @@ async function handleRequest(req, res) {
       if (!(await gate())) return;
       try {
         const { claims, next } = await oidc.finish(appSettings.sso, Object.fromEntries(u.searchParams));
-        const user = ssoPerson(claims);
-        const { secret } = usersLib.issueCredential(roster, user.id, { kind: 'session', label: 'company sign-in', ttlMs: appSettings.sso.sessionHours * 3600e3 });
-        saveRoster();
-        broadcast({ type: 'users', users: publicUsers(), groups: roster.groups });
-        return setSignInCookie(secret, next, user);
+        const signedIn = await getTeamLifecycle().handleSsoSignIn(claims, { ip: clientIp });
+        return setSignInCookie(signedIn.secret, next, signedIn.user);
       } catch (e) {
         noteSignIn('fail', { via: 'sso', reason: e.message.slice(0, 200) });
+        if (!e.status || e.status !== 403) {
+          recordAuditEvent({ action: 'sso.signin_failed', targetType: 'sso', targetId: 'callback', ip: clientIp, ok: false, detail: { reason: e.message.slice(0, 200) } });
+        }
         res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         return res.end(lanLoginPage('Company sign-in did not let you in: ' + e.message + '.'));
+      }
+    }
+    if (u.pathname === '/auth/sso/backchannel-logout' && req.method === 'POST') {
+      if (!ssoConfigured() || !appSettings.sso.backchannelLogout) return json(res, 404, { error: 'back-channel logout is not enabled' });
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 32 * 1024) return json(res, 413, { error: 'too large' }); }
+      try {
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        const logoutToken = ct.includes('application/json')
+          ? String((JSON.parse(body || '{}') || {}).logout_token || '')
+          : String(new URLSearchParams(body).get('logout_token') || '');
+        if (!logoutToken) return json(res, 400, { error: 'logout_token is required' });
+        await getTeamLifecycle().handleBackchannelLogout(logoutToken, { ip: clientIp });
+        res.writeHead(200, { 'Cache-Control': 'no-store' });
+        return res.end();
+      } catch (e) {
+        recordAuditEvent({ action: 'sso.backchannel_logout', targetType: 'sso', targetId: 'logout', ip: clientIp, ok: false, detail: { reason: (e && e.message) || 'invalid logout token' } });
+        return json(res, e.status || 400, { error: e.message });
       }
     }
     if (LAN_TOKEN) {
@@ -32447,13 +32493,28 @@ async function handleRequest(req, res) {
           if (!manages) throw Object.assign(new Error('only the owner or an admin can add people'), { status: 403 });
           const user = usersLib.addUser(roster, { name: p.name, role: p.role === 'admin' && ownerTier ? 'admin' : 'member', groups: p.groups });
           const { secret } = usersLib.issueCredential(roster, user.id, { label: p.label || 'first device' });
+          recordAuditEvent({ action: 'user.created', actor: identity.user, targetType: 'user', targetId: user.id, ip: clientIp, ok: true, detail: { name: user.name, role: user.role, groups: user.groups, via: 'admin' } });
           out = { user: usersLib.publicUser(user), inviteLink: inviteLinkFor(secret) };
         } else if (op === 'update') {
           if (!(manages && (!isOwnerTarget || ownerTier)) && !self) throw Object.assign(new Error('you cannot change that person'), { status: 403 });
+          const beforeUser = usersLib.findUser(roster, p.id);
+          const beforeSnap = beforeUser ? { role: beforeUser.role, groups: [...(beforeUser.groups || [])], disabled: !!beforeUser.disabled } : null;
           if (p.disabled === true && manages) stopGuestProcesses(p.id);
           const patch = self && !manages ? { name: p.name, glyph: p.glyph, color: p.color, avatar: p.avatar } : p;
           if (patch.role !== undefined && !ownerTier) delete patch.role;
-          out = { user: usersLib.publicUser(usersLib.updateUser(roster, p.id, patch)) };
+          const updatedUser = usersLib.updateUser(roster, p.id, patch);
+          if (beforeSnap && manages) {
+            if (beforeSnap.disabled !== !!updatedUser.disabled) {
+              recordAuditEvent({ action: updatedUser.disabled ? 'user.disabled' : 'user.enabled', actor: identity.user, targetType: 'user', targetId: updatedUser.id, ip: clientIp, ok: true, detail: { name: updatedUser.name } });
+            }
+            if (beforeSnap.role !== updatedUser.role) {
+              recordAuditEvent({ action: 'user.role_changed', actor: identity.user, targetType: 'user', targetId: updatedUser.id, ip: clientIp, ok: true, detail: { name: updatedUser.name, from: beforeSnap.role, to: updatedUser.role } });
+            }
+            if (JSON.stringify(beforeSnap.groups) !== JSON.stringify(updatedUser.groups || [])) {
+              recordAuditEvent({ action: 'user.groups_changed', actor: identity.user, targetType: 'user', targetId: updatedUser.id, ip: clientIp, ok: true, detail: { name: updatedUser.name, from: beforeSnap.groups, to: updatedUser.groups || [] } });
+            }
+          }
+          out = { user: usersLib.publicUser(updatedUser) };
         } else if (op === 'invite') {
           if (!manages && !self) throw Object.assign(new Error('you can only make links for yourself'), { status: 403 });
           if (isOwnerTarget && !ownerTier) throw Object.assign(new Error('only the owner makes their own links'), { status: 403 });
@@ -32475,9 +32536,15 @@ async function handleRequest(req, res) {
           const models = p.models === 'shared' ? 'shared' : p.models === 'own' ? 'own' : undefined;
           const providers = Array.isArray(p.providers) ? p.providers : p.providers === null ? null : undefined;
           if ((target.account || null) !== name || (models && models !== (target.models || 'own')) || providers !== undefined) stopGuestProcesses(target.id);
+          const prevAccount = target.account || null;
           usersLib.setAccount(roster, target.id, { account: name, models, providers });
+          if (target.sso) {
+            target.sso.provisioningStatus = name ? 'linked' : 'pending-os-account';
+            if (name) delete target.sso.provisioningMessage;
+          }
           accountManager.forget(target.id);
           if (name) { registerAccountSource(name); await accountManager.refresh(target); }
+          recordAuditEvent({ action: name ? 'user.account_linked' : 'user.account_unlinked', actor: identity.user, targetType: 'user', targetId: target.id, ip: clientIp, ok: true, detail: { name: target.name, prevAccount, account: name, models: target.models || null } });
           out = { user: usersLib.publicUser(target), account: accountManager.publicState(target) };
         } else if (op === 'account-check') {
           if (!ownerTier) throw Object.assign(new Error('only this computer\u2019s administrators check accounts'), { status: 403 });
@@ -32492,6 +32559,7 @@ async function handleRequest(req, res) {
           out = { stopped: stopGuestProcesses(p.id) };
         } else if (op === 'remove') {
           if (!manages || (isOwnerTarget)) throw Object.assign(new Error('only the owner or an admin can remove people'), { status: 403 });
+          const targetName = (usersLib.findUser(roster, p.id) || {}).name || '';
           stopGuestProcesses(p.id);
           killGuestSlice(p.id, { revert: true });
           guestApiSecrets.delete(p.id);
@@ -32502,13 +32570,17 @@ async function handleRequest(req, res) {
           // on their machine are theirs: nothing here can recall them.
           if (accessLib.revokeSubject(accessRules, 'user:' + p.id)) saveAccessRules();
           for (const peer of [...syncEngine.peers]) if (peer.them && peer.them.id === p.id) syncEngine.removePeer(peer.id);
+          recordAuditEvent({ action: 'user.removed', actor: identity.user, targetType: 'user', targetId: out.removed, ip: clientIp, ok: true, detail: { name: targetName } });
         } else if (op === 'transfer') {
           if (!ownerTier) throw Object.assign(new Error('only the owner can hand over the machine'), { status: 403 });
-          out = { owner: usersLib.publicUser(usersLib.transferOwnership(roster, p.id)) };
+          const newOwner = usersLib.transferOwnership(roster, p.id);
+          recordAuditEvent({ action: 'user.ownership_transferred', actor: identity.user, targetType: 'user', targetId: newOwner.id, ip: clientIp, ok: true, detail: { newOwnerName: newOwner.name } });
+          out = { owner: usersLib.publicUser(newOwner) };
         } else if (op === 'merge') {
           if (!manages) throw Object.assign(new Error('only the owner or an admin can merge people'), { status: 403 });
           const kept = usersLib.mergeUsers(roster, p.keep, p.drop);
           accessLib.rewriteUser(accessRules, p.drop, kept.id); saveAccessRules();
+          recordAuditEvent({ action: 'user.merged', actor: identity.user, targetType: 'user', targetId: kept.id, ip: clientIp, ok: true, detail: { keep: kept.id, drop: p.drop } });
           out = { user: usersLib.publicUser(kept) };
         } else if (op === 'group') {
           if (!manages) throw Object.assign(new Error('only the owner or an admin can manage groups'), { status: 403 });
@@ -32517,6 +32589,7 @@ async function handleRequest(req, res) {
           roster.groups = roster.groups.filter(g => g.id !== gid);
           if (!p.remove) roster.groups.push({ id: gid, name: String(p.name || gid).trim().slice(0, 60) || gid });
           else for (const usr of roster.users) usr.groups = usr.groups.filter(g => g !== gid);
+          recordAuditEvent({ action: p.remove ? 'group.removed' : 'group.updated', actor: identity.user, targetType: 'group', targetId: gid, ip: clientIp, ok: true, detail: { name: p.name || gid } });
           out = { groups: roster.groups };
         } else throw Object.assign(new Error('unknown users operation'), { status: 404 });
         usersLib.saveRoster(USERS_FILE, roster);
@@ -32553,22 +32626,10 @@ async function handleRequest(req, res) {
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/accounts/hub-status' && req.method === 'GET') {
       // Unprivileged-hub readiness probe (design/106, design/120). Owner tier only (policy.js).
-      const activePersonalSources = PERSONAL_SOURCE_KEYS.filter(k => !!SOURCES[k]);
-      json(res, 200, accountsLib.unprivilegedHubStatus({
-        env: process.env,
-        dirs: DIRS,
-        hubDir: HUB_DIR,
-        peopleDir: PEOPLE_DIR,
-        runtimeRoot: SHARED_RUNTIME_DIR,
-        hubAgentDir: HUB_AGENT_DIR,
-        agentDir: PI_AGENT_DIR,
-        unprivilegedHub: isUnprivilegedHub(),
-        serviceUser: SERVICE_USER,
-        people: roster.users.map(usr => ({ id: usr.id, name: usr.name, role: usr.role, scope: usr.scope, account: usr.account || null, ...accountManager.publicState(usr) })),
-        personalSources: activePersonalSources,
-        keyProxyDelegateAccount: keyProxyDelegateName(),
-        cgroups: cgroupState,
-      }));
+      json(res, 200, currentHubStatus());
+    } else if (u.pathname === '/api/team' || u.pathname.startsWith('/api/team/')) {
+      // Team Setup Wizard, SSO verification, instant offboarding, audit trail & backups (design/124).
+      return getTeamAdminRoutes().handleRequest(req, res, u, identity, clientIp);
     } else if (u.pathname === '/api/accounts' && req.method === 'GET') {
       // People's own accounts (design/105): what this computer offers and
       // where each linked person stands. Administrators only.
@@ -35497,8 +35558,176 @@ function getRemoteHandsRoutes() {
     isOwnerTier: policy.isOwnerTier,
     isGuestUser: identity => !!(identity && identity.user && usersLib.isWalled(identity.user)),
     listRosterGroups: () => (roster && Array.isArray(roster.groups) ? roster.groups : []),
+    onAudit: ev => recordAuditEvent(ev),
   });
   return remoteHandsRoutesInstance;
+}
+
+function currentHubStatus() {
+  const activePersonalSources = PERSONAL_SOURCE_KEYS.filter(k => !!SOURCES[k]);
+  return accountsLib.unprivilegedHubStatus({
+    env: process.env,
+    dirs: DIRS,
+    hubDir: HUB_DIR,
+    peopleDir: PEOPLE_DIR,
+    runtimeRoot: SHARED_RUNTIME_DIR,
+    hubAgentDir: HUB_AGENT_DIR,
+    agentDir: PI_AGENT_DIR,
+    unprivilegedHub: isUnprivilegedHub(),
+    serviceUser: SERVICE_USER,
+    people: roster.users.map(usr => ({ id: usr.id, name: usr.name, role: usr.role, scope: usr.scope, account: usr.account || null, ...accountManager.publicState(usr) })),
+    personalSources: activePersonalSources,
+    keyProxyDelegateAccount: keyProxyDelegateName(),
+    cgroups: cgroupState,
+  });
+}
+
+function closeUserSse(userId, reason = 'User access revoked') {
+  const uid = usersLib.resolveId(roster, userId);
+  let closed = 0;
+  for (const [conn, client] of [...sseByConn.entries()]) {
+    const cid = client && client.identity && client.identity.user ? usersLib.resolveId(roster, client.identity.user.id) : null;
+    if (cid !== uid) continue;
+    closed++;
+    sseByConn.delete(conn);
+    try { client.res.write('event: revoked\ndata: ' + JSON.stringify({ reason }) + '\n\n'); } catch {}
+    try { client.res.end(); } catch {}
+    try { if (client.res.socket) client.res.socket.destroy(); } catch {}
+  }
+  return closed;
+}
+
+async function stopClassicRunsForUser(userId, reason = 'User offboarded') {
+  const uid = usersLib.resolveId(roster, userId);
+  let stopped = 0;
+  for (const [, record] of [...headlessRuns.entries()]) {
+    const job = record && record.jobId ? agentRunJobs.get(record.jobId) : null;
+    const ownerId = job && job.askedBy ? usersLib.resolveId(roster, job.askedBy) : null;
+    if (ownerId !== uid) continue;
+    stopped++;
+    try { if (record.handle && typeof record.handle.abort === 'function') await record.handle.abort(); } catch {}
+    if (job && job.status === 'running') {
+      job.status = 'aborted';
+      job.statusText = reason;
+      jobChanged(job);
+    }
+  }
+  return stopped;
+}
+
+let teamLifecycleInstance = null;
+let teamAdminRoutesInstance = null;
+function getTeamLifecycle() {
+  if (teamLifecycleInstance) return teamLifecycleInstance;
+  const { createTeamLifecycle } = require('./team-lifecycle.js');
+  teamLifecycleInstance = createTeamLifecycle({
+    getRoster: () => roster,
+    saveRoster: () => saveRoster(),
+    getSettings: () => appSettings,
+    getOidc: () => oidc,
+    serviceUser: SERVICE_USER,
+    isUnprivilegedHub: () => isUnprivilegedHub(),
+    broadcastUsers: () => broadcast({ type: 'users', users: publicUsers(), groups: roster.groups }),
+    onAccountLinked: async (user, acct) => {
+      accountManager.forget(user.id);
+      if (acct) { registerAccountSource(acct); await accountManager.refresh(user); }
+    },
+    closeUserSse,
+    closeUserCollab: (uid, reason) => collab.closeUser(uid, reason),
+    stopClassicRunsForUser,
+    stopUserProcesses: async (uid, ownAcct, opts = {}) => {
+      if (opts.sessionsOnly) {
+        let v2Stopped = 0;
+        if (v2BridgeInstance && typeof v2BridgeInstance.stopUser === 'function') {
+          try { v2Stopped = Number(await v2BridgeInstance.stopUser(uid, ownAcct || null) || 0); } catch {}
+        }
+        return { stopped: 0, v2Stopped };
+      }
+      const stopped = stopGuestProcesses(uid, { skipV2: true, skipRemoteNodes: true });
+      let v2Stopped = 0;
+      if (v2BridgeInstance && typeof v2BridgeInstance.stopUser === 'function') {
+        try { v2Stopped = Number(await v2BridgeInstance.stopUser(uid, ownAcct || null) || 0); } catch {}
+      }
+      return { stopped, v2Stopped };
+    },
+    forgetAccountHost: uid => accountManager.forget(uid),
+    revokeRemoteNodesForUser: (uid, reason) => {
+      const reg = remoteHandsRegistryInstance || getRemoteHandsRegistry();
+      return reg ? reg.revokeAllForUser(uid, reason) : 0;
+    },
+    revokeHotkeysForUser: uid => hotkeyStore.forgetPerson(uid),
+    revokeAnywhereForUser: uid => {
+      const st = anywhere.status();
+      const before = (st.devices || []).filter(d => d && d.user && d.user.id === uid).length;
+      anywhere.prune();
+      const after = (anywhere.status().devices || []).filter(d => d && d.user && d.user.id === uid).length;
+      return Math.max(0, before - after);
+    },
+    revokeSyncPeersForUser: uid => {
+      let n = 0;
+      for (const peer of [...syncEngine.peers]) {
+        if (peer.them && peer.them.id === uid) { syncEngine.removePeer(peer.id); n++; }
+      }
+      return n;
+    },
+    getProjectEnvManager: () => getProjectEnvSystem().manager,
+    recordAuditEvent,
+  });
+  return teamLifecycleInstance;
+}
+
+function getTeamAdminRoutes() {
+  if (teamAdminRoutesInstance) return teamAdminRoutesInstance;
+  const { createTeamAdminRoutes } = require('./team-admin-routes.js');
+  teamAdminRoutesInstance = createTeamAdminRoutes({
+    lifecycle: getTeamLifecycle(),
+    auditLog,
+    getSettings: () => appSettings,
+    saveSettings: nextSettings => {
+      appSettings = settingsLib.normalizeSettings(nextSettings);
+      saveAppSettings();
+    },
+    getRoster: () => roster,
+    canManageUsers: identity => usersLib.canManageUsers(identity),
+    getHubStatus: currentHubStatus,
+    getDirs: () => DIRS,
+    getHubDir: () => HUB_DIR,
+    getEffectivePublicUrl: effectivePublicUrl,
+    getEnvPublicUrl: () => PUBLIC_URL,
+    isUnprivilegedHub: () => isUnprivilegedHub(),
+    unprivilegedHubEnvLocked: UNPRIVILEGED_HUB_ENV,
+    getAiReadiness: async identity => {
+      let modelProviders = [];
+      try {
+        const sum = await aiAccounts.summary();
+        modelProviders = (sum && Array.isArray(sum.providers) ? sum.providers : []).filter(p => p && p.configured).map(p => p.id);
+      } catch {}
+      const servicesPayload = aiServicesRoutes.buildPayload(identity);
+      const services = {};
+      let activeServices = 0;
+      for (const [k, v] of Object.entries((servicesPayload && servicesPayload.services) || {})) {
+        const res = v && v.resolved;
+        services[k] = { provider: (res && res.provider) || 'none', mode: (res && res.mode) || 'off', configured: Boolean(res && res.configured) };
+        if (services[k].configured && services[k].provider !== 'none') activeServices++;
+      }
+      return {
+        configured: modelProviders.length > 0,
+        modelProviders,
+        services,
+        servicesSummary: `${activeServices}/4 auxiliary AI services active (STT, Diarization, TTS, Semantic).`,
+      };
+    },
+    getProjectEnvDrivers: async identity => {
+      if (!projectEnvSystemInstance) return null;
+      const executor = (op, args = [], opts = {}) => getV2Bridge().callHands(identity, op, args, { timeoutMs: opts && opts.timeoutMs });
+      return projectEnvSystemInstance.manager.probeDrivers({ executor });
+    },
+    onSettingsChanged: () => {
+      reapplyGuestLimits();
+      aiProvidersChanged();
+    },
+  });
+  return teamAdminRoutesInstance;
 }
 
 let v2BridgeInstance = null;
@@ -35575,6 +35804,7 @@ function getProjectEnvSystem() {
     },
     executorForIdentity,
     executorForWorkspace,
+    onAudit: ev => recordAuditEvent(ev),
   });
 
   projectEnvSystemInstance = { vault, manager, routes };

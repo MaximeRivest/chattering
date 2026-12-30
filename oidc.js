@@ -31,9 +31,9 @@ function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {
     if (!body || typeof body !== 'object') throw new Error(url + ' did not answer JSON');
     return body;
   }
-  async function discover(issuer) {
+  async function discover(issuer, { refresh = false } = {}) {
     const hit = discovery.get(issuer);
-    if (hit && now() - hit.at < 3600e3) return hit.doc;
+    if (hit && !refresh && now() - hit.at < 3600e3) return hit.doc;
     const doc = await getJson(issuer + '/.well-known/openid-configuration');
     // The document must speak for the issuer it was fetched for (OIDC Discovery §4.3).
     if (String(doc.issuer || '').replace(/\/+$/, '') !== issuer) throw new Error('the provider says it is ' + doc.issuer + ', not ' + issuer);
@@ -117,7 +117,89 @@ function createOidc({ fetchImpl = globalThis.fetch, now = () => Date.now() } = {
     return claims;
   }
 
-  return { discover, start, finish, verifyIdToken, _pending: pending };
+  // Live OIDC discovery + JWKS verification probe before saving settings (design/124).
+  async function probeDiscovery(rawIssuer) {
+    const issuer = String(rawIssuer || '').trim().replace(/\/+$/, '');
+    if (!issuer) throw new Error('issuer URL is required');
+    if (!/^https:\/\/[^\s]+$/i.test(issuer) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(issuer)) {
+      throw new Error('the issuer must be an https:// address');
+    }
+    const started = now();
+    const doc = await discover(issuer, { refresh: true });
+    const keyList = await jwks(doc.jwks_uri, { refresh: true });
+    if (!keyList.length) throw new Error('the provider published an empty JWKS at ' + doc.jwks_uri);
+    const supportedKty = new Set(Object.values(ALGS).map(a => a.kty));
+    let validSigningKeys = 0;
+    const detectedAlgs = new Set();
+    for (const jwk of keyList) {
+      if (!jwk || typeof jwk !== 'object') continue;
+      if (jwk.use && jwk.use !== 'sig') continue;
+      if (!supportedKty.has(jwk.kty)) continue;
+      if (jwk.alg && !ALGS[jwk.alg]) continue;
+      try {
+        crypto.createPublicKey({ key: jwk, format: 'jwk' });
+        validSigningKeys++;
+        if (jwk.alg) detectedAlgs.add(jwk.alg);
+      } catch {}
+    }
+    if (!validSigningKeys) throw new Error('no usable signing key was found in JWKS at ' + doc.jwks_uri);
+    const advertisedAlgs = Array.isArray(doc.id_token_signing_alg_values_supported)
+      ? doc.id_token_signing_alg_values_supported.filter(a => !!ALGS[a])
+      : [];
+    const supportedAlgorithms = [...new Set([...advertisedAlgs, ...detectedAlgs])];
+    return {
+      ok: true,
+      issuer: String(doc.issuer || issuer).replace(/\/+$/, ''),
+      authorizationEndpoint: doc.authorization_endpoint,
+      tokenEndpoint: doc.token_endpoint,
+      jwksUri: doc.jwks_uri,
+      endSessionEndpoint: typeof doc.end_session_endpoint === 'string' ? doc.end_session_endpoint : null,
+      keyCount: validSigningKeys,
+      totalJwksKeys: keyList.length,
+      supportedAlgorithms,
+      claimsSupported: Array.isArray(doc.claims_supported) ? doc.claims_supported.slice(0, 60) : [],
+      backchannelLogoutSupported: doc.backchannel_logout_supported === true,
+      latencyMs: Math.max(0, now() - started),
+    };
+  }
+
+  // OIDC Back-Channel Logout 1.0 token verification (design/124).
+  async function verifyLogoutToken(config, jwt) {
+    const doc = await discover(config.issuer);
+    const parts = String(jwt || '').split('.');
+    if (parts.length !== 3) throw new Error('the logout token is not a signed token');
+    let header, claims;
+    try { header = JSON.parse(Buffer.from(parts[0], 'base64url')); claims = JSON.parse(Buffer.from(parts[1], 'base64url')); }
+    catch { throw new Error('the logout token cannot be read'); }
+    const alg = String(header.alg || '');
+    const algo = ALGS[alg];
+    if (!algo) throw new Error('the logout token algorithm is not accepted');
+    const pick = list => list.filter(k => (!header.kid || k.kid === header.kid) && (!k.use || k.use === 'sig') && (!k.alg || k.alg === alg) && k.kty === algo.kty);
+    let candidates = pick(await jwks(doc.jwks_uri));
+    if (!candidates.length) candidates = pick(await jwks(doc.jwks_uri, { refresh: true }));
+    if (!candidates.length) throw new Error('no key of the provider matches the logout token');
+    const data = Buffer.from(parts[0] + '.' + parts[1]);
+    const sig = Buffer.from(parts[2], 'base64url');
+    const ok = candidates.some(jwk => {
+      try { return crypto.verify(algo.hash, data, { key: crypto.createPublicKey({ key: jwk, format: 'jwk' }), ...algo.opts }, sig); } catch { return false; }
+    });
+    if (!ok) throw new Error('the logout token signature does not verify');
+    const t = Math.floor(now() / 1000);
+    if (String(claims.iss || '').replace(/\/+$/, '') !== config.issuer) throw new Error('the logout token is from another issuer');
+    const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!aud.includes(config.clientId)) throw new Error('the logout token is for another application');
+    if (typeof claims.exp === 'number' && claims.exp + SKEW_S < t) throw new Error('the logout token has expired');
+    if (typeof claims.iat !== 'number' || claims.iat - SKEW_S > t) throw new Error('the logout token iat is invalid');
+    if ('nonce' in claims) throw new Error('a logout token must not contain a nonce');
+    const ev = claims.events && typeof claims.events === 'object' ? claims.events['http://schemas.openid.net/event/backchannel-logout'] : null;
+    if (!ev || typeof ev !== 'object') throw new Error('missing backchannel-logout event claim');
+    const sub = typeof claims.sub === 'string' && claims.sub ? claims.sub : null;
+    const sid = typeof claims.sid === 'string' && claims.sid ? claims.sid : null;
+    if (!sub && !sid) throw new Error('the logout token names neither sub nor sid');
+    return { sub, sid, jti: typeof claims.jti === 'string' ? claims.jti : null, iss: config.issuer };
+  }
+
+  return { discover, jwks, probeDiscovery, start, finish, verifyIdToken, verifyLogoutToken, _pending: pending };
 }
 
 const ALGS = {

@@ -421,9 +421,14 @@ function createHotkeys({ file, now = () => Date.now() }) {
   }
   /** A person removed from the roster takes their hotkeys and computers along. */
   function forgetPerson(userId) {
+    const before = state.computers.length;
     delete state.people[userId];
     state.computers = state.computers.filter(c => c.user !== userId);
+    const removed = before - state.computers.length;
     save();
+    const set = waiters.get(userId);
+    if (set) { waiters.delete(userId); for (const r of set) r(); }
+    return removed;
   }
 
   return {

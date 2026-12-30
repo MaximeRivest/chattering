@@ -562,9 +562,24 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
   function lastEditor(name) { const d = docs.get(name); return d && d.lastEditor ? { ...d.lastEditor } : null; }
   function stats() { return { docs: [...docs.values()].map(d => ({ name: d.name, people: d.conns.size, chars: d.ydoc.getText(TEXT_KEY).length })) }; }
   function has(name) { return docs.has(name); }
+  function closeUser(userId, reason = 'User access revoked') {
+    const uid = String(userId || '');
+    if (!uid) return 0;
+    let closed = 0;
+    for (const d of [...docs.values()]) {
+      for (const [conn, member] of [...d.conns.entries()]) {
+        if (member && member.user && String(member.user.id || '') === uid) {
+          closed++;
+          try { conn.close(4003, reason); } catch {}
+          try { leave(conn, d); } catch {}
+        }
+      }
+    }
+    return closed;
+  }
   function closeAll() { for (const name of [...docs.keys()]) close(name); }
 
-  return { open, join, text, setText, applyUserEdit, markSaved, fromDisk, clear, close, closeAll, flushAll, lineageOf: name => docs.get(name)?.lineage || null, people, contributors, lastEditor, stats, has, on: events.on.bind(events), off: events.off.bind(events), textDiff, TEXT_KEY };
+  return { open, join, text, setText, applyUserEdit, markSaved, fromDisk, clear, close, closeUser, closeAll, flushAll, lineageOf: name => docs.get(name)?.lineage || null, people, contributors, lastEditor, stats, has, on: events.on.bind(events), off: events.off.bind(events), textDiff, TEXT_KEY };
 }
 
 module.exports = { createCollab, textDiff, MSG_LINEAGE, MSG_RESET, MSG_RESET_DONE, CLOSE_STALE };

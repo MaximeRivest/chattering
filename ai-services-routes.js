@@ -75,6 +75,7 @@ function createAiServicesRoutes({
   getVectorStats = () => null,
   onSemanticChanged = () => {},
   onServicesChanged = () => {},
+  onAudit = () => {},
   env = process.env,
   sendJson,
   fetchImpl = fetch,
@@ -207,6 +208,19 @@ function createAiServicesRoutes({
         onSemanticChanged(nextSemResolved, updatedSettings.semanticNs || 'default');
       }
       onServicesChanged();
+      try {
+        onAudit({
+          action: 'ai_services.updated',
+          actor: identity && identity.user,
+          targetType: 'ai-services',
+          targetId: typeof body.kind === 'string' && body.kind.trim() ? body.kind.trim() : 'bulk',
+          ok: true,
+          detail: {
+            providers: Object.fromEntries(providers.SERVICE_KINDS.map(k => [k, normalizedAi[k].provider])),
+            secretSlotsChanged: Object.keys(secretUpdates),
+          },
+        });
+      } catch {}
 
       return sendJson(res, 200, buildPayload(identity));
     }

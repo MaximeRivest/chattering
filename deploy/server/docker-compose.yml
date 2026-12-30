@@ -1,0 +1,94 @@
+# Chattering Team Hub + Caddy Automatic HTTPS Stack (design/124)
+#
+# Launch in ~15 minutes:
+#   cd deploy/server
+#   cp .env.example .env    # set CHATTERING_DOMAIN, CHATTERING_PUBLIC_URL, keys
+#   docker compose up -d --build
+#
+# Optional: bridge to self-hosted GPU services (`deploy/gpu-services/`):
+#   docker network create chattering-gpu   # once, if co-located on same host
+#   # then set SPEECH_URL=http://parakeet-stt:8078 etc. in .env
+
+name: chattering-hub
+
+services:
+  chattering:
+    build:
+      context: ../..
+      dockerfile: deploy/server/Dockerfile
+    image: ${CHATTERING_IMAGE:-chattering/hub:latest}
+    container_name: chattering-hub
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - PORT=7433
+      - CHATTERING_HOST=0.0.0.0
+      - CHATTERING_HUB_DIR=/var/lib/chattering
+      - CHATTERING_TLS_PORT=0
+      - CHATTERING_PREVIEW_PORT=7435
+      - CHATTERING_PREVIEW_TLS_PORT=0
+      # Keep 0 inside Docker (container UID 990 already isolates hub state from host homes;
+      # set CHATTERING_UNPRIVILEGED_HUB=1 on bare-metal/VM systemd installs with chattering-as).
+      - CHATTERING_UNPRIVILEGED_HUB=${CHATTERING_UNPRIVILEGED_HUB:-0}
+      - CHATTERING_PUBLIC_URL=${CHATTERING_PUBLIC_URL:-}
+      - CHATTERING_ALLOWED_HOSTS=${CHATTERING_ALLOWED_HOSTS:-}
+    expose:
+      - "7433"
+      - "7435"
+    # Bind loopback-only debug port on host so local scripts (backup, curl /health) work safely
+    ports:
+      - "127.0.0.1:${CHATTERING_LOCAL_PORT:-7433}:7433"
+    volumes:
+      - chattering_state:/var/lib/chattering
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7433/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    networks:
+      - hub_internal
+      - gpu_bridge
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: chattering-caddy
+    restart: unless-stopped
+    depends_on:
+      chattering:
+        condition: service_healthy
+    environment:
+      - CHATTERING_DOMAIN=${CHATTERING_DOMAIN:-localhost}
+      - CADDY_EMAIL=${CADDY_EMAIL:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - hub_internal
+
+volumes:
+  chattering_state:
+    name: chattering_state
+  caddy_data:
+    name: chattering_caddy_data
+  caddy_config:
+    name: chattering_caddy_config
+
+networks:
+  hub_internal:
+    driver: bridge
+  # Optional bridge to co-located deploy/gpu-services/ containers or host-gateway
+  gpu_bridge:
+    driver: bridge

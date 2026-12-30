@@ -54,6 +54,7 @@ function createProjectEnvRoutes({
   accountNameOf = () => '',
   executorForIdentity = () => null,
   executorForWorkspace = () => null,
+  onAudit = () => {},
 } = {}) {
   if (!manager) throw new Error('createProjectEnvRoutes requires manager.');
 
@@ -191,6 +192,16 @@ function createProjectEnvRoutes({
           flags: Array.isArray(body.flags) ? body.flags : [],
           approvedBy: uid,
         });
+        try {
+          onAudit({
+            action: 'project_env.privileges_approved',
+            actor: identity && identity.user,
+            targetType: 'project',
+            targetId: projectId,
+            ok: true,
+            detail: { fingerprint: approval.fingerprint, flags: approval.approvedFlags },
+          });
+        } catch {}
         return sendJson(res, 200, { approval });
       }
 
@@ -205,6 +216,16 @@ function createProjectEnvRoutes({
           projectId,
           fingerprint: String(body.fingerprint || '').trim(),
         });
+        try {
+          onAudit({
+            action: 'project_env.privileges_revoked',
+            actor: identity && identity.user,
+            targetType: 'project',
+            targetId: projectId,
+            ok: true,
+            detail: { fingerprint: String(body.fingerprint || '').trim(), revoked: !!result.revoked },
+          });
+        } catch {}
         return sendJson(res, 200, result);
       }
 
@@ -237,15 +258,46 @@ function createProjectEnvRoutes({
         if (method === 'DELETE' || pathname === '/api/project-envs/secrets/delete') {
           const name = String(body.name || u.searchParams.get('name') || '').trim();
           const result = vault.remove(projectId, name);
+          try {
+            onAudit({
+              action: 'project_env.secret_deleted',
+              actor: identity && identity.user,
+              targetType: 'project',
+              targetId: projectId,
+              ok: true,
+              detail: { secretName: name, removed: !!result.removed },
+            });
+          } catch {}
           return sendJson(res, 200, { projectId, ...result, secrets: vault.list(projectId) });
         }
 
         if (method === 'POST' || method === 'PUT') {
           if (Array.isArray(body.secrets) || (body.secrets && typeof body.secrets === 'object')) {
             const saved = vault.setMany(projectId, body.secrets, { updatedBy: uid });
+            const names = Array.isArray(saved) ? saved.map(s => s && s.name).filter(Boolean) : [];
+            try {
+              onAudit({
+                action: 'project_env.secret_updated',
+                actor: identity && identity.user,
+                targetType: 'project',
+                targetId: projectId,
+                ok: true,
+                detail: { secretNames: names, secretCount: names.length },
+              });
+            } catch {}
             return sendJson(res, 200, { projectId, saved, secrets: vault.list(projectId) });
           }
           const saved = vault.set(projectId, body.name, body.value, { updatedBy: uid });
+          try {
+            onAudit({
+              action: 'project_env.secret_updated',
+              actor: identity && identity.user,
+              targetType: 'project',
+              targetId: projectId,
+              ok: true,
+              detail: { secretName: saved && saved.name ? saved.name : String(body.name || '') },
+            });
+          } catch {}
           return sendJson(res, 200, { projectId, secret: saved, secrets: vault.list(projectId) });
         }
       }
