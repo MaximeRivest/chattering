@@ -21704,7 +21704,7 @@ function renderSettings() {
       <button type="button" data-go="usage" title="Tokens, cost estimates, and subscription value">usage and cost →</button>
       <div class="brand">Chattering, by <a href="https://rockfrog.ai" target="_blank" rel="noopener">Rockfrog</a></div>
     </nav>
-    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute', 'gateway', 'tool-creds'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
+    <section class="settings-pane">${settingsPane === 'profile' && settingsState ? phoneComputerRow() : ''}${settingsState && settingsState.canEditSettings === false && !['profile', 'people', 'appearance', 'jobs', 'hotkeys', 'plans', 'compute', 'gateway', 'tool-creds', 'team'].includes(settingsPane) ? `<div class="set-readonly hint">These are ${esc((settingsState.hostname || 'this machine'))}'s settings; only its owner or an admin can change them. Your appearance choices stay yours.</div>` : ''}${settingsState ? paint() : '<div class="empty">loading settings…</div>'}</section>
   </div>`;
   const root = $('settingsRoot');
   root.querySelectorAll('.settings-nav [data-pane]').forEach(b => b.onclick = () => showSettingsPane(b.dataset.pane));

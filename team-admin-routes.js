@@ -308,6 +308,19 @@ function maskSsoForWizard(sso = {}, env = process.env) {
   };
 }
 
+const DEFAULT_ANDROID_APK_URL = 'https://github.com/MaximeRivest/chattering/releases/download/android/Chattering-android.apk';
+
+// hub-own: checks whether this hub installation bundles a static chattering.apk file beside server.js
+function hasBundledApk() {
+  try { return fs.existsSync(path.join(__dirname, 'chattering.apk')); }
+  catch { return false; }
+}
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || h === '127.0.0.1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
 function createTeamAdminRoutes({
   lifecycle,
   auditLog,
@@ -325,11 +338,24 @@ function createTeamAdminRoutes({
   getAiReadiness = async () => ({ configured: false, modelProviders: [], services: {} }),
   getProjectEnvDrivers = async () => null,
   teamRelay = null,
+  qrSvgFn = null,
+  androidApkUrl = '',
+  androidVersion = '',
+  hasLocalApk = hasBundledApk,
   env = process.env,
   onSettingsChanged = () => {},
 } = {}) {
   if (!lifecycle) throw new Error('createTeamAdminRoutes requires lifecycle');
   if (!auditLog) throw new Error('createTeamAdminRoutes requires auditLog');
+
+  const renderQrSvg = typeof qrSvgFn === 'function'
+    ? qrSvgFn
+    : text => require('./anywhere-home.js').qrSvg(text);
+  const resolvedGithubApkUrl = String(androidApkUrl || DEFAULT_ANDROID_APK_URL).trim();
+  const resolvedAndroidVersion = String(androidVersion || (() => {
+    try { return require('./package.json').androidApp || ''; }
+    catch { return ''; }
+  })()).trim();
 
   let backupInfoCache = null; // { at, value }
   let backupInfoInflight = null;
@@ -552,9 +578,117 @@ function createTeamAdminRoutes({
     };
   }
 
+  function buildMobileQrPayload(req = null) {
+    const settings = getSettings() || {};
+    const envPublicUrl = String(getEnvPublicUrl() || '').trim().replace(/\/+$/, '');
+    const settingsPublicUrl = String(settings.publicUrl || '').trim().replace(/\/+$/, '');
+    const relayState = teamRelay ? teamRelay.status() : null;
+    const relayPublicUrl = (relayState && relayState.enabled && relayState.publicUrl)
+      ? String(relayState.publicUrl).trim().replace(/\/+$/, '')
+      : '';
+    const effective = String(getEffectivePublicUrl() || '').trim().replace(/\/+$/, '');
+
+    let reqOrigin = '';
+    if (req && req.headers && req.headers.host) {
+      const proto = (req.socket && req.socket.encrypted)
+        || String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https'
+        ? 'https'
+        : 'http';
+      reqOrigin = `${proto}://${req.headers.host}`;
+    }
+
+    let hubUrl = '';
+    let hubUrlSource = 'requestOrigin';
+    if (envPublicUrl) {
+      hubUrl = envPublicUrl;
+      hubUrlSource = 'env';
+    } else if (settingsPublicUrl) {
+      hubUrl = settingsPublicUrl;
+      hubUrlSource = 'settings';
+    } else if (relayPublicUrl) {
+      hubUrl = relayPublicUrl;
+      hubUrlSource = 'teamRelay';
+    } else if (effective) {
+      hubUrl = effective;
+      hubUrlSource = 'publicUrl';
+    } else {
+      hubUrl = reqOrigin || 'http://127.0.0.1:7433';
+      hubUrlSource = 'requestOrigin';
+    }
+
+    let isHttps = false;
+    let isLoopback = false;
+    try {
+      const parsed = new URL(hubUrl);
+      isHttps = parsed.protocol === 'https:';
+      isLoopback = isLoopbackHost(parsed.hostname);
+    } catch {}
+
+    const sso = settings.sso || {};
+    const oidcEnabled = Boolean(sso.issuer && sso.clientId);
+    const oidcName = String(sso.name || '').trim();
+
+    const localApkAvailable = Boolean(typeof hasLocalApk === 'function' ? hasLocalApk() : false);
+    const effectiveApkUrl = localApkAvailable ? `${hubUrl}/chattering.apk` : resolvedGithubApkUrl;
+    const qrSvg = String(renderQrSvg(hubUrl)).replace('aria-label="Pairing code"', 'aria-label="Chattering Hub QR code"');
+    const apkQrSvg = String(renderQrSvg(resolvedGithubApkUrl)).replace('aria-label="Pairing code"', 'aria-label="Android APK download QR code"');
+
+    return {
+      ok: true,
+      hubUrl,
+      hubUrlSource,
+      isHttps,
+      isLoopback,
+      qrSvg,
+      androidApkUrl: effectiveApkUrl,
+      androidVersion: resolvedAndroidVersion,
+      android: {
+        apkUrl: effectiveApkUrl,
+        githubApkUrl: resolvedGithubApkUrl,
+        localApkAvailable,
+        localApkPath: localApkAvailable ? '/chattering.apk' : null,
+        version: resolvedAndroidVersion,
+        deepLink: `chattering://hub?url=${encodeURIComponent(hubUrl)}`,
+        apkQrSvg,
+      },
+      iphonePwa: {
+        url: hubUrl,
+        steps: [
+          'Scan the QR code with your iPhone Camera to open Chattering in Safari.',
+          'Tap Share (↑) → Add to Home Screen for the full-screen Chattering app.',
+        ],
+      },
+      oidcEnabled,
+      oidcName,
+      companion: {
+        command: `chattering companion --hub ${hubUrl}`,
+        npxCommand: `npx --yes github:MaximeRivest/chattering companion --hub ${hubUrl}`,
+        nodeCommand: `node companion/desktop-companion.js --hub ${hubUrl}`,
+      },
+    };
+  }
+
+  function handleMobileQr(req, res, u, identity) {
+    if (!identity || !identity.user || identity.user.scope === 'guest') {
+      return sendJson(res, 403, { error: 'Mobile QR onboarding is available to team members only.' });
+    }
+    try {
+      return sendJson(res, 200, buildMobileQrPayload(req));
+    } catch (err) {
+      return sendJson(res, (err && err.status) || 500, {
+        error: (err && err.message) || 'Could not generate mobile QR onboarding payload.',
+      });
+    }
+  }
+
   async function handleRequest(req, res, u, identity, clientIp = '') {
     const method = String(req.method || 'GET').toUpperCase();
     const pathname = u.pathname;
+
+    // Member-accessible onboarding route (design/133): allowed for every non-guest member.
+    if (method === 'GET' && pathname === '/api/team/mobile-qr') {
+      return handleMobileQr(req, res, u, identity);
+    }
 
     if (!canManageUsers(identity)) {
       return sendJson(res, 403, { error: 'Only the owner or an administrator can access team administration.' });
@@ -951,6 +1085,8 @@ function createTeamAdminRoutes({
 
   return {
     handleRequest,
+    handleMobileQr,
+    buildMobileQrPayload,
     buildSetupStatus,
     inspectHubBackupInfo: () => inspectHubBackupInfo({ dirs: getDirs(), hubDir: getHubDir() }),
   };

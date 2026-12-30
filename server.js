@@ -32780,6 +32780,8 @@ async function handleRequest(req, res) {
       return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
     } else if (u.pathname === '/api/team/connectors/oauth/complete' && req.method === 'POST') {
       return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
+    } else if (u.pathname === '/api/team/mobile-qr' && req.method === 'GET') {
+      return getTeamAdminRoutes().handleMobileQr(req, res, u, identity);
     } else if (u.pathname === '/api/team' || u.pathname.startsWith('/api/team/')) {
       // Team Setup Wizard, SSO verification, instant offboarding, audit trail & backups (design/124).
       return getTeamAdminRoutes().handleRequest(req, res, u, identity, clientIp);
@@ -35922,6 +35924,9 @@ function getTeamAdminRoutes() {
       return pe.manager.probeDrivers({ executor, cacheKey });
     },
     teamRelay,
+    qrSvgFn: anywhereLib.qrSvg,
+    androidApkUrl: anywhereLib.ANDROID_APK_URL,
+    androidVersion: ANDROID_APP_VERSION,
     onSettingsChanged: () => {
       reapplyGuestLimits();
       aiProvidersChanged();

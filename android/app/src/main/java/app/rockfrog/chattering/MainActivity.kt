@@ -553,6 +553,7 @@ class MainActivity : AppCompatActivity() {
     /** Where the page is (being) loaded from; SpeechBridge reuses it. */
     @Volatile var serverBase: String = ""; private set
     @Volatile var serverToken: String = ""; private set
+    @Volatile private var currentPageUrl: String = ""
 
     // Connection state machine. Each openServer() bumps the generation so a
     // slow probe from an earlier attempt cannot flip the screen afterwards.
@@ -613,11 +614,14 @@ class MainActivity : AppCompatActivity() {
         configureWebView()
         val saved = prefs.getString("server", "") ?: ""
         val link = intent?.data
+        val directHub = extractDirectHubUrl(link)
         when {
             // A pairing code scanned with the camera, or a relay link tapped.
             anywhere.isRelay(link) || anywhere.isPairingLink(link) -> openAnywhere(link.toString())
+            // A company Hub QR code or chattering://hub?url=... deep link (design/133).
+            directHub != null -> openDirectHub(directHub)
             prefs.getString("mode", null) == "anywhere" -> openAnywhere(null, notificationPath(intent))
-            saved.isNotEmpty() && prefs.contains("token") -> {
+            saved.isNotEmpty() && (prefs.getString("mode", null) == "server" || prefs.contains("token")) -> {
                 mode = "server"
                 val openKey = intent?.getStringExtra(NotifyService.EXTRA_KEY)
                 val openRawHash = if (openKey == null) intent?.getStringExtra(NotifyService.EXTRA_URL)?.takeIf { it.startsWith("/#") }?.removePrefix("/") else null
@@ -639,6 +643,8 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         val link = intent?.data
         if (anywhere.isRelay(link) || anywhere.isPairingLink(link)) { openAnywhere(link.toString()); return }
+        val directHub = extractDirectHubUrl(link)
+        if (directHub != null) { openDirectHub(directHub); return }
         if (intent?.action == FrogCallService.ACTION_OPEN) { openedForCall(intent.getStringExtra(FrogCallService.EXTRA_HOW) ?: "start"); return }
         // Shared from another app while open: the loaded page is told (an
         // older page, without the hook, finds it when it next loads).
@@ -885,6 +891,15 @@ class MainActivity : AppCompatActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            // Allow OIDC IdP redirects (Google, Microsoft Entra ID, Okta, Keycloak)
+            // inside the same WebView cookie jar without triggering WebView UA blocks (design/133).
+            javaScriptCanOpenWindowsAutomatically = true
+            val defaultUa = userAgentString ?: ""
+            if (defaultUa.isNotEmpty()) {
+                userAgentString = defaultUa
+                    .replace("; wv)", ")")
+                    .replace(Regex("\\sVersion/\\d+\\.\\d+"), "")
+            }
             // Phones must honor the viewport meta tag. Desktop overview mode
             // shrinks the complete Gantt into an unreadable 980 px canvas.
             loadWithOverviewMode = !isPhone
@@ -1004,17 +1019,25 @@ class MainActivity : AppCompatActivity() {
                 anywhere.intercept(request)
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                currentPageUrl = url ?: ""
                 pageReady = false
                 cursorActive = false
                 hoverInsideRegion = false
                 if (::ink.isInitialized) ink.cursorActive = false
                 resetCursorPipe()
                 applyReading(false)
-                view?.evaluateJavascript(deviceScript(), null)
+                // Only inject Chattering theme/form script on Chattering's own origin,
+                // never onto third-party OIDC identity provider pages (design/133).
+                if (isChatteringOrigin(url)) view?.evaluateJavascript(deviceScript(), null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                view?.evaluateJavascript(deviceScript(), null)
+                currentPageUrl = url ?: currentPageUrl
+                if (isChatteringOrigin(url)) {
+                    view?.evaluateJavascript(deviceScript(), null)
+                    // Persist newly minted OIDC/session cookies immediately across restarts.
+                    try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                }
             }
 
             // Self-signed certificates are the norm for a personal server on
@@ -1197,6 +1220,35 @@ class MainActivity : AppCompatActivity() {
         return origin.scheme.equals(top.scheme, true) && origin.host.equals(top.host, true) && port(origin) == port(top)
     }
 
+    /** True when [url] belongs to our Chattering Hub or Anywhere relay (not an external OIDC IdP). */
+    private fun isChatteringOrigin(url: String?): Boolean {
+        if (url.isNullOrEmpty()) return false
+        val uri = try { Uri.parse(url) } catch (_: Exception) { return false }
+        if (mode == "anywhere") return anywhere.isRelay(uri)
+        return serverBase.isNotEmpty() && sameOrigin(uri, serverBase)
+    }
+
+    /** Extracts a validated direct Hub origin from a `chattering://hub?url=...` deep link or scanned HTTPS Hub QR. */
+    private fun extractDirectHubUrl(uri: Uri?): String? {
+        if (uri == null || anywhere.isRelay(uri) || anywhere.isPairingLink(uri)) return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme == AnywhereShell.HANDOFF_SCHEME && uri.host.equals("hub", ignoreCase = true)) {
+            val raw = uri.getQueryParameter("url") ?: return null
+            return ServerReach.normalizeHubOrigin(raw)
+        }
+        if (scheme == "https" || scheme == "http") {
+            return ServerReach.normalizeHubOrigin(uri.toString())
+        }
+        return null
+    }
+
+    private fun openDirectHub(hubOrigin: String) {
+        val prefs = getSharedPreferences("chattering", Context.MODE_PRIVATE)
+        prefs.edit().putString("server", hubOrigin).putString("token", "").putString("mode", "server").apply()
+        mode = "server"
+        openServer(hubOrigin, "")
+    }
+
     // Hand a URL to whatever app handles it (browser, mail, maps). Returns
     // true when something took it; false lets the WebView load it as the
     // last resort on a device with no handler at all.
@@ -1238,18 +1290,25 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun version(): String = BuildConfig.VERSION_NAME
 
-        /** The page's paste field: a pairing link, opened here. */
+        /** The page's paste field: a pairing link or company Hub URL, opened here. */
         @JavascriptInterface
         fun openLink(url: String) {
+            if (!isChatteringOrigin(currentPageUrl)) return
             runOnUiThread {
                 val parsed = try { Uri.parse(url) } catch (_: Exception) { null } ?: return@runOnUiThread
-                if (anywhere.isPairingLink(parsed)) openAnywhere(parsed.toString())
+                if (anywhere.isPairingLink(parsed)) {
+                    openAnywhere(parsed.toString())
+                } else {
+                    val hub = extractDirectHubUrl(parsed)
+                    if (hub != null) openDirectHub(hub)
+                }
             }
         }
 
-        /** "Scan the pairing code": Google's scanner; a pairing link opens here. */
+        /** "Scan the pairing code": Google's scanner; opens an Anywhere pairing link OR a direct Company Hub QR. */
         @JavascriptInterface
         fun scanCode() {
+            if (!isChatteringOrigin(currentPageUrl)) return
             runOnUiThread {
                 try {
                     val options = com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions.Builder()
@@ -1259,8 +1318,12 @@ class MainActivity : AppCompatActivity() {
                         .addOnSuccessListener { code ->
                             val text = code.rawValue ?: ""
                             val uri = try { Uri.parse(text) } catch (_: Exception) { null }
-                            if (anywhere.isPairingLink(uri)) openAnywhere(text)
-                            else Toast.makeText(this@MainActivity, "That is not a Chattering pairing code.", Toast.LENGTH_LONG).show()
+                            val hub = extractDirectHubUrl(uri)
+                            when {
+                                anywhere.isPairingLink(uri) -> openAnywhere(text)
+                                hub != null -> openDirectHub(hub)
+                                else -> Toast.makeText(this@MainActivity, "That is not a Chattering pairing code or Hub URL.", Toast.LENGTH_LONG).show()
+                            }
                         }
                         .addOnFailureListener {
                             Toast.makeText(this@MainActivity, "The scanner is not available here: scan the code with your camera app instead.", Toast.LENGTH_LONG).show()
@@ -1275,6 +1338,7 @@ class MainActivity : AppCompatActivity() {
          *  copies it before the download): offered, never used unasked. */
         @JavascriptInterface
         fun clipboardPairingLink(): String {
+            if (!isChatteringOrigin(currentPageUrl)) return ""
             return try {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim() ?: ""
@@ -1286,6 +1350,7 @@ class MainActivity : AppCompatActivity() {
         /** Forget the clipboard's link once used or declined. */
         @JavascriptInterface
         fun clearClipboardLink() {
+            if (!isChatteringOrigin(currentPageUrl)) return
             runOnUiThread {
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -1297,6 +1362,7 @@ class MainActivity : AppCompatActivity() {
         /** "Use a server address instead": the form for one server by address. */
         @JavascriptInterface
         fun useServerAddress() {
+            if (!isChatteringOrigin(currentPageUrl)) return
             runOnUiThread {
                 mode = "server"
                 getSharedPreferences("chattering", Context.MODE_PRIVATE).edit().putString("mode", "server").apply()
@@ -1308,6 +1374,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openExternal(url: String) {
+            if (!isChatteringOrigin(currentPageUrl)) return
             runOnUiThread {
                 val parsed = try { Uri.parse(url) } catch (_: Exception) { null } ?: return@runOnUiThread
                 if (!openOutside(parsed)) Toast.makeText(this@MainActivity, "No application can open this link.", Toast.LENGTH_LONG).show()
@@ -1344,8 +1411,12 @@ class MainActivity : AppCompatActivity() {
             if (status.visibility == View.VISIBLE) showStatus("Connecting to $host…")
             ServerReach.probe(base, pin) { probe ->
                 if (generation != connectGeneration) return@probe
-                when (probe.status) {
-                    200 -> {
+                // When no LAN token was supplied (company HTTPS Hub using OIDC / browser
+                // session cookies), HTTP 401/403 from /api/voice/state confirms the Hub
+                // is reachable and ready to present its sign-in page (design/133).
+                val canLoadWeb = probe.status == 200 || (pin.isEmpty() && (probe.status == 401 || probe.status == 403))
+                when {
+                    canLoadWeb -> {
                         val hash = when {
                             conversationKey != null -> "#" + Uri.encode(conversationKey)
                             !rawHash.isNullOrEmpty() && rawHash.startsWith("#") -> rawHash
@@ -1354,8 +1425,8 @@ class MainActivity : AppCompatActivity() {
                         val target = if (pin.isEmpty()) "$base/$hash" else "$base/?token=$pin$hash"
                         web.loadUrl(target)
                     }
-                    401, 403 -> fail("$host answered, but the token is wrong. It is in ~/.cache/chattering/lan-token on the server.")
-                    null -> fail(reachFailureText(host, probe.error))
+                    probe.status == 401 || probe.status == 403 -> fail("$host answered, but the token is wrong. Leave token blank for company SSO, or check ~/.cache/chattering/lan-token.")
+                    probe.status == null -> fail(reachFailureText(host, probe.error))
                     else -> fail("$host answered with HTTP ${probe.status}.")
                 }
             }

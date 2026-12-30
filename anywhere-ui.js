@@ -11,11 +11,19 @@
   'use strict';
   const h = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   let state = null;
+  let teamQr = null;
   let dialog = null, pairing = null, pollTimer = null, clockTimer = null;
 
   async function load() {
-    try { const r = await fetch('/api/anywhere'); state = await r.json(); if (!r.ok) state = { error: state.error || 'unavailable' }; }
-    catch (e) { state = { error: e.message }; }
+    const [anyRes, qrRes] = await Promise.all([
+      fetch('/api/anywhere').then(async r => {
+        const d = await r.json().catch(() => ({}));
+        return r.ok ? d : { error: d.error || 'unavailable' };
+      }).catch(e => ({ error: e.message })),
+      fetch('/api/team/mobile-qr').then(async r => (r.ok ? r.json().catch(() => null) : null)).catch(() => null),
+    ]);
+    state = anyRes;
+    teamQr = qrRes && qrRes.ok && qrRes.hubUrl ? qrRes : null;
     return state;
   }
   const post = async (path, body) => {
@@ -65,6 +73,17 @@
           <button type="button" class="ghost" data-any-forget="${h(d.id)}" title="Remove this device: it cannot connect again until it is paired again">remove</button>
         </div>`).join('')}</div>` : ''}
       <div class="set-help any-relay">${relayLine(st)}</div>
+      ${teamQr && teamQr.isHttps && !teamQr.isLoopback && teamQr.qrSvg && teamQr.qrSvg.startsWith('<svg ') ? `
+      <details class="set-more" id="anyDirectHubQr"><summary>or scan this Hub's direct HTTPS QR${teamQr.oidcEnabled ? ' (Company SSO / OIDC)' : ''}</summary>
+        <div class="set-help">Your Hub already has a public HTTPS address (<code>${h(teamQr.hubUrl)}</code>). Scan this code with your iPhone Camera (Safari → Add to Home Screen) or the Android app${teamQr.oidcEnabled ? ' to sign in with ' + h(teamQr.oidcName || 'company SSO') : ''}.</div>
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px">
+          <div class="any-qr" style="width:140px;height:140px;padding:6px;background:#fff;border:1px solid var(--border-strong);border-radius:4px">${teamQr.qrSvg}</div>
+          <div style="display:grid;gap:6px">
+            <a class="ghost" style="text-decoration:none" href="${h(teamQr.androidApkUrl)}" target="_blank" rel="noopener noreferrer">Download Android APK${teamQr.androidVersion ? ' (v' + h(teamQr.androidVersion) + ')' : ''}</a>
+            <span class="set-help">More phone &amp; Desktop Companion options live under <b>Settings → team</b>.</span>
+          </div>
+        </div>
+      </details>` : ''}
       <div class="any-links">
         <h4>this computer, linked to others</h4>
         <div class="set-help">Link this Chattering to another computer's (your main machine, a desktop at work): it opens here from anywhere, in the machine switcher, over the same encrypted link. This computer keeps running its own agents too.</div>
