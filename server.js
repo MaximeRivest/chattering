@@ -30174,7 +30174,14 @@ async function handleRequest(req, res) {
     // acts with this person's cookie or the machine's console trust. Bearer
     // callers (the CLI, agents' tools, paired installs) send no such header.
     const fetchSite = req.headers['sec-fetch-site'];
+    // Top-level OAuth redirect landing (design/130) arrives cross-site from the OAuth broker;
+    // it mutates nothing and returns a strict CSP page that completes same-origin via POST.
+    const isOAuthCallbackNav = u.pathname === '/api/team/connectors/oauth/callback'
+      && req.method === 'GET'
+      && req.headers['sec-fetch-mode'] === 'navigate'
+      && (!req.headers['sec-fetch-dest'] || req.headers['sec-fetch-dest'] === 'document');
     if ((fetchSite === 'same-site' || fetchSite === 'cross-site') && identity.via !== 'bearer'
+        && !isOAuthCallbackNav
         && (u.pathname.startsWith('/api/') || !['GET', 'HEAD'].includes(req.method))) {
       return json(res, 403, { error: 'Requests from other pages are refused.' });
     }
@@ -32765,6 +32772,14 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/accounts/hub-status' && req.method === 'GET') {
       // Unprivileged-hub readiness probe (design/106, design/120). Owner tier only (policy.js).
       json(res, 200, currentHubStatus());
+    } else if (u.pathname === '/api/team/connectors/oauth/providers' && req.method === 'GET') {
+      return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
+    } else if (u.pathname === '/api/team/connectors/oauth/start' && req.method === 'POST') {
+      return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
+    } else if (u.pathname === '/api/team/connectors/oauth/callback' && req.method === 'GET') {
+      return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
+    } else if (u.pathname === '/api/team/connectors/oauth/complete' && req.method === 'POST') {
+      return getTeamSignalsSystem().routes.handleOAuthRequest(req, res, u, identity, clientIp);
     } else if (u.pathname === '/api/team' || u.pathname.startsWith('/api/team/')) {
       // Team Setup Wizard, SSO verification, instant offboarding, audit trail & backups (design/124).
       return getTeamAdminRoutes().handleRequest(req, res, u, identity, clientIp);
@@ -36270,6 +36285,8 @@ function getTeamSignalsSystem() {
     },
     recordAuditEvent: ev => recordAuditEvent(ev),
     broadcast: ev => broadcast(ev),
+    getEffectivePublicUrl: effectivePublicUrl,
+    getOAuthBrokerUrl: () => String(process.env.CHATTERING_OAUTH_BROKER_URL || (appSettings && appSettings.oauthBrokerUrl) || 'https://auth.rockfrog.ai').trim(),
   });
 
   const canSeeTeamSignalById = (identity, id) => {

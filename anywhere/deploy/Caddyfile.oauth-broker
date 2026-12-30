@@ -1,0 +1,87 @@
+# Caddy v2 configuration for Rockfrog Stateless OAuth Broker (`auth.rockfrog.ai`, design/130)
+#
+# Drop into `/etc/caddy/conf.d/oauth-broker.caddy` (imported by `/etc/caddy/Caddyfile`)
+# or run standalone via `caddy run --config Caddyfile.oauth-broker`.
+#
+# Privacy & Security Invariants:
+#   1. Zero-body-logging and zero-access-logging (`log { output discard }`):
+#      OAuth authorization codes (`?code=`), signed states (`?state=`), and client IPs
+#      are NEVER written to disk. Request and response bodies are NEVER logged.
+#   2. Strict request size limit (`16KB`), method allowlist, and route allowlist so
+#      only `/healthz`, `/start/*`, `/callback/*`, and `/refresh/*` reach Node.
+#   3. Rate limiting:
+#      - `anywhere/oauth-broker.js` enforces built-in in-memory per-IP sliding-window
+#        rate limits (60 req/min) with zero external plugins or disk writes.
+#      - For edge-level Caddy rate limiting as well, build Caddy with
+#        `xcaddy build --with github.com/mholt/caddy-ratelimit` and uncomment the
+#        `rate_limit` block below.
+
+auth.rockfrog.ai {
+	# Zero access logs and zero body logs on disk.
+	log {
+		output discard
+	}
+
+	# Reject oversized payloads before they reach the Node broker (largest valid body
+	# is a small JSON payload on POST /refresh/<provider>).
+	request_body {
+		max_size 16KB
+	}
+
+	# Hardened security headers on every response.
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store, max-age=0"
+		Cross-Origin-Opener-Policy "same-origin"
+		Permissions-Policy "interest-cohort=()"
+	}
+
+	# Optional edge rate limiting (requires Caddy built with `caddy-ratelimit`):
+	# rate_limit {
+	# 	zone oauth_broker_ip {
+	# 		key {remote_host}
+	# 		events 60
+	# 		window 1m
+	# 	}
+	# }
+
+	# Strict route + method allowlist — refuse everything outside the 4 broker endpoints.
+	@allowed_healthz {
+		method GET HEAD
+		path /healthz
+	}
+	@allowed_oauth_get {
+		method GET
+		path /start/slack /start/github /start/google_workspace /start/microsoft_365 /callback/slack /callback/github /callback/google_workspace /callback/microsoft_365
+	}
+	@allowed_refresh_post {
+		method POST
+		path /refresh/slack /refresh/github /refresh/google_workspace /refresh/microsoft_365
+	}
+
+	handle @allowed_healthz {
+		reverse_proxy 127.0.0.1:8792 {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle @allowed_oauth_get {
+		reverse_proxy 127.0.0.1:8792 {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle @allowed_refresh_post {
+		reverse_proxy 127.0.0.1:8792 {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		respond "Not found" 404
+	}
+}

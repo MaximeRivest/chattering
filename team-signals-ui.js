@@ -41,6 +41,13 @@
     { kind: 'jira', label: 'Jira', auth: 'REST API + HMAC Webhook', webhook: null },
   ];
 
+  const OAUTH_CATALOG = [
+    { kind: 'slack', label: 'Slack', note: 'Public & invited private channels only — never personal DMs' },
+    { kind: 'github', label: 'GitHub', note: 'Organizations, repositories, issues, PRs & CI runs' },
+    { kind: 'google_workspace', label: 'Google Workspace', note: 'Read-only Gmail, Calendar & Drive · auto Refresh Token' },
+    { kind: 'microsoft_365', label: 'Microsoft 365', note: 'Read-only Mail, Calendar & Files · auto Refresh Token' },
+  ];
+
   const SOURCE_LABELS = {
     slack: 'Slack', github: 'GitHub', email: 'Email', calendar: 'Calendar',
     drive: 'Drive', linear: 'Linear', jira: 'Jira', webhook: 'Webhook', system: 'System',
@@ -52,6 +59,9 @@
     projectFilter: '',
     signalsData: null,
     connectorsData: null,
+    oauthProvidersData: null,
+    oauthBusyKind: null,
+    githubReadonlyScope: false,
     systemsData: null,
     filterSource: '',
     filterQuery: '',
@@ -62,6 +72,29 @@
     probeResult: null,
     loading: false,
   };
+
+  let oauthMsgListenerBound = false;
+  function ensureOAuthMessageListener() {
+    if (oauthMsgListenerBound) return;
+    oauthMsgListenerBound = true;
+    window.addEventListener('message', async ev => {
+      if (ev.origin !== window.location.origin) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'chattering-oauth-result') return;
+      state.oauthBusyKind = null;
+      if (msg.ok) {
+        const label = (msg.connector && msg.connector.name) || 'Company connector';
+        toast(`Connected ${label} via Rockfrog OAuth`);
+        try {
+          await loadAll({ silent: true });
+        } catch {}
+        render();
+      } else {
+        errToast(msg.error || 'OAuth authorization did not complete.');
+        render();
+      }
+    });
+  }
 
   function renderLaneSwitcherHtml(activeLane) {
     const isTeam = activeLane === 'team';
@@ -91,6 +124,11 @@
       state.signalsData = sig;
       state.connectorsData = con;
       state.systemsData = sys;
+      if (con && con.canAdmin) {
+        state.oauthProvidersData = await api('/api/team/connectors/oauth/providers').catch(() => null);
+      } else {
+        state.oauthProvidersData = null;
+      }
     } finally {
       state.loading = false;
     }
@@ -265,13 +303,19 @@
 
     const cards = list.map(c => {
       const cur = c.cursor || {};
+      const cfg = c.config || {};
       const whUrl = webhookFullUrl(c.kind, c.id);
       const st = cur.lastError ? 'err' : (cur.lastPolledAt ? 'ok' : 'idle');
       const statusStr = cur.lastError ? `Error: ${cur.lastError.slice(0, 70)}` : (cur.lastPolledAt ? `Synced ${ago(cur.lastPolledAt)}` : 'Ready');
+      const isRockfrogOAuth = cfg.oauthVia === 'rockfrog_broker';
       return `<div class="ts-card" data-ts-con-id="${h(c.id)}">
         <div class="ts-card-head">
           <span class="ts-card-title"><span class="sys-dot ${h(st)}" style="display:inline-block;margin-right:6px;"></span>${h(c.name)}</span>
-          <span class="ts-badge">${h(c.kind)}</span>
+          <span style="display:inline-flex;gap:4px;flex-wrap:wrap;align-items:center;">
+            ${isRockfrogOAuth ? `<span class="ts-badge env">Rockfrog OAuth</span>` : ''}
+            ${cfg.refreshTokenSet ? `<span class="ts-badge">Refresh Token</span>` : ''}
+            <span class="ts-badge">${h(c.kind)}</span>
+          </span>
         </div>
         <div class="ts-card-meta">
           ${h(statusStr)}${c.defaultProject ? ` · #${h(c.defaultProject)}` : ''}${(c.allowedGroups || []).length ? ` · groups: ${h(c.allowedGroups.join(', '))}` : ''}
@@ -283,20 +327,71 @@
         ${admin ? `<div class="sys-actions">
           <button type="button" class="sys-btn sm" data-ts-act="test-connector" data-id="${h(c.id)}">Test</button>
           <button type="button" class="sys-btn sm" data-ts-act="poll-connector" data-id="${h(c.id)}">Sync Now</button>
+          ${isRockfrogOAuth ? `<button type="button" class="sys-btn ghost sm" data-ts-act="oauth-connect" data-kind="${h(c.kind)}" data-connector-id="${h(c.id)}">Reconnect</button>` : ''}
           <button type="button" class="sys-btn ghost sm" data-ts-act="edit-connector" data-id="${h(c.id)}">Edit</button>
         </div>` : ''}
       </div>`;
     }).join('');
 
-    const addButtons = admin
-      ? `<div class="sys-add-bar">${CONNECTOR_CATALOG.map(c =>
-          `<button type="button" class="sys-btn sm" data-ts-act="new-connector" data-kind="${h(c.kind)}">+ ${h(c.label)}</button>`
-        ).join('')}</div>`
-      : '';
+    let connectSection = '';
+    if (admin) {
+      const oauthInfo = state.oauthProvidersData;
+      const byKind = new Map(((oauthInfo && oauthInfo.providers) || []).map(p => [p.kind, p]));
+      const brokerReachable = !oauthInfo || oauthInfo.brokerReachable !== false;
+      const brokerStatusText = oauthInfo
+        ? (oauthInfo.brokerReachable
+            ? `Stateless zero-storage broker (${oauthInfo.brokerUrl}) · tokens encrypted E2E to your Hub`
+            : `OAuth broker unreachable (${oauthInfo.brokerUrl}) — use your own OAuth app / tokens below`)
+        : 'Stateless zero-storage OAuth · tokens encrypted E2E to your Hub vault';
+
+      const oauthCards = OAUTH_CATALOG.map(spec => {
+        const live = byKind.get(spec.kind);
+        const available = live ? Boolean(live.available) : true;
+        const busy = state.oauthBusyKind === spec.kind;
+        const disabled = busy || (oauthInfo && !available);
+        const ghToggle = spec.kind === 'github'
+          ? `<label class="ts-oauth-opt"><input type="checkbox" data-ts-act="toggle-gh-readonly" ${state.githubReadonlyScope ? 'checked' : ''}> Public repos only (<code>public_repo,read:org</code>)</label>`
+          : '';
+        return `<div class="ts-oauth-item" data-ts-oauth-kind="${h(spec.kind)}">
+          <div class="ts-oauth-item-head">
+            <span class="ts-card-title">${h(spec.label)}</span>
+            ${oauthInfo && !available ? `<span class="ts-badge">Unavailable</span>` : `<span class="ts-badge env">1-click</span>`}
+          </div>
+          <div class="ts-oauth-desc">${h((live && live.note) || spec.note)}</div>
+          ${ghToggle}
+          <div class="sys-actions" style="margin-top:auto;">
+            <button type="button" class="sys-btn primary sm" data-ts-act="oauth-connect" data-kind="${h(spec.kind)}"${disabled ? ' disabled' : ''}>
+              ${busy ? 'Opening OAuth…' : `Connect with Rockfrog (1-click)`}
+            </button>
+          </div>
+        </div>`;
+      }).join('');
+
+      const byoOpen = oauthInfo && !brokerReachable ? ' open' : '';
+      connectSection = `<div class="ts-oauth-panel" data-ts-oauth-panel="1">
+        <div class="ts-oauth-head">
+          <div>
+            <div class="ts-oauth-title">Connect with Rockfrog (1-click)</div>
+            <div class="ts-oauth-sub">${h(brokerStatusText)}</div>
+          </div>
+          <span class="ts-badge">Zero-storage · X25519 E2E</span>
+        </div>
+        <div class="ts-oauth-grid">${oauthCards}</div>
+      </div>
+      <details class="ts-byo-details" data-ts-byo-details="1"${byoOpen}>
+        <summary class="ts-byo-summary">Or bring your own OAuth app / tokens (for strict compliance)</summary>
+        <div class="ts-byo-body">
+          <div class="ts-oauth-sub" style="margin-bottom:8px;">For strict SOC 2 / enterprise policies where OAuth client credentials stay exclusively on your Hub, or to add Linear &amp; Jira API connectors.</div>
+          <div class="sys-add-bar">${CONNECTOR_CATALOG.map(c =>
+            `<button type="button" class="sys-btn sm" data-ts-act="new-connector" data-kind="${h(c.kind)}">+ ${h(c.label)}</button>`
+          ).join('')}</div>
+        </div>
+      </details>`;
+    }
 
     return banner + editorHtml
       + (list.length ? `<div class="ts-connector-grid">${cards}</div>` : `<div class="sys-empty">No official company connectors configured yet.</div>`)
-      + addButtons;
+      + connectSection;
   }
 
   function renderSystemEditor(draft) {
@@ -563,6 +658,11 @@
     });
 
     state.host.addEventListener('change', async ev => {
+      const ghScopeToggle = ev.target.closest('input[data-ts-act="toggle-gh-readonly"]');
+      if (ghScopeToggle) {
+        state.githubReadonlyScope = Boolean(ghScopeToggle.checked);
+        return;
+      }
       const toggle = ev.target.closest('input[data-ts-act="toggle-system"]');
       if (toggle) {
         try {
@@ -610,6 +710,44 @@
             prompt: sig ? `Triage new ${sig.source} events from ${sig.channelOrRepo || sig.account} and summarize findings or propose a fix.` : '',
           };
           render();
+        } else if (act === 'oauth-connect') {
+          const kind = actEl.dataset.kind || '';
+          const connectorId = actEl.dataset.connectorId || '';
+          if (!kind) return;
+          ensureOAuthMessageListener();
+          state.oauthBusyKind = kind;
+          render();
+          try {
+            const res = await post('/api/team/connectors/oauth/start', {
+              kind,
+              ...(connectorId ? { connectorId } : {}),
+              ...(kind === 'github' && state.githubReadonlyScope ? { scopeMode: 'readonly' } : {}),
+            });
+            const popup = window.open(
+              res.authorizeUrl,
+              'chattering_rockfrog_oauth',
+              'width=620,height=740,menubar=no,toolbar=no,status=no'
+            );
+            if (!popup) {
+              // Popup blocked: seamlessly fall back to full-window redirect.
+              window.location.assign(res.authorizeUrl);
+            } else {
+              // Clear busy state if user closes popup manually without finishing.
+              const pollClosed = setInterval(() => {
+                if (popup.closed) {
+                  clearInterval(pollClosed);
+                  if (state.oauthBusyKind === kind) {
+                    state.oauthBusyKind = null;
+                    render();
+                  }
+                }
+              }, 700);
+            }
+          } catch (e) {
+            state.oauthBusyKind = null;
+            render();
+            throw e;
+          }
         } else if (act === 'new-connector') {
           state.probeResult = null;
           state.editingConnector = { kind: actEl.dataset.kind || 'slack', name: '', account: '', config: {} };
@@ -689,6 +827,7 @@
   }
 
   async function mount(hostEl, { subtab = 'team-signals', projectFilter = '' } = {}) {
+    ensureOAuthMessageListener();
     state.host = hostEl;
     state.subtab = ['team-signals', 'team-connectors', 'team-systems'].includes(subtab) ? subtab : 'team-signals';
     state.projectFilter = projectFilter || '';

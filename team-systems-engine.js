@@ -490,6 +490,20 @@ function createTeamSystemsEngine({
         const res = await CC.pollCompanyConnector(connector, secrets, connector.cursor || {}, {
           fetchOpts,
           projectNames: pNames,
+          onTokenRefreshed: refreshed => {
+            if (!refreshed || !refreshed.accessToken) return;
+            try {
+              store.saveConnector({
+                id: connector.id,
+                kind: connector.kind,
+                config: {
+                  accessToken: refreshed.accessToken,
+                  ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+                  ...(refreshed.expiresAt ? { accessTokenExpiresAt: new Date(refreshed.expiresAt).toISOString() } : {}),
+                },
+              }, { updatedBy: 'oauth-refresh' });
+            } catch {}
+          },
         });
         store.updateConnectorCursor(connector.id, {
           ...(res.nextCursor || {}),
