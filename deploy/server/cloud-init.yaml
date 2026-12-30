@@ -1,0 +1,98 @@
+#cloud-config
+# Chattering Team Hub — One-Paste Cloud-Init Bootstrap (AWS / GCP / Hetzner)
+# Tested target: Ubuntu 24.04 LTS / Debian 12+ (x86_64 or arm64)
+#
+# Before pasting into your cloud provider's User Data:
+#   1. Replace `chattering.example.com` and `ops@example.com` below.
+#   2. Point your DNS A/AAAA record for `chattering.example.com` to the VM's public IP.
+#   3. Optionally add your Day-1 cloud API keys (or configure them in the UI after boot).
+#
+# After boot (~3-5 minutes), inspect progress:
+#   tail -f /var/log/cloud-init-output.log
+#   sudo systemctl status chattering caddy
+#   sudo cat /var/lib/chattering/cache/lan-token  # first-time owner bootstrap token
+
+package_update: true
+package_upgrade: false
+packages:
+  - git
+  - curl
+  - ca-certificates
+  - gnupg
+  - acl
+  - sudo
+  - sqlite3
+  - bubblewrap
+  - ripgrep
+  - ufw
+  - openssl
+
+write_files:
+  - path: /etc/chattering/bootstrap.conf
+    permissions: "0600"
+    owner: root:root
+    content: |
+      CHATTERING_DOMAIN="chattering.example.com"
+      CADDY_EMAIL="ops@example.com"
+      CHATTERING_REPO="https://github.com/MaximeRivest/chattering.git"
+      CHATTERING_BRANCH="master"
+      CHATTERING_HUB_DIR="/var/lib/chattering"
+      CHATTERING_APP_DIR="/opt/chattering"
+      BACKUP_DIR="/var/backups/chattering"
+
+  - path: /etc/systemd/system/chattering-backup.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Chattering Hub Consistent Daily Backup
+      After=chattering.service
+
+      [Service]
+      Type=oneshot
+      User=root
+      ExecStart=/opt/chattering/deploy/server/backup-restore.sh backup --hub-dir /var/lib/chattering --out /var/backups/chattering --keep 14
+
+  - path: /etc/systemd/system/chattering-backup.timer
+    permissions: "0644"
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Run Chattering Hub Daily Backup at 03:15 UTC
+
+      [Timer]
+      OnCalendar=*-*-* 03:15:00
+      RandomizedDelaySec=15m
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+runcmd:
+  # 1. Harden firewall: allow SSH, HTTP (ACME challenge), HTTPS; block raw 7433 externally
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 443/udp
+  - ufw --force enable
+
+  # 2. Fetch Chattering repository and run the idempotent production server installer
+  - |
+    set -euo pipefail
+    . /etc/chattering/bootstrap.conf
+    if [ ! -d "$CHATTERING_APP_DIR/.git" ]; then
+      git clone --depth 1 --branch "$CHATTERING_BRANCH" "$CHATTERING_REPO" "$CHATTERING_APP_DIR"
+    fi
+    bash "$CHATTERING_APP_DIR/deploy/server/install-server.sh" \
+      --app-dir "$CHATTERING_APP_DIR" \
+      --hub-dir "$CHATTERING_HUB_DIR" \
+      --domain "$CHATTERING_DOMAIN" \
+      --email "$CADDY_EMAIL" \
+      --with-caddy
+
+  # 3. Enable daily verified backups
+  - install -d -o root -g root -m 0700 /var/backups/chattering
+  - systemctl daemon-reload
+  - systemctl enable --now chattering-backup.timer

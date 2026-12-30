@@ -77,6 +77,9 @@ function publicUser(u) {
   if (!u) return null;
   return { id: u.id, name: u.name, glyph: u.glyph, color: u.color, role: u.role, scope: SCOPES.includes(u.scope) ? u.scope : 'household', groups: [...(u.groups || [])], disabled: !!u.disabled,
     ...(u.avatar ? { avatar: sha256(u.avatar) } : {}),
+    ...(u.offboardedAt ? { offboardedAt: u.offboardedAt } : {}),
+    // Safe non-secret SSO & provisioning status summary for team administration UI (design/124).
+    ...(u.sso ? { sso: { ...(u.sso.email ? { email: u.sso.email } : {}), ...(u.sso.lastSignInAt ? { lastSignInAt: u.sso.lastSignInAt } : {}), ...(u.sso.provisioningStatus ? { provisioningStatus: u.sso.provisioningStatus } : {}), ...(u.sso.provisioningMessage ? { provisioningMessage: u.sso.provisioningMessage } : {}) } } : {}),
     // The computer account their processes run as (design/105), if their own.
     ...(u.account ? { account: u.account, models: u.models === 'shared' ? 'shared' : 'own', ...(u.models === 'shared' && u.modelProviders ? { modelProviders: [...u.modelProviders] } : {}) } : {}) };
 }
@@ -128,8 +131,23 @@ function normalizeRoster(raw, { ownerName } = {}) {
         .map(c => ({ id: c.id || newId('c'), kind: ['install', 'invite', 'session'].includes(c.kind) ? c.kind : 'invite', hash: c.kind === 'install' ? undefined : c.hash, label: cleanName(c.label).slice(0, 40) || undefined, createdAt: c.createdAt || new Date().toISOString(), lastUsedAt: c.lastUsedAt || undefined, expiresAt: c.expiresAt || undefined })),
       // The computer account they run as, and whose models it uses (design/105).
       ...(cleanAccount(u.account) ? { account: cleanAccount(u.account), models: u.models === 'shared' ? 'shared' : 'own', ...(cleanProviders(u.modelProviders) ? { modelProviders: cleanProviders(u.modelProviders) } : {}) } : {}),
-      // The company identity a person signs in with (OpenID Connect, design/72).
-      ...(u.sso && typeof u.sso.iss === 'string' && typeof u.sso.sub === 'string' ? { sso: { iss: u.sso.iss, sub: u.sso.sub, ...(typeof u.sso.email === 'string' ? { email: u.sso.email } : {}) } } : {}),
+      // Offboarding metadata (design/124).
+      ...(typeof u.offboardedAt === 'string' && u.offboardedAt ? { offboardedAt: u.offboardedAt.slice(0, 40) } : {}),
+      ...(typeof u.offboardedBy === 'string' && u.offboardedBy ? { offboardedBy: u.offboardedBy.slice(0, 64) } : {}),
+      // The company identity a person signs in with (OpenID Connect, design/72, design/124).
+      ...(u.sso && typeof u.sso.iss === 'string' && typeof u.sso.sub === 'string' ? {
+        sso: {
+          iss: u.sso.iss,
+          sub: u.sso.sub,
+          ...(typeof u.sso.email === 'string' ? { email: u.sso.email } : {}),
+          ...(typeof u.sso.sid === 'string' && u.sso.sid ? { sid: u.sso.sid.slice(0, 200) } : {}),
+          ...(typeof u.sso.lastSignInAt === 'string' && u.sso.lastSignInAt ? { lastSignInAt: u.sso.lastSignInAt.slice(0, 40) } : {}),
+          ...(typeof u.sso.groupsSyncedAt === 'string' && u.sso.groupsSyncedAt ? { groupsSyncedAt: u.sso.groupsSyncedAt.slice(0, 40) } : {}),
+          ...(Array.isArray(u.sso.syncedGroups) ? { syncedGroups: cleanGroups(u.sso.syncedGroups) } : {}),
+          ...(typeof u.sso.provisioningStatus === 'string' && u.sso.provisioningStatus ? { provisioningStatus: u.sso.provisioningStatus.slice(0, 40) } : {}),
+          ...(typeof u.sso.provisioningMessage === 'string' && u.sso.provisioningMessage ? { provisioningMessage: u.sso.provisioningMessage.slice(0, 300) } : {}),
+        },
+      } : {}),
     });
   }
   for (const g of Array.isArray(r.groups) ? r.groups : []) {
@@ -385,6 +403,20 @@ function revokeCredential(roster, userId, credentialId) {
   u.credentials = u.credentials.filter(x => x.id !== credentialId);
   return c;
 }
+function revokeAllCredentials(roster, userId, { kinds = ['session', 'invite'] } = {}) {
+  const u = findUser(roster, userId);
+  if (!u) throw new Error('no such user');
+  const dropKinds = new Set(Array.isArray(kinds) ? kinds.filter(k => k !== 'install') : ['session', 'invite']);
+  const revokedIds = [];
+  u.credentials = (u.credentials || []).filter(c => {
+    if (c.kind !== 'install' && dropKinds.has(c.kind)) {
+      revokedIds.push(c.id);
+      return false;
+    }
+    return true;
+  });
+  return { count: revokedIds.length, revokedIds };
+}
 
 // Which person and credential does this secret belong to? The install token is the owner's.
 function credentialForSecret(roster, secret, installToken) {
@@ -530,11 +562,11 @@ function upsertHandoffUser(roster, claimed, { aka = [] } = {}) {
 }
 
 module.exports = {
-  cleanAccount, setAccount, cleanProviders,
+  cleanAccount, setAccount, cleanProviders, cleanGroups,
   ROLES, SCOPES, PALETTE, glyphFor, colorFor, publicUser, cleanAvatar, AVATAR_MAX_BYTES, isGuest,
   createRoster, normalizeRoster, loadRoster, saveRoster, ownerOf, findUser,
   addUser, updateUser, transferOwnership, removeUser, mergeUsers, resolveId,
-  issueCredential, revokeCredential, userForSecret, identify, canManageUsers, isOwnerTier, isWalled, findUserBySso,
+  issueCredential, revokeCredential, revokeAllCredentials, userForSecret, identify, canManageUsers, isOwnerTier, isWalled, findUserBySso,
   issueProjectInvite, findInvite, inviteState, claimInvite, revokeInvite, publicInvite, INVITE_TTL_MS,
   loadInstallKey, mintHandoff, verifyHandoff, upsertHandoffUser, idsOf, linkId,
 };

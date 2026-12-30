@@ -1,0 +1,630 @@
+/* team-setup-ui.js — Settings → Team Setup Wizard, Instant Offboarding Modal,
+   and Searchable Team Audit Log (design/124). */
+(function () {
+  'use strict';
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v >= 1024 * 1024 * 1024) return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
+    if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MiB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KiB';
+    return v + ' B';
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return '—';
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso);
+      return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch { return String(iso); }
+  }
+
+  function splitList(raw) {
+    return String(raw || '').split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+  }
+
+  let setupData = null;
+  let auditData = { entries: [], total: 0 };
+  let auditFilters = { q: '', actionPrefix: '', ok: '', limit: 50 };
+  let lastReceipt = null;
+  let ssoProbeState = null; // { busy, ok, message }
+  let wizardStatus = null;  // { cls, text }
+  let offboardTarget = null;
+  let activeRoot = null;
+
+  function canAdmin() {
+    return typeof settingsState !== 'undefined' && settingsState && settingsState.canManageUsers !== false;
+  }
+
+  async function fetchJson(url, opts) {
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  async function loadAll() {
+    if (!canAdmin()) return;
+    try {
+      setupData = await fetchJson('/api/team/setup-status');
+    } catch (e) {
+      setupData = { _error: e.message };
+    }
+    await loadAudit();
+    if (activeRoot) paintInto(activeRoot);
+  }
+
+  async function loadAudit() {
+    if (!canAdmin()) return;
+    const qs = new URLSearchParams();
+    if (auditFilters.q) qs.set('q', auditFilters.q);
+    if (auditFilters.actionPrefix) qs.set('actionPrefix', auditFilters.actionPrefix);
+    if (auditFilters.ok) qs.set('ok', auditFilters.ok);
+    qs.set('limit', String(auditFilters.limit || 50));
+    try {
+      auditData = await fetchJson('/api/team/audit?' + qs.toString());
+    } catch (e) {
+      auditData = { entries: [], total: 0, _error: e.message };
+    }
+  }
+
+  function exportUrl(format) {
+    const qs = new URLSearchParams({ format });
+    if (auditFilters.q) qs.set('q', auditFilters.q);
+    if (auditFilters.actionPrefix) qs.set('actionPrefix', auditFilters.actionPrefix);
+    if (auditFilters.ok) qs.set('ok', auditFilters.ok);
+    return '/api/team/audit/export?' + qs.toString();
+  }
+
+  function provBadge(u) {
+    if (u.disabled) return '<span class="tsw-pill error">Disabled</span>';
+    if (u.account) return `<span class="tsw-pill ok">OS: ${esc(u.account)}</span>`;
+    const st = u.sso && u.sso.provisioningStatus;
+    if (st === 'pending-os-account') return `<span class="tsw-pill warn" title="${esc(u.sso.provisioningMessage || '')}">OS account needed</span>`;
+    if (st === 'provision-failed') return `<span class="tsw-pill error" title="${esc(u.sso.provisioningMessage || '')}">Provision failed</span>`;
+    if (st === 'workspace-only') return '<span class="tsw-pill ok">Workspace-only</span>';
+    return '<span class="tsw-pill">Shared / Hub</span>';
+  }
+
+  function summarizeDetail(detail) {
+    if (!detail || typeof detail !== 'object') return '';
+    const keys = Object.keys(detail);
+    if (!keys.length) return '';
+    const parts = [];
+    for (const k of keys.slice(0, 5)) {
+      const v = detail[k];
+      if (v === undefined || v === null || v === '') continue;
+      if (typeof v === 'object') parts.push(`${k}: ${JSON.stringify(v)}`);
+      else parts.push(`${k}: ${v}`);
+    }
+    const text = parts.join(' · ');
+    return text.length > 180 ? text.slice(0, 177) + '…' : text;
+  }
+
+  function renderModalHtml() {
+    if (!offboardTarget) return '';
+    const u = offboardTarget;
+    const isAlready = !!u.disabled;
+    return `<div class="tsw-modal-backdrop" id="tswOffboardBackdrop" role="dialog" aria-modal="true" aria-labelledby="tswOffboardTitle">
+      <div class="tsw-modal">
+        <h3 id="tswOffboardTitle">${isAlready ? 'Re-sweep offboarded member' : 'Offboard ' + esc(u.name)}</h3>
+        <p class="tsw-lead">This immediately revokes <strong>${esc(u.name)}</strong>${u.sso && u.sso.email ? ` (<code>${esc(u.sso.email)}</code>)` : ''} across the entire Chattering hub and writes a permanent audit receipt:</p>
+        <ul>
+          <li>Disable account &amp; revoke all browser sessions and invite tokens</li>
+          <li>Close live SSE event streams &amp; collaborative editor WebSockets</li>
+          <li>Abort active Classic &amp; v2 agent runs, goals, and live terminals</li>
+          <li>Disconnect &amp; revoke personal Remote Hands laptop nodes</li>
+          <li>Revoke paired hotkeys helpers, browser extensions &amp; Anywhere phones</li>
+          <li>Sleep cloud project-env workspaces (preserving uncommitted worktrees for handoff)</li>
+        </ul>
+        <div class="tsw-field">
+          <label for="tswOffboardReason">Reason (recorded in audit log)</label>
+          <input id="tswOffboardReason" type="text" placeholder="e.g. Departed team" autocomplete="off">
+        </div>
+        <label class="tsw-check-row">
+          <input id="tswOffboardDestroyWs" type="checkbox">
+          <span>Also permanently <strong>destroy</strong> their cloud project-env workspaces (uncommitted edits will be deleted)</span>
+        </label>
+        <div id="tswOffboardErr" class="tsw-status error"></div>
+        <div class="tsw-actions">
+          <button type="button" class="tsw-btn" id="tswOffboardCancel">Cancel</button>
+          <button type="button" class="tsw-btn danger" id="tswOffboardConfirm">${isAlready ? 'Run offboarding sweep' : 'Offboard member now'}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderBodyHtml() {
+    if (!canAdmin()) {
+      return `<h2>team</h2><p class="tsw-lead">Only the hub owner or an administrator can configure SSO, offboard members, or inspect the team audit log.</p>`;
+    }
+    if (!setupData) {
+      return `<h2>team</h2><p class="tsw-lead">Loading team setup status, roster, and audit log…</p>`;
+    }
+    if (setupData._error) {
+      return `<h2>team</h2><p class="tsw-status error">Could not load team status: ${esc(setupData._error)}</p><button type="button" class="tsw-btn" id="tswReload">Retry</button>`;
+    }
+
+    const d = setupData;
+    const sso = d.sso || {};
+    const iso = d.isolation || {};
+    const budgets = d.budgets || { monthlyPerPerson: null, people: {} };
+    const backup = d.backup || {};
+    const users = Array.isArray(d.users) ? d.users : [];
+    const nonOwners = users.filter(u => u.role !== 'owner');
+    const provMode = sso.provisioningMode || 'workspace-only';
+    const money = v => v == null ? '' : String(v);
+
+    const receiptHtml = lastReceipt ? `<div class="tsw-receipt">
+      <strong>Offboarding receipt for ${esc(lastReceipt.user && lastReceipt.user.name || '')}</strong>
+      <div>Audit ID: <code class="tsw-mono">${esc(lastReceipt.auditId || '—')}</code> · ${lastReceipt.idempotent ? 'Idempotent sweep' : 'Account disabled &amp; locked out'}</div>
+      <div>Revoked: ${lastReceipt.revoked.credentials} credential(s) · ${lastReceipt.revoked.sseConnections} SSE · ${lastReceipt.revoked.collabSockets} collab WS · ${lastReceipt.revoked.classicRuns + lastReceipt.revoked.v2Stopped} agent run(s) · ${lastReceipt.revoked.remoteNodes} remote node(s) · ${lastReceipt.revoked.hotkeysDevices} hotkey/browser device(s) · ${lastReceipt.revoked.anywhereDevices} phone(s) · ${(lastReceipt.revoked.workspaces || []).length} workspace(s)</div>
+      ${(lastReceipt.warnings && lastReceipt.warnings.length) ? `<div class="tsw-status warn">Warnings: ${esc(lastReceipt.warnings.join('; '))}</div>` : ''}
+    </div>` : '';
+
+    return `<div class="tsw-wrap">
+      <div>
+        <h2>team</h2>
+        <p class="tsw-lead">Production setup checklist, company OpenID Connect sign-in, instant offboarding, backups, and the hub-owned team audit trail.</p>
+      </div>
+
+      <!-- 1. Setup Readiness Checklist -->
+      <section class="tsw-card">
+        <div class="tsw-card-head">
+          <div>
+            <h3>Deployment &amp; readiness checklist</h3>
+            <small>Precious state: ${esc(fmtBytes(backup.sizes && backup.sizes.preciousBytes))} · ${(backup.databases || []).length} SQLite DB(s) · WAL ${backup.walHealthy !== false ? 'healthy' : 'needs checkpoint'}</small>
+          </div>
+          <button type="button" class="tsw-btn sm" id="tswRefreshStatus">Refresh checks</button>
+        </div>
+        <div class="tsw-checklist">
+          ${(d.checklist || []).map(item => `
+            <div class="tsw-check-item">
+              <div class="tsw-check-top">
+                <span class="tsw-check-label">${esc(item.label)}</span>
+                <span class="tsw-pill ${esc(item.status)}">${item.status === 'ok' ? 'Ready' : item.status === 'warn' ? 'Attention' : 'Setup'}</span>
+              </div>
+              <div class="tsw-check-summary">${esc(item.summary)}</div>
+              ${item.detail ? `<div class="tsw-check-detail">${esc(item.detail)}</div>` : ''}
+            </div>
+          `).join('')}
+        </div>
+      </section>
+
+      <!-- 2. Guided Team Setup Wizard -->
+      <section class="tsw-card">
+        <div class="tsw-card-head">
+          <div>
+            <h3>Team setup wizard</h3>
+            <small>Atomically configure public domain, isolation mode, OpenID Connect SSO, provisioning mode, and monthly spend limits.</small>
+          </div>
+        </div>
+
+        <div class="tsw-grid">
+          <div class="tsw-field wide">
+            <label for="tswPublicUrl">Public HTTPS URL ${d.domain && d.domain.envLocked ? '(pinned by CHATTERING_PUBLIC_URL)' : ''}</label>
+            <input id="tswPublicUrl" class="mono" type="url" placeholder="https://chattering.yourcompany.com" value="${esc((d.domain && d.domain.publicUrl) || '')}"${d.domain && d.domain.envLocked ? ' disabled' : ''}>
+            <div class="tsw-code-box">
+              <span>OIDC Redirect URI:</span>
+              <code id="tswRedirectCode">${esc(sso.redirectUri || (location.origin + '/auth/sso/callback'))}</code>
+              <button type="button" class="tsw-btn sm" id="tswCopyRedirect">Copy</button>
+            </div>
+          </div>
+
+          <div class="tsw-field">
+            <label for="tswIsolation">Tenant isolation</label>
+            <select id="tswIsolation">
+              <option value="household"${iso.mode === 'household' ? ' selected' : ''}>Household (shared host permissions)</option>
+              <option value="per-person"${iso.mode === 'per-person' ? ' selected' : ''}>Per-person walls (sandboxed non-admins)</option>
+            </select>
+          </div>
+
+          <div class="tsw-field">
+            <label for="tswMonthlyBudget">Default monthly limit ($ est.)</label>
+            <input id="tswMonthlyBudget" type="number" min="0" step="1" placeholder="no limit" value="${esc(money(budgets.monthlyPerPerson))}">
+          </div>
+
+          <div class="tsw-field wide">
+            <label class="tsw-check-row">
+              <input id="tswAccountsReq" type="checkbox"${iso.accountsRequired ? ' checked' : ''}>
+              <span>Require linked Linux OS accounts for non-owner members (<code>accountsRequired</code>)</span>
+            </label>
+            <label class="tsw-check-row">
+              <input id="tswUnprivHub" type="checkbox"${iso.unprivilegedHub ? ' checked' : ''}${iso.envLocked ? ' disabled' : ''}>
+              <span>Unprivileged Hub mode — every person (including owner) runs via isolated OS actor${iso.envLocked ? ' <strong>(locked by CHATTERING_UNPRIVILEGED_HUB=1)</strong>' : ''}</span>
+            </label>
+          </div>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:2px 0">
+
+        <div class="tsw-grid">
+          <div class="tsw-field">
+            <label for="tswSsoName">SSO button label</label>
+            <input id="tswSsoName" type="text" placeholder="Acme SSO" value="${esc(sso.name || '')}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoIssuer">OIDC issuer URL</label>
+            <input id="tswSsoIssuer" class="mono" type="url" placeholder="https://accounts.google.com" value="${esc(sso.issuer || '')}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoClientId">Client ID</label>
+            <input id="tswSsoClientId" class="mono" type="text" value="${esc(sso.clientId || '')}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoSecret">Client secret</label>
+            <input id="tswSsoSecret" type="password" autocomplete="off" placeholder="${sso.hasClientSecret ? 'saved; leave blank to keep' : 'none (PKCE public client)'}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoDomains">Allowed email domains</label>
+            <input id="tswSsoDomains" type="text" placeholder="acme.com, acme.io" value="${esc((sso.allowedDomains || []).join(', '))}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoHours">Session lifetime (hours)</label>
+            <input id="tswSsoHours" type="number" min="1" max="720" value="${esc(String(sso.sessionHours || 12))}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoGroupsClaim">Groups claim name</label>
+            <input id="tswSsoGroupsClaim" class="mono" type="text" placeholder="groups" value="${esc(sso.groupsClaim || 'groups')}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswSsoAdminGroups">Admin groups</label>
+            <input id="tswSsoAdminGroups" type="text" placeholder="chattering-admins, ops" value="${esc((sso.adminGroups || []).join(', '))}">
+          </div>
+          <div class="tsw-field">
+            <label for="tswProvMode">SSO provisioning mode</label>
+            <select id="tswProvMode">
+              <option value="workspace-only"${provMode === 'workspace-only' ? ' selected' : ''}>workspace-only (Cloud project-envs default)</option>
+              <option value="manual-link"${provMode === 'manual-link' ? ' selected' : ''}>manual-link (Admin links Linux OS account)</option>
+              <option value="os-account-helper"${provMode === 'os-account-helper' ? ' selected' : ''}>os-account-helper (Invoke safe provisioning hook)</option>
+            </select>
+          </div>
+          <div class="tsw-field" id="tswHelperWrap"${provMode === 'os-account-helper' ? '' : ' hidden'}>
+            <label for="tswOsHelper">OS provisioning helper path</label>
+            <input id="tswOsHelper" class="mono" type="text" placeholder="/usr/local/sbin/chattering-provision-user" value="${esc(sso.osProvisionHelper || '')}">
+          </div>
+          <div class="tsw-field wide">
+            <label class="tsw-check-row">
+              <input id="tswSsoAuto" type="checkbox"${sso.autoProvision ? ' checked' : ''}>
+              <span>Auto-provision new teammates on first SSO sign-in</span>
+            </label>
+            <label class="tsw-check-row">
+              <input id="tswSsoSyncGroups" type="checkbox"${sso.syncGroups !== false ? ' checked' : ''}>
+              <span>Sync OIDC groups claim into Chattering team groups on every sign-in (keeps GPU nodes &amp; project access fresh)</span>
+            </label>
+            <label class="tsw-check-row">
+              <input id="tswSsoBackchannel" type="checkbox"${sso.backchannelLogout ? ' checked' : ''}>
+              <span>Enable OIDC Back-Channel Logout endpoint (<code>${esc(sso.backchannelLogoutUri || '/auth/sso/backchannel-logout')}</code>)</span>
+            </label>
+          </div>
+        </div>
+
+        ${nonOwners.length ? `<div class="tsw-table-wrap"><table class="tsw-table"><thead><tr><th>Person</th><th>Custom monthly limit ($ est.)</th></tr></thead><tbody>${nonOwners.map(u => `<tr><td>${esc(u.name)}</td><td><input class="tsw-person-budget" data-id="${esc(u.id)}" type="number" min="0" step="1" placeholder="use default" value="${esc(money(budgets.people && budgets.people[u.id]))}" style="width:140px;min-height:28px;padding:3px 7px;border:1px solid var(--border-strong);border-radius:4px;background:var(--bg);color:var(--text)"></td></tr>`).join('')}</tbody></table></div>` : ''}
+
+        <div class="tsw-actions">
+          <button type="button" id="tswTestSso">Test SSO Discovery</button>
+          <button type="button" id="tswSaveWizard" class="primary">Save Team Configuration</button>
+          <span id="tswWizardStatus" class="tsw-status ${esc((wizardStatus && wizardStatus.cls) || (ssoProbeState && (ssoProbeState.ok ? 'ok' : 'error')) || '')}">${esc((wizardStatus && wizardStatus.text) || (ssoProbeState && ssoProbeState.message) || '')}</span>
+        </div>
+      </section>
+
+      <!-- 3. Team Roster & One-Click Instant Offboarding -->
+      <section class="tsw-card">
+        <div class="tsw-card-head">
+          <div>
+            <h3>Team roster &amp; instant offboarding</h3>
+            <small>${users.filter(u => !u.disabled).length} active · ${users.filter(u => u.disabled).length} disabled</small>
+          </div>
+        </div>
+        ${receiptHtml}
+        <div class="tsw-table-wrap">
+          <table class="tsw-table">
+            <thead><tr><th>Member</th><th>Role</th><th>Groups</th><th>Account / Provisioning</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${users.map(u => `<tr>
+                <td><strong>${esc(u.name)}</strong>${u.sso && u.sso.email ? `<div class="tsw-mono" style="color:var(--text-dim)">${esc(u.sso.email)}</div>` : ''}</td>
+                <td>${esc(u.role)}</td>
+                <td><div class="tsw-tags">${(u.groups || []).length ? u.groups.map(g => `<span class="tsw-tag">${esc(g)}</span>`).join('') : '<span style="color:var(--text-dim)">—</span>'}</div></td>
+                <td>${provBadge(u)}${u.sso && u.sso.provisioningMessage ? `<div style="font-size:11px;color:var(--text-dim);margin-top:3px">${esc(u.sso.provisioningMessage)}</div>` : ''}</td>
+                <td>${u.role === 'owner'
+                  ? '<span style="color:var(--text-dim);font-size:12px">Owner (protected)</span>'
+                  : `<div style="display:flex;gap:6px;flex-wrap:wrap">
+                      ${!u.disabled ? `<button type="button" class="tsw-btn sm tsw-revoke-sess" data-id="${esc(u.id)}">Revoke sessions</button>` : ''}
+                      <button type="button" class="tsw-btn sm danger tsw-offboard-btn" data-id="${esc(u.id)}">${u.disabled ? 'Sweep / Destroy…' : 'Offboard…'}</button>
+                    </div>`}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 4. Team Audit Log -->
+      <section class="tsw-card">
+        <div class="tsw-card-head">
+          <div>
+            <h3>Team audit log</h3>
+            <small>${auditData.total || 0} matching event(s) · append-only 0600 JSONL with automatic secret scrubbing</small>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <a class="tsw-btn sm" style="text-decoration:none;display:inline-flex;align-items:center" href="${esc(exportUrl('json'))}" download>Download JSON</a>
+            <a class="tsw-btn sm" style="text-decoration:none;display:inline-flex;align-items:center" href="${esc(exportUrl('csv'))}" download>Download CSV</a>
+          </div>
+        </div>
+
+        <div class="tsw-filter-bar">
+          <input id="tswAuditQuery" type="text" placeholder="Search actor, target, action, IP…" value="${esc(auditFilters.q)}">
+          <select id="tswAuditAction">
+            <option value=""${!auditFilters.actionPrefix ? ' selected' : ''}>All actions</option>
+            <option value="sso."${auditFilters.actionPrefix === 'sso.' ? ' selected' : ''}>SSO (sso.*)</option>
+            <option value="user."${auditFilters.actionPrefix === 'user.' ? ' selected' : ''}>Users &amp; offboarding (user.*)</option>
+            <option value="team."${auditFilters.actionPrefix === 'team.' ? ' selected' : ''}>Team setup (team.*)</option>
+            <option value="remote_node."${auditFilters.actionPrefix === 'remote_node.' ? ' selected' : ''}>Remote nodes</option>
+            <option value="project_env."${auditFilters.actionPrefix === 'project_env.' ? ' selected' : ''}>Project envs &amp; secrets</option>
+            <option value="ai_services."${auditFilters.actionPrefix === 'ai_services.' ? ' selected' : ''}>AI services</option>
+            <option value="auth."${auditFilters.actionPrefix === 'auth.' ? ' selected' : ''}>Auth failures</option>
+          </select>
+          <select id="tswAuditOk">
+            <option value=""${auditFilters.ok === '' ? ' selected' : ''}>Any outcome</option>
+            <option value="true"${auditFilters.ok === 'true' ? ' selected' : ''}>Success only</option>
+            <option value="false"${auditFilters.ok === 'false' ? ' selected' : ''}>Failures only</option>
+          </select>
+          <button type="button" class="tsw-btn sm" id="tswAuditApply">Filter</button>
+        </div>
+
+        <div class="tsw-table-wrap">
+          <table class="tsw-table">
+            <thead><tr><th>Time</th><th>Action</th><th>Actor</th><th>Target</th><th>IP</th><th>Status</th><th>Details</th></tr></thead>
+            <tbody>
+              ${(auditData.entries && auditData.entries.length)
+                ? auditData.entries.map(ev => `<tr>
+                    <td class="tsw-mono" style="white-space:nowrap">${esc(fmtTime(ev.ts))}</td>
+                    <td class="tsw-mono">${esc(ev.action)}</td>
+                    <td>${esc(ev.actorName || ev.actorId || '—')}</td>
+                    <td class="tsw-mono">${esc([ev.targetType, ev.targetId].filter(Boolean).join(':') || '—')}</td>
+                    <td class="tsw-mono">${esc(ev.ip || '—')}</td>
+                    <td><span class="tsw-pill ${ev.ok ? 'ok' : 'error'}">${ev.ok ? 'OK' : 'FAIL'}</span></td>
+                    <td style="max-width:280px;word-break:break-word">${esc(summarizeDetail(ev.detail))}</td>
+                  </tr>`).join('')
+                : `<tr><td colspan="7" style="color:var(--text-dim);text-align:center;padding:14px">No audit events recorded yet matching the current filter.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>${renderModalHtml()}`;
+  }
+
+  function collectWizardPayload(root) {
+    const q = sel => root.querySelector(sel);
+    const amount = v => (v === '' || v == null ? null : Number(v));
+    const peopleBudgets = {};
+    root.querySelectorAll('.tsw-person-budget').forEach(inp => {
+      if (inp.value !== '') peopleBudgets[inp.dataset.id] = Number(inp.value);
+    });
+    const secretVal = q('#tswSsoSecret').value;
+    const payload = {
+      isolation: q('#tswIsolation').value,
+      accountsRequired: q('#tswAccountsReq').checked,
+      budgets: {
+        monthlyPerPerson: amount(q('#tswMonthlyBudget').value),
+        people: peopleBudgets,
+      },
+      sso: {
+        name: q('#tswSsoName').value.trim(),
+        issuer: q('#tswSsoIssuer').value.trim(),
+        clientId: q('#tswSsoClientId').value.trim(),
+        ...(secretVal ? { clientSecret: secretVal } : {}),
+        allowedDomains: splitList(q('#tswSsoDomains').value),
+        autoProvision: q('#tswSsoAuto').checked,
+        syncGroups: q('#tswSsoSyncGroups').checked,
+        groupsClaim: q('#tswSsoGroupsClaim').value.trim() || 'groups',
+        adminGroups: splitList(q('#tswSsoAdminGroups').value),
+        sessionHours: Number(q('#tswSsoHours').value) || 12,
+        provisioningMode: q('#tswProvMode').value,
+        osProvisionHelper: (q('#tswOsHelper') && q('#tswOsHelper').value.trim()) || '',
+        backchannelLogout: q('#tswSsoBackchannel').checked,
+      },
+    };
+    if (!(setupData && setupData.domain && setupData.domain.envLocked)) {
+      payload.publicUrl = q('#tswPublicUrl').value.trim();
+    }
+    if (!(setupData && setupData.isolation && setupData.isolation.envLocked)) {
+      payload.unprivilegedHub = q('#tswUnprivHub').checked;
+    }
+    return payload;
+  }
+
+  function paintInto(root) {
+    activeRoot = root;
+    root.innerHTML = renderBodyHtml();
+    bindEvents(root);
+  }
+
+  function bindEvents(root) {
+    const q = sel => root.querySelector(sel);
+    const reload = q('#tswReload');
+    if (reload) reload.onclick = () => loadAll();
+
+    const refreshBtn = q('#tswRefreshStatus');
+    if (refreshBtn) refreshBtn.onclick = () => loadAll();
+
+    const copyBtn = q('#tswCopyRedirect');
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        const txt = q('#tswRedirectCode').textContent || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(() => { copyBtn.textContent = 'Copied'; setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500); }).catch(() => {});
+        }
+      };
+    }
+
+    const provSel = q('#tswProvMode');
+    if (provSel) {
+      provSel.onchange = () => {
+        const wrap = q('#tswHelperWrap');
+        if (wrap) wrap.hidden = provSel.value !== 'os-account-helper';
+      };
+    }
+
+    const testBtn = q('#tswTestSso');
+    if (testBtn) {
+      testBtn.onclick = async () => {
+        const issuer = (q('#tswSsoIssuer').value || '').trim();
+        const statusEl = q('#tswWizardStatus');
+        statusEl.className = 'tsw-status';
+        statusEl.textContent = 'Probing OIDC discovery & JWKS…';
+        try {
+          const r = await fetchJson('/api/team/sso/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ issuer }),
+          });
+          const algs = (r.supportedAlgorithms || []).slice(0, 4).join(', ');
+          ssoProbeState = { ok: true, message: `✓ ${r.issuer} · ${r.keyCount} signing key(s)${algs ? ' (' + algs + ')' : ''} · ${r.latencyMs} ms` };
+          wizardStatus = { cls: 'ok', text: ssoProbeState.message };
+          statusEl.className = 'tsw-status ok';
+          statusEl.textContent = ssoProbeState.message;
+        } catch (e) {
+          ssoProbeState = { ok: false, message: '✗ ' + e.message };
+          wizardStatus = { cls: 'error', text: ssoProbeState.message };
+          statusEl.className = 'tsw-status error';
+          statusEl.textContent = ssoProbeState.message;
+        }
+      };
+    }
+
+    const saveBtn = q('#tswSaveWizard');
+    if (saveBtn) {
+      saveBtn.onclick = async () => {
+        const statusEl = q('#tswWizardStatus');
+        statusEl.className = 'tsw-status';
+        statusEl.textContent = 'Verifying and saving…';
+        saveBtn.disabled = true;
+        try {
+          const payload = collectWizardPayload(root);
+          const res = await fetchJson('/api/team/setup-wizard', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          setupData = res.setupStatus || setupData;
+          const warnTxt = res.warnings && res.warnings.length ? ' (' + res.warnings.join('; ') + ')' : '';
+          wizardStatus = { cls: 'ok', text: '✓ Team configuration saved' + warnTxt };
+          if (typeof toast === 'function') toast('Team configuration saved');
+          await loadAudit();
+          paintInto(root);
+        } catch (e) {
+          wizardStatus = { cls: 'error', text: '✗ ' + e.message };
+          statusEl.className = 'tsw-status error';
+          statusEl.textContent = '✗ ' + e.message;
+          saveBtn.disabled = false;
+        }
+      };
+    }
+
+    root.querySelectorAll('.tsw-revoke-sess').forEach(btn => {
+      btn.onclick = async () => {
+        const uid = btn.dataset.id;
+        btn.disabled = true;
+        try {
+          const r = await fetchJson('/api/team/sessions/revoke', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ userId: uid }),
+          });
+          if (typeof toast === 'function') toast(`Revoked ${r.credentialsRevoked} session(s)`);
+          await loadAll();
+        } catch (e) {
+          if (typeof errToast === 'function') errToast(e.message);
+          btn.disabled = false;
+        }
+      };
+    });
+
+    root.querySelectorAll('.tsw-offboard-btn').forEach(btn => {
+      btn.onclick = () => {
+        const uid = btn.dataset.id;
+        const target = (setupData && setupData.users || []).find(u => u.id === uid);
+        if (!target) return;
+        offboardTarget = target;
+        paintInto(root);
+        const reasonInput = root.querySelector('#tswOffboardReason');
+        if (reasonInput) reasonInput.focus();
+      };
+    });
+
+    // Modal handlers
+    const backdrop = q('#tswOffboardBackdrop');
+    if (backdrop) {
+      const closeModal = () => { offboardTarget = null; paintInto(root); };
+      backdrop.onclick = e => { if (e.target === backdrop) closeModal(); };
+      const cancelBtn = q('#tswOffboardCancel');
+      if (cancelBtn) cancelBtn.onclick = closeModal;
+      backdrop.onkeydown = e => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } };
+      const confirmBtn = q('#tswOffboardConfirm');
+      if (confirmBtn) {
+        confirmBtn.onclick = async () => {
+          confirmBtn.disabled = true;
+          const errEl = q('#tswOffboardErr');
+          if (errEl) errEl.textContent = '';
+          try {
+            const receipt = await fetchJson('/api/team/offboard', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                userId: offboardTarget.id,
+                reason: (q('#tswOffboardReason') && q('#tswOffboardReason').value) || '',
+                destroyWorkspaces: Boolean(q('#tswOffboardDestroyWs') && q('#tswOffboardDestroyWs').checked),
+              }),
+            });
+            lastReceipt = receipt;
+            offboardTarget = null;
+            if (typeof toast === 'function') toast(`${receipt.user.name} offboarded`);
+            await loadAll();
+          } catch (e) {
+            if (errEl) errEl.textContent = e.message;
+            confirmBtn.disabled = false;
+          }
+        };
+      }
+    }
+
+    // Audit filters
+    const applyAudit = async () => {
+      auditFilters.q = (q('#tswAuditQuery') && q('#tswAuditQuery').value.trim()) || '';
+      auditFilters.actionPrefix = (q('#tswAuditAction') && q('#tswAuditAction').value) || '';
+      auditFilters.ok = (q('#tswAuditOk') && q('#tswAuditOk').value) || '';
+      await loadAudit();
+      paintInto(root);
+    };
+    const applyBtn = q('#tswAuditApply');
+    if (applyBtn) applyBtn.onclick = applyAudit;
+    const qInput = q('#tswAuditQuery');
+    if (qInput) qInput.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); applyAudit(); } };
+    const aSel = q('#tswAuditAction');
+    if (aSel) aSel.onchange = applyAudit;
+    const oSel = q('#tswAuditOk');
+    if (oSel) oSel.onchange = applyAudit;
+  }
+
+  window.TeamSetupUI = {
+    paneHtml() {
+      return '<div id="tswMount">' + renderBodyHtml() + '</div>';
+    },
+    bindPane(root) {
+      const mount = root.querySelector('#tswMount') || root;
+      activeRoot = mount;
+      bindEvents(mount);
+      loadAll();
+    },
+  };
+})();

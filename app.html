@@ -2960,6 +2960,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <script src="/conversation-draft.js"></script>
 <script src="/ai-connect.js"></script>
 <script src="/ai-services-ui.js"></script>
+<script src="/team-setup-ui.js"></script>
+<link rel="stylesheet" href="/team-setup.css">
 <script src="/welcome.js"></script>
 <script src="/file-completion-ui.js"></script>
 <script src="/app-update-ui.js"></script>
@@ -21677,7 +21679,7 @@ const SETTINGS_PANE_RENDER = {
   machines: [paneMachines, bindPaneMachines],
   people: [panePeople, bindPanePeople],
   appearance: [paneAppearance, bindPaneAppearance],
-  team: [paneTeam, bindPaneTeam],
+  team: [() => window.TeamSetupUI ? TeamSetupUI.paneHtml() : paneTeam(), root => window.TeamSetupUI ? TeamSetupUI.bindPane(root) : bindPaneTeam(root)],
   jobs: [paneJobs, renderBackgroundJobs],
   advanced: [paneAdvanced, bindPaneAdvanced],
 };

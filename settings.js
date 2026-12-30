@@ -173,8 +173,25 @@ const DEFAULT_SETTINGS = {
   // to for the key proxy (design/106 #5) when the hub does not hold its own API
   // keys. Empty: use only the hub's own credential store.
   keyProxyDelegateAccount: '',
+  // Optional public HTTPS URL for this team hub (configured via Setup Wizard;
+  // CHATTERING_PUBLIC_URL environment variable always takes precedence if set).
+  publicUrl: '',
   // Company sign-in through OpenID Connect; off while issuer is empty.
-  sso: { issuer: '', clientId: '', clientSecret: '', name: '', allowedDomains: [], autoProvision: false, groupsClaim: 'groups', adminGroups: [], sessionHours: 12 },
+  sso: {
+    issuer: '',
+    clientId: '',
+    clientSecret: '',
+    name: '',
+    allowedDomains: [],
+    autoProvision: false,
+    syncGroups: true,
+    groupsClaim: 'groups',
+    adminGroups: [],
+    sessionHours: 12,
+    provisioningMode: 'workspace-only',
+    osProvisionHelper: '',
+    backchannelLogout: false,
+  },
   // Other Chattering installs reachable from the header machine switcher.
   // Each entry: { name, url, token, publicKey? }. The token is that
   // machine's LAN token; publicKey its handoff signing key, when known.
@@ -444,6 +461,21 @@ function normalizeBudgets(raw) {
   }
   return { monthlyPerPerson: amount(src.monthlyPerPerson), people };
 }
+const SSO_PROVISIONING_MODES = ['workspace-only', 'manual-link', 'os-account-helper'];
+function normalizePublicUrl(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (/^https:\/\/[^\s/]+(?::\d+)?(?:\/[^\s?#]*)?$/i.test(s)) return s;
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(?:\/[^\s?#]*)?$/i.test(s)) return s;
+  return '';
+}
+function normalizeHelperPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/^\/[A-Za-z0-9._/@+-]{1,240}$/.test(s)) return '';
+  if (s.split('/').includes('..')) return '';
+  return s;
+}
 function normalizeSso(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const str = (v, max = 500) => String(v == null ? '' : v).trim().slice(0, max);
@@ -451,9 +483,22 @@ function normalizeSso(raw) {
   let issuer = str(src.issuer);
   if (issuer && !/^https:\/\/[^\s]+$/i.test(issuer) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(issuer)) issuer = '';
   const hours = Number(src.sessionHours);
-  return { issuer: issuer.replace(/\/+$/, ''), clientId: str(src.clientId), clientSecret: str(src.clientSecret, 2000), name: str(src.name, 60),
-    allowedDomains: list(src.allowedDomains), autoProvision: src.autoProvision === true, groupsClaim: str(src.groupsClaim, 60) || 'groups',
-    adminGroups: list(src.adminGroups), sessionHours: Number.isFinite(hours) && hours >= 1 && hours <= 24 * 30 ? Math.round(hours) : 12 };
+  const mode = SSO_PROVISIONING_MODES.includes(src.provisioningMode) ? src.provisioningMode : 'workspace-only';
+  return {
+    issuer: issuer.replace(/\/+$/, ''),
+    clientId: str(src.clientId),
+    clientSecret: str(src.clientSecret, 2000),
+    name: str(src.name, 60),
+    allowedDomains: list(src.allowedDomains),
+    autoProvision: src.autoProvision === true,
+    syncGroups: src.syncGroups !== false,
+    groupsClaim: str(src.groupsClaim, 60) || 'groups',
+    adminGroups: list(src.adminGroups),
+    sessionHours: Number.isFinite(hours) && hours >= 1 && hours <= 24 * 30 ? Math.round(hours) : 12,
+    provisioningMode: mode,
+    osProvisionHelper: normalizeHelperPath(src.osProvisionHelper),
+    backchannelLogout: src.backchannelLogout === true,
+  };
 }
 function normalizeUsageBilling(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -594,6 +639,7 @@ function normalizeSettings(input) {
   const unprivilegedHub = src.unprivilegedHub === true;
   const rawDelegate = String(src.keyProxyDelegateAccount || '').trim();
   const keyProxyDelegateAccount = /^[a-z_][a-z0-9_-]{0,31}$/.test(rawDelegate) ? rawDelegate : '';
+  const publicUrl = normalizePublicUrl(src.publicUrl);
   const sso = normalizeSso(src.sso);
   const snippetTrigger = normalizeSnippetTrigger(src.snippetTrigger);
   const doneSound = DONE_SOUND_MODES.includes(src.doneSound) ? src.doneSound : DEFAULT_SETTINGS.doneSound;
@@ -659,6 +705,7 @@ function normalizeSettings(input) {
     accountsRequired,
     unprivilegedHub,
     keyProxyDelegateAccount,
+    publicUrl,
     sso,
     snippetTrigger,
     doneSound,
@@ -898,6 +945,10 @@ module.exports = {
   findModel,
   normalizeUsageBilling,
   normalizeMachines,
+  normalizePublicUrl,
+  normalizeHelperPath,
+  normalizeSso,
+  SSO_PROVISIONING_MODES,
   normalizeSettings,
   normalizeDelegationFavorites,
   normalizeGuestLimits,

@@ -1,0 +1,54 @@
+# Caddyfile — Automatic HTTPS reverse proxy for Chattering Team Hub (design/124)
+#
+# Features:
+#   - Automatic Let's Encrypt / ZeroSSL TLS certificates for {$CHATTERING_DOMAIN}
+#   - Unbuffered Server-Sent Events (/api/events, distillation streams) via flush_interval -1
+#   - Native WebSocket proxying (/api/v2/ws, /api/collab/*, /api/v2/remote-hands/ws, /api/ink/live)
+#   - Long-lived stream timeouts disabled so multi-minute agent runs never drop
+#   - Strict security headers
+
+{
+	email {$CADDY_EMAIL:}
+}
+
+{$CHATTERING_DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy chattering:7433 {
+		# Disable response buffering so SSE (/api/events) and live streams flush immediately
+		flush_interval -1
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+
+		transport http {
+			dial_timeout 10s
+			read_timeout 0
+			write_timeout 0
+			response_header_timeout 0
+		}
+	}
+}
+
+# Optional separate preview origin for sandboxed HTML artifacts (design/67).
+# Uncomment and set CHATTERING_PREVIEW_DOMAIN=preview.yourcompany.com in .env,
+# and set CHATTERING_PREVIEW_BASE=https://preview.yourcompany.com.
+#
+# {$CHATTERING_PREVIEW_DOMAIN} {
+# 	encode zstd gzip
+# 	reverse_proxy chattering:7435 {
+# 		flush_interval -1
+# 		header_up Host {host}
+# 		header_up X-Forwarded-For {remote_host}
+# 		header_up X-Forwarded-Proto {scheme}
+# 	}
+# }

@@ -45,6 +45,9 @@ const ROUTES = {
   'GET /api/accounts': 'owner',
   'GET /api/accounts/hub-status': 'owner',
   'POST /api/accounts/folder-move': 'owner',
+  // Team setup wizard, SSO verification, offboarding, audit trail & backup info (design/124).
+  '/api/team': 'owner',
+  '/api/team/*': 'owner',
   // Sharing a project's folder: the folder's owner or an administrator (checked in the handler).
   'POST /api/project/share': 'member',
   '/api/presence': 'guest',
@@ -584,6 +587,8 @@ const ACCOUNT_ROUTES = {
   'POST /api/hotkeys/approve': 'index', 'POST /api/hotkeys/computers/forget': 'index',
   '/api/speech/transcribe': 'index', '/api/speech/stream': 'index', '/api/tts': 'index', '/api/tts/audio': 'index',
   'GET /api/ai-services': 'index',
+  '/api/team': 'index',
+  '/api/team/*': 'index',
   'GET /api/anywhere': 'index', 'GET /api/anywhere/pairing': 'index', 'POST /api/anywhere/pair': 'index', 'POST /api/anywhere/cancel': 'index',
   'POST /api/anywhere/forget': 'index', 'GET /api/anywhere/links/check': 'index', 'POST /api/anywhere/links/add': 'index', 'POST /api/anywhere/links/remove': 'index',
   '/api/app/android': 'index', '/api/sync/feed': 'index', '/api/sync/push': 'index',

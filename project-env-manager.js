@@ -984,7 +984,7 @@ function createProjectEnvManager({
     });
   }
 
-  async function sleepWorkspace(wsId, { actorId = '', reason = 'manual', executor = null } = {}) {
+  async function sleepWorkspace(wsId, { actorId = '', reason = 'manual', executor = null, force = false } = {}) {
     return withWorkspaceLock(wsId, async () => {
       const ws = getWorkspace(wsId);
       if (!ws) throw Object.assign(new Error(`Workspace not found: ${wsId}`), { status: 404 });
@@ -992,7 +992,9 @@ function createProjectEnvManager({
       if (ws.state === 'destroyed') {
         throw Object.assign(new Error('Cannot sleep a destroyed workspace.'), { status: 409 });
       }
-      if (ws.state === 'running' || (activeRunsByWorkspace.get(wsId)?.size || 0) > 0) {
+      if (force) {
+        activeRunsByWorkspace.delete(wsId);
+      } else if (ws.state === 'running' || (activeRunsByWorkspace.get(wsId)?.size || 0) > 0) {
         throw Object.assign(new Error('Workspace has an active run in progress; wait or stop the run before sleeping.'), { status: 409, code: 'WORKSPACE_BUSY' });
       }
       const drv = getDriver(ws.driver);
@@ -1090,10 +1092,12 @@ function createProjectEnvManager({
     return touchWorkspace(wsId);
   }
 
-  function markWorkspaceIdle(wsId, runId) {
+  function markWorkspaceIdle(wsId, runId, { force = false } = {}) {
     if (!wsId) return null;
     const set = activeRunsByWorkspace.get(wsId);
-    if (set && runId) {
+    if (force) {
+      activeRunsByWorkspace.delete(wsId);
+    } else if (set && runId) {
       set.delete(String(runId));
       if (set.size === 0) activeRunsByWorkspace.delete(wsId);
     }
