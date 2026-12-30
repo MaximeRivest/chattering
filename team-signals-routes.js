@@ -12,13 +12,30 @@
 //       /api/team-connectors, /api/team-connectors/* (GET masked for members; mutations/test/poll admin-only!)
 //       /api/team-systems, /api/team-systems/* (project owners & admins manage; authorized approvers decide!)
 
+//   - Owner-only Stateless One-Click OAuth Broker Client (design/130):
+//       GET  /api/team/connectors/oauth/providers
+//       POST /api/team/connectors/oauth/start
+//       GET  /api/team/connectors/oauth/callback
+//       POST /api/team/connectors/oauth/complete
+
+const crypto = require('node:crypto');
 const S = require('./signals.js');
 const CC = require('./company-connectors.js');
 const TSE = require('./team-systems-engine.js');
+const OAuthBroker = require('./anywhere/oauth-broker.js');
 
 const MAX_JSON_BYTES = 512 * 1024;
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
 const WEBHOOK_RATE_MAP_MAX = 4096;
+const OAUTH_PENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes, single-use
+const OAUTH_PENDING_MAX = 512;
+const OAUTH_CONSUMED_MAX = 4096;
+const DEFAULT_OAUTH_BROKER_URL = 'https://auth.rockfrog.ai';
+const OAUTH_EXTRA_CONFIG_ALLOWLIST = new Set([
+  'org', 'repos', 'sharedEmail', 'mailbox', 'tenantId', 'calendarIds', 'channelIds',
+  'apiBase', 'gmailApiBase', 'calendarApiBase', 'driveApiBase', 'graphApiBase',
+  'projectMap', 'channelGroups', 'watchGmail', 'watchCalendar', 'watchDrive', 'watchMail',
+]);
 
 function clientIpOf(req) {
   const raw = (req && req.socket && req.socket.remoteAddress) || 'unknown';
@@ -98,6 +115,129 @@ function userIdOf(identity) {
   return (identity && identity.user && identity.user.id) ? String(identity.user.id) : 'owner';
 }
 
+function deriveRequestOrigin(req) {
+  const host = String((req && req.headers && req.headers.host) || '').trim();
+  if (!host) return '';
+  const fwdProto = String((req && req.headers && req.headers['x-forwarded-proto']) || '').split(',')[0].trim().toLowerCase();
+  const proto = (fwdProto === 'https' || fwdProto === 'http')
+    ? fwdProto
+    : (req && req.socket && req.socket.encrypted ? 'https' : 'http');
+  try {
+    return new URL(`${proto}://${host}`).origin;
+  } catch {
+    return '';
+  }
+}
+
+function safeOriginOf(rawUrl) {
+  try {
+    return rawUrl ? new URL(String(rawUrl)).origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function renderOAuthCallbackHtml(cspNonce) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Completing Rockfrog OAuth…</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; padding: 32px 20px;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; align-items: center; justify-content: center; min-height: 100vh;
+    box-sizing: border-box;
+    background: Canvas; color: CanvasText;
+  }
+  .card {
+    max-width: 460px; width: 100%; padding: 20px 22px;
+    border: 1px solid GrayText; border-radius: 10px;
+  }
+  h1 { margin: 0 0 8px; font-size: 16px; }
+  p { margin: 0 0 12px; opacity: 0.85; word-break: break-word; }
+  .err { font-weight: 600; }
+  a.btn {
+    display: inline-block; padding: 7px 14px; border-radius: 7px;
+    border: 1px solid currentColor; color: inherit; text-decoration: none; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">Securing your company connector…</h1>
+  <p id="status">Decrypting OAuth envelope inside your Hub vault.</p>
+  <p id="actions" style="display:none"><a class="btn" href="/#systems">Return to Company Connectors</a></p>
+</div>
+<script nonce="${cspNonce}">
+(async function () {
+  'use strict';
+  const titleEl = document.getElementById('title');
+  const statusEl = document.getElementById('status');
+  const actionsEl = document.getElementById('actions');
+  function notifyOpener(msg) {
+    try {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage({ type: 'chattering-oauth-result', ...msg }, window.location.origin);
+      }
+    } catch {}
+  }
+  function showError(msg) {
+    titleEl.textContent = 'Connection did not complete';
+    statusEl.className = 'err';
+    statusEl.textContent = msg || 'OAuth authorization failed.';
+    actionsEl.style.display = '';
+    notifyOpener({ ok: false, error: msg || 'OAuth authorization failed.' });
+  }
+  const rawHash = String(window.location.hash || '').replace(/^#/, '');
+  // Immediately scrub encrypted envelope from browser URL & history.
+  try { window.history.replaceState(null, '', window.location.pathname); } catch {}
+  const params = new URLSearchParams(rawHash);
+  const err = params.get('error');
+  if (err) {
+    const desc = params.get('error_description') || err;
+    showError(desc);
+    return;
+  }
+  const envelope = params.get('envelope');
+  if (!envelope) {
+    showError('Missing encrypted OAuth envelope in callback fragment. Please start again from Company Connectors.');
+    return;
+  }
+  try {
+    const resp = await fetch('/api/team/connectors/oauth/complete', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ envelope }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      showError(data.error || ('Hub rejected OAuth completion (' + resp.status + ').'));
+      return;
+    }
+    const name = (data.connector && data.connector.name) || 'Company connector';
+    titleEl.textContent = 'Connected ' + name;
+    statusEl.textContent = 'Encrypted and stored in your Hub AES-256-GCM vault. Returning to Chattering…';
+    notifyOpener({ ok: true, connector: data.connector });
+    if (window.opener && !window.opener.closed) {
+      setTimeout(() => { try { window.close(); } catch {} }, 450);
+    } else {
+      setTimeout(() => { window.location.replace('/#systems'); }, 500);
+    }
+  } catch (e) {
+    showError((e && e.message) || 'Network error while completing OAuth connection.');
+  }
+})();
+</script>
+</body>
+</html>`;
+}
+
 function createTeamSignalsRoutes({
   store,
   engine,
@@ -110,11 +250,506 @@ function createTeamSignalsRoutes({
   broadcast = null,
   webhookRateMaxPerMin = 120,
   webhookAuthFailMaxPer5Min = 25,
+  getOAuthBrokerUrl = () => String(process.env.CHATTERING_OAUTH_BROKER_URL || DEFAULT_OAUTH_BROKER_URL).trim(),
+  getEffectivePublicUrl = () => '',
+  oauthFetchImpl = null,
+  oauthNowMs = () => Date.now(),
 } = {}) {
   if (!store || !engine) throw new Error('createTeamSignalsRoutes requires store and engine.');
 
   const allowWebhookReq = createWindowLimiter({ max: webhookRateMaxPerMin, windowMs: 60 * 1000 });
   const allowWebhookFail = createWindowLimiter({ max: webhookAuthFailMaxPer5Min, windowMs: 5 * 60 * 1000 });
+
+  // Ephemeral in-memory Hub OAuth session store (private keys NEVER touch disk).
+  const oauthPending = new Map();        // nonce -> { stateId, nonce, provider, actorId, privateKey, hubPubB64, returnTo, brokerUrl, ... }
+  const oauthConsumedNonces = new Map(); // nonce -> retainUntilMs (ensures replay returns 409 Conflict)
+  let oauthProviderCache = null;         // { brokerUrl, fetchedAtMs, data }
+
+  function pruneOAuthMaps(now = oauthNowMs()) {
+    for (const [k, rec] of oauthPending.entries()) {
+      if (now > rec.expiresAtMs) oauthPending.delete(k);
+    }
+    for (const [k, until] of oauthConsumedNonces.entries()) {
+      if (now > until) oauthConsumedNonces.delete(k);
+    }
+    while (oauthPending.size >= OAUTH_PENDING_MAX) {
+      const oldest = oauthPending.keys().next().value;
+      if (oldest === undefined) break;
+      oauthPending.delete(oldest);
+    }
+    while (oauthConsumedNonces.size >= OAUTH_CONSUMED_MAX) {
+      const oldest = oauthConsumedNonces.keys().next().value;
+      if (oldest === undefined) break;
+      oauthConsumedNonces.delete(oldest);
+    }
+  }
+
+  function resolveBrokerUrl() {
+    const raw = typeof getOAuthBrokerUrl === 'function' ? String(getOAuthBrokerUrl() || '').trim() : '';
+    const url = (raw || DEFAULT_OAUTH_BROKER_URL).replace(/\/+$/, '');
+    CC.assertSafeConnectorUrl(url);
+    return url;
+  }
+
+  function allowedHubOrigins(req) {
+    const out = new Set();
+    const reqOrigin = deriveRequestOrigin(req);
+    if (reqOrigin) out.add(reqOrigin);
+    const pub = typeof getEffectivePublicUrl === 'function' ? safeOriginOf(getEffectivePublicUrl()) : '';
+    if (pub) out.add(pub);
+    return out;
+  }
+
+  function assertSameOriginCsrf(req, identity) {
+    const originHeader = String((req && req.headers && req.headers.origin) || '').trim();
+    const allowed = allowedHubOrigins(req);
+    if (originHeader) {
+      let parsedOrigin = '';
+      try {
+        const u = new URL(originHeader);
+        parsedOrigin = u.origin;
+      } catch {
+        throw Object.assign(new Error('Invalid Origin header.'), { status: 403, code: 'CSRF_ORIGIN_MISMATCH' });
+      }
+      if (!parsedOrigin || parsedOrigin === 'null' || !allowed.has(parsedOrigin)) {
+        throw Object.assign(new Error('Cross-origin request rejected (CSRF Origin mismatch).'), { status: 403, code: 'CSRF_ORIGIN_MISMATCH' });
+      }
+      return;
+    }
+    // Browsers always send Origin on same-origin POST; reject cookie-authenticated POSTs lacking Origin.
+    if (!identity || identity.via !== 'bearer') {
+      throw Object.assign(new Error('Missing Origin header on OAuth request (CSRF protection).'), { status: 403, code: 'CSRF_ORIGIN_MISSING' });
+    }
+  }
+
+  function resolveHubCallbackUrl(req) {
+    const reqOrigin = deriveRequestOrigin(req);
+    const pubUrl = typeof getEffectivePublicUrl === 'function' ? String(getEffectivePublicUrl() || '').trim().replace(/\/+$/, '') : '';
+    const pubOrigin = safeOriginOf(pubUrl);
+
+    let chosenBase = '';
+    if (pubOrigin && reqOrigin) {
+      try {
+        const pubHost = new URL(pubOrigin).hostname.toLowerCase();
+        const reqHost = new URL(reqOrigin).hostname.toLowerCase();
+        // If accessed via the public hostname behind TLS-terminating proxy, prefer publicUrl (https://).
+        if (pubHost === reqHost) chosenBase = pubUrl;
+      } catch {}
+    }
+    if (!chosenBase && reqOrigin) chosenBase = reqOrigin;
+    if (!chosenBase && pubUrl) chosenBase = pubUrl;
+    if (!chosenBase) {
+      throw Object.assign(new Error('Could not determine Hub origin for OAuth callback URL.'), { status: 400, code: 'INVALID_RETURN_TO' });
+    }
+    const candidate = `${chosenBase.replace(/\/+$/, '')}${OAuthBroker.CALLBACK_PATH_SUFFIX}`;
+    const check = OAuthBroker.validateReturnTo(candidate);
+    if (!check.ok) {
+      throw Object.assign(
+        new Error(`Hub callback URL "${candidate}" cannot be used with Rockfrog OAuth: ${check.error} Configure HTTPS (CHATTERING_PUBLIC_URL) or access via localhost.`),
+        { status: 400, code: 'INVALID_RETURN_TO' }
+      );
+    }
+    return check.url;
+  }
+
+  function sanitizeExtraConfig(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [k, v] of Object.entries(raw)) {
+      if (CC.COMPANY_SECRET_KEY_SET.has(k)) continue;
+      if (!OAUTH_EXTRA_CONFIG_ALLOWLIST.has(k)) continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function buildConnectorFromOAuthPayload(entry, payload) {
+    const kind = entry.provider;
+    const existing = entry.connectorId ? store.getConnector(entry.connectorId) : null;
+    const extra = entry.extraConfig || {};
+    const expiresIn = Number(payload.expiresIn);
+    const accessTokenExpiresAt = Number.isFinite(expiresIn) && expiresIn > 0
+      ? new Date(oauthNowMs() + expiresIn * 1000).toISOString()
+      : undefined;
+
+    const basePublic = {
+      ...extra,
+      oauthVia: 'rockfrog_broker',
+      oauthBrokerUrl: entry.brokerUrl,
+      oauthScope: String(payload.scope || ''),
+      oauthConnectedAt: new Date(oauthNowMs()).toISOString(),
+      ...(accessTokenExpiresAt ? { accessTokenExpiresAt } : {}),
+    };
+
+    let account = String(payload.account || '').trim();
+    let defaultName = kind;
+    const config = { ...basePublic };
+
+    if (kind === 'slack') {
+      const botToken = String(payload.botToken || payload.accessToken || '').trim();
+      if (!botToken) throw Object.assign(new Error('OAuth payload missing Slack bot token.'), { status: 400 });
+      config.botToken = botToken;
+      if (payload.refreshToken) config.refreshToken = String(payload.refreshToken);
+      if (payload.meta && payload.meta.teamId) config.teamId = String(payload.meta.teamId);
+      if (payload.meta && payload.meta.botUserId) config.botUserId = String(payload.meta.botUserId);
+      if (payload.meta && payload.meta.appId) config.appId = String(payload.meta.appId);
+      account = account || (payload.meta && payload.meta.teamName) || 'slack';
+      defaultName = account && account !== 'slack' ? `${account} Slack` : 'Slack App';
+    } else if (kind === 'github') {
+      const token = String(payload.token || payload.accessToken || '').trim();
+      if (!token) throw Object.assign(new Error('OAuth payload missing GitHub token.'), { status: 400 });
+      config.token = token;
+      if (payload.refreshToken) config.refreshToken = String(payload.refreshToken);
+      config.scopeMode = entry.scopeMode === 'readonly' ? 'readonly' : 'default';
+      account = account || String(extra.org || '').trim() || 'github';
+      defaultName = account && account !== 'github' ? `${account} GitHub` : 'GitHub';
+    } else if (kind === 'google_workspace') {
+      const accessToken = String(payload.accessToken || '').trim();
+      if (!accessToken) throw Object.assign(new Error('OAuth payload missing Google access token.'), { status: 400 });
+      config.accessToken = accessToken;
+      if (payload.refreshToken) config.refreshToken = String(payload.refreshToken);
+      const sharedEmail = String(extra.sharedEmail || account || '').trim();
+      if (sharedEmail) config.sharedEmail = sharedEmail;
+      if (config.watchGmail === undefined) config.watchGmail = true;
+      if (config.watchCalendar === undefined) config.watchCalendar = true;
+      if (config.watchDrive === undefined) config.watchDrive = true;
+      account = sharedEmail || 'google_workspace';
+      defaultName = sharedEmail ? `Google Workspace (${sharedEmail})` : 'Google Workspace';
+    } else if (kind === 'microsoft_365') {
+      const accessToken = String(payload.accessToken || '').trim();
+      if (!accessToken) throw Object.assign(new Error('OAuth payload missing Microsoft 365 access token.'), { status: 400 });
+      config.accessToken = accessToken;
+      if (payload.refreshToken) config.refreshToken = String(payload.refreshToken);
+      config.tenantId = String(extra.tenantId || (payload.meta && payload.meta.tenantId) || 'common').trim();
+      const mailbox = String(extra.mailbox || account || 'me').trim();
+      config.mailbox = mailbox;
+      if (config.watchMail === undefined) config.watchMail = true;
+      if (config.watchCalendar === undefined) config.watchCalendar = true;
+      account = mailbox !== 'me' ? mailbox : (account || 'microsoft_365');
+      defaultName = account && account !== 'microsoft_365' ? `Microsoft 365 (${account})` : 'Microsoft 365';
+    } else {
+      throw Object.assign(new Error(`Unsupported OAuth provider: ${kind}`), { status: 400 });
+    }
+
+    return {
+      ...(existing ? { id: existing.id } : {}),
+      kind,
+      name: entry.connectorName || (existing && existing.name) || defaultName,
+      account: account || (existing && existing.account) || kind,
+      defaultProject: entry.defaultProject !== undefined ? entry.defaultProject : (existing ? existing.defaultProject : null),
+      allowedGroups: entry.allowedGroups !== undefined ? entry.allowedGroups : (existing ? existing.allowedGroups : []),
+      enabled: existing ? existing.enabled : true,
+      config,
+    };
+  }
+
+  async function probeOAuthBrokerProviders(brokerUrl, { forceRefresh = false } = {}) {
+    const now = oauthNowMs();
+    const isLoopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(brokerUrl);
+    if (!forceRefresh && !isLoopback && oauthProviderCache && oauthProviderCache.brokerUrl === brokerUrl && (now - oauthProviderCache.fetchedAtMs) < 15000) {
+      return oauthProviderCache.data;
+    }
+
+    const fetchFn = oauthFetchImpl || globalThis.fetch;
+    let reachable = false;
+    let brokerError = null;
+    let healthProviders = {};
+    try {
+      const r = await fetchFn(`${brokerUrl}/healthz`, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { Accept: 'application/json', 'User-Agent': 'Chattering-Hub-OAuth/1.0' },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (r.ok) {
+        const json = await r.json().catch(() => null);
+        if (json && json.ok === true && json.providers && typeof json.providers === 'object') {
+          reachable = true;
+          healthProviders = json.providers;
+        } else {
+          brokerError = 'Broker /healthz returned unexpected payload.';
+        }
+      } else {
+        brokerError = `Broker answered HTTP ${r.status}.`;
+      }
+    } catch (e) {
+      brokerError = (e && e.message) ? String(e.message).slice(0, 140) : 'Broker unreachable';
+    }
+
+    const providers = OAuthBroker.SUPPORTED_PROVIDERS.map(id => {
+      const spec = OAuthBroker.PROVIDER_SPECS[id];
+      return {
+        kind: id,
+        label: spec.label,
+        available: Boolean(reachable && healthProviders[id] === true),
+        scopes: [...spec.scopes],
+        ...(spec.readonlyScopes ? { readonlyScopes: [...spec.readonlyScopes] } : {}),
+        note: spec.note,
+      };
+    });
+
+    const data = {
+      ok: true,
+      brokerUrl,
+      brokerReachable: reachable,
+      ...(brokerError ? { brokerError } : {}),
+      providers,
+    };
+    if (!isLoopback) {
+      oauthProviderCache = { brokerUrl, fetchedAtMs: now, data };
+    }
+    return data;
+  }
+
+  // ---- Owner-Only Stateless OAuth Broker Routes (design/130) ---------------
+
+  async function handleOAuthRequest(req, res, u, identity, clientIp = '') {
+    const method = String(req.method || 'GET').toUpperCase();
+    const pathname = u.pathname;
+    const uid = userIdOf(identity);
+    const ip = clientIp || clientIpOf(req);
+
+    if (isGuestOrWalled(identity) || !isOwnerTier(identity)) {
+      return sendJson(res, 403, { error: 'Only administrators can connect or configure company OAuth connectors.' });
+    }
+
+    try {
+      if (pathname === '/api/team/connectors/oauth/providers' && method === 'GET') {
+        const brokerUrl = resolveBrokerUrl();
+        const forceRefresh = u.searchParams.get('refresh') === '1';
+        const info = await probeOAuthBrokerProviders(brokerUrl, { forceRefresh });
+        return sendJson(res, 200, info);
+      }
+
+      if (pathname === '/api/team/connectors/oauth/start' && method === 'POST') {
+        assertSameOriginCsrf(req, identity);
+        pruneOAuthMaps();
+        const body = await readJsonBody(req);
+        const rawKind = String(body.kind || body.provider || '').trim().toLowerCase();
+        let kind;
+        try {
+          kind = CC.normalizeCompanyConnectorKind(rawKind);
+        } catch {
+          kind = rawKind;
+        }
+        if (!OAuthBroker.SUPPORTED_PROVIDER_SET.has(kind)) {
+          return sendJson(res, 400, {
+            error: `One-click OAuth is not available for "${rawKind || '(empty)'}". Supported: ${OAuthBroker.SUPPORTED_PROVIDERS.join(', ')}.`,
+            code: 'OAUTH_UNSUPPORTED_PROVIDER',
+          });
+        }
+
+        const brokerUrl = resolveBrokerUrl();
+        const returnTo = resolveHubCallbackUrl(req);
+        const keyPair = OAuthBroker.generateEphemeralX25519KeyPair();
+        const nonce = crypto.randomBytes(24).toString('base64url');
+        const stateId = 'oauth_' + crypto.randomBytes(12).toString('hex');
+        const now = oauthNowMs();
+        const expiresAtMs = now + OAUTH_PENDING_TTL_MS;
+        const scopeMode = String(body.scopeMode || 'default').trim().toLowerCase() === 'readonly' ? 'readonly' : 'default';
+
+        const pendingEntry = {
+          stateId,
+          nonce,
+          provider: kind,
+          actorId: uid,
+          privateKey: keyPair.privateKey,
+          hubPubB64: keyPair.publicKeyB64,
+          returnTo,
+          brokerUrl,
+          connectorId: body.connectorId ? S.cleanStr(body.connectorId, 80) : null,
+          connectorName: body.connectorName !== undefined
+            ? S.cleanStr(body.connectorName, 120)
+            : (body.name !== undefined ? S.cleanStr(body.name, 120) : ''),
+          defaultProject: body.defaultProject !== undefined ? (S.cleanStr(body.defaultProject || '', 120) || null) : undefined,
+          allowedGroups: body.allowedGroups !== undefined ? CC.normalizeGroups(body.allowedGroups) : undefined,
+          scopeMode,
+          extraConfig: sanitizeExtraConfig(body.config),
+          createdAtMs: now,
+          expiresAtMs,
+          failCount: 0,
+        };
+        oauthPending.set(nonce, pendingEntry);
+
+        const qs = new URLSearchParams({
+          return_to: returnTo,
+          hub_pub: keyPair.publicKeyB64,
+          nonce,
+        });
+        if (kind === 'github' && scopeMode === 'readonly') {
+          qs.set('scope_mode', 'readonly');
+        }
+        const authorizeUrl = `${brokerUrl}/start/${encodeURIComponent(kind)}?${qs.toString()}`;
+
+        engine.audit({
+          action: 'team_connector.oauth_started',
+          actorId: uid,
+          actorName: (identity && identity.user && identity.user.name) || '',
+          targetType: 'team_connector',
+          targetId: pendingEntry.connectorId || stateId,
+          ip,
+          ok: true,
+          detail: {
+            kind,
+            stateId,
+            brokerOrigin: safeOriginOf(brokerUrl),
+            scopeMode,
+          },
+        });
+
+        return sendJson(res, 200, {
+          ok: true,
+          provider: kind,
+          stateId,
+          nonce,
+          authorizeUrl,
+          returnTo,
+          expiresAt: new Date(expiresAtMs).toISOString(),
+        });
+      }
+
+      if (pathname === '/api/team/connectors/oauth/callback' && method === 'GET') {
+        const cspNonce = crypto.randomBytes(16).toString('base64');
+        const html = renderOAuthCallbackHtml(cspNonce);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store, max-age=0',
+          Pragma: 'no-cache',
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${cspNonce}'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        });
+        return res.end(html);
+      }
+
+      if (pathname === '/api/team/connectors/oauth/complete' && method === 'POST') {
+        assertSameOriginCsrf(req, identity);
+        pruneOAuthMaps();
+        const body = await readJsonBody(req);
+        const envelopeB64 = String(body.envelope || '').trim();
+        if (!envelopeB64) {
+          return sendJson(res, 400, { error: 'Missing encrypted OAuth envelope.', code: 'OAUTH_ENVELOPE_MISSING' });
+        }
+
+        let header;
+        try {
+          header = OAuthBroker.parseEnvelopeHeader(envelopeB64);
+        } catch (e) {
+          return sendJson(res, 400, { error: e.message, code: 'OAUTH_ENVELOPE_INVALID' });
+        }
+
+        if (oauthConsumedNonces.has(header.nonce)) {
+          return sendJson(res, 409, {
+            error: 'This OAuth authorization has already been completed (nonce replay rejected).',
+            code: 'OAUTH_NONCE_REPLAY',
+          });
+        }
+
+        const entry = oauthPending.get(header.nonce);
+        if (!entry) {
+          return sendJson(res, 400, {
+            error: 'Unknown or expired OAuth session. Start connecting again from Company Connectors.',
+            code: 'OAUTH_SESSION_UNKNOWN',
+          });
+        }
+
+        const now = oauthNowMs();
+        if (now > entry.expiresAtMs) {
+          oauthPending.delete(header.nonce);
+          return sendJson(res, 410, {
+            error: 'OAuth session expired (10-minute TTL). Please try connecting again.',
+            code: 'OAUTH_SESSION_EXPIRED',
+          });
+        }
+
+        if (entry.actorId !== uid) {
+          return sendJson(res, 403, {
+            error: 'This OAuth authorization belongs to a different administrator session.',
+            code: 'OAUTH_ACTOR_MISMATCH',
+          });
+        }
+
+        if (entry.provider !== header.provider) {
+          return sendJson(res, 400, {
+            error: 'OAuth envelope provider does not match the initiated flow.',
+            code: 'OAUTH_PROVIDER_MISMATCH',
+          });
+        }
+
+        let payload;
+        try {
+          const expectedAad = `${entry.provider}|${entry.nonce}|${entry.returnTo}`;
+          payload = OAuthBroker.decryptTokenEnvelope({
+            envelopeB64,
+            privateKey: entry.privateKey,
+            hubPubB64: entry.hubPubB64,
+            expectedProvider: entry.provider,
+            expectedNonce: entry.nonce,
+            expectedAad,
+          });
+        } catch {
+          entry.failCount = (entry.failCount || 0) + 1;
+          if (entry.failCount >= 3) {
+            oauthPending.delete(entry.nonce);
+            oauthConsumedNonces.set(entry.nonce, entry.expiresAtMs + OAUTH_PENDING_TTL_MS);
+          }
+          return sendJson(res, 400, {
+            error: 'Failed to decrypt or authenticate OAuth envelope (wrong key or tampered ciphertext).',
+            code: 'OAUTH_ENVELOPE_INVALID',
+          });
+        }
+
+        // Single-use consumption: immediately drop ephemeral private key and record consumed nonce.
+        oauthPending.delete(entry.nonce);
+        oauthConsumedNonces.set(entry.nonce, Math.max(entry.expiresAtMs, now) + OAUTH_PENDING_TTL_MS);
+
+        const connectorInput = buildConnectorFromOAuthPayload(entry, payload);
+        const saved = store.saveConnector(connectorInput, { updatedBy: uid });
+
+        engine.audit({
+          action: 'team_connector.oauth_connected',
+          actorId: uid,
+          actorName: (identity && identity.user && identity.user.name) || '',
+          targetType: 'team_connector',
+          targetId: saved.id,
+          ip,
+          ok: true,
+          connectorId: saved.id,
+          kind: saved.kind,
+          name: saved.name,
+          detail: {
+            kind: saved.kind,
+            name: saved.name,
+            account: saved.account,
+            authMethod: 'rockfrog_oauth_broker',
+            brokerOrigin: safeOriginOf(entry.brokerUrl),
+            offlineRefresh: Boolean(payload.refreshToken),
+            scope: String(payload.scope || ''),
+          },
+          extraSecrets: [
+            payload.accessToken,
+            payload.botToken,
+            payload.token,
+            payload.refreshToken,
+          ].filter(Boolean),
+        });
+
+        if (typeof broadcast === 'function') {
+          broadcast({ type: 'team-signals', action: 'connectors' });
+        }
+
+        return sendJson(res, 200, { ok: true, connector: saved });
+      }
+
+      return sendJson(res, 404, { error: `Unknown OAuth route: ${method} ${pathname}` });
+    } catch (err) {
+      return sendJson(res, err.status || 500, {
+        error: (err && err.message) || 'OAuth error',
+        code: (err && err.code) || null,
+      });
+    }
+  }
 
   function isGuestOrWalled(identity) {
     return !identity || !identity.user || Boolean(identity.user.disabled)
@@ -208,7 +843,10 @@ function createTeamSignalsRoutes({
 
   // ---- Authenticated Team Signals / Connectors / Systems Routes ------------
 
-  async function handleRequest(req, res, u, identity) {
+  async function handleRequest(req, res, u, identity, clientIp = '') {
+    if (u.pathname.startsWith('/api/team/connectors/oauth/')) {
+      return handleOAuthRequest(req, res, u, identity, clientIp);
+    }
     const method = String(req.method || 'GET').toUpperCase();
     const pathname = u.pathname;
     const uid = userIdOf(identity);
@@ -650,6 +1288,7 @@ function createTeamSignalsRoutes({
 
   return {
     handleWebhookRequest,
+    handleOAuthRequest,
     handleRequest,
   };
 }

@@ -1,0 +1,74 @@
+# Rockfrog Stateless One-Click OAuth Broker (`auth.rockfrog.ai`, design/130)
+#
+# Zero-storage systemd unit:
+#   - Runs as an unprivileged throwaway user (`DynamicUser=yes`).
+#   - Entire filesystem is strictly read-only (`ProtectSystem=strict`, NO StateDirectory,
+#     NO LogsDirectory, NO CacheDirectory, NO ReadWritePaths).
+#   - Reads OAuth client credentials and HMAC state secret ONLY from root-owned 0600
+#     `/etc/rockfrog-oauth-broker.env`.
+#   - Unlike `anywhere-relay.service`, outbound HTTPS (`AF_INET`/`AF_INET6`) is required so
+#     the broker can exchange OAuth authorization codes and refresh tokens directly with
+#     slack.com, github.com, oauth2.googleapis.com, and login.microsoftonline.com.
+#
+# /etc/rockfrog-oauth-broker.env (chmod 0600, chown root:root):
+#   OAUTH_BROKER_STATE_SECRET=<openssl rand -base64 32>
+#   ROCKFROG_SLACK_CLIENT_ID=...
+#   ROCKFROG_SLACK_CLIENT_SECRET=...
+#   ROCKFROG_GITHUB_CLIENT_ID=...
+#   ROCKFROG_GITHUB_CLIENT_SECRET=...
+#   ROCKFROG_GOOGLE_CLIENT_ID=...
+#   ROCKFROG_GOOGLE_CLIENT_SECRET=...
+#   ROCKFROG_M365_CLIENT_ID=...
+#   ROCKFROG_M365_CLIENT_SECRET=...
+#   # Optional: restrict allowed Hub return hostnames (comma-separated, e.g. `.bigspin.com`)
+#   # OAUTH_BROKER_ALLOWED_RETURN_HOSTS=
+
+[Unit]
+Description=Rockfrog Stateless One-Click OAuth Broker (auth.rockfrog.ai)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/chattering-anywhere/current/anywhere/oauth-broker.js
+
+[Service]
+Type=simple
+Environment=NODE_ENV=production
+Environment=PORT=8792
+Environment=HOST=127.0.0.1
+Environment=TRUST_PROXY=1
+Environment=OAUTH_BROKER_PUBLIC_URL=https://auth.rockfrog.ai
+EnvironmentFile=/etc/rockfrog-oauth-broker.env
+ExecStart=/usr/bin/node /opt/chattering-anywhere/current/anywhere/oauth-broker.js
+Restart=always
+RestartSec=2
+
+# Strictly zero persistent storage & minimal kernel attack surface.
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

@@ -48,6 +48,11 @@ const ROUTES = {
   // Team setup wizard, SSO verification, offboarding, audit trail & backup info (design/124).
   '/api/team': 'owner',
   '/api/team/*': 'owner',
+  // Rockfrog Stateless One-Click OAuth Broker client routes (design/130): owner/admin only.
+  'GET /api/team/connectors/oauth/providers': 'owner',
+  'POST /api/team/connectors/oauth/start': 'owner',
+  'GET /api/team/connectors/oauth/callback': 'owner',
+  'POST /api/team/connectors/oauth/complete': 'owner',
   // Sharing a project's folder: the folder's owner or an administrator (checked in the handler).
   'POST /api/project/share': 'member',
   '/api/presence': 'guest',

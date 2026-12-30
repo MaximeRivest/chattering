@@ -17,6 +17,7 @@
 const crypto = require('node:crypto');
 const S = require('./signals.js');
 const D = require('./signal-dedupe.js');
+const OAuthBroker = require('./anywhere/oauth-broker.js');
 
 const COMPANY_CONNECTOR_KINDS = Object.freeze([
   'slack',
@@ -529,11 +530,66 @@ function mintGoogleServiceAccountJwt({
   return `${signingInput}.${signature}`;
 }
 
+function isAccessTokenFresh(secrets, cfg) {
+  if (!secrets || !secrets.accessToken) return false;
+  if (!cfg || !cfg.accessTokenExpiresAt) return true;
+  const expMs = Date.parse(String(cfg.accessTokenExpiresAt));
+  if (!Number.isFinite(expMs)) return true;
+  return expMs > Date.now() + 60 * 1000;
+}
+
+async function refreshViaOAuthBroker({
+  brokerUrl,
+  provider,
+  refreshToken,
+  scope = '',
+  fetchOpts = {},
+} = {}) {
+  const base = String(brokerUrl || '').trim().replace(/\/+$/, '');
+  if (!base || !provider || !refreshToken) {
+    throw new Error('brokerUrl, provider, and refreshToken are required for stateless OAuth broker refresh.');
+  }
+  const ephem = OAuthBroker.generateEphemeralX25519KeyPair();
+  const nonce = crypto.randomBytes(24).toString('base64url');
+  const { data } = await apiFetch(`${base}/refresh/${encodeURIComponent(provider)}`, {
+    ...fetchOpts,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: {
+      refresh_token: String(refreshToken),
+      hub_pub: ephem.publicKeyB64,
+      nonce,
+      ...(scope ? { scope: String(scope) } : {}),
+    },
+  });
+  if (!data || !data.envelope) {
+    throw new Error('OAuth broker refresh returned no encrypted envelope.');
+  }
+  const payload = OAuthBroker.decryptTokenEnvelope({
+    envelopeB64: data.envelope,
+    privateKey: ephem.privateKey,
+    hubPubB64: ephem.publicKeyB64,
+    expectedProvider: provider,
+    expectedNonce: nonce,
+    expectedAad: `refresh|${provider}|${nonce}`,
+  });
+  if (!payload || !payload.accessToken) {
+    throw new Error('Decrypted OAuth broker refresh payload contained no accessToken.');
+  }
+  const expiresIn = Number(payload.expiresIn) || 3600;
+  return {
+    accessToken: String(payload.accessToken),
+    refreshToken: payload.refreshToken ? String(payload.refreshToken) : '',
+    expiresAt: Date.now() + Math.max(60, expiresIn) * 1000,
+    scope: String(payload.scope || ''),
+  };
+}
+
 async function resolveGoogleAccessToken(connector, secrets, opts = {}) {
   const cfg = connector.config || {};
   const tokenUri = String(cfg.tokenUri || 'https://oauth2.googleapis.com/token').trim();
   const fetchOpts = opts.fetchOpts || {};
-  if (secrets.accessToken) return String(secrets.accessToken);
+  if (isAccessTokenFresh(secrets, cfg)) return String(secrets.accessToken);
 
   if (secrets.refreshToken && cfg.clientId && secrets.clientSecret) {
     const r = await refreshOAuthToken({
@@ -543,8 +599,26 @@ async function resolveGoogleAccessToken(connector, secrets, opts = {}) {
       refreshToken: secrets.refreshToken,
       fetchOpts,
     });
+    if (typeof opts.onTokenRefreshed === 'function') {
+      try { opts.onTokenRefreshed(r); } catch {}
+    }
     return r.accessToken;
   }
+
+  if (secrets.refreshToken && cfg.oauthBrokerUrl) {
+    const r = await refreshViaOAuthBroker({
+      brokerUrl: cfg.oauthBrokerUrl,
+      provider: 'google_workspace',
+      refreshToken: secrets.refreshToken,
+      fetchOpts,
+    });
+    if (typeof opts.onTokenRefreshed === 'function') {
+      try { opts.onTokenRefreshed(r); } catch {}
+    }
+    return r.accessToken;
+  }
+
+  if (secrets.accessToken) return String(secrets.accessToken);
 
   let saEmail = String(cfg.serviceAccountEmail || '').trim();
   let saKey = String(secrets.privateKey || '').trim();
@@ -582,7 +656,7 @@ async function resolveGoogleAccessToken(connector, secrets, opts = {}) {
     if (!data || !data.access_token) throw new Error('Google Service Account token exchange returned no access_token');
     return String(data.access_token);
   }
-  throw new Error('Google Workspace connector requires OAuth (accessToken or refreshToken + clientId + clientSecret) or Service Account credentials.');
+  throw new Error('Google Workspace connector requires OAuth (accessToken or refreshToken + clientId + clientSecret / Rockfrog OAuth broker) or Service Account credentials.');
 }
 
 async function resolveMicrosoftAccessToken(connector, secrets, opts = {}) {
@@ -590,7 +664,7 @@ async function resolveMicrosoftAccessToken(connector, secrets, opts = {}) {
   const tenant = String(cfg.tenantId || 'common').trim();
   const tokenUri = String(cfg.tokenUri || `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`).trim();
   const fetchOpts = opts.fetchOpts || {};
-  if (secrets.accessToken) return String(secrets.accessToken);
+  if (isAccessTokenFresh(secrets, cfg)) return String(secrets.accessToken);
   if (secrets.refreshToken && cfg.clientId && secrets.clientSecret) {
     const r = await refreshOAuthToken({
       tokenUri,
@@ -600,8 +674,25 @@ async function resolveMicrosoftAccessToken(connector, secrets, opts = {}) {
       scope: cfg.scope || 'https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Calendars.Read offline_access',
       fetchOpts,
     });
+    if (typeof opts.onTokenRefreshed === 'function') {
+      try { opts.onTokenRefreshed(r); } catch {}
+    }
     return r.accessToken;
   }
+  if (secrets.refreshToken && cfg.oauthBrokerUrl) {
+    const r = await refreshViaOAuthBroker({
+      brokerUrl: cfg.oauthBrokerUrl,
+      provider: 'microsoft_365',
+      refreshToken: secrets.refreshToken,
+      scope: cfg.scope || 'offline_access Mail.Read Calendars.Read Files.Read.All',
+      fetchOpts,
+    });
+    if (typeof opts.onTokenRefreshed === 'function') {
+      try { opts.onTokenRefreshed(r); } catch {}
+    }
+    return r.accessToken;
+  }
+  if (secrets.accessToken) return String(secrets.accessToken);
   if (cfg.clientId && secrets.clientSecret) {
     const r = await fetchClientCredentialsToken({
       tokenUri,
@@ -1991,9 +2082,11 @@ module.exports = {
   verifyLinearSignature,
   verifyJiraSignature,
   apiFetch,
+  assertSafeConnectorUrl,
   buildGoogleOAuthAuthorizeUrl,
   exchangeOAuthCode,
   refreshOAuthToken,
+  refreshViaOAuthBroker,
   fetchClientCredentialsToken,
   mintGoogleServiceAccountJwt,
   postSlackMessage,
