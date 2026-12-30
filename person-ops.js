@@ -1123,10 +1123,314 @@ OPS['artifact.thumb'] = async (rawPath, opts = {}) => {
   throw Object.assign(new Error('unsupported thumbnail kind: ' + kind), { status: 400 });
 };
 
+// ---- project file watching, workspace walking & sharing (design/106, design/120) ----
+const WATCH_SNAP_MAX = 2 * 1024 * 1024;
+OPS['watch.snapshot'] = async rawPath => {
+  const file = abs(rawPath);
+  try {
+    const stat = await fsp.lstat(file);
+    if (stat.isSymbolicLink()) return { ok: false, reason: 'symlink' };
+    if (!stat.isFile() || stat.size > WATCH_SNAP_MAX) {
+      return { ok: false, unavailable: 'Not a text file within the 2 MiB capture limit' };
+    }
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    const fh = await fsp.open(file, flags);
+    let text;
+    try { text = await fh.readFile({ encoding: 'utf8' }); }
+    finally { await fh.close(); }
+    const after = await fsp.lstat(file);
+    if (stat.mtimeMs !== after.mtimeMs || stat.size !== after.size || stat.ino !== after.ino) {
+      return { ok: false, reason: 'changing' };
+    }
+    if (text.includes('\0')) return { ok: false, reason: 'binary', text: null };
+    return { ok: true, text, mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
+  } catch (e) {
+    return { ok: false, code: e && e.code || null, reason: e && e.message || 'error' };
+  }
+};
+
+const WORKSPACE_WALK_SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', 'target', 'dist', 'build', '__pycache__', '.cache',
+  '.next', '.nuxt', '.turbo', '.gradle', '.idea', '.mypy_cache', '.pytest_cache', '.ruff_cache', 'coverage', '.tox', '.svelte-kit', 'out', 'bower_components']);
+OPS['project.walkFiles'] = async (rawRoot, { limit = 12000 } = {}) => {
+  const root = abs(rawRoot);
+  const max = Math.max(1, Math.min(25000, Number(limit) || 12000));
+  const out = [];
+  const walk = async dir => {
+    if (out.length >= max) return;
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    if (dir !== root && entries.some(e => e.name === '.git')) return;
+    for (const e of entries) {
+      if (out.length >= max) return;
+      if (WORKSPACE_WALK_SKIP.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(full);
+      else if (e.isFile()) out.push(path.relative(root, full).replace(/\\/g, '/'));
+    }
+  };
+  await walk(root);
+  return out;
+};
+
+// Inspect POSIX ACLs of folders owned by this account (design/105, design/120).
+// Under an unprivileged hub, only the folder's owner can traverse their home to
+// run `getfacl` on their project folders.
+OPS['shares.inspect'] = async folders => {
+  const list = Array.isArray(folders) ? folders.filter(p => typeof p === 'string' && path.isAbsolute(p)).slice(0, 500) : [];
+  if (!list.length) return {};
+  const folderShares = require('./folder-shares.js');
+  const out = {};
+  for (let i = 0; i < list.length; i += 200) {
+    const chunk = list.slice(i, i + 200).map(abs);
+    let stdout = '';
+    try { stdout = await run('getfacl', ['-p', '--', ...chunk], { timeout: 15000, maxBuffer: 8 * 1024 * 1024 }); }
+    catch (e) { stdout = ''; }
+    for (const [p, acl] of folderShares.parseGetfacl(stdout)) {
+      const sh = folderShares.sharingOf(acl);
+      if (sh) out[p] = sh;
+    }
+  }
+  return out;
+};
+
+// Describe a candidate start folder (stat, parentExists, CLAUDE.md/AGENTS.md)
+// as the requester (design/106).
+OPS['folder.describe'] = async rawPath => {
+  const home = require('os').homedir();
+  const s = String(rawPath || '').trim();
+  const expanded = !s || s === '~' ? home : s.startsWith('~/') ? path.join(home, s.slice(2)) : s;
+  const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(home, expanded);
+  let exists = false, isDir = false, parentExists = false;
+  try { const st = await fsp.stat(resolved); exists = true; isDir = st.isDirectory(); } catch {}
+  const contextFiles = [];
+  if (exists && isDir) {
+    let dir = resolved;
+    for (;;) {
+      for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+        const f = path.join(dir, name);
+        try { const st = await fsp.stat(f); if (st.isFile()) contextFiles.push(f); } catch {}
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir || dir === home) break;
+      dir = parent;
+    }
+    const piDir = require('./runtime.js').piAgentDir();
+    const globalAgents = path.join(piDir, 'AGENTS.md');
+    try {
+      if ((await fsp.stat(globalAgents)).isFile() && !contextFiles.includes(globalAgents)) contextFiles.push(globalAgents);
+    } catch {}
+  } else {
+    try { parentExists = (await fsp.stat(path.dirname(resolved))).isDirectory(); } catch {}
+  }
+  return { path: resolved, home, exists, isDir, parentExists, contextFiles };
+};
+
+OPS['fs.mkdir'] = async (dir, { recursive = true } = {}) => {
+  await fsp.mkdir(abs(dir), { recursive });
+  return true;
+};
+
+OPS['fs.writeNew'] = async (file, data, { mkdirs = true, exclusive = true, mode } = {}) => {
+  const f = abs(file);
+  if (mkdirs) await fsp.mkdir(path.dirname(f), { recursive: true });
+  const body = typeof data === 'string' ? data : Buffer.from(data);
+  if (exclusive) {
+    await fsp.writeFile(f, body, { flag: 'wx', ...(mode ? { mode } : {}) });
+    return true;
+  }
+  const tmp = path.join(path.dirname(f), '.' + path.basename(f) + '.chattering-' + process.pid + '-' + Date.now());
+  await fsp.writeFile(tmp, body, mode ? { mode } : {});
+  try { await fsp.rename(tmp, f); } catch (e) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw e; }
+  return true;
+};
+
+// Discover a newly created live-terminal session file for this account
+// (design/108, design/120): runs as the person so no hub-level fs.readFileSync
+// or symlink following occurs in a person's agent session folder.
+OPS['agent.findNew'] = async ({ harness, root, cwd, sessionId, startedAt = 0, held = [], pids = [] } = {}) => {
+  const base = abs(root);
+  const heldSet = new Set(Array.isArray(held) ? held : []);
+  const pidSet = new Set((Array.isArray(pids) ? pids : []).map(Number).filter(n => Number.isInteger(n) && n > 0));
+  const claudeDirName = p => '-' + path.resolve(String(p || '')).replace(/^[/\\]/, '').replace(/[^a-zA-Z0-9-]/g, '-');
+  const readHeadSafe = async (f, maxBytes = 65536) => {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    const fh = await fsp.open(f, flags);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) return null;
+      const len = Math.min(maxBytes, st.size);
+      const buf = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(buf, 0, len, 0);
+      return buf.subarray(0, bytesRead).toString('utf8');
+    } finally { await fh.close(); }
+  };
+
+  if (harness === 'claude') {
+    const f = path.join(base, claudeDirName(cwd), String(sessionId || '') + '.jsonl');
+    try { const st = await fsp.lstat(f); return st.isFile() ? { candidates: [f] } : { candidates: [] }; } catch { return { candidates: [] }; }
+  }
+  if (harness === 'pi') {
+    const dir = path.join(base, require('./runtime.js').piSessionDirName(cwd));
+    let names = [];
+    try { names = await fsp.readdir(dir); } catch { return { candidates: [] }; }
+    const name = names.find(n => n.endsWith('_' + String(sessionId || '') + '.jsonl'));
+    return { candidates: name ? [path.join(dir, name)] : [] };
+  }
+  if (harness === 'codex') {
+    const days = new Set();
+    for (const t of [startedAt, Date.now()]) {
+      const d = new Date(t);
+      days.add(path.join(String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')));
+    }
+    const candidates = [];
+    for (const day of days) {
+      let names = [];
+      try { names = await fsp.readdir(path.join(base, day)); } catch { continue; }
+      for (const n of names) {
+        if (!/^rollout-.*\.jsonl$/.test(n)) continue;
+        const f = path.join(base, day, n);
+        if (heldSet.has(f)) continue;
+        let st; try { st = await fsp.lstat(f); if (!st.isFile()) continue; } catch { continue; }
+        if ((st.birthtimeMs || st.mtimeMs) < startedAt - 5000) continue;
+        try {
+          const headText = await readHeadSafe(f, 32768);
+          if (!headText) continue;
+          const head = JSON.parse(headText.split('\n', 1)[0]);
+          if ((head.payload || head).cwd !== cwd) continue;
+        } catch { continue; }
+        candidates.push(f);
+      }
+    }
+    return { candidates };
+  }
+  if (harness === 'agy') {
+    const agyT = require('./harness/agy-transcript.js');
+    let names = [];
+    try { names = await fsp.readdir(base); } catch { return { candidates: [] }; }
+    const candidates = [];
+    for (const n of names) {
+      if (!agyT.isAgyConversation(n)) continue;
+      const f = path.join(base, n);
+      if (heldSet.has(f)) continue;
+      let st; try { st = await fsp.lstat(f); if (!st.isFile()) continue; } catch { continue; }
+      if ((st.birthtimeMs || st.mtimeMs) < startedAt - 5000) continue;
+      try {
+        const parsed = agyT.parseAgyConversation(f);
+        if (parsed && parsed.meta && parsed.meta.cwd && path.resolve(parsed.meta.cwd) === path.resolve(cwd)) candidates.push(f);
+      } catch {}
+    }
+    return { candidates };
+  }
+  if (harness === 'muse') {
+    const days = new Set();
+    for (const t of [startedAt, Date.now()]) {
+      const d = new Date(t);
+      days.add(path.join(String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')));
+    }
+    for (const day of days) {
+      let ids = [];
+      try { ids = await fsp.readdir(path.join(base, day)); } catch { continue; }
+      for (const id of ids) {
+        const f = path.join(base, day, id, 'session.jsonl');
+        if (heldSet.has(f)) continue;
+        let head = '';
+        try { head = (await readHeadSafe(f, 65536)) || ''; } catch { continue; }
+        const facts = /"payload_type":\s*"runtime\.session\.route_facts"[^\n]*"pid":\s*(\d+)/.exec(head);
+        if (facts && pidSet.has(Number(facts[1]))) return { candidates: [f] };
+      }
+    }
+    return { candidates: [] };
+  }
+  return { candidates: [] };
+};
+
+// ---- host-backed OAuth credential resolution for key proxy (design/106 #5) ----
+// Runs strictly as the single account that owns the rotating refresh tokens
+// (~/.pi/agent/auth.json), returning ONLY provider metadata or a short-lived
+// access token — never refresh tokens and never writing secrets to hub disk.
+const PROXY_HEADER_SWAP_OK = new Set(['anthropic-messages', 'openai-completions', 'openai-responses', 'google-generative-ai', 'pi-messages']);
+const PROXY_CODEX_API = 'openai-codex-responses';
+const PROXY_JWT_CLAIM = 'https://api.openai.com/auth';
+function proxyJwtPayload(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return null;
+  try { return JSON.parse(Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')); } catch { return null; }
+}
+async function loadPersonModelRegistry() {
+  const { SDK } = await require('./pisdk-runtime.js').loadSdk();
+  const agentDir = require('./runtime.js').piAgentDir();
+  const runtime = await SDK.ModelRuntime.create({
+    authPath: path.join(agentDir, 'auth.json'),
+    modelsPath: path.join(agentDir, 'models.json'),
+    allowModelNetwork: false,
+  });
+  const registry = new SDK.ModelRegistry(runtime);
+  const byProvider = new Map();
+  for (const m of registry.getAll ? registry.getAll() : registry.getAvailable()) {
+    if (!m || !m.provider || !m.baseUrl) continue;
+    if (!byProvider.has(m.provider)) byProvider.set(m.provider, { baseUrl: String(m.baseUrl).replace(/\/+$/, ''), api: m.api || null, models: [] });
+    byProvider.get(m.provider).models.push({ id: m.id, name: m.name || m.id, api: m.api || undefined, reasoning: !!m.reasoning, contextWindow: m.contextWindow, maxTokens: m.maxTokens, input: m.input, cost: m.cost });
+  }
+  for (const info of byProvider.values()) {
+    const count = new Map();
+    for (const x of info.models) if (x.api) count.set(x.api, (count.get(x.api) || 0) + 1);
+    if (count.size) info.api = [...count].sort((a, b) => b[1] - a[1])[0][0];
+  }
+  return { registry, byProvider };
+}
+OPS['auth.proxyProviders'] = async () => {
+  const { registry, byProvider } = await loadPersonModelRegistry();
+  const out = [];
+  for (const [id, info] of byProvider) {
+    if (!PROXY_HEADER_SWAP_OK.has(info.api) && info.api !== PROXY_CODEX_API) continue;
+    let key = null;
+    try { key = await registry.getApiKeyForProvider(id); } catch { key = null; }
+    if (!key) continue;
+    if (info.api === PROXY_CODEX_API) {
+      const claims = proxyJwtPayload(key);
+      const accountId = claims && claims[PROXY_JWT_CLAIM] && typeof claims[PROXY_JWT_CLAIM].chatgpt_account_id === 'string' ? claims[PROXY_JWT_CLAIM].chatgpt_account_id : null;
+      if (accountId) out.push({ id, api: info.api, baseUrl: info.baseUrl, models: info.models, codexAccountId: accountId });
+      continue;
+    }
+    const isOAuth = typeof key === 'string' && key.includes('sk-ant-oat');
+    if (isOAuth && id !== 'anthropic') continue;
+    out.push({ id, api: info.api, baseUrl: info.baseUrl, models: info.models });
+  }
+  return out;
+};
+OPS['auth.proxyToken'] = async provider => {
+  const p = String(provider || '').trim();
+  if (!p) return null;
+  const { registry, byProvider } = await loadPersonModelRegistry();
+  const info = byProvider.get(p);
+  if (!info) return null;
+  const key = await registry.getApiKeyForProvider(p).catch(() => null);
+  if (!key) return null;
+  return { key, baseUrl: info.baseUrl, api: info.api };
+};
+
 function has(name) { return Object.prototype.hasOwnProperty.call(OPS, name); }
 async function call(name, ...args) {
   if (!has(name)) throw Object.assign(new Error('unknown operation ' + name), { code: 'ENOSYS' });
   return OPS[name](...args);
 }
 
-module.exports = { call, has, names: () => Object.keys(OPS), run };
+function localDiskIo() {
+  return {
+    stat: p => fsp.stat(abs(p)),
+    lstat: p => fsp.lstat(abs(p)),
+    realpath: p => fsp.realpath(abs(p)),
+    readFile: p => fsp.readFile(abs(p)),
+    readFileNoFollow: async p => {
+      const fh = await fsp.open(abs(p), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      try {
+        const st = await fh.stat();
+        if (!st.isFile()) throw Object.assign(new Error('not a regular file'), { code: 'EISDIR' });
+        return await fh.readFile();
+      } finally { await fh.close(); }
+    },
+    readdir: p => fsp.readdir(abs(p), { withFileTypes: true }),
+  };
+}
+
+module.exports = { call, has, names: () => Object.keys(OPS), run, localDiskIo };

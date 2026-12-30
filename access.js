@@ -55,9 +55,11 @@ function normalizeRules(raw) {
   return out;
 }
 
+// hub-own: reads hub's access control policy (DATA_DIR/access.json)
 function loadRules(file) {
   try { return normalizeRules(JSON.parse(fs.readFileSync(file, 'utf8'))); } catch { return normalizeRules(null); }
 }
+// hub-own: atomically writes hub's access control policy (DATA_DIR/access.json)
 function saveRules(file, rules) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + '.tmp';

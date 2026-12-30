@@ -61,12 +61,13 @@ async function readText(host, abs, { max }) {
 }
 
 // Whole-text save, refused when the file changed since it was loaded.
-async function saveText(host, abs, text, { baseSha = null } = {}) {
+// `noFollow: true` guards collaborative/shared saves against symlink attacks.
+async function saveText(host, abs, text, { baseSha = null, noFollow = false } = {}) {
   let oldText = '', oldState = 'present';
-  try { oldText = Buffer.from((await host.call('read', abs, { start: 0 })).data).toString('utf8'); }
+  try { oldText = Buffer.from((await host.call('read', abs, { start: 0, noFollow })).data).toString('utf8'); }
   catch (e) { if (e.code !== 'ENOENT') throw e; oldState = 'deleted'; }
   if (baseSha && sha256Hex(oldText) !== baseSha) throw new Error('the file changed on disk after you loaded it — reload and edit again');
-  await host.call('write', abs, text);
+  await host.call('write', abs, text, { noFollow });
   return { ok: true, path: abs, sha: sha256Hex(text), oldText, oldState };
 }
 
@@ -128,14 +129,16 @@ async function exists(host, lists) {
   return found;
 }
 
-// The four disk calls files-browser-server.js makes, as their host makes them.
+// The disk calls files-browser-server.js and collab make, as their host makes them.
 function hostIo(host) {
   const st = s => ({ isDirectory: () => s.type === 'dir', isFile: () => s.type === 'file', isSymbolicLink: () => s.type === 'link', size: s.size, mtimeMs: s.mtimeMs, ino: s.ino, dev: s.dev });
   return {
     realpath: p => host.call('realpath', p),
     stat: async p => st(await host.call('stat', p)),
+    lstat: async p => st(await host.call('lstat', p)),
     readdir: async p => (await host.call('readdir', p)).map(e => ({ name: e.name, ...st(e) })),
     readFile: async p => Buffer.from((await host.call('read', p, { start: 0 })).data),
+    readFileNoFollow: async p => Buffer.from((await host.call('read', p, { start: 0, noFollow: true })).data),
   };
 }
 

@@ -30,8 +30,10 @@ const OPS = {
     return entries.map(e => ({ name: e.name, type: e.isSymbolicLink() ? 'link' : e.isDirectory() ? 'dir' : e.isFile() ? 'file' : 'other' }));
   },
   // A slice of a file: bytes (a Buffer) or text. Never more than MAX_READ.
-  async read(p, { start = 0, length = MAX_READ, encoding = null } = {}) {
-    const fh = await fsp.open(abs(p), 'r');
+  // `noFollow: true` opens with O_NOFOLLOW so a symlink cannot redirect a read.
+  async read(p, { start = 0, length = MAX_READ, encoding = null, noFollow = false } = {}) {
+    const flags = fs.constants.O_RDONLY | (noFollow && fs.constants.O_NOFOLLOW ? fs.constants.O_NOFOLLOW : 0);
+    const fh = await fsp.open(abs(p), flags);
     try {
       const st = await fh.stat();
       if (!st.isFile()) throw Object.assign(new Error('not a file'), { code: 'EISDIR' });
@@ -44,15 +46,41 @@ const OPS = {
     } finally { await fh.close(); }
   },
   // Whole-file write, atomic unless `exclusive` (create only, never replace).
-  async write(p, data, { exclusive = false, mkdirs = false, mode } = {}) {
+  // `noFollow: true` refuses if the target path is a symlink (confused-deputy guard).
+  // When overwriting a file owned by another account in a POSIX-ACL shared folder,
+  // preserves the directory's inherited default ACL mask rather than clobbering it
+  // with `chmod(tmp, st.mode)` (design/105 § "Shared folders can drift").
+  async write(p, data, { exclusive = false, mkdirs = false, mode, noFollow = false } = {}) {
     const file = abs(p);
     if (mkdirs) await fsp.mkdir(path.dirname(file), { recursive: true });
+    let existing = null;
+    try { existing = await fsp.lstat(file); } catch {}
+    if (noFollow && existing && existing.isSymbolicLink()) {
+      throw Object.assign(new Error('refusing to write through a symbolic link'), { code: 'ELOOP' });
+    }
     const body = typeof data === 'string' ? data : Buffer.from(data);
     if (exclusive) { await fsp.writeFile(file, body, { flag: 'wx', ...(mode ? { mode } : {}) }); return true; }
-    const tmp = path.join(path.dirname(file), '.' + path.basename(file) + '.chattering-' + process.pid + '-' + Date.now());
+    const tmp = path.join(path.dirname(file), '.' + path.basename(file) + '.chattering-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6));
     await fsp.writeFile(tmp, body, mode ? { mode } : {});
     try {
-      if (!mode) { try { const st = await fsp.stat(file); await fsp.chmod(tmp, st.mode & 0o7777); } catch {} }
+      if (!mode && existing && !existing.isSymbolicLink()) {
+        if (existing.uid === process.getuid()) {
+          // Own file: preserve exact mode (e.g. 0600 private files, 0755 scripts).
+          try { await fsp.chmod(tmp, existing.mode & 0o7777); } catch {}
+        } else if ((existing.mode & 0o111) !== 0) {
+          // Shared file owned by another account: keep the inherited ACL mask
+          // (do not narrow group/mask bits), only preserve execute bits if set.
+          try {
+            const tmpSt = await fsp.stat(tmp);
+            await fsp.chmod(tmp, (tmpSt.mode & 0o7777) | (existing.mode & 0o111));
+          } catch {}
+        }
+      }
+      if (noFollow) {
+        let now = null;
+        try { now = await fsp.lstat(file); } catch {}
+        if (now && now.isSymbolicLink()) throw Object.assign(new Error('refusing to write through a symbolic link'), { code: 'ELOOP' });
+      }
       await fsp.rename(tmp, file);
     } catch (e) { await fsp.rm(tmp, { force: true }); throw e; }
     return true;
@@ -103,12 +131,108 @@ let made = null;
 // Every named operation (person-ops.js): the same code the hub runs for
 // its own account, run here as them.
 OPS.op = (name, ...args) => require('./person-ops.js').call(name, ...args);
+
+// ---- host-pushed project file watching (design/106, design/120) ----
+// Project folders in a person's home cannot be watched by an unprivileged hub.
+// Watching runs here as the folder's owner (respecting .gitignore via their
+// own git check-ignore, never following symlinks) and pushes debounced
+// `{ type: 'watch-change', root, rel }` events back over IPC.
+const WATCH_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', 'target', 'dist', 'build', '__pycache__', '.cache', '.next', '.nuxt', '.turbo', '.gradle', '.idea', '.mypy_cache', '.pytest_cache', '.ruff_cache', 'coverage', '.tox', '.svelte-kit', 'out', 'bower_components']);
+const WATCH_DIR_CAP = 2500;
+const projectWatchers = new Map(); // root -> { close, count, truncated, pending }
+
+function startProjectWatch(root) {
+  const base = abs(root);
+  if (projectWatchers.has(base)) return { ok: true, root: base, count: projectWatchers.get(base).count() };
+  if (!fs.existsSync(base)) throw Object.assign(new Error('folder not found: ' + base), { code: 'ENOENT' });
+  const watchIgnore = require('./watch-ignore.js');
+  const ignored = watchIgnore.createIgnoreOracle(base);
+  const watchers = new Map();
+  const pending = new Map();
+  let truncated = false, closed = false;
+  const remove = dir => {
+    for (const [d, w] of watchers) if (d === dir || d.startsWith(dir + path.sep)) { try { w.close(); } catch {} watchers.delete(d); }
+  };
+  const emitRel = rel => {
+    if (!rel || closed || rel.split('/').some(part => WATCH_SKIP_DIRS.has(part))) return;
+    if (watchIgnore.isIgnoreRulesPath(rel)) ignored.rulesChanged();
+    clearTimeout(pending.get(rel));
+    pending.set(rel, setTimeout(() => {
+      pending.delete(rel);
+      if (closed) return;
+      ignored.isIgnored(rel).then(skip => {
+        if (!skip && !closed && process.connected) {
+          try { process.send({ type: 'watch-change', root: base, rel }); } catch {}
+        }
+      }).catch(() => {});
+    }, 180));
+  };
+  const add = dir => {
+    if (closed || watchers.has(dir)) return;
+    if (watchers.size >= WATCH_DIR_CAP) { truncated = true; return; }
+    let w;
+    try {
+      w = fs.watch(dir, (event, name) => {
+        if (!name) return;
+        const full = path.join(dir, name);
+        if (WATCH_SKIP_DIRS.has(name)) return;
+        emitRel(path.relative(base, full).replace(/\\/g, '/'));
+        if (event !== 'rename') return;
+        fs.lstat(full, (err, st) => {
+          if (err) { if (watchers.has(full)) remove(full); return; }
+          if (st.isDirectory()) consider(full);
+        });
+      });
+    } catch { return; }
+    w.on('error', () => remove(dir));
+    watchers.set(dir, w);
+    fs.readdir(dir, { withFileTypes: true }, (err, entries) => {
+      if (err || closed) return;
+      if (dir !== base && entries.some(e => e.name === '.git')) { remove(dir); return; }
+      for (const e of entries) if (e.isDirectory() && !WATCH_SKIP_DIRS.has(e.name)) consider(path.join(dir, e.name));
+    });
+  };
+  const consider = dir => {
+    ignored.isIgnored(path.relative(base, dir).replace(/\\/g, '/') + '/').then(skip => { if (!skip && !closed) add(dir); }).catch(() => {});
+  };
+  add(base);
+  const handle = {
+    close: () => {
+      closed = true;
+      for (const t of pending.values()) clearTimeout(t);
+      pending.clear();
+      remove(base);
+      ignored.close();
+    },
+    count: () => watchers.size,
+    truncated: () => truncated,
+  };
+  projectWatchers.set(base, handle);
+  return { ok: true, root: base, count: handle.count() };
+}
+function stopAllWatches() {
+  for (const h of projectWatchers.values()) { try { h.close(); } catch {} }
+  projectWatchers.clear();
+}
+OPS['watch.start'] = async root => startProjectWatch(root);
+OPS['watch.stop'] = async root => {
+  if (!root) { stopAllWatches(); return true; }
+  const base = abs(root);
+  const h = projectWatchers.get(base);
+  if (h) { h.close(); projectWatchers.delete(base); }
+  return true;
+};
+OPS['watch.status'] = async () => ({
+  roots: [...projectWatchers.keys()],
+  watchedDirs: [...projectWatchers.values()].reduce((n, h) => n + h.count(), 0),
+});
+
 const CHECKPOINT_METHODS = new Set(['boundariesByCalls', 'boundariesBetween', 'snapshot', 'snapshotHeads', 'blob', 'diffTrees', 'targets', 'targetVersion', 'declareArtifact']);
 let checkpointStore = null;
 
 process.on('message', async msg => {
   if (!msg || typeof msg !== 'object') return;
-  if (msg.type === 'shutdown') { process.disconnect(); return; }
+  if (msg.type === 'shutdown') { stopAllWatches(); process.disconnect(); return; }
   const { id, op, args } = msg;
   const fn = Object.prototype.hasOwnProperty.call(OPS, op) ? OPS[op] : null;
   try {
@@ -119,5 +243,5 @@ process.on('message', async msg => {
   }
 });
 // The server went away: so does this.
-process.on('disconnect', () => process.exit(0));
+process.on('disconnect', () => { stopAllWatches(); process.exit(0); });
 process.send({ type: 'ready', pid: process.pid, uid: process.getuid() });

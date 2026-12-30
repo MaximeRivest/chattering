@@ -90,13 +90,16 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
   if (persistDir) {
     try {
       const dir = path.join(persistDir, 'files'), cutoff = Date.now() - fileStateKeepMs;
+      // hub-own: Yjs history cache persisted strictly under hub CACHE_DIR/collab
       for (const f of fs.readdirSync(dir)) {
         const full = path.join(dir, f);
+        // hub-own: sweep expired Yjs cache entries strictly inside hub CACHE_DIR/collab/files
         try { if (fs.statSync(full).mtimeMs < cutoff) fs.unlinkSync(full); } catch {}
       }
     } catch {}
   }
 
+  // hub-own: loads Yjs state strictly from hub-owned persistDir (CACHE_DIR/collab)
   function load(name) {
     const file = persistFile(name);
     if (!file) return null;
@@ -113,6 +116,7 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
   }
   // Written whole, through a temporary file: a crash mid-write leaves the
   // previous state, never half of one.
+  // hub-own: persists Yjs history strictly under hub-owned persistDir (CACHE_DIR/collab)
   function saveNow(d) {
     clearTimeout(d.saveTimer); d.saveTimer = null;
     const file = persistFile(d.name);
@@ -141,7 +145,13 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
   function emitChange(d) {
     clearTimeout(d.quietTimer); d.quietTimer = null;
     if (isFile(d.name)) saveNow(d);
-    events.emit('change', { name: d.name, text: d.ydoc.getText(TEXT_KEY).toString(), version: d.version, contributors: contributorsOf(d) });
+    events.emit('change', {
+      name: d.name,
+      text: d.ydoc.getText(TEXT_KEY).toString(),
+      version: d.version,
+      contributors: contributorsOf(d),
+      lastEditor: d.lastEditor ? { ...d.lastEditor } : null,
+    });
   }
 
   function send(conn, bytes) {
@@ -169,7 +179,7 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
     }
     const awareness = new awarenessProtocol.Awareness(ydoc);
     awareness.setLocalState(null);
-    d = { name, ydoc, awareness, conns: new Map(), contributors: new Map(), saveTimer: null, quietTimer: null, version: 0, diskText: null, savedShas: [], lineage: stored?.lineage || newLineage(), destroyed: false };
+    d = { name, ydoc, awareness, conns: new Map(), contributors: new Map(), lastEditor: null, saveTimer: null, quietTimer: null, version: 0, diskText: null, savedShas: [], lineage: stored?.lineage || newLineage(), destroyed: false };
     docs.set(name, d);
     if (stored) {
       // The file changed on disk while nobody had it open: one edit on top
@@ -195,13 +205,23 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
     });
     if (isFile(name) || ydoc.getText(TEXT_KEY).length) scheduleSave(d); // the lineage is on disk soon
     // Who typed what: counted from the text deltas, per transaction origin
-    // (the connection that sent the update, which knows its person).
+    // (the connection that sent the update, which knows its person). Track
+    // lastEditor on ANY mutation (inserts AND deletes) so disk saves under
+    // account isolation always run with the exact rights of whoever last
+    // modified the document.
     ydoc.getText(TEXT_KEY).observe((event, tx) => {
       const who = d.conns.get(tx.origin);
       if (!who) return;
-      let chars = 0;
-      for (const op of event.changes.delta) if (typeof op.insert === 'string') chars += op.insert.length;
-      if (chars) d.contributors.set(who.user.id, { user: who.user, chars: (d.contributors.get(who.user.id)?.chars || 0) + chars, at: Date.now() });
+      let chars = 0, mutated = false;
+      for (const op of event.changes.delta) {
+        if (typeof op.insert === 'string' && op.insert.length) { chars += op.insert.length; mutated = true; }
+        else if (op.delete > 0 || op.insert) mutated = true;
+      }
+      const now = Date.now();
+      if (mutated && who.user && who.user.id) {
+        d.lastEditor = { id: who.user.id, name: who.user.name, glyph: who.user.glyph, color: who.user.color, at: now };
+      }
+      if (chars) d.contributors.set(who.user.id, { user: who.user, chars: (d.contributors.get(who.user.id)?.chars || 0) + chars, at: now });
     });
     awareness.on('update', ({ added, updated, removed }, origin) => {
       const changed = added.concat(updated, removed);
@@ -422,8 +442,10 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
       if (ins) yt.insert(idx, ins);
     }, 'server-user');
     if (user && user.id) {
+      const now = Date.now();
       const prev = d.contributors.get(user.id);
-      d.contributors.set(user.id, { user, chars: (prev?.chars || 0) + Math.max(1, ins.length), at: Date.now() });
+      d.contributors.set(user.id, { user, chars: (prev?.chars || 0) + Math.max(1, ins.length), at: now });
+      d.lastEditor = { id: user.id, name: user.name, glyph: user.glyph, color: user.color, at: now };
     }
     const nextText = yt.toString();
     if (!d.conns.size && isFile(name)) close(name);
@@ -463,6 +485,7 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
       if (doc.getText(TEXT_KEY).toString() !== text) { doc.destroy(); return; } // not this history's text: leave it to the next open
       saveNow({ name, ydoc: doc, lineage: stored.lineage || newLineage(), diskText: text, destroyed: false, saveTimer: null });
       doc.destroy();
+    // hub-own: cleans corrupt Yjs history cache file strictly inside hub persistDir
     } catch (e) { log('[collab] note saved text for ' + name + ': ' + e.message); try { fs.unlinkSync(file); } catch {} }
   }
   function applyEdit(d, yt, edit) {
@@ -536,11 +559,12 @@ function createCollab({ Y, syncProtocol, awarenessProtocol, encoding, decoding, 
   function flushAll() { for (const d of docs.values()) { try { flush(d); } catch (e) { log('[collab] flush ' + d.name + ': ' + e.message); } } }
   function people(name) { const d = docs.get(name); return d ? peopleOf(d) : []; }
   function contributors(name) { const d = docs.get(name); return d ? contributorsOf(d) : []; }
+  function lastEditor(name) { const d = docs.get(name); return d && d.lastEditor ? { ...d.lastEditor } : null; }
   function stats() { return { docs: [...docs.values()].map(d => ({ name: d.name, people: d.conns.size, chars: d.ydoc.getText(TEXT_KEY).length })) }; }
   function has(name) { return docs.has(name); }
   function closeAll() { for (const name of [...docs.keys()]) close(name); }
 
-  return { open, join, text, setText, applyUserEdit, markSaved, fromDisk, clear, close, closeAll, flushAll, lineageOf: name => docs.get(name)?.lineage || null, people, contributors, stats, has, on: events.on.bind(events), off: events.off.bind(events), textDiff, TEXT_KEY };
+  return { open, join, text, setText, applyUserEdit, markSaved, fromDisk, clear, close, closeAll, flushAll, lineageOf: name => docs.get(name)?.lineage || null, people, contributors, lastEditor, stats, has, on: events.on.bind(events), off: events.off.bind(events), textDiff, TEXT_KEY };
 }
 
 module.exports = { createCollab, textDiff, MSG_LINEAGE, MSG_RESET, MSG_RESET_DONE, CLOSE_STALE };

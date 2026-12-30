@@ -197,6 +197,7 @@ function createPlainSteps({ file, run, model, onProgress = () => {}, concurrency
   let running = 0;
 
   try {
+    // hub-own: loads hub's plain-steps narration cache from CACHE_DIR
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (saved && saved.revision === REVISION) {
       for (const [k, v] of Object.entries(saved.steps || {})) phrases.set(k, v);
@@ -205,6 +206,7 @@ function createPlainSteps({ file, run, model, onProgress = () => {}, concurrency
   } catch {}
 
   let saveTimer = null;
+  // hub-own: atomically saves hub's plain-steps narration cache under CACHE_DIR
   function save() {
     if (saveTimer) return;
     saveTimer = setTimeout(() => {

@@ -15,9 +15,11 @@ function failureKind(text) {
   if (/401|403|429|unauthori[sz]ed|forbidden|invalid.grant|auth|api.key|quota|rate.limit|usage.limit|billing|credit|context|token.limit|overload|\b50[0234]\b/i.test(s)) return 'other';
   return /fetch failed|failed to fetch|network|ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|UND_ERR_(CONNECT_TIMEOUT|SOCKET)|socket hang up|connection (error|reset|closed|refused|terminated)|internet|DNS/i.test(s) ? 'network' : 'other';
 }
+function fileVersionFromStat(s) {
+  return `${s.dev ?? 0}:${s.ino ?? 0}:${s.size}:${s.mtimeMs}:${s.ctimeMs ?? s.mtimeMs}`;
+}
 function fileVersion(file) {
-  const s = fs.statSync(file);
-  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+  return fileVersionFromStat(fs.statSync(file));
 }
 function probeOrigin(model, custom = {}) {
   const provider = String(model || '').split('/')[0];
@@ -50,6 +52,7 @@ async function probe(url, fetcher = fetch) {
 class AgentRecovery {
   // limitState(record) → { limited, until } | null: the plan of the run's
   // model now (plan-limits-service.js), null where it is not known.
+  // hub-own: loads hub interrupted-run recovery state from CACHE_DIR/agent-interruptions.json
   constructor({ file, enabled = () => false, validate, launch, endpoint, check = probe, changed = () => {}, now = Date.now, limitState = () => null }) {
     Object.assign(this, { file, enabled, validate, launch, endpoint, check, changed, now, limitState });
     this.records = new Map();
@@ -72,6 +75,7 @@ class AgentRecovery {
       }
     }
   }
+  // hub-own: persists hub interrupted-run recovery state to CACHE_DIR/agent-interruptions.json
   save() {
     for (const [id, r] of this.records) {
       if (!['pending', 'resuming'].includes(r.state) && this.now() - r.createdAt > 7 * 86400000) this.records.delete(id);
@@ -171,4 +175,4 @@ class AgentRecovery {
     } finally { this.busy = false; }
   }
 }
-module.exports = { AgentRecovery, failureKind, fileVersion, probeOrigin, probe, MAX_ATTEMPTS };
+module.exports = { AgentRecovery, failureKind, fileVersion, fileVersionFromStat, probeOrigin, probe, MAX_ATTEMPTS };

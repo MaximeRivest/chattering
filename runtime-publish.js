@@ -32,10 +32,12 @@ const APP_FILE = /\.(?:js|cjs|mjs|ts|json)$/;
 const KEEP_RECENT = 3;
 const KEEP_YOUNGER_MS = 2 * 24 * 3600 * 1000;
 
+// hub-own: runs cp/chmod to publish hub's own app and Pi runtime into SHARED_RUNTIME_DIR
 function sh(file, args) {
   return new Promise((resolve, reject) => execFile(file, args, { maxBuffer: 16 * 1024 * 1024 }, (e, out, err) => e ? reject(Object.assign(e, { stderr: err })) : resolve(out)));
 }
 // cp keeps modes and times; --reflink=auto shares blocks where it can.
+// hub-own: copies hub's own app/Pi runtime tree into SHARED_RUNTIME_DIR
 async function copyTree(src, dst) {
   await fsp.mkdir(path.dirname(dst), { recursive: true });
   await sh('cp', ['-a', '--reflink=auto', '--no-preserve=ownership', src, dst]);
@@ -46,6 +48,7 @@ async function openUp(dir) { await sh('chmod', ['-R', 'u+rwX,go+rX,go-w', dir]);
 // Every file under `dir` (no symlinks followed), relative, with size and time.
 async function manifest(dir, { filter = () => true, skip = () => false } = {}) {
   const out = [];
+  // hub-own: hashes hub's own app/Pi runtime files to content-address SHARED_RUNTIME_DIR
   async function walk(rel) {
     let entries;
     try { entries = await fsp.readdir(path.join(dir, rel), { withFileTypes: true }); } catch { return; }
@@ -72,11 +75,13 @@ function appFilter(rel) {
   return APP_DIRS.includes(top) && !/(^|\/)(test|node_modules)(\/|$)/.test(rel);
 }
 
+// hub-own: checks existence of hub runtime files in SHARED_RUNTIME_DIR
 async function exists(p) { try { await fsp.access(p); return true; } catch { return false; } }
 
 // Build `final` through a temporary folder renamed at the end. Another
 // server publishing the same content at the same time wins the rename;
 // this one throws its copy away.
+// hub-own: atomically stages and publishes hub runtime directories in SHARED_RUNTIME_DIR
 async function buildOnce(root, final, build) {
   if (await exists(final)) return final;
   const tmp = path.join(root, '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex'));
@@ -92,6 +97,7 @@ async function buildOnce(root, final, build) {
 
 // Pi: the bundled runtime's node_modules (Pi and its locked dependencies),
 // or an installed Pi package, which carries its own node_modules.
+// hub-own: publishes hub's pinned Pi runtime into SHARED_RUNTIME_DIR
 async function publishPi(root, { appDir, piPackageDir }) {
   const bundled = path.join(appDir, 'runtime', 'node_modules');
   const lock = path.join(appDir, 'runtime', 'package-lock.json');
@@ -112,6 +118,7 @@ async function publishPi(root, { appDir, piPackageDir }) {
 
 // The whole publication. Returns where things are and the path maps that
 // turn a path of this checkout into the published one.
+// hub-own: publishes hub's app code and Pi runtime into SHARED_RUNTIME_DIR
 async function publishRuntime({ root, appDir, piPackageDir, ownerExtensions = [] }) {
   if (!root) throw new Error('no folder to publish the shared runtime to');
   try { await fsp.access(root, fs.constants.W_OK); }
@@ -148,6 +155,7 @@ async function publishRuntime({ root, appDir, piPackageDir, ownerExtensions = []
 
 // Remove copies nobody needs: keep the newest few and anything recent
 // (a worker started before an update may still load modules from it).
+// hub-own: prunes expired app/pi snapshots strictly inside SHARED_RUNTIME_DIR
 async function prune(root, { keepNames = [], now = Date.now() } = {}) {
   let entries = [];
   try { entries = await fsp.readdir(root, { withFileTypes: true }); } catch { return []; }

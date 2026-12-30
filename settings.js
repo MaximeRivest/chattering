@@ -163,6 +163,15 @@ const DEFAULT_SETTINGS = {
   // account. On: someone below the owner with no account of their own
   // runs nothing here (guests keep their sandbox).
   accountsRequired: false,
+  // Unprivileged hub deployment mode (design/106, design/120). When on (or
+  // locked via CHATTERING_UNPRIVILEGED_HUB=1), EVERY person — owner and admins
+  // included — executes file, git, agent and collab operations strictly through
+  // their linked OS account actor, never with the hub's own filesystem rights.
+  unprivilegedHub: false,
+  // Optional OS account name to delegate rotating OAuth subscription refreshes
+  // to for the key proxy (design/106 #5) when the hub does not hold its own API
+  // keys. Empty: use only the hub's own credential store.
+  keyProxyDelegateAccount: '',
   // Company sign-in through OpenID Connect; off while issuer is empty.
   sso: { issuer: '', clientId: '', clientSecret: '', name: '', allowedDomains: [], autoProvision: false, groupsClaim: 'groups', adminGroups: [], sessionHours: 12 },
   // Other Chattering installs reachable from the header machine switcher.
@@ -577,6 +586,9 @@ function normalizeSettings(input) {
   const budgets = normalizeBudgets(src.budgets);
   const isolation = src.isolation === 'per-person' ? 'per-person' : 'household';
   const accountsRequired = src.accountsRequired === true;
+  const unprivilegedHub = src.unprivilegedHub === true;
+  const rawDelegate = String(src.keyProxyDelegateAccount || '').trim();
+  const keyProxyDelegateAccount = /^[a-z_][a-z0-9_-]{0,31}$/.test(rawDelegate) ? rawDelegate : '';
   const sso = normalizeSso(src.sso);
   const snippetTrigger = normalizeSnippetTrigger(src.snippetTrigger);
   const doneSound = DONE_SOUND_MODES.includes(src.doneSound) ? src.doneSound : DEFAULT_SETTINGS.doneSound;
@@ -639,6 +651,8 @@ function normalizeSettings(input) {
     budgets,
     isolation,
     accountsRequired,
+    unprivilegedHub,
+    keyProxyDelegateAccount,
     sso,
     snippetTrigger,
     doneSound,

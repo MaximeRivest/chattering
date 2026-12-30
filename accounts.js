@@ -329,9 +329,19 @@ async function listPlain(dir) {
 // A short random secret, for tokens handed to a person's processes.
 const secret = () => crypto.randomBytes(18).toString('base64url');
 
+// Unprivileged-hub readiness diagnostics (design/106, design/120).
+function unprivilegedHubStatus(opts = {}) {
+  return require('./unprivileged-hub.js').unprivilegedHubStatus({
+    sudo: findSudo({ env: opts.env || process.env }),
+    mediator: findMediator({ env: opts.env || process.env }),
+    ...opts,
+  });
+}
+
 module.exports = {
   MEDIATOR_PROTOCOL, ACCOUNT_NAME, DEFAULT_GROUP, DEFAULT_PEOPLE_DIR, DEFAULT_RUNTIME_DIR,
   cleanAccountName, lookupAccount, lookupAccountByUid, linkProblems, findSudo, findMediator, sessionsRootFor, accountPath, accountEnv,
   AGENT_FOLDERS, AGENT_PROGRAMS, agentRootFor, agentPathInRoot, TOKEN_FILE_IN_HOME,
   sudoPrefix, runAsArgv, pathMapper, createAccountWalls, personSliceName, probe, openOwned, readOwned, statOwned, listPlain, secret, run,
+  unprivilegedHubStatus,
 };

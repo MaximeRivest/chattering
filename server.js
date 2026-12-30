@@ -21,8 +21,10 @@ const { execFile, execFileSync, spawn, spawnSync } = require('child_process');
 const zlib = require('zlib');
 // Before anything reads its files: data written under the old product name
 // moves to the new one (legacy-homes.js). Skipped when the environment pins
-// the cache elsewhere, as the tests do.
-if (!process.env.CHATTERING_CACHE_DIR) require('./legacy-homes.js').migrateHome(os.homedir(), { log: m => console.error(m) });
+// the cache elsewhere (tests) or runs in hub-directory / unprivileged mode.
+if (!process.env.CHATTERING_CACHE_DIR && !process.env.CHATTERING_HUB_DIR && process.env.CHATTERING_UNPRIVILEGED_HUB !== '1') {
+  require('./legacy-homes.js').migrateHome(os.homedir(), { log: m => console.error(m) });
+}
 const { claudeForkContent, groupFamilies } = require('./sessionfork.js');
 const { readSessionSnapshot, publishSession, completeRecords } = require('./session-snapshot.js');
 const settingsLib = require('./settings.js');
@@ -77,12 +79,18 @@ const { createModelHealth } = require('./modelhealth.js');
 const delegationLib = require('./delegation.js');
 const { createDelegationCoordinator, inspectDeliverySession, TERMINAL: DELEGATION_TERMINAL } = require('./server-delegations.js');
 const activityWatch = require('./activity-watch.js');
-// Where Chattering keeps its own files (platform.appDirs: the folders this
-// install always used, or the system's own for a new install) and where Pi
-// keeps its (runtime.piAgentDir: Pi's own rule).
+// Where Chattering keeps its own files (platform.appDirs: dedicated hub state
+// root under CHATTERING_HUB_DIR / CHATTERING_UNPRIVILEGED_HUB=1, or the
+// per-user folders in household mode) and where Pi/key-proxy credentials live.
 const platform = require('./platform.js');
+const HUB_ENV = platform.hubModeEnv();
+const UNPRIVILEGED_HUB_ENV = HUB_ENV.unprivileged;
+const HUB_DIR = HUB_ENV.hubDir;
 const DIRS = platform.appDirs();
-const PI_AGENT_DIR = require('./runtime.js').piAgentDir();
+const HUB_AGENT_DIR = platform.hubAgentDir(process.env, DIRS);
+const PI_AGENT_DIR = process.env.PI_CODING_AGENT_DIR
+  ? require('./runtime.js').piAgentDir()
+  : (HUB_AGENT_DIR || require('./runtime.js').piAgentDir());
 const DATA_DIR = DIRS.data, CONFIG_DIR = DIRS.config;
 const DELEGATION_ROOT = process.env.CHATTERING_DELEGATION_ROOT || path.join(DATA_DIR, 'delegations');
 const { execFileWithActivityTimeout } = require('./modelprocess.js');
@@ -91,19 +99,28 @@ const { execFileWithActivityTimeout } = require('./modelprocess.js');
 // `mirror` holds conversations that arrived from a peer install (sync.js):
 // readable and searchable here, written only by their origin. Durable
 // user data, not cache: a re-pull can rebuild it, but the peer may be gone.
-const SOURCES = {
-  claude: path.join(os.homedir(), '.claude', 'projects'),
-  pi: path.join(PI_AGENT_DIR, 'sessions'),
-  'pi-remote': path.join(os.homedir(), '.pi', 'remote', 'sessions'),
-  mirror: process.env.CHATTERING_MIRROR_DIR || path.join(DATA_DIR, 'mirrors', 'sessions'),
-  // Codex (design/87): read here, written only by Codex (its own files, its
-  // own app-server for new turns).
-  codex: path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
-  // Antigravity CLI (Google) and Muse Code (Meta): read here, written only
-  // by their own programs, continued only in them (live terminal).
-  agy: agyTranscript.agyConversationsDir(),
-  muse: museTranscript.museSessionsDir(),
-};
+// In unprivileged-hub mode (CHATTERING_UNPRIVILEGED_HUB=1, design/106, design/120),
+// the hub owns no person's $HOME: personal sources are NOT mounted; every person
+// (including the owner) is indexed strictly via their per-account sources
+// (`pi@<account>`, `claude@<account>`, `codex@<account>`, `agy@<account>`, `muse@<account>`).
+const SOURCES = UNPRIVILEGED_HUB_ENV
+  ? {
+      mirror: process.env.CHATTERING_MIRROR_DIR || path.join(DATA_DIR, 'mirrors', 'sessions'),
+    }
+  : {
+      claude: path.join(os.homedir(), '.claude', 'projects'),
+      pi: path.join(PI_AGENT_DIR, 'sessions'),
+      'pi-remote': path.join(os.homedir(), '.pi', 'remote', 'sessions'),
+      mirror: process.env.CHATTERING_MIRROR_DIR || path.join(DATA_DIR, 'mirrors', 'sessions'),
+      // Codex (design/87): read here, written only by Codex (its own files, its
+      // own app-server for new turns).
+      codex: path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions'),
+      // Antigravity CLI (Google) and Muse Code (Meta): read here, written only
+      // by their own programs, continued only in them (live terminal).
+      agy: agyTranscript.agyConversationsDir(),
+      muse: museTranscript.museSessionsDir(),
+    };
+const PERSONAL_SOURCE_KEYS = ['claude', 'pi', 'pi-remote', 'codex', 'agy', 'muse'];
 // A person who runs as their own account (design/105) has a Pi source of
 // their own, `pi@<account>`: /var/lib/chattering/people/<account>/sessions,
 // theirs to write, read here. Everything true of Pi conversations is true
@@ -173,6 +190,7 @@ const LAN_TOKEN_FILE = path.join(CACHE_DIR, 'lan-token');
 // on this machine is not a credential (design/53, design/69). Other programs
 // and other accounts here cannot read the file; the launcher signs the
 // browser in with it.
+// hub-own: loads or creates hub's LAN auth token under CONFIG_DIR/CACHE_DIR
 function loadLanToken() {
   if (process.env.CHATTERING_TOKEN) return String(process.env.CHATTERING_TOKEN);
   try {
@@ -1803,7 +1821,7 @@ async function parseFile(absPath) {
   // so a client can retrace any path from any leaf without the raw file.
   // Ordered pairs, not an object: JS objects reorder all-digit keys.
   const entryParents = [...parents.entries()];
-  keepClaudeArtifacts(messages);
+  await keepClaudeArtifacts(messages, sourceOfPath(absPath));
   return { meta, messages, entryParents };
 }
 
@@ -1815,18 +1833,23 @@ function keptArtifactPath(callId, source) {
 }
 // After a conversation is read: each publish's copy made once (from the
 // Write that produced the file when nothing edited it since, which is
-// exactly what was published; else the file as it is now), its title read
-// from the page, and its claude.ai address from the tool's result.
-function keepClaudeArtifacts(messages) {
+// exactly what was published; else the file as it is now, read strictly as
+// the transcript's owning account so a transcript cannot trick the hub into
+// reading hub secrets), its title read from the page, and its claude.ai
+// address from the tool's result.
+async function keepClaudeArtifacts(messages, source = null) {
   const published = messages.filter(m => m.role === 'tool' && m.artifact && m.artifact.publishedBy === 'Claude Code');
   if (!published.length) return;
   const results = new Map(messages.filter(m => m.role === 'toolresult' && m.tid).map(m => [m.tid, m]));
+  let actor = null;
+  try { actor = source ? actorOfSource(source) : (isUnprivilegedHub() ? null : localActor); } catch { actor = null; }
   for (const m of published) {
     const a = m.artifact, r = results.get(m.id);
     if (r && r.err) continue;
     const url = r && /https:\/\/claude\.ai\/artifact\/[\w-]+/.exec(r.text || '');
     if (url) a.url = url[0];
     try {
+      // hub-own: cached copy of published Claude artifact strictly inside KEPT_ARTIFACTS_DIR
       if (!fs.existsSync(a.path)) {
         let content = null;
         for (const w of messages) {
@@ -1834,13 +1857,22 @@ function keepClaudeArtifacts(messages) {
           if (w.role !== 'tool' || w.path !== a.source) continue;
           content = w.name === 'Write' && typeof w.writeContent === 'string' ? w.writeContent : null; // an edit after the write: use the file
         }
-        if (content == null && fs.existsSync(a.source) && fs.statSync(a.source).size <= 25 * 1024 * 1024) content = fs.readFileSync(a.source);
+        if (content == null && actor && actor.kind !== 'blocked' && a.source && path.isAbsolute(a.source)) {
+          try {
+            const st = await actor.io.stat(a.source);
+            if (st && st.isFile() && st.size <= 25 * 1024 * 1024) content = await (actor.io.readFileNoFollow || actor.io.readFile)(a.source);
+          } catch {}
+        }
         if (content != null) {
+          // hub-own: persists published artifact snapshot strictly inside KEPT_ARTIFACTS_DIR
           fs.mkdirSync(path.dirname(a.path), { recursive: true, mode: 0o700 });
+          // hub-own: writes published artifact snapshot strictly inside KEPT_ARTIFACTS_DIR
           fs.writeFileSync(a.path, content, { mode: 0o600 });
         }
       }
+      // hub-own: reads title from cached published artifact strictly inside KEPT_ARTIFACTS_DIR
       if (fs.existsSync(a.path)) {
+        // hub-own: reads title from cached published artifact strictly inside KEPT_ARTIFACTS_DIR
         const head = fs.readFileSync(a.path, 'utf8').slice(0, 65536);
         const t = /<title[^>]*>([^<]{1,200})<\/title>/i.exec(head);
         if (t) a.title = t[1].replace(/\s+/g, ' ').trim().slice(0, 120);
@@ -3548,23 +3580,6 @@ async function* walk(dir, base) {
   }
 }
 
-// The files of a project folder that is not a checkout. Nested checkouts
-// are other repositories (listed on their own), and dependency or build
-// trees are noise, so neither is entered.
-const WORKSPACE_WALK_SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', 'target', 'dist', 'build', '__pycache__', '.cache',
-  '.next', '.nuxt', '.turbo', '.gradle', '.idea', '.mypy_cache', '.pytest_cache', '.ruff_cache', '.tox', '.svelte-kit', 'bower_components']);
-async function* walkWorkspaceFiles(root, dir = root) {
-  let entries;
-  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
-  if (dir !== root && entries.some(e => e.name === '.git')) return;
-  for (const e of entries) {
-    if (WORKSPACE_WALK_SKIP.has(e.name)) continue;
-    const abs = path.join(dir, e.name);
-    if (e.isDirectory()) yield* walkWorkspaceFiles(root, abs);
-    else if (e.isFile()) yield path.relative(root, abs).replace(/\\/g, '/');
-  }
-}
-
 async function scanSource(source, baseDir, seen) {
   let n = 0;
   for await (const relPath of walk(baseDir, baseDir)) {
@@ -3940,6 +3955,7 @@ function searchRecords(q, opts = {}, how = {}) {
 // event loop so indexing never blocks a request.
 let searchSyncRunning = false;
 let searchSyncAgain = false;
+// hub-own: indexes hub's cached conversation snapshots (SESS_DIR) and hub markdown/ink notes (NOTES_DIR) into hub SQLite search DB
 async function syncSearchIndex() {
   if (!searchIdx) return;
   if (searchSyncRunning) { searchSyncAgain = true; return; }
@@ -4804,27 +4820,40 @@ async function forkMirroredSession(key, nodeId) {
   const { entry, sessionPath } = sessionPathsFor(key);
   const m = mirrorInfoFor(key);
   const local = m ? localProjectForId(m.projectId) : null;
-  const cwd = local && local.cwd && fs.existsSync(local.cwd) ? local.cwd : os.homedir();
+  const identity = currentIdentity();
+  const actor = identity ? actorOf(identity) : (isUnprivilegedHub() ? actorForPath(local && local.cwd) : localActor);
+  const principal = identity ? principalFor(identity) : principalFor(null);
+  const cwd = local && local.cwd && (await pathExists(local.cwd)) ? local.cwd : (actor.home || os.homedir());
   const localName = local && local.bound ? local.name : (m && projectNameOf(entry.cwd, key)) || null;
+  // hub-own: mirrored conversation lives strictly inside SOURCES.mirror (DATA_DIR/mirrors/sessions)
   const head = String(await fsp.readFile(sessionPath, 'utf8')).split('\n', 1)[0];
   let isPi = false;
   try { isPi = JSON.parse(head).type === 'session'; } catch {}
   let newAbs;
   if (isPi) {
-    const dir = path.join(SOURCES.pi, piSessionDirFor(cwd));
-    await fsp.mkdir(dir, { recursive: true });
-    const forked = await pisdk.piForkAt({ sessionPath, cwd }, nodeId, { dir });
+    const place = forkPlacement(cwd, key);
+    const dir = place.dir || (SOURCES.pi ? path.join(SOURCES.pi, piSessionDirFor(cwd)) : null);
+    if (!dir) throw Object.assign(new Error('No Pi conversation folder is configured for this account.'), { status: 403 });
+    const forked = await pisdk.piForkAt({ sessionPath, cwd }, nodeId, { ...place, dir });
     // The header's working directory is the origin's; this fork works here.
-    const lines = String(await fsp.readFile(forked.file, 'utf8')).split('\n');
-    try { const h = JSON.parse(lines[0]); h.cwd = cwd; h.forkedFromMirror = { peer: m && m.peerName, key: m && m.originKey }; lines[0] = JSON.stringify(h); await writeFileAtomic(forked.file, lines.join('\n'), { sync: true }); } catch {}
+    const lines = String(await readTranscriptText(forked.file)).split('\n');
+    try {
+      const h = JSON.parse(lines[0]);
+      h.cwd = cwd;
+      h.forkedFromMirror = { peer: m && m.peerName, key: m && m.originKey };
+      lines[0] = JSON.stringify(h);
+      await conversationFile(forked.file).replace(lines.join('\n'));
+    } catch {}
     newAbs = forked.file;
   } else {
+    // hub-own: reads mirrored Claude snapshot from SOURCES.mirror (DATA_DIR/mirrors/sessions)
     const raw = await readSessionSnapshot(sessionPath);
     const newId = crypto.randomUUID();
-    const dir = path.join(SOURCES.claude, claudeProjectDirName(cwd));
-    await fsp.mkdir(dir, { recursive: true });
+    const claudeRoot = agentSourceRoot('claude', principal);
+    if (!claudeRoot) throw Object.assign(new Error('Claude Code conversation folder is not set up for this account.'), { status: 409 });
+    const dir = path.join(claudeRoot, claudeProjectDirName(cwd));
     newAbs = path.join(dir, `${newId}.jsonl`);
-    await publishSession(newAbs, claudeForkContent(raw, nodeId, newId));
+    await writeNewConversationFile(principal, newAbs, claudeForkContent(raw, nodeId, newId));
   }
   const newKey = await indexNewSessionFile(newAbs);
   if (localName) {
@@ -5800,7 +5829,7 @@ async function startAgentRun(key, { node, provider, modelId, message, images, fo
   record.completion = withSessionOp(sessionPath, async () => {
     try {
       if (record.yielded) return await finish('done', 'stopped — ' + record.yielded);
-      if (expectedVersion && recoveryLib.fileVersion(sessionPath) !== expectedVersion) throw new Error('The conversation changed. Open it before continuing.');
+      if (expectedVersion && await transcriptFileVersion(key, sessionPath) !== expectedVersion) throw new Error('The conversation changed. Open it before continuing.');
       if (expectedLeaf && !node && !await conversationSnapshotMatches(sessionPath, expectedLeaf)) throw new Error('The conversation advanced on another screen. Reload before sending.');
       if (['delegation-complete', 'delegation-attention'].includes(customMessage?.customType)) {
         // Recheck under the mutation lock: the branch can change between
@@ -5819,7 +5848,7 @@ async function startAgentRun(key, { node, provider, modelId, message, images, fo
         // frog's newer mode, with its asides tool, was orphaned that way,
         // design/102).
         let sameAsLeaf = leaf === node;
-        if (!sameAsLeaf) { try { sameAsLeaf = conversationFlow.sameContext((await fsp.readFile(sessionPath, 'utf8')).split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean), node); } catch {} }
+        if (!sameAsLeaf) { try { sameAsLeaf = conversationFlow.sameContext((await readTranscriptText(sessionPath)).split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean), node); } catch {} }
         if (!sameAsLeaf) {
           // A warm session still has the old leaf in memory: kill it so the
           // next one loads the file after the branch anchor.
@@ -5990,9 +6019,11 @@ function personPathHere(account, p) {
 // The account whose delegated work a conversation file can be part of.
 const delegationAccountOfFile = file => { const src = sourceOfPath(path.resolve(String(file || ''))); return src && isPiSource(src) ? accountOfSource(src) : null; };
 // Whose delegated work a requester sees and controls: their own account's,
-// else this server's (the owner, the household).
+// else this server's (the owner, the household). In unprivileged-hub mode,
+// owner/admin tiers also resolve to their own linked OS account.
 function delegationAccountOf(identity) {
-  if (!identity || policy.isOwnerTier(identity)) return null;
+  if (!identity) return null;
+  if (!isUnprivilegedHub() && policy.isOwnerTier(identity)) return null;
   const mine = ownFilesOf(identity);
   return mine ? mine.account : null;
 }
@@ -6571,12 +6602,12 @@ async function reintegrateFanout(rootKey, fanoutId) {
   }
   return withSessionOp(rootPath, async () => {
     stopAnyWarmSession(rootPath);
-    const rootRaw = await fsp.readFile(rootPath, 'utf8');
+    const rootRaw = await readTranscriptText(rootPath);
     const forkRaws = [];
     for (const [k] of forks) {
       const absF = absPathForKey(k);
       stopAnyWarmSession(absF);
-      try { forkRaws.push(await fsp.readFile(absF, 'utf8')); } catch {}
+      try { forkRaws.push(await readTranscriptText(absF)); } catch {}
     }
     // Pure and deterministic; throws before anything is written when the
     // result would carry a parent cycle.
@@ -6590,6 +6621,7 @@ async function reintegrateFanout(rootKey, fanoutId) {
       const absF = absPathForKey(k);
       try { await conversationFile(absF).rename(absF + '.merged'); } catch {}
       delete index[k];
+      // hub-own: drops cached parsed session JSON from hub CACHE_DIR/sessions
       fsp.unlink(cachePathFor(k)).catch(() => {});
       if (searchIdx) try { searchIdx.removeConversation(k); } catch {}
     }
@@ -7216,6 +7248,7 @@ function agentReadPerson(who) {
   return (u || usersLib.ownerOf(roster)).id;
 }
 const agentReadFileOf = id => path.join(AGENT_READ_DIR, String(id).replace(/[^A-Za-z0-9_-]/g, '_') + '.json');
+// hub-own: migrates hub's shared agent-read state file inside NOTES_DIR
 function migrateSharedAgentRead() {
   agentReadMigrated = true;
   if (fs.existsSync(AGENT_READ_DIR) || !fs.existsSync(AGENT_READ_FILE)) return;
@@ -7487,7 +7520,7 @@ try {
   const was = path.join(NOTES_DIR, 'navigator'), now = path.join(NOTES_DIR, 'frog');
   if (fs.existsSync(was) && !fs.existsSync(now)) { fs.renameSync(was, now); console.log('[frog] moved ' + was + ' to ' + now); }
 } catch (e) { console.error('[frog] could not move the Navigator records: ' + e.message); }
-const FROG_FOLDER = path.resolve(process.env.CHATTERING_FROG_FOLDER || path.join(os.homedir(), 'Projects', 'assistant'));
+const FROG_FOLDER = path.resolve(process.env.CHATTERING_FROG_FOLDER || (HUB_DIR ? path.join(DATA_DIR, 'frog-assistant') : path.join(os.homedir(), 'Projects', 'assistant')));
 const theFrog = frogLib.createFrog({ dir: path.join(NOTES_DIR, 'frog'), homeFolder: FROG_FOLDER, log: m => console.log('[frog] ' + m) });
 const FROG_MODE_FILE = path.join(__dirname, 'extensions', 'modes', 'frog.json');
 const FROG_PURPOSE = 'The assistant: the home of the frog, the one conversation Maxime talks to (by voice too) that steers all his other conversations, and of what it builds for itself: watchers, timers, notifications, pipelines that wake it up.';
@@ -7907,7 +7940,7 @@ async function frogStart(p, identity) {
     folder = meta.cwd;
   }
   if (!folder) throw new Error('say where: a project or a folder');
-  const where = describeStartFolder(folder);
+  const where = await describeStartFolderFor(principalFor(identity), folder);
   if (!where.exists) throw Object.assign(new Error('folder not found: ' + where.display), { status: 404 });
   assertPathAccess(identity, where.path, 'act');
   if (appSettings.chatV2 !== false) {
@@ -8978,6 +9011,7 @@ function personOfPath(abs) {
   const person = m ? personWithAccount(m[1]) : null;
   return (person || usersLib.ownerOf(roster)).id;
 }
+// hub-own: migrates hub's recent-files cache inside CACHE_DIR
 function migrateRecentFiles() {
   recentMigrated = true;
   const humans = recentFileState.files.filter(f => f.actor === 'human');
@@ -9072,6 +9106,7 @@ const OPEN_FILES_FILE = path.join(NOTES_DIR, 'open-files.json');
 const OPEN_FILES_DIR = path.join(NOTES_DIR, 'open-files');
 const openFilesByPerson = new Map();
 const openFileOfPerson = id => path.join(OPEN_FILES_DIR, String(id).replace(/[^A-Za-z0-9_-]/g, '_') + '.json');
+// hub-own: loads/migrates per-person open-files state inside hub NOTES_DIR/CACHE_DIR
 function openFilesOf(who) {
   const id = agentReadPerson(who);
   let s = openFilesByPerson.get(id);
@@ -9469,6 +9504,7 @@ async function projectFoldSuggestions() {
   return list;
 }
 
+// hub-own: archives hub project-memory directory and inputs cache under NOTES_DIR/CACHE_DIR
 async function foldProjects(from, into) {
   from = String(from || '').trim();
   into = String(into || '').trim();
@@ -9516,6 +9552,7 @@ async function dismissFoldSuggestion(from, into) {
 const CREATED_PROJECTS_FILE = path.join(NOTES_DIR, 'projects.json');
 let createdProjects = {}; // raw project name -> { cwd, createdAt, adopted? }
 try { createdProjects = JSON.parse(fs.readFileSync(CREATED_PROJECTS_FILE, 'utf8')); } catch { createdProjects = {}; }
+// hub-own: atomically saves hub's created-projects registry under NOTES_DIR
 function saveCreatedProjects() {
   bumpProjectStruct();
   fs.mkdirSync(NOTES_DIR, { recursive: true });
@@ -9933,7 +9970,7 @@ const TREES_DIR = path.join(CACHE_DIR, 'trees');
 fs.mkdirSync(TREES_DIR, { recursive: true });
 const treePathFor = key => path.join(TREES_DIR, key.replace(/[:\/\\]/g, '__') + '.json');
 const SETTINGS_FILE = path.join(CONFIG_DIR, 'settings.json');
-const THEMES_DIR = themesLib.defaultThemeDir(os.homedir());
+const THEMES_DIR = HUB_DIR ? path.join(CONFIG_DIR, 'themes') : themesLib.defaultThemeDir(os.homedir());
 // ---- captured system prompts ----
 // The prompt-capture extension (extensions/prompt-capture.ts, loaded from
 // ~/.pi/agent/extensions like any global extension) writes the system prompt
@@ -9947,10 +9984,12 @@ async function capturedSystemPrompt(key, which, identity = null) {
   if (!['wire', 'pending'].includes(which)) throw new Error('which must be wire or pending');
   // A person on their own account: their agents capture into their own Pi
   // folder, read as them (design/105).
-  const mine = ownFilesOf(identity);
+  const actor = identity ? actorOf(identity) : localActor;
+  if (actor.kind === 'blocked') return { which, captured: false, file: '', hint: actor.blocked };
+  const mine = actor.mine;
   const file = path.join(mine ? path.join(mine.agentDir || path.join(mine.home, '.pi', 'agent'), 'cache', 'sysprompt') : SYSPROMPT_CACHE_DIR, entry.sessionId + '-' + which + '.md');
   let raw;
-  try { raw = mine ? Buffer.from((await mine.host.call('read', file, { start: 0 })).data).toString('utf8') : await fsp.readFile(file, 'utf8'); }
+  try { raw = mine ? Buffer.from((await mine.host.call('read', file, { start: 0 })).data).toString('utf8') : await fsp.readFile(file, 'utf8'); } // hub-own: household/hub sysprompt capture cache under PI_AGENT_DIR
   catch { return { which, captured: false, file, hint: 'No capture yet. The prompt-capture extension writes it on the next turn of this conversation.' }; }
   const m = raw.match(/^<!-- (\w+) (\S+) ?(\S*) -->\n/);
   return { which, captured: true, file, at: m ? m[2] : null, model: m && m[3] ? m[3] : null, text: m ? raw.slice(m[0].length) : raw };
@@ -9959,12 +9998,14 @@ async function capturedSystemPrompt(key, which, identity = null) {
 const PI_SETTINGS_FILE = path.join(PI_AGENT_DIR, 'settings.json');
 const PI_AUTH_FILE = path.join(PI_AGENT_DIR, 'auth.json');
 const PI_MODELS_FILE = path.join(PI_AGENT_DIR, 'models.json');
-const CLAUDE_CODE_CRED_FILE = path.join(os.homedir(), '.claude', '.credentials.json');
+const CLAUDE_CODE_CRED_FILE = UNPRIVILEGED_HUB_ENV ? null : path.join(os.homedir(), '.claude', '.credentials.json');
 const CLAUDE_CODE_EXT = path.join(PI_AGENT_DIR, 'extensions', 'claude-code-fable-5', 'index.ts');
+const isUnprivilegedHub = () => UNPRIVILEGED_HUB_ENV || !!(typeof appSettings !== 'undefined' && appSettings && appSettings.unprivilegedHub === true);
 // Settings version 2 (settings.js): a machine that ran Chattering before
 // keeps exactly what it had; a new one starts neutral and is asked before
 // any background model call. "Ran before" = any of its data exists. This
 // runs before anything below writes the index or the roster.
+// hub-own: loads and normalizes hub settings from CONFIG_DIR/settings.json
 function loadAppSettings() {
   let raw = null, exists = false, unreadable = null;
   try { raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); exists = true; }
@@ -9979,6 +10020,7 @@ function loadAppSettings() {
     || fs.existsSync(path.join(CONFIG_DIR, 'users.json')) || notesHaveData();
   const { settings, migrated } = settingsLib.migrateSettings(raw, { priorInstall });
   const normalized = settingsLib.normalizeSettings(settings);
+  if (UNPRIVILEGED_HUB_ENV) normalized.unprivilegedHub = true;
   if (!migrated) return normalized;
   // An unreadable file is the person's data, not ours to overwrite: keep
   // a copy beside it before the migrated settings take its place.
@@ -10022,6 +10064,11 @@ function backgroundRefusal(kind) {
   return e;
 }
 const recoveryLib = require('./agent-recovery.js');
+async function transcriptFileVersion(key, file) {
+  const source = (key && index[key] && index[key].source) || sourceOfPath(file) || 'pi';
+  const st = await statTranscript(source, file);
+  return recoveryLib.fileVersionFromStat(st);
+}
 const agentRecovery = new recoveryLib.AgentRecovery({
   file: path.join(CACHE_DIR, 'agent-interruptions.json'),
   enabled: () => appSettings.autoResumeNetwork && !shuttingDown && process.env.CHATTERING_DISABLE_NETWORK_RECOVERY !== '1',
@@ -10056,7 +10103,7 @@ const agentRecovery = new recoveryLib.AgentRecovery({
     const file = absPathForKey(r.key);
     if (headlessRuns.has(file) || findRunningConversation(r.key)) return 'This conversation is already running or open in a terminal.';
     if (await delegationOwnerForFile(file)) return 'Continue delegated work from its parent conversation.';
-    try { if (recoveryLib.fileVersion(file) !== r.version) return 'The conversation changed since it stopped. Open it before continuing.'; }
+    try { if (await transcriptFileVersion(r.key, file) !== r.version) return 'The conversation changed since it stopped. Open it before continuing.'; }
     catch { return 'The saved conversation is no longer available.'; }
     return null;
   },
@@ -10155,7 +10202,7 @@ function broadcastRecovery() {
   const people = new Set([...sseByConn.values()].map(c => c.identity && c.identity.user ? usersLib.resolveId(roster, c.identity.user.id) : null).filter(Boolean));
   for (const id of people) broadcastToPerson(id, { type: 'agent-recovery', recovery: recoveryFor(identityOfUserId(id)) });
 }
-function captureInterruptedRun(job, key, historical = false) {
+async function captureInterruptedRun(job, key, historical = false) {
   if (!key || !index[key]) return;
   if (historical && [...agentRecovery.records.values()].some(r => r.key === key && r.id !== job.id && r.createdAt > (job.finishedAt || job.startedAt))) return;
   const interrupted = job.status === 'error' || /^stopped\b/.test(job.statusText || '');
@@ -10164,7 +10211,7 @@ function captureInterruptedRun(job, key, historical = false) {
     const v2RecInfo = key.startsWith('v2:') ? getV2Bridge().getRecoveryInfo(key.slice(3)) : null;
     const version = key.startsWith('v2:')
       ? (v2RecInfo ? v2RecInfo.version : `${index[key].mtimeMs || 0}:${index[key].totalMessages || 0}`)
-      : recoveryLib.fileVersion(absPathForKey(key));
+      : await transcriptFileVersion(key, absPathForKey(key));
     agentRecovery.observe({ id: job.id, key, title: index[key].title || job.title, model: job.model,
       v2Agent: job.v2Agent || index[key].v2Agent || undefined,
       reason: job.error || job.statusText, version,
@@ -10173,6 +10220,7 @@ function captureInterruptedRun(job, key, historical = false) {
       attempts: job.recoveryAttempts || 0, user: job.askedBy || conversationPeople(key)[0] || null });
   } catch (e) { console.error('[agent recovery record]', e.message); }
 }
+// hub-own: saves hub settings to CONFIG_DIR/settings.json
 function saveAppSettings() {
   fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(appSettings, null, 2) + '\n', { mode: 0o600 });
@@ -10202,8 +10250,8 @@ function saveRoster() { try { usersLib.saveRoster(USERS_FILE, roster); } catch (
 // system configuration: theirs to write, readable here, by nobody else) and
 // are the source `pi@<account>`, registered before the first scan.
 const accountsLib = require('./accounts.js');
-const PEOPLE_DIR = process.env.CHATTERING_PEOPLE_DIR || accountsLib.DEFAULT_PEOPLE_DIR;
-const SHARED_RUNTIME_DIR = process.env.CHATTERING_SHARED_RUNTIME || accountsLib.DEFAULT_RUNTIME_DIR;
+const PEOPLE_DIR = process.env.CHATTERING_PEOPLE_DIR || (HUB_DIR ? path.join(HUB_DIR, 'people') : accountsLib.DEFAULT_PEOPLE_DIR);
+const SHARED_RUNTIME_DIR = process.env.CHATTERING_SHARED_RUNTIME || (HUB_DIR ? path.join(HUB_DIR, 'runtime') : accountsLib.DEFAULT_RUNTIME_DIR);
 const PEOPLE_GROUP = process.env.CHATTERING_PEOPLE_GROUP || accountsLib.DEFAULT_GROUP;
 const SERVICE_USER = (() => { try { return os.userInfo().username; } catch { return process.env.USER || ''; } })();
 // A person's account, when it is one of their own (not this server's).
@@ -10305,7 +10353,14 @@ for (const u of roster.users) if (ownAccountOf(u)) registerAccountSource(u.accou
 function ownerOfTranscript(absPath) {
   const source = sourceOfPath(absPath);
   const name = accountOfSource(source);
-  return name ? { name, uid: accountSourceUid.get(source) } : null;
+  if (!name) return null;
+  let uid = accountSourceUid.get(source);
+  if (uid === undefined && typeof accountManager !== 'undefined') {
+    const person = personWithAccount(name);
+    const st = person && accountManager.stateOf(person.id);
+    if (st && st.account && Number.isInteger(st.account.uid)) uid = st.account.uid;
+  }
+  return { name, uid };
 }
 // A transcript's text. Inside a person's folder: opened without following
 // a final symlink, and only if their account owns it.
@@ -10427,6 +10482,11 @@ function principalFor(identity, { project = null } = {}) {
   const full = usersLib.findUser(roster, user.id);
   const own = ownAccountOf(full);
   if (own) return { ...base, account: own, spawnAs: own, walls: accountManager.wallsFor(full) };
+  // Unprivileged hub mode (design/106, design/120): NO ONE — owner and admins
+  // included — ever runs processes as the unprivileged hub service user.
+  if (isUnprivilegedHub() && !(identity && usersLib.isWalled(identity.user))) {
+    return { ...base, walls: require('./account-manager.js').blockedWalls(user.name, `This server runs as an unprivileged hub and never runs processes for ${user.name}. Link ${user.name} to a Linux account in settings \u2192 people.`, 403) };
+  }
   // Each person runs as their own account here: someone without one does
   // not run anything (the owner excepted: they run as this server's account).
   if (appSettings.accountsRequired && full && full.role !== 'owner' && !(identity && usersLib.isWalled(identity.user)))
@@ -10527,6 +10587,7 @@ function movedFolder(p) {
   for (const from of Object.keys(folderMoves)) if ((p === from || p.startsWith(from + '/')) && (!best || from.length > best.length)) best = from;
   return best ? folderMoves[best].to + p.slice(best.length) : p;
 }
+// hub-own: persists folder move history inside hub DATA_DIR/folder-moves.json
 function recordFolderMove(from, to, by = null) {
   const a = path.resolve(String(from || '')), b = path.resolve(String(to || ''));
   if (!path.isAbsolute(String(from || '')) || !path.isAbsolute(String(to || '')) || a === b || a === '/' || b === '/') throw new Error('two different absolute folders are needed');
@@ -10583,23 +10644,32 @@ function forkPlacement(oldCwd, sourceKey = null) {
 
 // ---- shared project folders (design/105, "Shared projects") ----
 // Whose each project folder is and who else may read or write it: the
-// file system's answer (getfacl, one process for every folder), kept a
-// minute and refreshed in the background, so the lists never wait on it.
+// file system's answer (getfacl), run as each folder's owning actor
+// (`shares.inspect` in person-ops.js) so an unprivileged hub with zero access
+// to /home/* still sees every shared folder cleanly. Kept a minute and
+// refreshed in the background so lists never wait on it.
 const folderShares = require('./folder-shares.js');
 let projectSharingCache = { at: 0, byPath: new Map(), busy: null };
 function refreshProjectSharing() {
   if (projectSharingCache.busy) return projectSharingCache.busy;
   const names = getProjectIndexCache().allNames;
-  const folders = [...new Set(names.map(n => (projectMetaFor(n) || {}).cwd).filter(p => typeof p === 'string' && p.startsWith('/home/')))];
+  const folders = [...new Set(names.map(n => (projectMetaFor(n) || {}).cwd).filter(p => typeof p === 'string' && path.isAbsolute(p) && (p.startsWith('/home/') || !!accountPersonOfPath(p))))];
   projectSharingCache.busy = (async () => {
     const byPath = new Map();
-    for (let i = 0; i < folders.length; i += 200) {
-      const out = await new Promise(resolve => execFile('getfacl', ['-p', '--', ...folders.slice(i, i + 200)], { maxBuffer: 8 * 1024 * 1024 }, (e, stdout) => resolve(stdout || '')));
-      for (const [p, acl] of folderShares.parseGetfacl(out)) byPath.set(p, folderShares.sharingOf(acl));
+    for (const [owner, paths] of groupByActor(folders)) {
+      if (owner.kind === 'blocked') continue;
+      try {
+        const inspected = await owner.op('shares.inspect', paths);
+        for (const [p, sh] of Object.entries(inspected || {})) if (sh) byPath.set(p, sh);
+      } catch {}
     }
     // A folder this server cannot see is someone else's, not shared with it:
     // its owner is the account whose home holds it.
-    for (const f of folders) if (!byPath.has(f)) { const m = /^\/home\/([^/]+)\//.exec(f); if (m && m[1] !== SERVICE_USER) byPath.set(f, { owner: m[1], with: [], hidden: true }); }
+    for (const f of folders) if (!byPath.has(f)) {
+      const person = accountPersonOfPath(f);
+      const acct = person ? ownAccountOf(person) : ((/^\/home\/([^/]+)\//.exec(f) || [])[1] || null);
+      if (acct && acct !== SERVICE_USER) byPath.set(f, { owner: acct, with: [], hidden: true });
+    }
     projectSharingCache = { at: Date.now(), byPath, busy: null };
   })().catch(e => { projectSharingCache.busy = null; console.error('[shares] ' + e.message); });
   return projectSharingCache.busy;
@@ -10625,11 +10695,15 @@ function viewerAccount(identity) {
 const runShareAs = folderShares.runnerFor({ serviceUser: SERVICE_USER });
 
 // The files of a person on their own account, done as them (design/105):
-// their host process and their home, or null for everyone else (the owner
-// tier keeps this server's rights; household and guests as before).
+// their host process and their home, or null for everyone else.
+// Under unprivileged-hub mode (design/106, design/120), owner and admin tiers
+// are NOT exempted from OS account execution: they keep administrative rights
+// in policy/access, while their file/git/agent operations execute strictly as
+// their linked OS account.
 const accountFiles = require('./account-files.js');
 function ownFilesOf(identity) {
-  if (!identity || !identity.user || policy.isOwnerTier(identity)) return null;
+  if (!identity || !identity.user) return null;
+  if (!isUnprivilegedHub() && policy.isOwnerTier(identity)) return null;
   return filesOfPerson(usersLib.findUser(roster, identity.user.id));
 }
 function filesOfPerson(person) {
@@ -10649,10 +10723,10 @@ function remoteCheckpoints(host) {
   out.blob = async (...args) => Buffer.from(await host.call('checkpoint', 'blob', ...args));
   return out;
 }
+const personOps = require('./person-ops.js');
 const serverIo = {
   mine: null, home: os.homedir(),
-  stat: p => fsp.stat(p), realpath: p => fsp.realpath(p), readFile: p => fsp.readFile(p),
-  readdir: p => fsp.readdir(p, { withFileTypes: true }),
+  ...personOps.localDiskIo(),
   store: () => checkpoints(),
   serve: (req, res, abs, stat, mime, opts) => fileMedia.serveFile(req, res, { abs, stat }, mime, opts),
 };
@@ -10662,40 +10736,94 @@ function ioOfMine(mine) {
   return { mine, home: mine.home, ...disk, store: () => store,
     serve: (req, res, abs, stat, mime, opts = {}) => accountFiles.serve(req, res, mine.host, abs, mime, opts) };
 }
+function blockedActor(reason, status = 403) {
+  const fail = () => Promise.reject(Object.assign(new Error(reason), { status, code: 'EACCES' }));
+  const storeFail = () => { throw Object.assign(new Error(reason), { status, code: 'EACCES' }); };
+  return {
+    kind: 'blocked', blocked: reason, account: null, home: null, mine: null,
+    op: fail,
+    io: { mine: null, home: null, stat: fail, lstat: fail, realpath: fail, readFile: fail, readFileNoFollow: fail, readdir: fail, store: storeFail, serve: fail },
+  };
+}
+function isHubOwnedPath(p) {
+  if (!p) return false;
+  const resolved = path.resolve(String(p));
+  const roots = [HUB_DIR, CONFIG_DIR, DATA_DIR, CACHE_DIR, NOTES_DIR].filter(Boolean);
+  return roots.some(r => platform.isInside(resolved, r));
+}
 function viewerIo(identity) {
-  const mine = ownFilesOf(identity);
-  return mine ? ioOfMine(mine) : serverIo;
+  return actorOf(identity).io;
 }
 // ---- actors (design/106) ----
 // Who performs an operation on files and programs: this server's own
 // account (in process), or a person's account (their host, as them). The
 // same operations either way (person-ops.js), so nothing is built for one
 // and missing for the other.
-const personOps = require('./person-ops.js');
 const localActor = { kind: 'local', account: SERVICE_USER, home: os.homedir(), op: (name, ...args) => personOps.call(name, ...args), io: serverIo };
 function actorOfMine(mine) {
   return { kind: 'account', account: mine.account, home: mine.home, mine, op: (name, ...args) => mine.host.call('op', name, ...args), io: ioOfMine(mine) };
 }
 // The requester's actor: what they do, they do as themselves.
+// In unprivileged-hub mode, a requester without a linked OS account gets a
+// fail-closed blockedActor rather than falling back to localActor.
 function actorOf(identity) {
   const mine = ownFilesOf(identity);
-  return mine ? actorOfMine(mine) : localActor;
+  if (mine) return actorOfMine(mine);
+  if (isUnprivilegedHub()) {
+    const who = (identity && identity.user && identity.user.name) || 'this user';
+    return blockedActor(`This server runs as an unprivileged hub and never touches user files directly. Link ${who} to a Linux account in settings \u2192 people.`, 403);
+  }
+  return localActor;
 }
-// The account a path belongs to: the person on their own account whose home
-// holds it, else this server's. Work on someone's repository (git reads
-// their config and runs their hooks) is done as its owner, whoever asked;
-// who may see the answer is the app's decision (projectVisible).
+// The account a path belongs to: checks every linked account's real home
+// directory (from getent passwd, longest-prefix match), then falls back to
+// `/home/<account>`, and finally indexed project/conversation ownership when
+// outside /home. Work on someone's repository (git reads their config and
+// runs their hooks) is done as its owner, whoever asked; who may see the
+// answer is the app's decision (projectVisible).
 function accountPersonOfPath(p) {
-  const m = /^\/home\/([^/]+)(?:\/|$)/.exec(path.resolve(String(p || '')));
-  if (!m) return null;
-  const person = personWithAccount(m[1]);
-  return person && ownAccountOf(person) ? person : null;
+  const resolved = path.resolve(String(p || ''));
+  if (!resolved) return null;
+  let best = null, bestLen = -1;
+  if (typeof accountManager !== 'undefined') {
+    for (const u of roster.users) {
+      if (!ownAccountOf(u)) continue;
+      const st = accountManager.stateOf(u.id);
+      const home = st && st.account && st.account.home;
+      if (home && home !== '/' && platform.isInside(resolved, home) && home.length > bestLen) {
+        best = u; bestLen = home.length;
+      }
+    }
+  }
+  if (best) return best;
+  const m = /^\/home\/([^/]+)(?:\/|$)/.exec(resolved);
+  if (m) {
+    const person = personWithAccount(m[1]);
+    if (person && ownAccountOf(person)) return person;
+  }
+  // If the path is inside a registered project or indexed conversation whose
+  // owner/source belongs to a linked OS account (e.g. shared team mount outside /home),
+  // resolve that account so git/watch ops still run as a real person's actor.
+  if (typeof createdProjects === 'object' && createdProjects) {
+    let projBest = null, projLen = -1;
+    for (const rec of Object.values(createdProjects)) {
+      if (!rec || !rec.cwd || !rec.createdBy) continue;
+      const cwd = path.resolve(rec.cwd);
+      if (platform.isInside(resolved, cwd) && cwd.length > projLen) {
+        const u = usersLib.findUser(roster, usersLib.resolveId(roster, rec.createdBy));
+        if (u && ownAccountOf(u)) { projBest = u; projLen = cwd.length; }
+      }
+    }
+    if (projBest) return projBest;
+  }
+  return null;
 }
 // Whether a path exists, asked as its owner (a person's folder is not this
 // server's to look into, design/106).
 async function pathExists(p) {
   if (!p) return false;
   const actor = actorForPath(p);
+  if (actor.kind === 'blocked') return false;
   try { await actor.io.stat(path.resolve(p)); return true; } catch { return false; }
 }
 // The routes that name a folder or file, and where in the request it is.
@@ -10711,7 +10839,10 @@ const REACHES = {
 // account, and everyone running as it, reach what it reaches).
 async function reachable(identity, p) {
   const mine = ownFilesOf(identity);
-  if (!mine) return true;
+  if (!mine) {
+    if (isUnprivilegedHub()) return false;
+    return true;
+  }
   try { await mine.host.call('access', path.resolve(String(p)), fs.constants.R_OK); return true; } catch { return false; }
 }
 // Paths grouped by the actor that owns them: [[actor, paths], …].
@@ -10725,11 +10856,14 @@ function groupByActor(paths) {
   return [...by.values()].map(g => [g.actor, g.paths]);
 }
 // Whom a principal's work on files is done as: their own account's host, or
-// this server (design/106).
+// this server (design/106). Fails closed in unprivileged-hub mode.
 function actorOfPrincipal(principal) {
-  if (!principalAccount(principal)) return localActor;
+  if (!principalAccount(principal)) {
+    if (isUnprivilegedHub()) return blockedActor('This server runs as an unprivileged hub and requires a linked Linux account.', 403);
+    return localActor;
+  }
   const mine = filesOfPerson(usersLib.findUser(roster, principal.user.id) || principal.user);
-  return mine ? actorOfMine(mine) : localActor;
+  return mine ? actorOfMine(mine) : (isUnprivilegedHub() ? blockedActor('Linked account is not ready.', 503) : localActor);
 }
 // The account that keeps a conversation source: work on its files (reading
 // an agent's own format, design/108) is done as them.
@@ -10738,12 +10872,23 @@ function actorOfSource(source) {
   const person = acct ? personWithAccount(acct) : null;
   const mine = person ? filesOfPerson(person) : null;
   if (acct && !mine) throw Object.assign(new Error('the account ' + acct + ' is not linked to anyone here'), { status: 404 });
+  if (!mine && isUnprivilegedHub() && source !== 'mirror') {
+    return blockedActor('This server runs as an unprivileged hub and has no local user conversation source.', 403);
+  }
   return mine ? actorOfMine(mine) : localActor;
 }
 function actorForPath(p) {
   const person = accountPersonOfPath(p);
   const mine = person ? filesOfPerson(person) : null;
-  return mine ? actorOfMine(mine) : localActor;
+  if (mine) return actorOfMine(mine);
+  if (isUnprivilegedHub()) {
+    if (isHubOwnedPath(p)) return localActor;
+    const id = currentIdentity();
+    const curMine = id ? ownFilesOf(id) : null;
+    if (curMine) return actorOfMine(curMine);
+    return blockedActor('Unprivileged hub: cannot determine which Linux account owns ' + String(p || '(empty path)'), 403);
+  }
+  return localActor;
 }
 // Where a path named in a conversation may be, for them.
 function ownCandidates(mine, key, pathValue) {
@@ -10838,11 +10983,38 @@ function killGuestSlice(userId, { revert = false } = {}) {
   const run = args => execText('systemctl', ['--user', ...args], { timeout: 8000 }).catch(() => '');
   run(['kill', '--signal=SIGKILL', slice]).then(() => run(['stop', slice])).then(() => { if (revert) { guestSliceApplied.delete(userId); return run(['revert', slice]); } });
 }
-const keyProxy = createKeyProxy({ log: msg => console.error(msg), onUsage: u => {
-  try { recordGuestUsage(u); } catch {}
-  // The owner's plans, as the replies to guests and shared models say them (design/109).
-  if (u && u.limits) try { planLimits.observe('', { provider: u.provider, headers: u.limits }); } catch {}
-} });
+// Who owns rotating OAuth subscriptions delegated to the key proxy (design/106 #5).
+// Empty by default: the hub serves strictly from its own PI_AGENT_DIR store.
+function keyProxyDelegateName() {
+  const fromEnv = accountsLib.cleanAccountName(process.env.CHATTERING_KEYPROXY_DELEGATE_ACCOUNT || '');
+  if (fromEnv) return fromEnv;
+  return accountsLib.cleanAccountName((typeof appSettings !== 'undefined' && appSettings && appSettings.keyProxyDelegateAccount) || '') || null;
+}
+function keyProxyDelegateActor() {
+  const name = keyProxyDelegateName();
+  if (!name) return null;
+  const person = personWithAccount(name);
+  if (!person) return null;
+  try { const mine = filesOfPerson(person); return mine ? actorOfMine(mine) : null; } catch { return null; }
+}
+const keyProxy = createKeyProxy({
+  agentDir: PI_AGENT_DIR,
+  unprivilegedHub: UNPRIVILEGED_HUB_ENV,
+  listDelegatedProviders: async () => {
+    const actor = keyProxyDelegateActor();
+    return actor ? actor.op('auth.proxyProviders').catch(() => []) : [];
+  },
+  resolveDelegatedCredential: async provider => {
+    const actor = keyProxyDelegateActor();
+    return actor ? actor.op('auth.proxyToken', provider).catch(() => null) : null;
+  },
+  log: msg => console.error(msg),
+  onUsage: u => {
+    try { recordGuestUsage(u); } catch {}
+    // The owner's plans, as the replies to guests and shared models say them (design/109).
+    if (u && u.limits) try { planLimits.observe('', { provider: u.provider, headers: u.limits }); } catch {}
+  },
+});
 const guestProxyTokens = new Map(); // guest id -> placeholder secret held by their sandboxes
 let guestProvidersCache = { at: 0, list: [] };
 async function guestProviderList() {
@@ -10968,7 +11140,8 @@ const accountManager = require('./account-manager.js').createAccountManager({
   piPackageDir: () => require('./pisdk-runtime.js').piPackageDir(),
   // The Claude Code provider extension is code (it reads the logins of
   // whoever runs it); published so a person's Pi can load it too.
-  ownerExtensions: () => fs.existsSync(CLAUDE_CODE_EXT) ? [{ name: path.basename(path.dirname(CLAUDE_CODE_EXT)), dir: path.dirname(CLAUDE_CODE_EXT) }] : [],
+  // hub-own: checks whether hub's own PI_AGENT_DIR carries the Claude Code extension
+  ownerExtensions: () => !UNPRIVILEGED_HUB_ENV && fs.existsSync(CLAUDE_CODE_EXT) ? [{ name: path.basename(path.dirname(CLAUDE_CODE_EXT)), dir: path.dirname(CLAUDE_CODE_EXT) }] : [],
   // Their processes call this server as them: a credential of their own,
   // never the install token, never the owner's token file.
   principalEnv: user => ({ CHATTERING_USER: user.id, CHATTERING_USER_NAME: user.name, CHATTERING_PORT: String(PORT), CHATTERING_TOKEN: guestApiTokenFor(user), RAT_CALLER: user.name + '\u2019s agent' }),
@@ -10986,6 +11159,7 @@ const accountManager = require('./account-manager.js').createAccountManager({
     const missing = allowed ? [...allowed].filter(id => !providers.some(p => p.id === id)) : [];
     const choice = guestModelChoice(null, null, providers);
     let ownerSettings = {};
+    // hub-own: reads hub's own PI_AGENT_DIR/settings.json defaults for shared-model guests
     try { ownerSettings = JSON.parse(fs.readFileSync(path.join(OWNER_AGENT_DIR, 'settings.json'), 'utf8')); } catch {}
     await keyProxy.grant(token, { guest: { id: user.id, name: user.name }, providers: allowed ? [...allowed] : null });
     return {
@@ -10998,6 +11172,17 @@ const accountManager = require('./account-manager.js').createAccountManager({
   cgroupFor: personCgroupFor,
   proxyPort: () => guestProxyPort,
   log: m => console.error(m),
+  onHostEvent: (user, accountName, msg) => {
+    if (msg && msg.type === 'watch-change' && typeof msg.root === 'string' && typeof msg.rel === 'string') {
+      const w = projectFileWatchers.get(msg.root);
+      if (w && typeof w.onRemoteChange === 'function') w.onRemoteChange(msg.rel);
+    }
+  },
+  onHostExit: (user, accountName) => {
+    for (const [root, w] of [...projectFileWatchers]) {
+      if (w && w.account === accountName) projectFileWatchers.delete(root);
+    }
+  },
   onChange: (userId, st) => {
     if (st && st.status === 'ready' && st.accountName) {
       accountSourcesReady(st.accountName);
@@ -11360,25 +11545,30 @@ function broadcastPresence() {
     try { client.res.write('data: ' + JSON.stringify({ type: 'presence', people: presenceFor(client.identity, client.conn) }) + '\n\n'); } catch {}
   }
 }
+// hub-own: reads hub's own PI_SETTINGS_FILE (HUB_AGENT_DIR/settings.json in unprivileged mode)
 function readPiDefault() {
   try {
     const raw = JSON.parse(fs.readFileSync(PI_SETTINGS_FILE, 'utf8'));
     return { provider: raw.defaultProvider || '', model: raw.defaultModel || '' };
   } catch { return { provider: '', model: '' }; }
 }
+// hub-own: reads hub's own PI_AUTH_FILE / PI_MODELS_FILE (never user homes in unprivileged mode)
 function readyProviders() {
   const ready = new Set();
   try {
     for (const name of Object.keys(JSON.parse(fs.readFileSync(PI_AUTH_FILE, 'utf8')))) ready.add(name);
   } catch {}
   // claude-code auth lives in the Claude Code CLI login, not Pi auth.json.
-  try {
-    if (settingsLib.hasClaudeCodeCredential(JSON.parse(fs.readFileSync(CLAUDE_CODE_CRED_FILE, 'utf8')))) {
-      ready.add('claude-code');
-    }
-  } catch {}
-  // Other Claude accounts: their login is in their own folder.
-  for (const a of claudeAccounts.list()) if (!a.main && a.signedIn) ready.add(claudeAccountsLib.providerOf(a.id));
+  // Never touched in unprivileged-hub mode (CLAUDE_CODE_CRED_FILE is null).
+  if (CLAUDE_CODE_CRED_FILE && !isUnprivilegedHub()) {
+    try {
+      if (settingsLib.hasClaudeCodeCredential(JSON.parse(fs.readFileSync(CLAUDE_CODE_CRED_FILE, 'utf8')))) {
+        ready.add('claude-code');
+      }
+    } catch {}
+    // Other Claude accounts: their login is in their own folder.
+    for (const a of claudeAccounts.list()) if (!a.main && a.signedIn) ready.add(claudeAccountsLib.providerOf(a.id));
+  }
   // Custom providers (models.json) carry their own baseUrl/apiKey — a
   // homelab endpoint needs no login, so it counts as ready.
   try {
@@ -11387,17 +11577,20 @@ function readyProviders() {
   } catch {}
   return [...ready];
 }
-// The providers ready for one person: the owner tier, all of this
-// computer's; anyone else, not the owner's other Claude accounts, and, for
-// someone with accounts and models of their own, theirs (as their host last
-// listed: their own Pi reads them).
+// The providers ready for one person: the owner tier (in household mode), all
+// of this computer's; anyone on their own account (including owner in
+// unprivileged-hub mode), hub's shared providers plus their own account's
+// providers (`ownProviders` from account-setup.js and their own Claude accounts).
 function readyProvidersFor(identity) {
   const all = readyProviders();
-  if (policy.isOwnerTier(identity)) return all;
+  if (!isUnprivilegedHub() && policy.isOwnerTier(identity)) return all;
+  const user = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
   const holder = claudeHolderOfIdentity(identity);
-  const ownModels = holder && (usersLib.findUser(roster, identity.user.id) || {}).models !== 'shared';
+  const ownModels = holder && user && user.models !== 'shared';
+  const ownPi = ownModels ? ((accountManager.publicState(user).ownProviders) || []) : [];
   const theirs = ownModels ? claudeAccountsOfHolder(holder).filter(a => !a.main && a.signedIn).map(a => claudeAccountsLib.providerOf(a.id)) : [];
-  return [...all.filter(p => { const a = claudeAccountsLib.accountOfProvider(p); return !a || a === 'default'; }), ...theirs];
+  const base = policy.isOwnerTier(identity) ? all : all.filter(p => { const a = claudeAccountsLib.accountOfProvider(p); return !a || a === 'default'; });
+  return [...new Set([...base, ...ownPi, ...theirs])];
 }
 // The catalog survives restarts: the last GOOD list serves instantly while
 // a fresh fetch runs in the background.
@@ -11429,7 +11622,8 @@ function listPiModels(force = false) {
       queueMicrotask(() => { modelsPending = null; });
       return resolve(modelsCache);
     }
-    execFile(pi.file, pi.args, { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    // hub-own: runs bundled Pi with hub's own PI_AGENT_DIR to refresh hub model catalog cache
+    execFile(pi.file, pi.args, { timeout: 60000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, PI_CODING_AGENT_DIR: PI_AGENT_DIR, PI_AGENT_DIR } }, (err, stdout, stderr) => {
       const parsed = err ? [] : settingsLib.parseListModels(stdout);
       if (err) {
         modelsCache = {
@@ -11806,6 +12000,8 @@ function settingsResponse(identity = ownerIdentity()) {
     // For the first-run question about background AI: how much history
     // there is, so the person knows what "re-read" would cover.
     conversations: Object.keys(index).length,
+    hubMode: isUnprivilegedHub() ? 'unprivileged' : 'household',
+    unprivilegedHubLocked: UNPRIVILEGED_HUB_ENV,
   };
 }
 
@@ -12142,14 +12338,15 @@ const MADE_MODULE = require('./ai-programs.js').MADE_MODULE;
 // person: a user or a user id. Null: this server's.
 function ownPrincipalOfPerson(person) {
   const user = typeof person === 'string' ? usersLib.findUser(roster, person) : person && person.id ? usersLib.findUser(roster, person.id) || person : null;
-  if (!user || !ownAccountOf(user) || policy.isOwnerTier({ tier: user.role, user })) return null;
+  if (!user || !ownAccountOf(user) || (!isUnprivilegedHub() && policy.isOwnerTier({ tier: user.role, user }))) return null;
   try { const p = principalFor({ user }); return principalAccount(p) ? p : null; } catch { return null; }
 }
-// identity: who makes it. A person on their own account keeps the program in
-// Chattering's own folder, not their project's: this server writes it, and
-// must not write into their home (design/108).
+// identity: who makes it. A person on their own account (and everyone in
+// unprivileged-hub mode) keeps the program in Chattering's own folder, not
+// their project's: this server writes it, and must not write into their home
+// (design/108, design/120).
 function madeFolderFor(project, name, identity = null) {
-  if (identity && !policy.isOwnerTier(identity) && ownFilesOf(identity)) return path.join(MADE_DIR, 'made', name);
+  if (isUnprivilegedHub() || (identity && !policy.isOwnerTier(identity) && ownFilesOf(identity))) return path.join(MADE_DIR, 'made', name);
   const meta = project && project !== LOOSE_PROJECT ? projectMetaFor(project) : null;
   if (project && project !== LOOSE_PROJECT && !(meta && meta.cwd)) throw Object.assign(new Error('The project ' + project + ' has no folder here.'), { status: 400 });
   return meta ? path.join(meta.cwd, 'programs', name) : path.join(MADE_DIR, 'made', name);
@@ -15280,6 +15477,7 @@ function leafPathFor(key) {
 
 // Small in-memory cache: project stats re-read every leaf on each open.
 const memoryLeafCache = new Map(); // key -> { mtimeMs, size, leaf }
+// hub-own: reads hub memory leaf cache and parsed session cache under CACHE_DIR
 async function readLeaf(key) {
   const p = leafPathFor(key);
   let st = null;
@@ -15321,6 +15519,7 @@ async function projectPrimerFor(project) {
 // activity spine, including delegated & goal runs). Each half reuses an
 // existing fresh extraction so tools/work upgrades and live marathon checkpoints
 // never waste calls or perturb human intent.
+// hub-own: extracts and writes hub memory leaf summary under MEMORY_LEAVES_DIR (CACHE_DIR)
 async function extractLeaf(key) {
   const entry = index[key];
   if (!entry) throw new Error('unknown conversation: ' + key);
@@ -15466,6 +15665,7 @@ function stringFactRows(rows, field) {
 // Migration seed: old whole-project builds saved every selected intent
 // message in inputs.json. Turn those into partial leaves (intent lane only)
 // so the strongest lane survives with zero model calls.
+// hub-own: seeds hub memory leaf cache from PROJECT_MEMORY_INPUTS_DIR under CACHE_DIR
 async function seedLeavesFromSnapshots() {
   let files = [];
   try { files = (await fsp.readdir(PROJECT_MEMORY_INPUTS_DIR)).filter(f => f.endsWith('.json') && !f.endsWith('-pyramid.json')); } catch { return 0; }
@@ -16231,6 +16431,7 @@ async function regenerateEpicDocs(epicId, emit = () => {}, opts = {}) {
   }, emit);
 }
 
+// hub-own: writes hub project/area memory docs and manifest under NOTES_DIR and CACHE_DIR
 async function regenerateDocsCore({ label, entries, paths, existingEpics, discoverCandidates, inputsPath, forceTaxonomy = false }, emit = () => {}) {
   const project = label;
   const STEPS = 7;
@@ -16679,6 +16880,7 @@ function renderEpicMarkdown(epic, story, sessions) {
   return parts.join('\n');
 }
 
+// hub-own: builds hub epic notes and inputs under EPICS_DIR (NOTES_DIR) and CACHE_DIR
 async function buildEpic(ids, epicId = null, focus = '', assignedId = null, emit = () => {}) {
   const old = epicId && epics[epicId];
   if (epicId && !old) throw new Error('epic not found');
@@ -17770,7 +17972,8 @@ function refreshPersonClaude(account, { fresh = false } = {}) {
 // manage and choose among; null for the owner tier and everyone on this
 // server's account.
 function claudeHolderOfIdentity(identity) {
-  if (!identity || !identity.user || policy.isOwnerTier(identity)) return null;
+  if (!identity || !identity.user) return null;
+  if (!isUnprivilegedHub() && policy.isOwnerTier(identity)) return null;
   return ownAccountOf(usersLib.findUser(roster, identity.user.id));
 }
 // Whose accounts a conversation answers among: the account that runs it
@@ -18847,9 +19050,11 @@ function liveChooses(key, choice) {
 // design/108); this server's otherwise.
 async function liveNewFile(pend, programPid) {
   const root = pend.root || SOURCES[pend.harness];
+  if (!root) return null;
   // A person's: the folders their program is making, readable as declared
   // (asDeclared), at most every two seconds.
-  if (peopleRootOf(root) && !(pend.keptAt > Date.now() - 2000)) {
+  const wherePeople = peopleRootOf(root);
+  if (wherePeople && !(pend.keptAt > Date.now() - 2000)) {
     pend.keptAt = Date.now();
     const days = [pend.startedAt, Date.now()].map(t => { const d = new Date(t); return path.join(root, String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')); });
     const where = pend.harness === 'claude' ? [path.join(root, claudeProjectDirName(pend.cwd))]
@@ -18857,95 +19062,37 @@ async function liveNewFile(pend, programPid) {
       : pend.harness === 'agy' ? [root] : [...new Set(days)];
     await keepReadable(where, { recursive: true });
   }
-  if (pend.harness === 'claude') {
-    const f = path.join(root, claudeProjectDirName(pend.cwd), pend.sessionId + '.jsonl');
-    return fs.existsSync(f) ? f : null;
+  const source = wherePeople ? (pend.harness + '@' + wherePeople.account) : pend.harness;
+  let actor;
+  try { actor = actorOfSource(source); } catch { return null; }
+  if (!actor || actor.kind === 'blocked') return null;
+  let pids = [];
+  if (pend.harness === 'muse' && programPid) {
+    const procs = new Set([programPid]);
+    const all = processesLib.list();
+    for (let grew = true; grew;) { grew = false; for (const p of all) if (procs.has(p.ppid) && !procs.has(p.pid)) { procs.add(p.pid); grew = true; } }
+    pids = [...procs];
   }
-  if (pend.harness === 'pi') {
-    const dir = path.join(root, runtimeLib.piSessionDirName(pend.cwd));
-    let names = [];
-    try { names = fs.readdirSync(dir); } catch { return null; }
-    const name = names.find(n => n.endsWith('_' + pend.sessionId + '.jsonl'));
-    return name ? path.join(dir, name) : null;
+  let res;
+  try {
+    res = await actor.op('agent.findNew', {
+      harness: pend.harness,
+      root,
+      cwd: pend.cwd,
+      sessionId: pend.sessionId,
+      startedAt: pend.startedAt,
+      held: [...liveHeld.keys()],
+      pids,
+    });
+  } catch { return null; }
+  const candidates = (res && Array.isArray(res.candidates)) ? res.candidates : [];
+  if (!candidates.length) return null;
+  if (candidates.length > 1 && (pend.harness === 'codex' || pend.harness === 'agy')) {
+    const held = openFilesUnder(programPid);
+    const mine = held ? candidates.filter(f => held.has(f)) : [];
+    return mine.length === 1 ? mine[0] : null;
   }
-  if (pend.harness === 'codex') {
-    const days = new Set();
-    for (const t of [pend.startedAt, Date.now()]) { const d = new Date(t); days.add(path.join(String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'))); }
-    const candidates = [];
-    for (const day of days) {
-      let names = [];
-      try { names = fs.readdirSync(path.join(root, day)); } catch { continue; }
-      for (const n of names) {
-        if (!/^rollout-.*\.jsonl$/.test(n)) continue;
-        const f = path.join(root, day, n);
-        // Another program's (claimed), or older than this one: not it.
-        if (liveHeld.has(f)) continue;
-        let st; try { st = fs.statSync(f); } catch { continue; }
-        if ((st.birthtimeMs || st.mtimeMs) < pend.startedAt - 5000) continue;
-        try { const head = JSON.parse(fs.readFileSync(f, 'utf8').split('\n', 1)[0]); if ((head.payload || head).cwd !== pend.cwd) continue; } catch { continue; }
-        candidates.push(f);
-      }
-    }
-    // The one its own process holds open (Linux: /proc), when it holds one;
-    // else the only new file in this folder. Two new Codex conversations
-    // in one folder at the same moment, neither held open: wait, never guess.
-    if (candidates.length > 1) {
-      const held = openFilesUnder(programPid);
-      const mine = held ? candidates.filter(f => held.has(f)) : [];
-      return mine.length === 1 ? mine[0] : null;
-    }
-    return candidates[0] || null;
-  }
-  if (pend.harness === 'agy') {
-    // Antigravity writes conversations/<id>.db with the first message: a
-    // database new since the program started, for this folder, no other
-    // program's; more than one (two new ones here at once): the one this
-    // program holds open, else wait.
-    let names = [];
-    try { names = fs.readdirSync(root); } catch { return null; }
-    const candidates = [];
-    for (const n of names) {
-      if (!agyTranscript.isAgyConversation(n)) continue;
-      const f = path.join(root, n);
-      if (liveHeld.has(f)) continue;
-      let st; try { st = fs.statSync(f); } catch { continue; }
-      if ((st.birthtimeMs || st.mtimeMs) < pend.startedAt - 5000) continue;
-      let cwd = null;
-      // A person's database is read by their host (only its owner may open it).
-      const source = sourceOfPath(f);
-      try { cwd = (accountOfSource(source) ? await actorOfSource(source).op('agent.transcript', 'agy', f) : agyTranscript.parseAgyConversation(f)).meta.cwd; } catch { continue; }
-      if (cwd && path.resolve(cwd) === path.resolve(pend.cwd)) candidates.push(f);
-    }
-    if (candidates.length > 1) {
-      const held = openFilesUnder(programPid);
-      const mine = held ? candidates.filter(f => held.has(f)) : [];
-      return mine.length === 1 ? mine[0] : null;
-    }
-    return candidates[0] || null;
-  }
-  if (pend.harness === 'muse') {
-    // Muse Code makes sessions/YYYY/MM/DD/<id>/ as it starts and records
-    // its own process id there: the new folder whose process is this
-    // program (or one of its children), never a guess by time alone.
-    const procs = new Set([programPid].filter(Boolean));
-    if (programPid) { const all = processesLib.list(); for (let grew = true; grew;) { grew = false; for (const p of all) if (procs.has(p.ppid) && !procs.has(p.pid)) { procs.add(p.pid); grew = true; } } }
-    const days = new Set();
-    for (const t of [pend.startedAt, Date.now()]) { const d = new Date(t); days.add(path.join(String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'))); }
-    for (const day of days) {
-      let ids = [];
-      try { ids = fs.readdirSync(path.join(root, day)); } catch { continue; }
-      for (const id of ids) {
-        const f = path.join(root, day, id, 'session.jsonl');
-        if (liveHeld.has(f)) continue;
-        let head = '';
-        try { const fd = fs.openSync(f, 'r'); try { const b = Buffer.alloc(65536); head = b.subarray(0, fs.readSync(fd, b, 0, b.length, 0)).toString('utf8'); } finally { fs.closeSync(fd); } } catch { continue; }
-        const facts = /"payload_type":\s*"runtime\.session\.route_facts"[^\n]*"pid":\s*(\d+)/.exec(head);
-        if (facts && procs.has(Number(facts[1]))) return f;
-      }
-    }
-    return null;
-  }
-  return null;
+  return candidates[0] || null;
 }
 // The files a process and its children hold open; null where the system
 // does not say (only Linux is read here).
@@ -19823,12 +19970,13 @@ async function sendFileFeedback(body, identity = null) {
   if (!match) throw new Error('image must be a PNG data URL');
   const principal = callPrincipalFor(identity);
   if (principal) return sendFileFeedbackAs(principal, key, entry, body, match[1], identity);
+  if (isUnprivilegedHub()) throw Object.assign(new Error('Unprivileged hub: a linked Linux account is required to send file feedback.'), { status: 403 });
   const dir = path.join(CACHE_DIR, 'feedback');
-  await fsp.mkdir(dir, { recursive: true });
+  await fsp.mkdir(dir, { recursive: true }); // hub-own: hub feedback image cache under CACHE_DIR
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const pngPath = path.join(dir, stamp + '.png');
   const mdPath = path.join(dir, stamp + '.md');
-  await fsp.writeFile(pngPath, Buffer.from(match[1], 'base64'));
+  await fsp.writeFile(pngPath, Buffer.from(match[1], 'base64')); // hub-own: hub feedback image cache under CACHE_DIR
   const rel = body.relativePath || body.path || 'file';
   const md = [
     '# Inked file feedback',
@@ -19842,7 +19990,7 @@ async function sendFileFeedback(body, identity = null) {
     'The red ink is the user\'s requested edit. Apply those marks to the file.',
     '',
   ].join('\n');
-  await fsp.writeFile(mdPath, md);
+  await fsp.writeFile(mdPath, md); // hub-own: hub feedback prompt note under CACHE_DIR
   if (findRunningConversation(key)) {
     return { ok: true, launched: false, pngPath, mdPath, warning: 'that conversation is already open. The marked page was saved.' };
   }
@@ -19918,6 +20066,7 @@ function saveDiffCacheRow(key, row) {
 // One-time move from the old single file to per-conversation files. Runs
 // after boot so the 80 MB parse never delays the first request; the old
 // file is renamed once every entry is on disk.
+// hub-own: migrates hub diff cache JSON into per-key files under DIFF_CACHE_DIR (CACHE_DIR)
 async function migrateDiffCacheFile() {
   let raw;
   try { raw = await fsp.readFile(DIFF_CACHE_FILE, 'utf8'); } catch { return; }
@@ -20294,19 +20443,21 @@ async function conversationFileEventResponse(key, callId, tsValue, pathValue, id
   if (!picked.length) throw new Error('no recorded file change for this tool call');
   const abs = picked[0].path;
   let disk = null;
-  // The file as it is now, read as the reader (design/105).
-  const mine = ownFilesOf(identity);
-  if (mine) {
-    try { const t = await accountFiles.readText(mine.host, abs, { max: FILE_EDIT_MAX }); disk = { path: t.path, text: t.text, sha: t.sha, editable: true }; } catch {}
+  // The file as it is now, read as the reader (design/105 & 106).
+  const actor = identity ? actorOf(identity) : localActor;
+  if (actor.kind === 'blocked') {
+    disk = null;
+  } else if (actor.mine) {
+    try { const t = await accountFiles.readText(actor.mine.host, abs, { max: FILE_EDIT_MAX }); disk = { path: t.path, text: t.text, sha: t.sha, editable: true }; } catch {}
   } else try {
-    const checked = await editableFilePath(abs);
-    const text = await fsp.readFile(checked, 'utf8');
+    const checked = await editableFilePath(abs, '', actor);
+    const text = (await actor.io.readFile(checked)).toString('utf8');
     disk = { path: checked, text, sha: sha256Hex(text), editable: true };
   } catch (error) {
     try {
-      const st = await fsp.stat(abs);
+      const st = await actor.io.stat(abs);
       if (st.isFile() && st.size <= FILE_EDIT_MAX)
-        disk = { path: abs, text: await fsp.readFile(abs, 'utf8'), sha: null, editable: false, note: error.message };
+        disk = { path: abs, text: (await actor.io.readFile(abs)).toString('utf8'), sha: null, editable: false, note: error.message };
     } catch {}
   }
   return {
@@ -21190,6 +21341,7 @@ async function gitCommitResponse(root, hash) {
 }
 
 async function sendGitFileFeedback(body) {
+  if (isUnprivilegedHub()) throw Object.assign(new Error('Unprivileged hub: desktop git feedback launcher is disabled in unprivileged-hub mode.'), { status: 403 });
   const root = path.resolve(body.repo || body.repoRoot || '');
   const listed = await discoverGitRepos();
   const repo = listed.find(item => item.root === root);
@@ -21551,22 +21703,27 @@ function rememberProjectFileSnapshot(file, snap) {
   }
 }
 
+// Project file snapshotting and watching, always executed as the path's owning
+// actor (design/106, design/120): never reads user project files with hub rights.
 async function readProjectFileSnapshot(file) {
+  const actor = actorForPath(file);
+  if (!actor || actor.kind === 'blocked') return null;
   try {
-    const stat = await fsp.lstat(file);
-    if (stat.isSymbolicLink()) return null;
-    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
-      observeFileHistory(file, { state: 'unavailable', reason: 'Not a text file within the 2 MiB capture limit' });
+    const snap = await actor.op('watch.snapshot', file);
+    if (!snap) return null;
+    if (snap.ok) {
+      observeFileHistory(file, { text: snap.text, actor: 'unknown', source: 'filesystem observation' });
+      return { text: snap.text, mtimeMs: snap.mtimeMs, size: snap.size };
+    }
+    if (snap.unavailable) {
+      observeFileHistory(file, { state: 'unavailable', reason: snap.unavailable });
       return null;
     }
-    const text = await fsp.readFile(file, 'utf8');
-    const after = await fsp.stat(file);
-    if (stat.mtimeMs !== after.mtimeMs || stat.size !== after.size || stat.ino !== after.ino) return null;
-    observeFileHistory(file, { text, actor: 'unknown', source: 'filesystem observation' });
-    if (text.includes('\0')) return null;
-    return { text, mtimeMs: stat.mtimeMs, size: stat.size };
-  } catch (e) {
-    if (e.code === 'ENOENT' && fileArchive?.latestId(file)) observeFileHistory(file, { state: 'deleted', source: 'filesystem observation' });
+    if (snap.code === 'ENOENT' && fileArchive?.latestId(file)) {
+      observeFileHistory(file, { state: 'deleted', source: 'filesystem observation' });
+    }
+    return null;
+  } catch {
     return null;
   }
 }
@@ -21582,7 +21739,9 @@ async function updateWatchedProjectFile(root, relativePath, project = '') {
   const archiveTo = fileArchive?.latestId(file);
   if (!next) {
     // Unreadable, oversized, or concurrently changing does not mean deleted.
-    try { await fsp.lstat(file); return; } catch (e) { if (e.code !== 'ENOENT') return; }
+    const actor = actorForPath(file);
+    if (!actor || actor.kind === 'blocked') return;
+    try { await (actor.io.lstat || actor.io.stat)(file); return; } catch (e) { if (e.code !== 'ENOENT') return; }
   }
   if (!old && !next) return;
   // No snapshot (never read, or evicted): the committed blob is the honest
@@ -21682,23 +21841,47 @@ async function ensureProjectFileWatch(roots, rows, project = '') {
   });
   if (NO_WATCH) return;
   for (const root of roots) {
-    if (projectFileWatchers.has(root) || !fs.existsSync(root)) continue;
+    const absRoot = path.resolve(root);
+    if (projectFileWatchers.has(absRoot)) continue;
+    const actor = actorForPath(absRoot);
+    if (!actor || actor.kind === 'blocked') continue;
+    if (!(await pathExists(absRoot))) continue;
+    if (actor.kind === 'account' && actor.mine) {
+      // Remote host-pushed watch (design/106, design/120): watching and
+      // git check-ignore run inside the folder owner's account-host.js and
+      // push `{ type: 'watch-change', root, rel }` events back over IPC.
+      try {
+        const res = await actor.mine.host.call('watch.start', absRoot);
+        const dirCount = (res && Number(res.count)) || 1;
+        projectFileWatchers.set(absRoot, {
+          account: actor.account,
+          onRemoteChange: rel => {
+            if (!rel || rel.split('/').some(part => WATCH_SKIP_DIRS.has(part))) return;
+            updateWatchedProjectFile(absRoot, rel, project).catch(() => {});
+          },
+          close: () => { try { actor.mine.host.call('watch.stop', absRoot).catch(() => {}); } catch {} },
+          count: () => dirCount,
+          truncated: () => false,
+        });
+      } catch (error) { console.error('remote project file watch failed:', absRoot, error.message); }
+      continue;
+    }
     try {
       // What git ignores is output, not edits: no history, no activity, no
       // git process per file (watch-ignore.js).
-      const ignored = watchIgnore.createIgnoreOracle(root);
-      const watcher = watchRepoTree(root, rel => {
+      const ignored = watchIgnore.createIgnoreOracle(absRoot);
+      const watcher = watchRepoTree(absRoot, rel => {
         if (!rel || rel.split('/').some(part => WATCH_SKIP_DIRS.has(part))) return;
         if (watchIgnore.isIgnoreRulesPath(rel)) ignored.rulesChanged();
-        const key = root + '\0' + rel;
+        const key = absRoot + '\0' + rel;
         clearTimeout(projectFileWatchPending.get(key));
         projectFileWatchPending.set(key, setTimeout(() => {
           projectFileWatchPending.delete(key);
-          ignored.isIgnored(rel).then(skip => skip ? null : updateWatchedProjectFile(root, rel, project)).catch(() => {});
+          ignored.isIgnored(rel).then(skip => skip ? null : updateWatchedProjectFile(absRoot, rel, project)).catch(() => {});
         }, 220));
       }, { ignored });
-      projectFileWatchers.set(root, watcher);
-    } catch (error) { console.error('project file watch failed:', root, error.message); }
+      projectFileWatchers.set(absRoot, watcher);
+    } catch (error) { console.error('project file watch failed:', absRoot, error.message); }
   }
 }
 
@@ -22426,7 +22609,7 @@ async function backfillFileLedger() {
       if (!meta) continue;
       let roots = [];
       try { roots = await projectGitRepositories(meta); } catch { continue; }
-      if (!roots.length && meta.cwd && fs.existsSync(meta.cwd)) roots = [path.resolve(meta.cwd)];
+      if (!roots.length && meta.cwd && (await pathExists(meta.cwd))) roots = [path.resolve(meta.cwd)];
       for (const root of roots) {
         // Forty repositories' histories must not stay resident after the
         // ingest (the disk copy makes the next load cheap); only histories
@@ -22566,11 +22749,8 @@ async function projectFileHistoryResponse(project) {
     // Include every current tracked and untracked workspace file, even when
     // it has no commit or AI event yet. The code tree is a file browser.
     if (repo.isGit === false) {
-      let count = 0;
-      for await (const relativePath of walkWorkspaceFiles(repo.root)) {
-        rowFor(repo, relativePath).current = true;
-        if (++count >= 12000) break;
-      }
+      const files = await actorForPath(repo.root).op('project.walkFiles', repo.root, { limit: 12000 }).catch(() => []);
+      for (const relativePath of files) rowFor(repo, relativePath).current = true;
     } else {
       for (const relativePath of await gitTrackedPaths(repo.root).catch(() => [])) rowFor(repo, relativePath).current = true;
       for (const working of repo.workingTree) rowFor(repo, working.path).current = true;
@@ -23135,8 +23315,9 @@ const sha256Hex = text => crypto.createHash('sha256').update(text).digest('hex')
 // first; when the agent ran in a subfolder, models still quote paths from
 // the repository root, so that root is the second try. Never the server's
 // own process cwd — that is meaningless to the user.
-function transcriptPathCandidates(key, pathValue) {
-  const expanded = expandHomePath(pathWithoutLocation(pathValue));
+function transcriptPathCandidates(key, pathValue, home = null) {
+  const raw = pathWithoutLocation(pathValue);
+  const expanded = home ? accountFiles.expandHome(home, raw) : expandHomePath(raw);
   if (!expanded) throw new Error('missing path');
   if (path.isAbsolute(expanded)) return [path.resolve(expanded)];
   if (key && typeof key === 'string' && key.startsWith('v2:') && !index[key]) ensureV2Indexed(key);
@@ -23172,30 +23353,53 @@ async function editableReviewFile(pathValue, reviewId) {
   return editableFilePath(pathValue);
 }
 // actor: whose disk the file is looked for on (design/106): the requester's.
+// Resolves realpath through the actor so a symlink inside a project can never
+// escape outside indexed repositories, projects, snippets, or notes.
 async function editableFilePath(pathValue, key = '', actor = localActor) {
-  let abs = null, st = null;
-  for (const candidate of transcriptPathCandidates(key, pathValue)) {
-    try { st = await actor.io.stat(candidate); abs = candidate; break; } catch { abs = st = null; }
+  if (actor && actor.kind === 'blocked') throw Object.assign(new Error(actor.blocked), { status: 403 });
+  let real = null, st = null;
+  for (const candidate of transcriptPathCandidates(key, pathValue, actor.home)) {
+    try {
+      st = await actor.io.stat(candidate);
+      real = await actor.io.realpath(candidate);
+      break;
+    } catch { real = st = null; }
   }
-  if (!st) throw new Error('file not found on disk');
+  if (!st || !real) throw new Error('file not found on disk');
   if (!st.isFile()) throw new Error('not a regular file');
   // A handwritten note (design/98) is a long SVG; it must never become
   // unopenable as it grows.
-  if (st.size > (inkNotes.isInkPath(abs) ? inkNotes.INK_EDIT_MAX : FILE_EDIT_MAX)) throw new Error('file too large to edit here');
-  const inside = root => root && (abs === root || abs.startsWith(root.endsWith(path.sep) ? root : root + path.sep));
-  // Fast path: the cached repository list and indexed conversation
-  // directories answer without spawning any git process. The full
-  // discovery below is the slow fallback for unknown paths only.
-  if ((gitRepoIndexCache.repos || []).some(repo => inside(repo.root))) return abs;
+  if (st.size > (inkNotes.isInkPath(real) ? inkNotes.INK_EDIT_MAX : FILE_EDIT_MAX)) throw new Error('file too large to edit here');
+  const inside = root => {
+    if (!root) return false;
+    const norm = path.resolve(root);
+    return real === norm || real.startsWith(norm.endsWith(path.sep) ? norm : norm + path.sep);
+  };
+  const insideReal = async root => {
+    if (!root) return false;
+    if (inside(root)) return true;
+    try { return inside(await actor.io.realpath(root)); } catch { return false; }
+  };
+  // Fast path: the cached repository list, created projects, and indexed
+  // conversation directories answer without spawning any git process.
+  const fastRoots = [
+    ...(gitRepoIndexCache.repos || []).map(r => r && r.root),
+    ...Object.values(createdProjects || {}).map(rec => rec && rec.cwd),
+    ...Object.values(index).map(entry => entry && entry.cwd),
+  ].filter(Boolean);
+  if (fastRoots.some(inside)) return real;
   // Snippet files are user-owned prompt text; they open in the editor even
   // when no repository or conversation covers their folder.
-  if (snippetsLib.isSnippetPath(abs)) return abs;
+  if (snippetsLib.isSnippetPath(real)) return real;
   // Chattering's own Markdown — distilled notes, epics, project memory —
   // opens in the file editor like any document (history, AI, review).
-  if (isNotesDocument(abs)) return abs;
-  for (const entry of Object.values(index)) if (inside(entry.cwd)) return abs;
+  if (actor.kind === 'local' && isNotesDocument(real)) return real;
+  // Handle symlinked parent roots (e.g. /tmp -> /private/tmp on macOS or
+  // mounted project roots) without trusting symlinks that escape the root.
+  for (const root of new Set(fastRoots)) if (await insideReal(root)) return real;
   const repos = await discoverGitRepos();
-  if (repos.some(repo => inside(repo.root))) return abs;
+  if (repos.some(repo => inside(repo.root))) return real;
+  for (const repo of repos) if (await insideReal(repo.root)) return real;
   throw new Error('this path is outside every indexed repository and project');
 }
 
@@ -23584,10 +23788,12 @@ async function fileReadResponse(pathValue, key = '', reviewId = '') {
 // not taken for an outside change; collab.markSaved records it in the saved
 // history even if the document has left memory since.
 function collabDiskWritten(abs, text, fromCollab) {
-  const name = 'file:' + abs;
-  if (fromCollab) collab.markSaved(name, text);
-  else {
-    if (collab.has(name)) collab.fromDisk(name, text);
+  const names = new Set(['file:' + abs]);
+  for (const [name, w] of collabFileWatchers) if (w.real === abs) names.add(name);
+  if (fromCollab) {
+    for (const name of names) collab.markSaved(name, text);
+  } else {
+    for (const name of names) if (collab.has(name)) collab.fromDisk(name, text);
     syncShareEmbedsForFile(abs, text);
   }
 }
@@ -23596,7 +23802,7 @@ function collabDiskWritten(abs, text, fromCollab) {
 async function fileSaveAs(mine, abs, body, user) {
   if (typeof body.text !== 'string') throw new Error('missing text');
   const text = body.text;
-  const saved = await accountFiles.saveText(mine.host, abs, text, { baseSha: body.baseSha || null });
+  const saved = await accountFiles.saveText(mine.host, abs, text, { baseSha: body.baseSha || null, noFollow: !!body.noFollow });
   return recordFileSave(abs, body, user, saved);
 }
 function recordFileSave(abs, body, user, saved) {
@@ -23620,7 +23826,7 @@ async function docSaveAs(mine, abs, body, user) {
   if (!DOCUMENT_EXT.test(abs)) throw new Error('only Markdown-family documents (including .mdx) save here');
   // A reviewed file was resolved by the caller (reviewFileAs).
   const text = body.text;
-  const saved = await accountFiles.saveText(mine.host, abs, text, { baseSha: body.baseSha || null });
+  const saved = await accountFiles.saveText(mine.host, abs, text, { baseSha: body.baseSha || null, noFollow: !!body.noFollow });
   let historyWarning = '';
   if (saved.oldText !== text) {
     let aiEdit;
@@ -23903,16 +24109,10 @@ async function docCreateResponse(body, identity = null) {
   const abs = path.join(dir, base + extension);
   if (identity) assertPathAccess(identity, abs, 'act');
   const text = `# ${title}\n\n`;
-  const mine = identity ? ownFilesOf(identity) : null;
-  if (mine) {
-    // Made by their host, as them (design/105); never over an existing one.
-    try { await mine.host.call('write', abs, text, { exclusive: true, mkdirs: true }); }
-    catch (e) { throw new Error(e.code === 'EEXIST' ? 'a document with this name already exists' : e.message); }
-  } else {
-    if (fs.existsSync(abs)) throw new Error('a document with this name already exists');
-    await fsp.mkdir(dir, { recursive: true });
-    await writeFileAtomic(abs, text);
-  }
+  const actor = identity ? actorOf(identity) : localActor;
+  if (actor.kind === 'blocked') throw Object.assign(new Error(actor.blocked), { status: 403 });
+  try { await actor.op('fs.writeNew', abs, text, { mkdirs: true, exclusive: true }); }
+  catch (e) { throw new Error(e.code === 'EEXIST' ? 'a document with this name already exists' : e.message); }
   await recordDocEdit({ ts: Date.now(), path: abs, action: 'create', actor: 'human', input: 'keyboard', added: text.split('\n').length, removed: 0, sha: sha256Hex(text) });
   return { ok: true, path: abs, project };
 }
@@ -24101,16 +24301,23 @@ async function vouchApply(body, user = null, identity = null) {
 // account can read, read as them.
 async function vouchAllResponse(identity = null) {
   const paths = {};
-  const mine = identity && !policy.isOwnerTier(identity) ? ownFilesOf(identity) : null;
+  const actor = identity ? actorOf(identity) : localActor;
   let list = [...new Set(activeVouches().map(r => r.path))];
-  if (mine) {
-    const readable = new Set(await mine.host.call('op', 'fs.readableMany', list));
-    list = list.filter(p => readable.has(p) && canDo(identity, 'see', { project: projectOfPath(p), creator: projectCreatorOf(projectOfPath(p)) }));
+  const canReadHub = !identity || policy.isOwnerTier(identity);
+  if (actor.kind === 'blocked') {
+    list = canReadHub ? list.filter(p => isHubOwnedPath(p)) : [];
+  } else if (actor.mine) {
+    const userPaths = list.filter(p => !isHubOwnedPath(p));
+    const readable = new Set(await actor.mine.host.call('op', 'fs.readableMany', userPaths));
+    list = list.filter(p => {
+      if (isHubOwnedPath(p)) return canReadHub;
+      return readable.has(p) && canDo(identity, 'see', { project: projectOfPath(p), creator: projectCreatorOf(projectOfPath(p)) });
+    });
   }
   for (const p of list) {
     let content = null;
-    if (mine) { try { content = Buffer.from((await mine.host.call('read', p, { start: 0 })).data).toString('utf8'); } catch {} }
-    else try { content = fs.readFileSync(p, 'utf8'); } catch {}
+    const io = isHubOwnedPath(p) ? localActor.io : actor.io;
+    try { content = Buffer.from(await io.readFile(p)).toString('utf8'); } catch {}
     if (content === null) { paths[p] = { state: 'missing', disputed: false, ts: null }; continue; }
     const st = vouchStatusFor(p, content);
     const v = st.records.filter(r => r.action === 'vouch');
@@ -24442,6 +24649,7 @@ function noteStateForEntry(entry) {
   return entry.mtimeMs && entry.notedAt && entry.mtimeMs > entry.notedAt ? 'stale' : 'fresh';
 }
 
+// hub-own: reads hub epic evidence cache, leaf cache, and area memory manifests under CACHE_DIR/NOTES_DIR
 async function projectResponse(project) {
   const meta = projectMetaFor(project);
   if (!meta) throw new Error('project not found');
@@ -24559,9 +24767,11 @@ async function projectResponse(project) {
 // on their own account creates and adds folders of their own account.
 async function createProject(body, identity = null) {
   const actor = identity ? actorOf(identity) : localActor;
+  if (actor.kind === 'blocked') throw Object.assign(new Error(actor.blocked), { status: 403 });
   const expandFor = p => actor.mine ? accountFiles.expandHome(actor.home, p) : expandHomePath(p);
   const isDir = async p => { try { return (await actor.io.stat(p)).isDirectory(); } catch { return false; } };
   const principal = identity ? principalFor(identity) : undefined;
+  const creatorId = identity && identity.user && identity.user.id ? identity.user.id : null;
   // Explicit setup is deliberately separate from the legacy birth/agent flow.
   if (Object.prototype.hasOwnProperty.call(body, 'operation')) {
     if (body.operation !== 'create' && body.operation !== 'add') throw new Error('unknown project operation');
@@ -24599,11 +24809,10 @@ async function createProject(body, identity = null) {
     // made as the requester. Two concurrent adds of one name: the second
     // finds it registered (checked again below) or its mkdir fails.
     if (!adopted) {
-      if (actor.mine) await actor.mine.host.call('mkdir', cwd, { recursive: false });
-      else fs.mkdirSync(cwd);
+      await actor.op('fs.mkdir', cwd, { recursive: false });
     }
     if (projectMetaFor(project)) throw new Error(`project "${project}" already exists`);
-    createdProjects[raw] = { cwd, createdAt: Date.now(), ...(adopted ? { adopted: true } : {}) };
+    createdProjects[raw] = { cwd, createdAt: Date.now(), ...(adopted ? { adopted: true } : {}), ...(creatorId ? { createdBy: creatorId } : {}) };
     try { saveCreatedProjects(); }
     catch (e) {
       delete createdProjects[raw];
@@ -24625,13 +24834,13 @@ async function createProject(body, identity = null) {
     if (purpose) {
       try {
         const paths = projectMemoryPaths(project);
-        await fsp.mkdir(paths.dir, { recursive: true });
+        await fsp.mkdir(paths.dir, { recursive: true }); // hub-own: project memory directory under NOTES_DIR
         let existing = '';
-        try { existing = fs.readFileSync(paths.intent, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        try { existing = fs.readFileSync(paths.intent, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; } // hub-own: project intent note under NOTES_DIR
         if (existing.trim()) warnings.push('This project already had a purpose, so it was kept. Use Edit project purpose to change it.');
         else {
           const text = purpose + '\n';
-          fs.writeFileSync(paths.intent, text);
+          fs.writeFileSync(paths.intent, text); // hub-own: project intent note under NOTES_DIR
           purposeSaved = true;
           try { await vouchApply({ path: paths.intent, text, source: 'project-purpose', note: 'human-written project purpose at setup' }); }
           catch { warnings.push('Purpose saved, but its review mark could not be recorded. Open Edit project purpose and save to retry.'); }
@@ -24652,11 +24861,11 @@ async function createProject(body, identity = null) {
   if (projectMetaFor(project)) throw new Error(`project "${project}" already exists`);
   if (identity) assertPathAccess(identity, cwd, 'act');
   const adopted = await isDir(cwd);
-  if (actor.mine) await actor.mine.host.call('mkdir', cwd, { recursive: true }); else await fsp.mkdir(cwd, { recursive: true });
+  await actor.op('fs.mkdir', cwd, { recursive: true });
   if (body.git !== false && !await isDir(path.join(cwd, '.git'))) {
     try { await gitText(cwd, ['init']); } catch {} // git is optional
   }
-  createdProjects[raw] = { cwd, createdAt: Date.now(), ...(adopted ? { adopted: true } : {}) };
+  createdProjects[raw] = { cwd, createdAt: Date.now(), ...(adopted ? { adopted: true } : {}), ...(creatorId ? { createdBy: creatorId } : {}) };
   saveCreatedProjects();
   // Human-written intent seeds intent.md before turn one. Human origin means
   // vouched: the trust ledger records it, so no [unverified] label.
@@ -24664,9 +24873,9 @@ async function createProject(body, identity = null) {
   let intentPath = null;
   if (intent) {
     const paths = projectMemoryPaths(project);
-    await fsp.mkdir(paths.dir, { recursive: true });
+    await fsp.mkdir(paths.dir, { recursive: true }); // hub-own: project memory directory under NOTES_DIR
     const text = `# ${project} \u2014 intent\n\nWritten by the user at project creation (${new Date().toISOString().slice(0, 10)}).\n\n${intent}\n`;
-    await fsp.writeFile(paths.intent, text);
+    await fsp.writeFile(paths.intent, text); // hub-own: project intent note under NOTES_DIR
     await vouchApply({ path: paths.intent, text, source: 'project-create', note: 'human-written intent at project creation' });
     intentPath = paths.intent;
   }
@@ -24730,6 +24939,7 @@ async function undoProjectSetup(name) {
 // first prompt that starts the first conversation in that folder.
 async function createArea(body, identity = null) {
   const actor = identity ? actorOf(identity) : localActor;
+  if (actor.kind === 'blocked') throw Object.assign(new Error(actor.blocked), { status: 403 });
   const project = canonicalProjectName(String(body.project || '').trim());
   if (!project || project === '?' || project === LOOSE_PROJECT) throw new Error('areas need a real project');
   const meta = projectMetaFor(project);
@@ -24743,7 +24953,7 @@ async function createArea(body, identity = null) {
   // Made as the requester (design/106).
   let adopted = false;
   try { adopted = (await actor.io.stat(cwd)).isDirectory(); } catch {}
-  if (actor.mine) await actor.mine.host.call('mkdir', cwd, { recursive: true }); else await fsp.mkdir(cwd, { recursive: true });
+  await actor.op('fs.mkdir', cwd, { recursive: true });
   const title = String(body.title || '').replace(/\s+/g, ' ').trim().slice(0, 80);
   const extraPaths = Array.isArray(body.paths)
     ? [...new Set(body.paths.map(p => areasLib.normalizeAreaRel(p)).filter(Boolean))]
@@ -24761,9 +24971,9 @@ async function createArea(body, identity = null) {
   let intentPath = null;
   if (intent) {
     const paths = areaMemoryPaths(project, rel);
-    await fsp.mkdir(paths.dir, { recursive: true });
+    await fsp.mkdir(paths.dir, { recursive: true }); // hub-own: area memory directory under NOTES_DIR
     const text = `# ${project}/${rel} \u2014 intent\n\nWritten by the user at area creation (${new Date().toISOString().slice(0, 10)}).\n\n${intent}\n`;
-    await fsp.writeFile(paths.intent, text);
+    await fsp.writeFile(paths.intent, text); // hub-own: area intent note under NOTES_DIR
     await vouchApply({ path: paths.intent, text, source: 'area-create', note: 'human-written intent at area creation' });
     intentPath = paths.intent;
   }
@@ -25015,6 +25225,7 @@ function recordsHowToSection(project, conversationCount) {
   ].join('\n');
 }
 
+// hub-own: reads hub project/area memory files under NOTES_DIR and writes briefing under BRIEFINGS_DIR (CACHE_DIR)
 async function buildProjectBriefing(project, include, focusName) {
   const info = await projectResponse(project);
   const meta = projectMetaFor(project);
@@ -25173,6 +25384,7 @@ function validateModeDef(raw) {
   return { mode };
 }
 
+// hub-own: loads built-in and hub-configured prompt modes from MODES_DIR
 function listPromptModes() {
   const byKey = new Map(BUILTIN_MODES.map(m => [m.key, { ...m, builtin: true, custom: false }]));
   try {
@@ -26337,71 +26549,28 @@ async function searchFolderPath(q, purpose, facts, limit, actor = localActor) {
   return { mode: 'path', base: folderIndexLib.displayOf(dir, home), results: rows };
 }
 
-// The same description for a person on their own account (design/105):
-// their home, and their host process says what exists for them.
-async function describeStartFolderAs(mine, raw) {
-  const text = String(raw == null ? '' : raw).trim();
-  const home = mine.home;
-  const abs = text ? path.resolve(accountFiles.expandHome(home, text)) : home;
-  const isDir = async p => mine.host.call('stat', p).then(s => s.type === 'dir', () => false);
-  const isFile = async p => mine.host.call('stat', p).then(s => s.type === 'file', () => false);
-  const exists = await isDir(abs);
-  const project = projectNameOf(abs);
-  const loose = project === LOOSE_PROJECT;
-  const display = abs === home ? '~' : abs.startsWith(home + path.sep) ? '~' + abs.slice(home.length) : abs;
-  const contextFiles = [];
-  if (exists) for (let dir = abs; ; dir = path.dirname(dir)) { const f = path.join(dir, 'AGENTS.md'); if (await isFile(f)) contextFiles.push(f); if (path.dirname(dir) === dir) break; }
-  const meta = loose ? null : projectMetaFor(project);
-  const area = !loose && meta && meta.cwd ? areaOfCwdIn(project, abs) : null;
-  let purpose = false;
-  if (meta) { try { purpose = fs.readFileSync(projectMemoryPaths(project).intent, 'utf8').trim().length > 0; } catch {} }
-  const parentExists = exists ? false : await isDir(path.dirname(abs));
-  return { path: abs, display, exists, loose, parentExists, project: loose ? null : project, known: !!meta, area: area || null, purpose, contextFiles };
-}
-// A folder named for an agent to start in, described for whom it starts as:
-// a person on their own account, as them (their home, their rights).
-function describeStartFolderFor(principal, raw) {
-  const mine = principalAccount(principal) ? filesOfPerson(usersLib.findUser(roster, principal.user.id) || principal.user) : null;
-  return mine ? describeStartFolderAs(mine, raw) : describeStartFolder(raw);
-}
-function describeStartFolder(raw) {
-  const text = String(raw == null ? '' : raw).trim();
-  const home = os.homedir();
-  const abs = text ? path.resolve(expandHomePath(text)) : home;
-  let st = null;
-  try { st = fs.statSync(abs); } catch {}
-  const exists = !!(st && st.isDirectory());
-  const project = projectNameOf(abs);
-  const loose = project === LOOSE_PROJECT;
-  const display = abs === home ? '~' : abs.startsWith(home + path.sep) ? '~' + abs.slice(home.length) : abs;
-  const contextFiles = [];
-  if (exists) {
-    // pi's DefaultResourceLoader: AGENTS.md walking up from cwd, then the
-    // global one under the agent directory.
-    let dir = abs;
-    for (;;) {
-      const f = path.join(dir, 'AGENTS.md');
-      if (fs.existsSync(f)) contextFiles.push(f);
-      const up = path.dirname(dir);
-      if (up === dir) break;
-      dir = up;
-    }
+// A folder named for an agent to start in, described through the requester's
+// actor (design/105 & 106): their home, their process, their rights.
+async function describeStartFolderVia(actor, raw) {
+  if (!actor || actor.kind === 'blocked') {
+    throw Object.assign(new Error((actor && actor.blocked) || 'No linked account available.'), { status: 403 });
   }
-  const globalAgents = path.join(path.dirname(PI_SETTINGS_FILE), 'AGENTS.md');
-  if (fs.existsSync(globalAgents) && !contextFiles.includes(globalAgents)) contextFiles.push(globalAgents);
+  const info = await actor.op('folder.describe', raw);
+  const abs = info.path;
+  const home = info.home || actor.home || os.homedir();
+  const exists = !!info.isDir;
+  const project = projectNameOf(abs);
+  const loose = project === LOOSE_PROJECT;
+  const display = abs === home ? '~' : abs.startsWith(home + path.sep) ? '~' + abs.slice(home.length) : abs;
   const meta = loose ? null : projectMetaFor(project);
   const area = !loose && meta && meta.cwd ? areaOfCwdIn(project, abs) : null;
-  // A purpose a person wrote for this project: the draft attaches it.
   let purpose = false;
-  if (meta) { try { purpose = fs.readFileSync(projectMemoryPaths(project).intent, 'utf8').trim().length > 0; } catch {} }
-  // A missing folder whose parent exists can become a new project.
-  let parentExists = false;
-  if (!exists) { try { parentExists = fs.statSync(path.dirname(abs)).isDirectory(); } catch {} }
-  return {
-    path: abs, display, exists, loose, parentExists,
-    project: loose ? null : project, known: !!meta, area: area || null, purpose,
-    contextFiles,
-  };
+  if (meta) { try { purpose = fs.readFileSync(projectMemoryPaths(project).intent, 'utf8').trim().length > 0; } catch {} } // hub-own: project memory intent under NOTES_DIR
+  const parentExists = exists ? false : !!info.parentExists;
+  return { path: abs, display, exists, loose, parentExists, project: loose ? null : project, known: !!meta, area: area || null, purpose, contextFiles: info.contextFiles || [] };
+}
+function describeStartFolderFor(principal, raw) {
+  return describeStartFolderVia(actorOfPrincipal(principal), raw);
 }
 
 // What a fresh draft starts from: home as the folder, the person's last
@@ -26409,17 +26578,19 @@ function describeStartFolder(raw) {
 // reasoning and mode. The client shows these until the user changes them;
 // nothing here is stored anywhere.
 async function draftDefaults(identity) {
-  const mine = ownFilesOf(identity);
+  const actor = actorOf(identity);
   let thinking = null;
   try {
-    const raw = JSON.parse(fs.readFileSync(PI_SETTINGS_FILE, 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(PI_SETTINGS_FILE, 'utf8')); // hub-own: hub Pi default thinking level
     if (settingsLib.THINKING_LEVELS.includes(raw.defaultThinkingLevel)) thinking = raw.defaultThinkingLevel;
   } catch {}
   const modes = listPromptModes();
   const coding = modes.find(m => m.key === 'coding') || null;
   const start = newConversationModels(identity);
+  let folder = null;
+  if (actor.kind !== 'blocked') folder = await describeStartFolderVia(actor, '');
   return {
-    folder: mine ? await describeStartFolderAs(mine, '') : describeStartFolder(''),
+    folder,
     models: start.models, modelsSource: start.source,
     thinking, thinkingLevels: settingsLib.THINKING_LEVELS,
     mode: coding ? { key: coding.key, label: coding.label } : { key: 'coding', label: 'Coding' },
@@ -26609,7 +26780,7 @@ async function startProjectConversation(options) {
       if (!(await isDir(abs))) throw new Error('folder not found (as ' + ownWalls.account.name + '): ' + abs);
       cwd = abs;
     } else {
-      const folder = describeStartFolder(options.folder);
+      const folder = await describeStartFolderFor(principal, options.folder);
       if (!folder.exists) throw new Error('folder not found: ' + folder.display);
       cwd = folder.path;
     }
@@ -26626,7 +26797,7 @@ async function startProjectConversation(options) {
       if (!areaRel) throw new Error('bad area path');
       if (!(areaRel in declaredAreasFor(project))) throw new Error('unknown area: ' + areaRel);
       cwd = path.join(meta.cwd, areaRel);
-      if (ownHost) await ownHost.call('mkdir', cwd, { recursive: true }); else await fsp.mkdir(cwd, { recursive: true }); // the folder is the scope; restore it if it vanished
+      await actorOfPrincipal(principal).op('fs.mkdir', cwd, { recursive: true }); // the folder is the scope; restore it if it vanished
     } else if (options.cwd) {
       const subRel = areasLib.normalizeAreaRel(options.cwd);
       if (!subRel) throw new Error('bad subfolder path — give a relative path inside the project');
@@ -26661,7 +26832,7 @@ async function startProjectConversation(options) {
     contextText = options.context.trim() + '\n';
     contextFile = path.join(BRIEFINGS_DIR,
       new Date().toISOString().replace(/[:.]/g, '-') + '-' + String(project).replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 60) + '-context.md');
-    await fsp.writeFile(contextFile, contextText);
+    await fsp.writeFile(contextFile, contextText); // hub-own: hub briefing context snapshot under BRIEFINGS_DIR (CACHE_DIR)
   }
   // Guests: the walls of the project this conversation starts in.
   const guestPrincipal = options.principal && options.principal.guest ? await principalInProject(options.principal, impliedProject) : null;
@@ -26697,7 +26868,7 @@ async function startProjectConversation(options) {
     // person's account cannot open: the map rides in the system prompt, and
     // what it names is read through the records tools (their own token).
     briefing = await buildProjectBriefing(project, include, options.name || '');
-    contextText = String(await fsp.readFile(briefing, 'utf8').catch(() => '')) + '\nThese files are on the Chattering server, not on your disk: read them with the chattering records tools (chattering_memory, chattering_read, chattering_show).\n';
+    contextText = String(await fsp.readFile(briefing, 'utf8').catch(() => '')) + '\nThese files are on the Chattering server, not on your disk: read them with the chattering records tools (chattering_memory, chattering_read, chattering_show).\n'; // hub-own: hub briefing file under BRIEFINGS_DIR (CACHE_DIR)
     contextFile = briefing;
     const focus = options.name ? ` Today's focus: "${options.name}".` : '';
     text = `Your system prompt maps this project's work memory.${focus} Read what you need through the records tools, then reply with at most 3 lines on where the project stands, and wait for instructions.`;
@@ -26756,10 +26927,10 @@ async function startProjectConversation(options) {
     }
     const t0 = Date.now();
     while (Date.now() - t0 < 20000) {
-      try { await fsp.stat(begun.file); break; } catch {}
+      try { await statTranscript('pi', begun.file); break; } catch {}
       await sleep(50);
     }
-    try { await fsp.stat(begun.file); }
+    try { await statTranscript('pi', begun.file); }
     catch {
       stopAnyWarmSession(begun.file);
       endLiveRunTail(job.id);
@@ -27123,7 +27294,7 @@ function agentCallerEnv(principal) {
 // it — the format is mrmd's rat-notebook. Only files in rat's plot folder
 // are ever read by these routes.
 function ratPlotDir() {
-  return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'rat', 'plots');
+  return HUB_DIR ? path.join(CACHE_DIR, 'rat', 'plots') : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'rat', 'plots');
 }
 async function ratPlotFile(p) {
   const abs = await fsp.realpath(String(p || '')).catch(() => null);
@@ -27742,6 +27913,7 @@ async function rewriteForSpeech(text) {
 // made on its own and joined with that much silence (the read-aloud server
 // joins its sentences with none). \`segments\`: already made from a reply.
 // v2 in the clip's id: clips made before (symbols read out) are not reused.
+// hub-own: reads/writes hub TTS WAV and metadata cache under TTS_DIR (CACHE_DIR)
 async function synthesizeSpeech(text, rewrite, speed = 1, { segments = null } = {}) {
   const src = String(text || '').trim();
   if (!src && !(segments && segments.length)) throw new Error('No text to read.');
@@ -28035,6 +28207,7 @@ const VOICE_TONES = {
   attention: [[587, 140], [0, 90], [587, 140], [0, 90], [440, 260]],
 };
 
+// hub-own: generates cached UI notification tones under TTS_DIR (CACHE_DIR)
 function tonePath(name) {
   const p = path.join(TTS_DIR, 'tone-' + name + '.wav');
   if (!fs.existsSync(p)) {
@@ -28266,6 +28439,7 @@ function voiceKeepUtterance(u) {
 const voiceListenersByUser = new Map(); // user id → Set of () => void (re-read the prints)
 function voiceListenersRefresh(userId) { for (const fn of voiceListenersByUser.get(userId) || []) { try { fn(); } catch {} } }
 const VOICE_CLAIM_LABEL = 'from your corrections';
+// hub-own: appends hub voice enrollment samples under VOICE_CLAIMS_DIR (DATA_DIR)
 async function voiceClaim(identity, { id, device }) {
   const u = voiceRecentUtterances.get(String(id || ''));
   const userId = principalFor(identity).user.id;
@@ -28316,6 +28490,7 @@ function typesafeKey() {
   if ((typeof TYPESAFE_KEY_FROM_BOOT === 'undefined' || TYPESAFE_KEY_FROM_BOOT) && process.env.TYPESAFE_API_KEY) return process.env.TYPESAFE_API_KEY.trim();
   try { return fs.readFileSync(TYPESAFE_KEY_FILE, 'utf8').trim(); } catch { return ''; }
 }
+// hub-own: saves hub TypeSafe API key under CONFIG_DIR
 function saveTypesafeKey(key) {
   const k = String(key || '').trim();
   if (k && !/^[\w.-]{16,512}$/.test(k)) throw new Error('that does not look like a TypeSafe key');
@@ -29182,6 +29357,7 @@ const APP_FILES = {
     '/vendor/mrmd-document/0.10.1/mrmd-document.iife.min.js': { file: 'vendor/mrmd-document/0.10.1/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
     '/chattering.apk': { file: 'chattering.apk', type: 'application/vnd.android.package-archive', cache: 'no-store', compress: false },
 };
+// hub-own: serves Chattering's bundled static web UI assets under __dirname
 async function sendStatic(req, res, file, type, cacheControl, { compress = true } = {}) {
   let st;
   try { st = await fsp.stat(file); } catch { return json(res, 404, { error: 'not found' }); }
@@ -29701,7 +29877,8 @@ async function handleRequest(req, res) {
     // names in its query is checked here, before the handler runs.
     if (u.pathname.startsWith('/api/')) {
       const gate = policy.checkRoute(identity, req.method, u.pathname, u.searchParams,
-        (key, right) => !index[key] || canDo(identity, right, targetOf(key)));
+        (key, right) => !index[key] || canDo(identity, right, targetOf(key)),
+        { unprivilegedHub: isUnprivilegedHub() });
       if (!gate.ok) return json(res, gate.status, { error: gate.error });
       // What a route names (a repository, a project's folder, a file) must be
       // one the requester's own account can reach (design/106): work done as
@@ -30388,18 +30565,17 @@ async function handleRequest(req, res) {
           if (file.size > 20 * 1024 * 1024) throw Error('Preview is limited to 20 MiB');
           let data;
           if (store.mine) {
-            // Read by their own process, as them.
-            const got = await store.mine.host.call('read', file.path, { start: 0, length: 20 * 1024 * 1024 + 1 });
+            // Read by their own process, as them (no symlink following).
+            const got = await store.mine.host.call('read', file.path, { start: 0, length: 20 * 1024 * 1024 + 1, noFollow: true });
             if (got.size > 20 * 1024 * 1024) throw Error('File is too large to preview');
             data = Buffer.from(got.data);
+          } else if (isUnprivilegedHub()) {
+            throw Object.assign(new Error('Unprivileged hub: a linked Linux account is required to preview workspace files.'), { status: 403 });
           } else {
-            const handle = await fsp.open(file.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-            try {
-              const stat = await handle.stat(); if (!stat.isFile() || stat.size > 20 * 1024 * 1024) throw Error('File is too large to preview');
-              const bytes = Buffer.alloc(stat.size + 1); let n = 0;
-              while (n < bytes.length) { const r = await handle.read(bytes, n, bytes.length - n, n); if (!r.bytesRead) break; n += r.bytesRead; }
-              if (n !== stat.size) throw Error('File changed during preview'); data = bytes.subarray(0, n);
-            } finally { await handle.close(); }
+            const st = await serverIo.lstat(file.path);
+            if (!st.isFile() || st.size > 20 * 1024 * 1024) throw Error('File is too large to preview');
+            data = await serverIo.readFileNoFollow(file.path);
+            if (data.length > 20 * 1024 * 1024) throw Error('File is too large to preview');
           }
           res.writeHead(200, { 'Content-Type': file.mediaType || (data.includes(0) ? 'application/octet-stream' : 'text/plain; charset=utf-8'), 'Content-Length': data.length, 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox", 'Cache-Control': 'no-store' }); res.end(data);
         } else if (u.pathname === '/api/reviews/file' && req.method === 'GET') {
@@ -30501,23 +30677,25 @@ async function handleRequest(req, res) {
           if (fileArchive) activity.events = activity.events.map(e => ({ ...e, ...fileArchive.reference(e.id, e.path) }));
           activity.historyWarning = fileArchive?.error || fileArchiveError || (!fileArchive ? 'Saved file history capture is disabled' : '');
           json(res, 200, activity);
-        } else if (ownFilesOf(identity)) {
-          // Their project's folder, listed by their host as them (design/105).
-          const mine = ownFilesOf(identity);
-          const actor = actorOf(identity);
-          const io = { ...accountFiles.hostIo(mine.host), gitFiles: (r, sub) => actor.op('git.listFiles', r, sub) };
-          const roots = [await io.realpath(meta.cwd)];
-          const root = params.root ? path.resolve(params.root) : roots[0];
-          if (!roots.includes(root)) throw new Error('Repository is not part of this project');
-          json(res, 200, { ...await browser.browse(root, { dir: params.dir, q: params.q, contents: params.contents === '1' }, io), roots, deleted: 0 });
         } else {
-          const candidates = [meta.cwd, ...await projectGitRepositories(meta)].filter(Boolean);
-          const roots = [...new Set(await Promise.all(candidates.map(p => fsp.realpath(p))))];
-          const root = params.root ? path.resolve(params.root) : roots[0];
-          if (!root || !roots.includes(root)) throw new Error('Repository is not part of this project');
-          const deleted = (await deletedFiles.list(r => r.project === params.name).catch(() => [])).length;
-          const io = { ...serverIo, gitFiles: (r, sub) => actorForPath(r).op('git.listFiles', r, sub) };
-          json(res, 200, { ...await browser.browse(root, { dir: params.dir, q: params.q, contents: params.contents === '1' }, io), roots, deleted });
+          const actor = actorOf(identity);
+          if (actor.kind === 'blocked') return json(res, 403, { error: actor.blocked });
+          if (actor.mine) {
+            // Their project's folder, listed by their host as them (design/105).
+            const io = { ...accountFiles.hostIo(actor.mine.host), gitFiles: (r, sub) => actor.op('git.listFiles', r, sub) };
+            const roots = [await io.realpath(meta.cwd)];
+            const root = params.root ? path.resolve(params.root) : roots[0];
+            if (!roots.includes(root)) throw new Error('Repository is not part of this project');
+            json(res, 200, { ...await browser.browse(root, { dir: params.dir, q: params.q, contents: params.contents === '1' }, io), roots, deleted: 0 });
+          } else {
+            const candidates = [meta.cwd, ...await projectGitRepositories(meta)].filter(Boolean);
+            const roots = [...new Set(await Promise.all(candidates.map(p => actor.io.realpath(p))))];
+            const root = params.root ? path.resolve(params.root) : roots[0];
+            if (!root || !roots.includes(root)) throw new Error('Repository is not part of this project');
+            const deleted = (await deletedFiles.list(r => r.project === params.name).catch(() => [])).length;
+            const io = { ...serverIo, gitFiles: (r, sub) => actorForPath(r).op('git.listFiles', r, sub) };
+            json(res, 200, { ...await browser.browse(root, { dir: params.dir, q: params.q, contents: params.contents === '1' }, io), roots, deleted });
+          }
         }
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/files/timeline') {
@@ -30614,12 +30792,14 @@ async function handleRequest(req, res) {
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/file/read' && req.method === 'GET') {
       try {
-        const mine = ownFilesOf(identity);
+        const actor = actorOf(identity);
+        if (actor.kind === 'blocked') return json(res, 403, { error: actor.blocked });
+        const mine = actor.mine;
         if (mine) {
           const reviewed = u.searchParams.get('reviewId') ? await reviewFileAs(mine, u.searchParams.get('reviewId'), u.searchParams.get('path') || '') : null;
           const { abs } = reviewed ? { abs: reviewed } : await accountFiles.locate(mine.host, ownCandidates(mine, u.searchParams.get('id') || '', u.searchParams.get('path') || ''));
           assertPathAccess(identity, abs, 'see');
-          const out = inkNotes.isInkPath(abs) ? await readInk(actorOf(identity), abs) : await accountFiles.readText(mine.host, abs, { max: FILE_EDIT_MAX });
+          const out = inkNotes.isInkPath(abs) ? await readInk(actor, abs) : await accountFiles.readText(mine.host, abs, { max: FILE_EDIT_MAX });
           if (inkNotes.isInkPath(abs)) { out.inkLive = true; out.inkPressure = 1; out.inkSemantics = 1; }
           out.historyWarning = observeFileHistory(abs, { text: out.text, source: 'opened file' });
           reconcileCollabDisk(abs, out.text);
@@ -30658,7 +30838,9 @@ async function handleRequest(req, res) {
       for await (const chunk of req) body += chunk;
       try {
         const p = JSON.parse(body || '{}');
-        const mine = ownFilesOf(identity);
+        const actor = actorOf(identity);
+        if (actor.kind === 'blocked') return json(res, 403, { error: actor.blocked });
+        const mine = actor.mine;
         if (mine) {
           if (!path.isAbsolute(String(p.path || '')) && !String(p.path || '').startsWith('~')) throw new Error('an absolute path is needed');
           const abs = (p.reviewId ? await reviewFileAs(mine, p.reviewId, p.path) : null) || path.resolve(accountFiles.expandHome(mine.home, String(p.path || '')));
@@ -30677,7 +30859,9 @@ async function handleRequest(req, res) {
       for await (const chunk of req) body += chunk;
       try {
         const p = JSON.parse(body || '{}');
-        const mine = ownFilesOf(identity);
+        const actor = actorOf(identity);
+        if (actor.kind === 'blocked') return json(res, 403, { error: actor.blocked });
+        const mine = actor.mine;
         if (mine) {
           if (!path.isAbsolute(String(p.path || '')) && !String(p.path || '').startsWith('~')) throw new Error('an absolute path is needed');
           const abs = (p.reviewId ? await reviewFileAs(mine, p.reviewId, p.path) : null) || path.resolve(accountFiles.expandHome(mine.home, String(p.path || '')));
@@ -30848,10 +31032,10 @@ async function handleRequest(req, res) {
       } catch (e) { json(res, 500, { error: e.message }); }
     } else if (u.pathname === '/api/conversation/draft-defaults' && req.method === 'GET') {
       try { json(res, 200, await draftDefaults(identity)); }
-      catch (e) { json(res, 500, { error: e.message }); }
+      catch (e) { json(res, e.status || 500, { error: e.message }); }
     } else if (u.pathname === '/api/conversation/folder-info' && req.method === 'GET') {
-      try { const mine = ownFilesOf(identity); json(res, 200, mine ? await describeStartFolderAs(mine, u.searchParams.get('path') || '') : describeStartFolder(u.searchParams.get('path') || '')); }
-      catch (e) { json(res, 400, { error: e.message }); }
+      try { json(res, 200, await describeStartFolderVia(actorOf(identity), u.searchParams.get('path') || '')); }
+      catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/models/last' && req.method === 'PUT') {
       // A pick in a draft: no conversation exists yet, but the next new
       // conversation should start from it all the same.
@@ -30872,23 +31056,25 @@ async function handleRequest(req, res) {
       } catch (e) { json(res, 400, { error: e.message }); }
     } else if (u.pathname === '/api/fs/dirs' && req.method === 'GET') {
       // Folder picker: list subdirectories, so an existing folder can be
-      // adopted as a project without a typed path. Local personal tool;
-      // the same process already reads the whole home directory.
+      // adopted as a project without a typed path. Always routed through the
+      // requester's actor (design/106).
       try {
-        const mine = ownFilesOf(identity);
-        if (mine) {
-          const base = path.resolve(accountFiles.expandHome(mine.home, String(u.searchParams.get('path') || '').trim() || '~/Projects'));
-          return json(res, 200, await accountFiles.dirs(mine.host, base, { home: mine.home, known: full => !!projectMetaFor(projectNameOf(full)) }));
+        const actor = actorOf(identity);
+        if (actor.kind === 'blocked') return json(res, 403, { error: actor.blocked });
+        if (actor.mine) {
+          const base = path.resolve(accountFiles.expandHome(actor.mine.home, String(u.searchParams.get('path') || '').trim() || '~/Projects'));
+          return json(res, 200, await accountFiles.dirs(actor.mine.host, base, { home: actor.mine.home, known: full => !!projectMetaFor(projectNameOf(full)) }));
         }
         const base = path.resolve(expandHomePath(String(u.searchParams.get('path') || '').trim() || '~/Projects'));
-        const entries = await fsp.readdir(base, { withFileTypes: true });
+        const entries = await actor.io.readdir(base);
         const dirs = [];
         for (const ent of entries) {
           if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'node_modules') continue;
           const full = path.join(base, ent.name);
+          const git = await actor.io.stat(path.join(full, '.git')).then(() => true, () => false);
           dirs.push({
             name: ent.name,
-            git: fs.existsSync(path.join(full, '.git')),
+            git,
             known: !!projectMetaFor(projectNameOf(full)), // already on the timeline
           });
         }
@@ -30901,7 +31087,7 @@ async function handleRequest(req, res) {
           parent: parent !== base ? parent : null,
           dirs,
         });
-      } catch (e) { json(res, 400, { error: e.message }); }
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/project/setup' && req.method === 'GET') {
       // 2: purpose and title at setup, names in any alphabet, undo-setup.
       json(res, 200, { version: 2 });
@@ -30941,15 +31127,15 @@ async function handleRequest(req, res) {
           const text = intent ? intent + '\n' : '';
           if (text.length > 500000) throw new Error('purpose is too large');
           if (typeof body.baseText !== 'string') throw new Error('reload the purpose before saving');
-          await fsp.mkdir(paths.dir, { recursive: true });
+          await fsp.mkdir(paths.dir, { recursive: true }); // hub-own: project memory directory under NOTES_DIR
           // Compare and replace without yielding, so two app saves cannot interleave.
           let current = '';
-          try { current = fs.readFileSync(paths.intent, 'utf8'); }
+          try { current = fs.readFileSync(paths.intent, 'utf8'); } // hub-own: project intent note under NOTES_DIR
           catch (e) { if (e.code !== 'ENOENT') throw e; }
           if (current !== body.baseText) throw new Error('Purpose changed since you opened it. Keep your text, then reopen to review the latest version.');
           const temp = paths.intent + '.purpose-' + process.pid + '-' + crypto.randomUUID();
-          try { fs.writeFileSync(temp, text, { flag: 'wx' }); platform.renameSyncRetry(temp, paths.intent); }
-          finally { try { fs.unlinkSync(temp); } catch {} }
+          try { fs.writeFileSync(temp, text, { flag: 'wx' }); platform.renameSyncRetry(temp, paths.intent); } // hub-own: atomic project intent write under NOTES_DIR
+          finally { try { fs.unlinkSync(temp); } catch {} } // hub-own: temp cleanup under NOTES_DIR
           let warning = null;
           if (text) {
             try { await vouchApply({ path: paths.intent, text, source: 'project-purpose', note: 'human-written project purpose' }); }
@@ -30958,7 +31144,7 @@ async function handleRequest(req, res) {
           json(res, 200, { intent: text, warning });
         } else {
           let intent = '';
-          try { intent = await fsp.readFile(paths.intent, 'utf8'); }
+          try { intent = await fsp.readFile(paths.intent, 'utf8'); } // hub-own: project intent note under NOTES_DIR
           catch (e) { if (e.code !== 'ENOENT') throw e; }
           json(res, 200, { intent });
         }
@@ -32211,11 +32397,30 @@ async function handleRequest(req, res) {
         const p = await readJsonBody(req, 16 * 1024);
         json(res, 200, { ok: true, ...recordFolderMove(p.from, p.to, identity.user && identity.user.id), moves: folderMoves });
       } catch (e) { json(res, 400, { error: e.message }); }
+    } else if (u.pathname === '/api/accounts/hub-status' && req.method === 'GET') {
+      // Unprivileged-hub readiness probe (design/106, design/120). Owner tier only (policy.js).
+      const activePersonalSources = PERSONAL_SOURCE_KEYS.filter(k => !!SOURCES[k]);
+      json(res, 200, accountsLib.unprivilegedHubStatus({
+        env: process.env,
+        dirs: DIRS,
+        hubDir: HUB_DIR,
+        peopleDir: PEOPLE_DIR,
+        runtimeRoot: SHARED_RUNTIME_DIR,
+        hubAgentDir: HUB_AGENT_DIR,
+        agentDir: PI_AGENT_DIR,
+        unprivilegedHub: isUnprivilegedHub(),
+        serviceUser: SERVICE_USER,
+        people: roster.users.map(usr => ({ id: usr.id, name: usr.name, role: usr.role, scope: usr.scope, account: usr.account || null, ...accountManager.publicState(usr) })),
+        personalSources: activePersonalSources,
+        keyProxyDelegateAccount: keyProxyDelegateName(),
+        cgroups: cgroupState,
+      }));
     } else if (u.pathname === '/api/accounts' && req.method === 'GET') {
       // People's own accounts (design/105): what this computer offers and
       // where each linked person stands. Administrators only.
       const support = accountManager.support();
       json(res, 200, {
+        hubMode: isUnprivilegedHub() ? 'unprivileged' : 'household',
         support: { ...support, available: !!(support.sudo && support.mediator) && platform.IS_LINUX, caps: cgroupState !== false },
         // What can be shared with people on the owner's models (the key proxy's list).
         providers: (await guestProviderList().catch(() => [])).map(p => p.id),
@@ -32653,10 +32858,15 @@ async function handleRequest(req, res) {
       // (removed with it, replaced by pairing again); the Tailscale key has
       // its own route; the company secret is replaced by typing a new one.
       settingsLib.keepHiddenSecrets(parsed, appSettings);
+      // When launched with CHATTERING_UNPRIVILEGED_HUB=1, unprivileged-hub mode
+      // cannot be relaxed via API settings.
+      if (UNPRIVILEGED_HUB_ENV) parsed.unprivilegedHub = true;
       const prevSemTarget = (appSettings.semanticUrl || '') + '|' + semNs();
       const prevLan = lanWanted();
+      const prevKeyProxyDelegate = keyProxyDelegateName();
       appSettings = settingsLib.applyResolvedContext(parsed, listed, piDefault);
       saveAppSettings();
+      if (keyProxyDelegateName() !== prevKeyProxyDelegate) aiProvidersChanged();
       reapplyGuestLimits();
       if (lanWanted() !== prevLan) {
         applyLanMode(lanWanted());
@@ -33246,7 +33456,8 @@ async function handleRequest(req, res) {
         // A person on their own account (design/108) stops only what runs as
         // them: their conversations' runs here, and their own processes,
         // signalled by their process (Linux refuses anyone else's).
-        const mine = policy.isOwnerTier(identity) ? null : ownFilesOf(identity);
+        const actor = actorOf(identity);
+        const mine = actor.mine;
         const theirs = file => !mine || delegationAccountOfFile(file) === mine.account;
         if (pid === process.pid) {
           // An in-process (sdk) session: the conversation key names it.
@@ -33284,6 +33495,8 @@ async function handleRequest(req, res) {
         } else if (mine) {
           try { await mine.host.call('op', 'process.signal', pid, p.force ? 'SIGKILL' : 'SIGTERM'); }
           catch (e) { return json(res, e.code === 'EPERM' ? 403 : 400, { error: e.code === 'EPERM' ? 'That process is not yours.' : e.message }); }
+        } else if (actor.kind === 'blocked') {
+          return json(res, 403, { error: actor.blocked });
         } else {
           process.kill(pid, p.force ? 'SIGKILL' : 'SIGTERM');
         }
@@ -34157,8 +34370,8 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/tts/audio' && req.method === 'GET') {
       const id = String(u.searchParams.get('id') || '').replace(/[^a-f0-9]/g, '');
       const wavPath = path.join(TTS_DIR, id + '.wav');
-      if (!id || !fs.existsSync(wavPath)) return json(res, 404, { error: 'audio not found' });
-      const st = await fsp.stat(wavPath);
+      if (!id || !fs.existsSync(wavPath)) return json(res, 404, { error: 'audio not found' }); // hub-own: hub TTS audio cache under TTS_DIR
+      const st = await fsp.stat(wavPath); // hub-own: hub TTS audio cache under TTS_DIR
       const size = st.size;
       const range = String(req.headers.range || '');
       const m = range.match(/^bytes=(\d*)-(\d*)$/);
@@ -34176,10 +34389,10 @@ async function handleRequest(req, res) {
           'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
           'Content-Length': end - start + 1,
         });
-        return fs.createReadStream(wavPath, { start, end }).pipe(res);
+        return fs.createReadStream(wavPath, { start, end }).pipe(res); // hub-own: hub TTS audio cache under TTS_DIR
       }
       res.writeHead(200, { 'Content-Length': size });
-      return fs.createReadStream(wavPath).pipe(res);
+      return fs.createReadStream(wavPath).pipe(res); // hub-own: hub TTS audio cache under TTS_DIR
     } else if (u.pathname === '/api/export' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
@@ -34189,7 +34402,7 @@ async function handleRequest(req, res) {
       const sessions = [];
       for (const key of ids) {
         if (!index[key]) continue;
-        try { sessions.push(JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'))); } catch {}
+        try { sessions.push(JSON.parse(await fsp.readFile(cachePathFor(key), 'utf8'))); } catch {} // hub-own: hub parsed session cache under SESS_DIR
       }
       res.writeHead(200, {
         'Content-Type': 'text/markdown; charset=utf-8',
@@ -34308,17 +34521,17 @@ async function handleRequest(req, res) {
       const f = u.searchParams.get('f') || '';
       const abs = path.resolve(NOTES_DIR, f);
       if (!f.endsWith('.md') || !abs.startsWith(NOTES_DIR + path.sep)) return json(res, 400, { error: 'bad name' });
-      try { json(res, 200, { file: path.relative(NOTES_DIR, abs), text: await fsp.readFile(abs, 'utf8') }); }
+      try { json(res, 200, { file: path.relative(NOTES_DIR, abs), text: await fsp.readFile(abs, 'utf8') }); } // hub-own: hub note file verified inside NOTES_DIR
       catch { json(res, 404, { error: 'not found' }); }
     } else if (u.pathname === '/api/distill/save' && req.method === 'POST') {
       let body = '';
       for await (const chunk of req) body += chunk;
       const { id, text } = JSON.parse(body);
       if (!id || !index[id]) return json(res, 404, { error: 'not found' });
-      const data = JSON.parse(await fsp.readFile(cachePathFor(id), 'utf8'));
-      await fsp.mkdir(NOTES_DIR, { recursive: true });
+      const data = JSON.parse(await fsp.readFile(cachePathFor(id), 'utf8')); // hub-own: hub parsed session cache under SESS_DIR
+      await fsp.mkdir(NOTES_DIR, { recursive: true }); // hub-own: hub notes directory
       const file = noteFileFor(data);
-      await fsp.writeFile(file, text);
+      await fsp.writeFile(file, text); // hub-own: hub distilled note under NOTES_DIR
       index[id].notePath = file;
       index[id].notedAt = new Date().toISOString();
       saveIndexSoon();
@@ -34328,7 +34541,7 @@ async function handleRequest(req, res) {
       const e = index[key];
       if (!e || !e.notePath) return json(res, 404, { error: 'no note' });
       try {
-        json(res, 200, { notePath: e.notePath, text: await fsp.readFile(e.notePath, 'utf8') });
+        json(res, 200, { notePath: e.notePath, text: await fsp.readFile(e.notePath, 'utf8') }); // hub-own: hub distilled note under NOTES_DIR
       } catch { json(res, 404, { error: 'note file missing' }); }
     } else if (u.pathname === '/api/sso/check' && req.method === 'POST') {
       // Before saving company sign-in: does that issuer answer as one?
@@ -34391,6 +34604,7 @@ async function handleRequest(req, res) {
 
 server.requestTimeout = 0; // distillation can take minutes
 server.headersTimeout = 60000;
+// hub-own: generates/loads hub self-signed LAN TLS certificate under CONFIG_DIR/tls
 function ensureLanTls() {
   const dir = path.join(CACHE_DIR, 'tls');
   const keyFile = path.join(dir, 'key.pem');
@@ -35591,6 +35805,10 @@ async function shutdownGracefully() {
     sleep(2000),
   ]);
   await sharedSaves;
+  // Close host-pushed and local project file watchers cleanly.
+  for (const w of projectFileWatchers.values()) { try { w.close(); } catch {} }
+  projectFileWatchers.clear();
+  try { if (typeof accountManager !== 'undefined') accountManager.stopAllHosts(); } catch {}
   // Close SQLite workers and stores cleanly (with WAL checkpoint) so restarts
   // never leave malformed FTS5 tables requiring 80s rebuilds on next boot.
   try { if (searchService) await searchService.close(); } catch {}
@@ -35947,11 +36165,11 @@ async function inkUpgrade(req, socket, head, u, identity) {
   if (conn) inkLive.join(conn, { ...peer, preview: u.searchParams.get('preview') === '1' }, u.searchParams.get('sha'));
 }
 // While any browser holds a shared file open (on screen, parked in Open files,
-// or Beside), poll its stat through the opening actor's io (design/106) so
-// outside writes (agents, git, terminals) reach the shared copy even for
+// or Beside), poll its stat through an active viewer's actor io (design/106)
+// so outside writes (agents, git, terminals) reach the shared copy even for
 // own-account files, non-git folders, gitignored files, and v2 runs.
 const COLLAB_POLL_MS = 1500;
-const collabFileWatchers = new Map(); // collab name → { refs, real, io, seen, timer, checking }
+const collabFileWatchers = new Map(); // collab name → { viewers: Map<conn, io>, real, seen, timer, checking }
 const collabFileSig = st => st ? `${st.mtimeMs}:${st.size}:${st.ino}` : null;
 function hasCollabForPath(abs) {
   if (!abs) return false;
@@ -35973,23 +36191,31 @@ function reconcileCollabDisk(abs, text) {
   if (anyChanged) syncShareEmbedsForFile(abs, text);
   return anyChanged;
 }
-function watchCollabFile(name, real, io, initialSig = null) {
+function watchCollabFile(name, real, conn, io, initialSig = null) {
   let w = collabFileWatchers.get(name);
   if (!w) {
-    w = { refs: 0, real, io, seen: initialSig, timer: null, checking: false };
+    w = { viewers: new Map(), real, seen: initialSig, timer: null, checking: false };
     const look = async () => {
-      if (w.checking || !collab.has(name)) return;
+      if (w.checking || !collab.has(name) || w.viewers.size === 0) return;
       w.checking = true;
       try {
-        const st = await w.io.stat(w.real);
-        const sig = collabFileSig(st);
-        if (w.seen !== null && sig === w.seen) return;
-        const text = (await w.io.readFile(w.real)).toString('utf8');
-        w.seen = sig;
-        if (text.includes('\0')) return;
-        if (collab.fromDisk(name, text)) syncShareEmbedsForFile(w.real, text);
-      } catch (e) {
-        if (e && e.code === 'ENOENT') w.seen = 'ENOENT';
+        for (const activeIo of w.viewers.values()) {
+          try {
+            const lst = activeIo.lstat ? await activeIo.lstat(w.real) : await activeIo.stat(w.real);
+            if (lst && lst.isSymbolicLink && lst.isSymbolicLink()) return;
+            const sig = collabFileSig(lst);
+            if (w.seen !== null && sig === w.seen) return;
+            const readFn = activeIo.readFileNoFollow || activeIo.readFile;
+            const text = (await readFn(w.real)).toString('utf8');
+            w.seen = sig;
+            if (text.includes('\0')) return;
+            if (collab.fromDisk(name, text)) syncShareEmbedsForFile(w.real, text);
+            return;
+          } catch (e) {
+            if (e && e.code === 'ENOENT') { w.seen = 'ENOENT'; return; }
+            if (e && e.code === 'ELOOP') return;
+          }
+        }
       } finally {
         w.checking = false;
       }
@@ -36000,11 +36226,12 @@ function watchCollabFile(name, real, io, initialSig = null) {
   } else if (initialSig && w.seen === null) {
     w.seen = initialSig;
   }
-  w.refs++;
+  w.viewers.set(conn, io);
   let done = false;
   return () => {
     if (done) return; done = true;
-    if (--w.refs > 0) return;
+    w.viewers.delete(conn);
+    if (w.viewers.size > 0) return;
     clearInterval(w.timer);
     if (collabFileWatchers.get(name) === w) collabFileWatchers.delete(name);
   };
@@ -36016,7 +36243,7 @@ async function collabUpgrade(req, socket, head) {
   const name = decodeURIComponent(u.pathname.slice('/api/collab/'.length));
   const m = /^(compose|draft|file):(.+)$/.exec(name);
   if (!m) return refuseUpgrade(socket, 404, 'Not Found');
-  let canWrite = true, initialText = '', watched = null;
+  let roomName = name, canWrite = true, initialText = '', watched = null;
   try {
     if (m[1] === 'compose') {
       const key = m[2];
@@ -36028,66 +36255,80 @@ async function collabUpgrade(req, socket, head) {
     } else {
       // A person on their own account (design/108) joins as themselves: their
       // process says whether they may read and write the file, reads it for
-      // them, and their edits are saved as them (collab 'change' below).
+      // them without following symlinks, and their edits are saved as them.
       const actor = actorOf(identity);
-      if (actor.kind === 'account' && !path.isAbsolute(m[2])) return refuseUpgrade(socket, 400, 'Bad Request');
-      const abs = path.resolve(actor.kind === 'account' ? m[2] : expandHomePath(m[2]));
-      const project = projectOfPath(abs);
+      if (actor.kind === 'blocked') return refuseUpgrade(socket, 403, 'Forbidden');
+      if (actor.kind === 'account' && !path.isAbsolute(m[2]) && !m[2].startsWith('~')) return refuseUpgrade(socket, 400, 'Bad Request');
+      const abs = path.resolve(actor.kind === 'account' ? accountFiles.expandHome(actor.home, m[2]) : expandHomePath(m[2]));
+      const lst = await actor.io.lstat(abs).catch(() => null);
+      if (!lst) return refuseUpgrade(socket, 404, 'Not Found');
+      if (lst.isSymbolicLink && lst.isSymbolicLink()) return refuseUpgrade(socket, 403, 'Forbidden');
+      let real;
+      try { real = await editableFilePath(abs, '', actor); }
+      catch (e) { return refuseUpgrade(socket, e && e.status === 403 ? 403 : 404, e && e.status === 403 ? 'Forbidden' : 'Not Found'); }
+      const project = projectOfPath(real);
       const target = { project, creator: projectCreatorOf(project) };
       if (!canDo(identity, 'see', target)) return refuseUpgrade(socket, 403, 'Forbidden');
       canWrite = canDo(identity, 'act', target);
-      let real;
-      try { real = await editableFilePath(abs, '', actor); }
-      catch (e) { return refuseUpgrade(socket, 404, 'Not Found'); }
       if (actor.kind === 'account') {
         if (!await actor.mine.host.call('access', real, fs.constants.R_OK).then(() => true, () => false)) return refuseUpgrade(socket, 404, 'Not Found');
         if (canWrite) canWrite = await actor.mine.host.call('access', real, fs.constants.W_OK).then(() => true, () => false);
       }
+      roomName = 'file:' + real;
       // Always read disk on join (even when collab already holds the doc in
       // memory for a parked tab or another device) so outside edits land at once.
       let diskStat = null, diskText;
       try {
-        diskStat = await actor.io.stat(real).catch(() => null);
-        diskText = (await actor.io.readFile(real)).toString('utf8');
-      } catch (e) { return refuseUpgrade(socket, 404, 'Not Found'); }
+        diskStat = await actor.io.lstat(real).catch(() => null);
+        if (diskStat && diskStat.isSymbolicLink && diskStat.isSymbolicLink()) return refuseUpgrade(socket, 403, 'Forbidden');
+        const readFn = actor.io.readFileNoFollow || actor.io.readFile;
+        diskText = (await readFn(real)).toString('utf8');
+      } catch (e) { return refuseUpgrade(socket, e && e.code === 'ELOOP' ? 403 : 404, e && e.code === 'ELOOP' ? 'Forbidden' : 'Not Found'); }
       if (diskText.includes('\0')) return refuseUpgrade(socket, 415, 'Unsupported Media Type');
-      if (collab.has(name)) {
-        if (collab.fromDisk(name, diskText)) syncShareEmbedsForFile(real, diskText);
+      if (collab.has(roomName)) {
+        if (collab.fromDisk(roomName, diskText)) syncShareEmbedsForFile(real, diskText);
       } else {
         initialText = diskText;
       }
-      watched = { name, real, io: actor.io, sig: collabFileSig(diskStat) };
+      watched = { name: roomName, real, io: actor.io, sig: collabFileSig(diskStat) };
     }
   } catch (e) { return refuseUpgrade(socket, 400, 'Bad Request'); }
   const conn = acceptWebSocket(req, socket, head);
   if (!conn) return;
   if (watched) {
-    const unwatch = watchCollabFile(watched.name, watched.real, watched.io, watched.sig);
+    const unwatch = watchCollabFile(watched.name, watched.real, conn, watched.io, watched.sig);
     conn.on('close', unwatch);
   }
   // The page names the history of the copy it holds (collab-client.js);
   // absent for a page that does not speak lineages.
   const lineage = u.searchParams.has('lineage') ? String(u.searchParams.get('lineage') || '').slice(0, 64) : undefined;
-  collab.join(conn, name, { user: usersLib.publicUser(identity.user), canWrite, initialText, lineage });
+  collab.join(conn, roomName, { user: usersLib.publicUser(identity.user), canWrite, initialText, lineage });
 }
 // A shared file lands on disk through the ordinary save path (history,
 // ledger, activity) shortly after people stop typing; the ledger row names
-// the last person who typed. Ctrl+S in the editor only hurries this.
+// the last person who edited (inserts or deletes). Ctrl+S in the editor
+// only hurries this.
 collab.on('change', ev => {
   const m = /^file:(.+)$/.exec(ev.name);
   if (!m) return;
   const abs = m[1];
-  const last = (ev.contributors || []).sort((a, b) => (b.at || 0) - (a.at || 0))[0] || null;
+  const last = ev.lastEditor || (ev.contributors || []).sort((a, b) => (b.at || 0) - (a.at || 0))[0] || null;
   const who = last ? { id: last.id, name: last.name } : null;
   // Owner/member edits in Chattering automatically authorize newly embedded
   // relative HTML figures; visitor edits through a shared link never do.
   if (who && !String(who.id || '').startsWith('link:')) syncShareEmbedsForFile(abs, ev.text);
-  const body = { path: abs, text: ev.text, actor: 'human', input: 'keyboard', fromCollab: true };
-  // Saved with the rights of whoever typed last (design/108): a person on
-  // their own account by their process, as them; someone typing through a
-  // link, as the person who shared it; everyone else, as this server.
-  const mine = collabWriterOf(last && last.id);
-  const saving = (mine ? (DOCUMENT_EXT.test(abs) ? docSaveAs(mine, abs, body, who) : fileSaveAs(mine, abs, body, who))
+  const body = { path: abs, text: ev.text, actor: 'human', input: 'keyboard', fromCollab: true, noFollow: true };
+  // Saved strictly with the rights of whoever edited last (design/106 & 108):
+  // a person on their own account by their process, as them; someone typing
+  // through a link, as the person who shared it; NEVER silently falling back
+  // to the hub's own rights when an account host fails or in unprivileged mode.
+  const writer = collabWriterActor(last && last.id);
+  if (writer.kind === 'blocked') {
+    console.error('[collab] refused save ' + abs + ': ' + writer.blocked);
+    return;
+  }
+  const saving = (writer.mine
+    ? (DOCUMENT_EXT.test(abs) ? docSaveAs(writer.mine, abs, body, who) : fileSaveAs(writer.mine, abs, body, who))
     : (DOCUMENT_EXT.test(abs) ? docSaveResponse(body, who) : fileSaveResponse(body, who)))
     .catch(e => console.error('[collab] save ' + abs + ': ' + e.message))
     .finally(() => collabSaving.delete(saving));
@@ -36095,16 +36336,23 @@ collab.on('change', ev => {
 });
 // Saves of shared files in flight: a stop waits for them (shutdownGracefully).
 const collabSaving = new Set();
-// Whose rights a shared file's save uses: the files of the person who typed
-// (on their own account), or of the person whose link they typed through;
-// null for this server's.
-function collabWriterOf(contributorId) {
+// Whose actor a shared file's save uses: the person who edited (on their own
+// account), or the person whose link they edited through. Fails closed
+// (blockedActor) whenever an account host fails or in unprivileged-hub mode
+// if the editor has no linked account — never falls back to hub fs rights.
+function collabWriterActor(contributorId) {
   let userId = String(contributorId || '');
   const link = /^link:([a-z2-7]{16}):/.exec(userId);
   if (link) { const share = typeof shareStore !== 'undefined' ? shareStore.get(link[1]) : null; userId = share ? share.createdBy : ''; }
   const person = userId ? usersLib.findUser(roster, usersLib.resolveId(roster, userId)) : null;
-  if (!person || !ownAccountOf(person) || policy.isOwnerTier({ tier: person.role, user: person })) return null;
-  try { return filesOfPerson(person); } catch (e) { console.error('[collab] ' + person.name + ': ' + e.message); return null; }
+  if (person && ownAccountOf(person) && (isUnprivilegedHub() || !policy.isOwnerTier({ tier: person.role, user: person }))) {
+    try { return actorOfMine(filesOfPerson(person)); }
+    catch (e) { return blockedActor('Account host unavailable for ' + person.name + ': ' + e.message, 503); }
+  }
+  if (isUnprivilegedHub()) {
+    return blockedActor('Unprivileged hub: cannot save shared file without a linked Linux account for ' + (person ? person.name : userId || 'unknown editor'), 403);
+  }
+  return localActor;
 }
 // ---------- shared links (design/92, shares.js) ----------
 // "Anyone with the link can view / edit" one document, served from this
@@ -36139,28 +36387,33 @@ async function resolveShare(share) {
   }
   if (share.kind === 'conversation') {
     if (share.mode === 'snapshot') {
-      if (!fs.existsSync(shareSnapshotFile(share.id))) throw Object.assign(new Error('This copy of the conversation is gone.'), { status: 410 });
+      if (!fs.existsSync(shareSnapshotFile(share.id))) throw Object.assign(new Error('This copy of the conversation is gone.'), { status: 410 }); // hub-own: hub's saved share snapshot under DATA_DIR
     } else if (!index[share.key]) throw Object.assign(new Error('This conversation was removed.'), { status: 410 });
     if (index[share.key] && !canDo(owner, 'see', targetOf(share.key))) throw Object.assign(new Error('The person who shared this can no longer share it.'), { status: 410 });
     return { key: share.key, owner: { name: owner.user.name || 'Someone' } };
   }
   // A document shared by someone on their own account is read and written
   // as them (design/108): whatever their account can no longer reach, the
-  // link cannot either.
+  // link cannot either. Always returns `io: actor.io` so shares.js never
+  // touches user files directly.
   const actor = actorOf(owner);
+  if (actor.kind === 'blocked') throw Object.assign(new Error('This document is currently unavailable.'), { status: 410 });
   let abs;
   try { abs = await editableFilePath(share.path, '', actor); } catch { throw Object.assign(new Error('This document was moved or deleted.'), { status: 410 }); }
+  const lst = await actor.io.lstat(abs).catch(() => null);
+  if (!lst || (lst.isSymbolicLink && lst.isSymbolicLink())) throw Object.assign(new Error('This document cannot be shared.'), { status: 410 });
   if (!DOCUMENT_EXT.test(abs)) throw Object.assign(new Error('This document can no longer be shared.'), { status: 410 });
   const needsWrite = share.role === 'edit' || share.role === 'comment';
   try { assertPathAccess(owner, abs, needsWrite ? 'act' : 'see'); }
   catch { throw Object.assign(new Error('The person who shared this can no longer share it.'), { status: 410 }); }
   if (actor.kind === 'account' && needsWrite && !await actor.mine.host.call('access', abs, fs.constants.W_OK).then(() => true, () => false))
     throw Object.assign(new Error('The person who shared this can no longer change it.'), { status: 410 });
+  const readFn = actor.io.readFileNoFollow || actor.io.readFile;
   return {
     abs,
     owner: { name: owner.user.name || 'Someone' },
-    readText: () => actor.io.readFile(abs).then(b => b.toString('utf8')),
-    ...(actor.kind === 'account' ? { io: actor.io } : {}),
+    readText: () => readFn(abs).then(b => b.toString('utf8')),
+    io: actor.io,
   };
 }
 const SHARE_STATIC = {
@@ -36176,6 +36429,7 @@ const SHARE_STATIC = {
   'mrmd.js': { file: 'vendor/mrmd-document/0.28.0/mrmd-document.iife.min.js', type: 'text/javascript; charset=utf-8', cache: 'public, max-age=86400' },
 };
 const shareStaticCache = new Map();
+// hub-own: serves Chattering's bundled share-page static assets under __dirname
 function shareStaticFile(name) {
   const def = Object.prototype.hasOwnProperty.call(SHARE_STATIC, name) ? SHARE_STATIC[name] : null;
   if (!def) return null;
@@ -36234,6 +36488,7 @@ function shareFace(raw) {
   for (const k of SHARE_ENTRY_DROP) delete payload[k];
   return { payload: sharesLib.redactDeep(payload), entry: sharesLib.redactDeep(entry), users: raw.users };
 }
+// hub-own: writes hub conversation share snapshot under DATA_DIR/share-snapshots
 async function writeShareSnapshot(share) {
   const raw = await conversationRaw(share.key);
   const file = shareSnapshotFile(share.id);
@@ -36969,7 +37224,7 @@ function upgradeRequestInner(req, socket, head) {
   if (!authGuard.hostAllowed(req.headers.host, allowedHostOptions())) return refuseUpgrade(socket, 421, 'Misdirected Request');
   const identity = identifyRequest(req);
   if (!identity) return refuseUpgrade(socket, 401, 'Unauthorized');
-  const gate = policy.checkRoute(identity, 'GET', u.pathname, u.searchParams, (key, right) => !index[key] || canDo(identity, right, targetOf(key)));
+  const gate = policy.checkRoute(identity, 'GET', u.pathname, u.searchParams, (key, right) => !index[key] || canDo(identity, right, targetOf(key)), { unprivilegedHub: isUnprivilegedHub() });
   if (!gate.ok) return refuseUpgrade(socket, 403, 'Forbidden');
   if (u.pathname.startsWith('/api/collab/')) return collabUpgrade(req, socket, head).catch(() => { try { socket.destroy(); } catch {} });
   if (u.pathname === '/api/ink/live') return inkUpgrade(req, socket, head, u, identity).catch(() => socket.destroy());

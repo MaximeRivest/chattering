@@ -255,6 +255,7 @@ function visitorColor(id) {
 
 // ---- the store --------------------------------------------------------------
 class ShareStore {
+  // hub-own: loads/initializes hub share registry and signing secret in DATA_DIR
   constructor({ file, keyFile, now = () => Date.now() }) {
     this.file = file;
     this.now = now;
@@ -274,6 +275,7 @@ class ShareStore {
       if (n) this.shares.set(n.id, n);
     }
   }
+  // hub-own: writes hub share registry atomically into DATA_DIR
   save() {
     const cut = this.now() - KEEP_REVOKED_MS;
     for (const [id, s] of this.shares) if (s.revokedAt && s.revokedAt < cut) this.shares.delete(id);
@@ -734,16 +736,16 @@ function createShareGate(deps) {
     if (!raw || /^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('/') || raw.includes('\0') || raw.includes('\\')) throw httpError(404, 'Not found');
     let rel;
     try { rel = decodeURIComponent(raw); } catch { throw httpError(400, 'Bad path'); }
-    // A document of someone on their own account is read by their process,
-    // as them (r.io, design/108); else this computer's.
+    // Every shared document is read strictly through its owner's actor io (design/106, design/108).
     const io = r.io || null;
-    const dir = io ? await io.realpath(path.dirname(r.abs)) : await fs.promises.realpath(path.dirname(r.abs));
+    if (!io) throw httpError(500, 'Document reader is not available.');
+    const dir = await io.realpath(path.dirname(r.abs));
     const want = path.resolve(dir, rel);
     const ext = path.extname(want).toLowerCase();
     const display = DISPLAY_EXT.has(ext);
     if (!IMAGE_EXT.has(ext) && !display) throw httpError(404, 'Only pictures and saved results are shared with a document.');
     let real, stat;
-    try { real = io ? await io.realpath(want) : await fs.promises.realpath(want); stat = io ? await io.stat(real) : await fs.promises.stat(real); } catch { throw httpError(404, 'Not found'); }
+    try { real = await io.realpath(want); stat = await io.stat(real); } catch { throw httpError(404, 'Not found'); }
     if (!(real === dir || real.startsWith(dir + path.sep)) || !stat.isFile()) throw httpError(404, 'Not found');
     if (display) {
       const relPosix = path.relative(dir, real).split(path.sep).join('/');
@@ -763,8 +765,7 @@ function createShareGate(deps) {
       headers['Content-Security-Policy'] = "sandbox allow-scripts; frame-ancestors 'self'";
       delete headers['X-Frame-Options'];
     }
-    if (io) return io.serve(req, res, real, stat, deps.mimeOf(real), { maxBytes: ASSET_MAX, headers });
-    return deps.serveFile(req, res, { abs: real, stat }, deps.mimeOf(real), { maxBytes: ASSET_MAX, headers });
+    return io.serve(req, res, real, stat, deps.mimeOf(real), { maxBytes: ASSET_MAX, headers });
   }
 
   // ws(s)://<preview>/s/<id>/collab?name=… : the shared text of the file.
@@ -791,7 +792,11 @@ function createShareGate(deps) {
     let initialText = '';
     const name = 'file:' + r.abs;
     let diskText;
-    try { diskText = r.io ? (await r.io.readFile(r.abs)).toString('utf8') : await fs.promises.readFile(r.abs, 'utf8'); } catch { return refuse(404, 'Not Found'); }
+    try {
+      if (typeof r.readText === 'function') diskText = await r.readText();
+      else if (r.io) diskText = (await (r.io.readFileNoFollow || r.io.readFile)(r.abs)).toString('utf8');
+      else return refuse(500, 'Internal Server Error');
+    } catch { return refuse(404, 'Not Found'); }
     if (diskText.includes('\0')) return refuse(415, 'Unsupported Media Type');
     if (deps.collab.has(name)) {
       const changed = deps.collab.fromDisk(name, diskText);
@@ -810,39 +815,26 @@ function createShareGate(deps) {
     deps.collab.join(conn, name, { user, canWrite: share.role === 'edit', initialText, pinUser: true, budget: makeBudget() });
     return true;
   }
-  // While visitors are connected, the file is watched on its own: a write on
-  // disk (an agent, git, another editor) reaches them as one minimal edit,
-  // whether or not the rest of Chattering watches that folder. The folder is
-  // watched, not the file, because editors replace files by renaming.
-  // A document read through someone's own process (io, design/108) cannot
-  // be watched from here: it is looked at every two seconds instead.
+  // While visitors are connected, the file is polled through the share owner's
+  // actor io (design/106, design/108): outside writes (agents, git, another
+  // editor) reach visitors without the hub touching user paths directly.
   const watchers = new Map(); // abs → { watcher, refs, timer }
   function watchFile(abs, io = null) {
+    if (!io) return () => {};
     let w = watchers.get(abs);
     if (!w) {
       w = { refs: 0, timer: null, watcher: null };
-      const name = path.basename(abs);
-      const read = () => (io ? io.readFile(abs).then(b => b.toString('utf8')) : fs.promises.readFile(abs, 'utf8')).then(text => {
+      const read = () => (io.readFileNoFollow || io.readFile)(abs).then(b => Buffer.from(b).toString('utf8')).then(text => {
         if (text.includes('\0')) return;
         const changed = deps.collab.fromDisk('file:' + abs, text);
         if (changed && typeof deps.onDiskText === 'function') deps.onDiskText(abs, text);
       }).catch(() => {});
-      if (io) {
-        let seen = null;
-        const look = () => io.stat(abs).then(st => { const sig = `${st.mtimeMs}:${st.size}:${st.ino}`; if (seen !== null && sig !== seen) read(); seen = sig; }).catch(e => { if (e && e.code === 'ENOENT') seen = 'ENOENT'; });
-        look();
-        const poll = setInterval(look, 2000);
-        if (poll.unref) poll.unref();
-        w.watcher = { close: () => clearInterval(poll) };
-        watchers.set(abs, w);
-      } else try {
-        w.watcher = fs.watch(path.dirname(abs), { persistent: false }, (ev, file) => {
-          if (file && String(file) !== name) return;
-          clearTimeout(w.timer);
-          w.timer = setTimeout(read, 120);
-        });
-        w.watcher.on('error', () => {});
-      } catch (e) { deps.log('[shares] cannot watch ' + abs + ': ' + e.message); }
+      let seen = null;
+      const look = () => io.stat(abs).then(st => { const sig = `${st.mtimeMs}:${st.size}:${st.ino}`; if (seen !== null && sig !== seen) read(); seen = sig; }).catch(e => { if (e && e.code === 'ENOENT') seen = 'ENOENT'; });
+      look();
+      const poll = setInterval(look, 1000);
+      if (poll.unref) poll.unref();
+      w.watcher = { close: () => clearInterval(poll) };
       watchers.set(abs, w);
     }
     w.refs++;
