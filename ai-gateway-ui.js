@@ -616,13 +616,18 @@
   async function reloadGatewayPane(root) {
     gwAdminData = null;
     gwMemberData = null;
-    try {
-      gwAdminData = await apiJson('/api/ai-gateway');
-    } catch (e) {
-      if (e.status === 403) {
-        gwMemberData = await apiJson('/api/ai-gateway/my-standing');
-      } else {
-        throw e;
+    const isAdmin = typeof settingsState === 'undefined' || !settingsState || settingsState.canManageUsers !== false;
+    if (!isAdmin) {
+      gwMemberData = await apiJson('/api/ai-gateway/my-standing');
+    } else {
+      try {
+        gwAdminData = await apiJson('/api/ai-gateway');
+      } catch (e) {
+        if (e.status === 403) {
+          gwMemberData = await apiJson('/api/ai-gateway/my-standing');
+        } else {
+          throw e;
+        }
       }
     }
     renderGatewayInto(root);

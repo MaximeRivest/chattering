@@ -784,7 +784,7 @@ class UsageIndex {
   constructor(dbPath) {
     if (!DatabaseSync) throw new Error('node:sqlite is unavailable');
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;');
+    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=10000;');
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
     if (version !== SCHEMA_VERSION) {
       this.db.exec('DROP TABLE IF EXISTS usage_owners; DROP TABLE IF EXISTS usage_events; DROP TABLE IF EXISTS usage_speed; DROP TABLE IF EXISTS usage_files;');

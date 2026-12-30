@@ -61,10 +61,18 @@ function safeStat(p, statSync) {
   try { return (statSync || fs.statSync)(p); } catch { return null; }
 }
 
-// hub-own: reads the current service process's own group memberships via id -Gn
+const serviceGroupsCache = new Map(); // user -> { at, groups }
+// hub-own: reads the current service process's own group memberships via id -Gn (cached 60s to avoid hot-path sync stalls)
 function currentUserGroups(serviceUser, execSync) {
+  const key = String(serviceUser || '');
+  if (!execSync) {
+    const hit = serviceGroupsCache.get(key);
+    if (hit && (Date.now() - hit.at) < 60000) return [...hit.groups];
+  }
   try {
-    return String((execSync || execFileSync)('id', ['-Gn', ...(serviceUser ? [serviceUser] : [])], { encoding: 'utf8', timeout: 4000 })).trim().split(/\s+/).filter(Boolean);
+    const groups = String((execSync || execFileSync)('id', ['-Gn', ...(serviceUser ? [serviceUser] : [])], { encoding: 'utf8', timeout: 4000 })).trim().split(/\s+/).filter(Boolean);
+    if (!execSync) serviceGroupsCache.set(key, { at: Date.now(), groups });
+    return groups;
   } catch { return []; }
 }
 

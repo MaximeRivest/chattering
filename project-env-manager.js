@@ -319,6 +319,7 @@ function createProjectEnvManager({
   allowMockDriver = false,
   allowDriverFallback = true,
   idleReaperMs = 30 * 1000,
+  probeCacheMs = 30 * 1000,
   onEvent = null,
   log = () => {},
 } = {}) {
@@ -333,8 +334,9 @@ function createProjectEnvManager({
   const db = new DatabaseSync(dbPath);
   if (dbPath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = NORMAL;');
   }
-  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA busy_timeout = 10000;');
   db.exec('PRAGMA foreign_keys = ON;');
 
   db.exec(`
@@ -704,29 +706,58 @@ function createProjectEnvManager({
 
   // ---- Drivers & Project Inspection ----
 
-  async function probeDrivers({ executor = null } = {}) {
-    const ctx = resolveExecCtx(executor);
-    let hostProbe = {};
-    try {
-      hostProbe = await ctx.execOp('projectEnvProbeDrivers', []);
-    } catch (err) {
-      hostProbe = {
-        docker: { available: false, reason: err.message },
-        podman: { available: false, reason: err.message },
-        'worktree-bwrap': { available: false, reason: err.message },
-        nix: { available: false },
+  const probeCache = new Map();    // cacheKey -> { at, result }
+  const probeInflight = new Map(); // cacheKey -> Promise
+
+  async function probeDrivers({ executor = null, cacheKey = null, refresh = false } = {}) {
+    const ttl = Number(probeCacheMs) > 0 ? Number(probeCacheMs) : 0;
+    const key = cacheKey ? String(cacheKey) : null;
+    if (key && ttl > 0 && !refresh) {
+      const hit = probeCache.get(key);
+      if (hit && (Date.now() - hit.at) < ttl) {
+        return { ...hit.result };
+      }
+      const pending = probeInflight.get(key);
+      if (pending) return pending.then(r => ({ ...r }));
+    }
+
+    const run = (async () => {
+      const ctx = resolveExecCtx(executor);
+      let hostProbe = {};
+      try {
+        hostProbe = await ctx.execOp('projectEnvProbeDrivers', []);
+      } catch (err) {
+        hostProbe = {
+          docker: { available: false, reason: err.message },
+          podman: { available: false, reason: err.message },
+          'worktree-bwrap': { available: false, reason: err.message },
+          nix: { available: false },
+        };
+      }
+      const out = {
+        docker: hostProbe.docker || { available: false, reason: 'unavailable' },
+        podman: hostProbe.podman || { available: false, reason: 'unavailable' },
+        'worktree-bwrap': hostProbe['worktree-bwrap'] || { available: false, reason: 'unavailable' },
+        nix: hostProbe.nix || { available: false },
       };
+      if (driverRegistry.has('mock')) {
+        out.mock = await driverRegistry.get('mock').probe(ctx);
+      }
+      if (key && ttl > 0) {
+        probeCache.set(key, { at: Date.now(), result: out });
+      }
+      return out;
+    })();
+
+    if (key && ttl > 0) {
+      probeInflight.set(key, run);
+      try {
+        return { ...(await run) };
+      } finally {
+        if (probeInflight.get(key) === run) probeInflight.delete(key);
+      }
     }
-    const out = {
-      docker: hostProbe.docker || { available: false, reason: 'unavailable' },
-      podman: hostProbe.podman || { available: false, reason: 'unavailable' },
-      'worktree-bwrap': hostProbe['worktree-bwrap'] || { available: false, reason: 'unavailable' },
-      nix: hostProbe.nix || { available: false },
-    };
-    if (driverRegistry.has('mock')) {
-      out.mock = await driverRegistry.get('mock').probe(ctx);
-    }
-    return out;
+    return run;
   }
 
   function selectDriver({ requestedDriver = 'auto', spec, driversStatus }) {
@@ -778,7 +809,7 @@ function createProjectEnvManager({
     );
   }
 
-  async function inspectProject({ projectId = '', projectPath, executor = null, filesOverride = null } = {}) {
+  async function inspectProject({ projectId = '', projectPath, executor = null, filesOverride = null, cacheKey = null, refresh = false } = {}) {
     const ctx = resolveExecCtx(executor);
     let scanned;
     if (filesOverride && typeof filesOverride === 'object') {
@@ -802,7 +833,7 @@ function createProjectEnvManager({
         })
       : initial;
 
-    const driversStatus = await probeDrivers({ executor });
+    const driversStatus = await probeDrivers({ executor, cacheKey, refresh });
     let recommendedDriver = null;
     const driverWarnings = [];
     if (discovery.valid) {
@@ -1397,6 +1428,9 @@ function createProjectEnvManager({
       clearInterval(reaperTimer);
       reaperTimer = null;
     }
+    probeCache.clear();
+    probeInflight.clear();
+    try { if (dbPath !== ':memory:') db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
     try { db.close(); } catch {}
   }
 

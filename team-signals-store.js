@@ -161,16 +161,25 @@ function createConnectorSecretsVault({ baseDir, masterKeyHex = null } = {}) {
     }
   }
 
+  let cachedStore = null;
+  let cachedStoreSig = '';
   // hub-own: read hub-owned encrypted company connector secrets file from DATA_DIR/team-signals
   function readStore() {
     try {
+      const st = fs.statSync(storeFile);
+      const sig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+      if (cachedStore && cachedStoreSig === sig) return cachedStore;
       const raw = fs.readFileSync(storeFile, 'utf8');
       const parsed = raw.trim() ? JSON.parse(raw) : null;
       if (parsed && typeof parsed === 'object' && parsed.connectors && typeof parsed.connectors === 'object') {
+        cachedStore = parsed;
+        cachedStoreSig = sig;
         return parsed;
       }
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
+      cachedStore = null;
+      cachedStoreSig = '';
     }
     return { version: VAULT_VERSION, connectors: {} };
   }
@@ -178,15 +187,24 @@ function createConnectorSecretsVault({ baseDir, masterKeyHex = null } = {}) {
   // hub-own: atomically write hub-owned encrypted company connector secrets with 0600 permissions
   function writeStore(store) {
     ensureDir();
-    const payload = JSON.stringify({
+    const outObj = {
       version: VAULT_VERSION,
       updatedAt: new Date().toISOString(),
       connectors: store.connectors || {},
-    }, null, 2) + '\n';
+    };
+    const payload = JSON.stringify(outObj, null, 2) + '\n';
     const tmp = `${storeFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, payload, { mode: 0o600 });
     fs.renameSync(tmp, storeFile);
     try { fs.chmodSync(storeFile, 0o600); } catch {}
+    try {
+      const st = fs.statSync(storeFile);
+      cachedStore = outObj;
+      cachedStoreSig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+    } catch {
+      cachedStore = null;
+      cachedStoreSig = '';
+    }
   }
 
   function aadFor(connectorId, field) {
@@ -321,7 +339,7 @@ function createTeamSignalsStore({ dataDir, masterKeyHex = null } = {}) {
     try { fs.chmodSync(dbPath, 0o600); } catch {}
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA synchronous = NORMAL;');
-    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA busy_timeout = 10000;');
     db.exec(`
       CREATE TABLE IF NOT EXISTS team_signals (
         id TEXT PRIMARY KEY,
@@ -461,6 +479,7 @@ function createTeamSignalsStore({ dataDir, masterKeyHex = null } = {}) {
 
   function close() {
     if (db) {
+      try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
       try { db.close(); } catch {}
       db = null;
     }

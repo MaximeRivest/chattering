@@ -106,7 +106,7 @@ class MasterNotebook {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA busy_timeout = 10000;');
     this._migrate();
     this._listeners = new Set();
     this._lastStreamingSeq = new Map();
@@ -129,6 +129,7 @@ class MasterNotebook {
       clearTimeout(this._pruneTimer);
       this._pruneTimer = null;
     }
+    try { if (this.dbPath !== ':memory:') this.db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
     this.db.close();
   }
 

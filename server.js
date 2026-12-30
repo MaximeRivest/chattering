@@ -1956,29 +1956,65 @@ async function transcriptImage(key, entry, blockPath) {
 // only what the person behind it may see (policy.eventView): an event about
 // a hidden conversation, project or file never leaves the server for them.
 const policy = require('./policy.js');
-const sseByConn = new Map(); // conn id → { res, identity, conn, receiver }
+const sseByConn = new Map(); // conn id → { res, identity, conn, receiver, beat, close }
+function writeSseFrame(client, frame) {
+  if (!client || !client.res || client.res.destroyed || client.res.writableEnded) {
+    if (client && client.conn) {
+      if (client.beat) clearInterval(client.beat);
+      sseByConn.delete(client.conn);
+    }
+    return false;
+  }
+  try {
+    client.res.write(frame);
+    return true;
+  } catch {
+    if (client.beat) clearInterval(client.beat);
+    sseByConn.delete(client.conn);
+    try { client.res.destroy(); } catch {}
+    return false;
+  }
+}
+function closeAllSseForShutdown() {
+  for (const client of [...sseByConn.values()]) {
+    if (client.beat) clearInterval(client.beat);
+    sseByConn.delete(client.conn);
+    try {
+      if (!client.res.destroyed && !client.res.writableEnded) {
+        const sock = client.res.socket;
+        client.res.end('event: shutdown\ndata: {}\n\n', () => {
+          try { if (sock && !sock.destroyed) sock.destroy(); } catch {}
+        });
+      } else if (client.res.socket && !client.res.socket.destroyed) {
+        client.res.socket.destroy();
+      }
+    } catch {
+      try { client.res.destroy(); } catch {}
+    }
+  }
+}
 function broadcast(ev) {
   // Live shared conversations follow their conversation (design/92).
   if (ev && ev.type === 'update' && ev.key && typeof shareGate !== 'undefined') shareGate.conversationChanged(ev.key).catch(() => {});
   const line = 'data: ' + JSON.stringify(ev) + '\n\n';
-  for (const client of sseByConn.values()) {
+  for (const client of [...sseByConn.values()]) {
     let view;
     try { view = policy.eventView(ev, client.receiver || (client.receiver = receiverFor(client.identity))); }
     catch (e) { console.error('[events] ' + (ev && ev.type) + ': ' + e.message); view = null; }
     if (!view) continue;
-    try { client.res.write(view === ev ? line : 'data: ' + JSON.stringify(view) + '\n\n'); } catch {}
+    writeSseFrame(client, view === ev ? line : 'data: ' + JSON.stringify(view) + '\n\n');
   }
 }
 // An event for one person's screens only (their side list), each still
 // narrowed to what they may see.
 function broadcastToPerson(userId, ev) {
-  for (const client of sseByConn.values()) {
+  for (const client of [...sseByConn.values()]) {
     const cid = client.identity && client.identity.user ? usersLib.resolveId(roster, client.identity.user.id) : null;
     if (cid !== userId) continue;
     let view;
     try { view = policy.eventView(ev, client.receiver || (client.receiver = receiverFor(client.identity))); } catch { view = null; }
     if (!view) continue;
-    try { client.res.write('data: ' + JSON.stringify(view) + '\n\n'); } catch {}
+    writeSseFrame(client, 'data: ' + JSON.stringify(view) + '\n\n');
   }
 }
 // What one person may receive, asked once per event per browser. Access
@@ -14032,14 +14068,14 @@ const systemsEngine = createSystemsEngine({
         };
         const checkNode = node => {
           if (!node || !targetNodeIds.has(node.id)) return;
-          if (node.status === 'completed') done({ text: node.text || '' });
+          if (node.status === 'completed' || node.status === 'incomplete') done({ text: node.text || '' });
           else if (node.status === 'failed' || node.status === 'cancelled' || node.status === 'error') {
             done({ error: node.errorText || node.status });
           }
         };
         const unsub = bridge.notebook.onEvent(ev => {
           if (!ev || ev.conversationId !== convId) return;
-          if (ev.type === 'node_updated' || ev.type === 'node_finished') {
+          if (ev.type === 'node_status' || ev.type === 'node_updated' || ev.type === 'node_finished') {
             checkNode(ev.payload && ev.payload.node);
           }
         });
@@ -20714,6 +20750,8 @@ async function gitText(root, args) {
 // The spawn-free git metadata (gitmeta.js), read as the repository's owner.
 const gitMeta = {
   findGitRoot: dir => actorForPath(dir).op('git.findRoot', dir),
+  gitDirOf: root => actorForPath(root).op('git.gitDir', root),
+  commonDirOf: gitDir => actorForPath(gitDir).op('git.commonDirOf', gitDir),
   readHead: root => actorForPath(root).op('git.readHead', root),
   readRemoteUrl: (root, remote) => actorForPath(root).op('git.readRemoteUrl', root, remote),
   listWorktrees: root => actorForPath(root).op('git.listWorktrees', root),
@@ -29610,9 +29648,25 @@ async function handleRequest(req, res) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(guestRulesPage({ walls: !!BWRAP }));
     }
+    if (shuttingDown) {
+      res.setHeader('Connection', 'close');
+    }
     if (u.pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(req.method === 'HEAD' ? undefined : '{"ok":true}');
+    }
+    // Load-balancer & zero-downtime upgrade readiness probe (design/124, design/128).
+    // Returns 200 while ready, and 503 with draining:true once graceful shutdown starts.
+    if (u.pathname === '/ready' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const activeRuns = activeRunsCount();
+      const ready = !shuttingDown;
+      res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(req.method === 'HEAD' ? undefined : JSON.stringify({
+        ok: ready,
+        ready,
+        draining: Boolean(shuttingDown),
+        activeRuns,
+      }));
     }
     // Sandboxed HTML cannot use app cookies. A capability authorizes only this
     // narrow static-asset route, never another API or a whole directory tree.
@@ -30567,7 +30621,7 @@ async function handleRequest(req, res) {
           const lexicalBoosts = new Map();
           if (searchIdx) {
             try {
-              const lex = searchSvc ? await searchSvc.search(q, { limit: 60, snippets: false }) : searchIdx.search(q, { limit: 60, snippets: false });
+              const lex = searchService ? await searchService.search(q, { limit: 60, snippets: false }) : searchIdx.search(q, { limit: 60, snippets: false });
               const topScore = (lex.groups && lex.groups[0] && lex.groups[0].score) || 1;
               for (const g of (lex.groups || [])) {
                 const gid = g.key ? 'c:' + g.key : (g.file ? 'f:' + g.file : '');
@@ -34734,24 +34788,28 @@ async function handleRequest(req, res) {
       // This stream names the browser for presence: the page reports where
       // it is under this id, and the row goes when the stream closes.
       const conn = crypto.randomBytes(8).toString('hex');
+      // A named event, not a comment: the browser cannot see comment lines,
+      // and the page uses this beat to notice a stream that died quietly
+      // (a phone that slept, a network that changed) and reconnect.
+      const beat = setInterval(() => {
+        const entry = sseByConn.get(conn);
+        if (!entry) { clearInterval(beat); return; }
+        writeSseFrame(entry, 'event: ping\ndata: {}\n\n');
+      }, 25000);
+      if (beat.unref) beat.unref();
       // local: a browser on this computer, whose speakers are this computer's
       // (a finished-run sound plays here, not in the page).
-      sseByConn.set(conn, { res, identity, conn, local: isLocalRequest(req) });
-      try { res.write('data: ' + JSON.stringify({ type: 'hello', conn, me: usersLib.publicUser(identity.user), tier: identity.tier, users: publicUsers(), people: presenceFor(identity, conn) }) + '\n\n'); } catch {}
+      const sseEntry = { res, identity, conn, local: isLocalRequest(req), beat };
+      sseByConn.set(conn, sseEntry);
+      writeSseFrame(sseEntry, 'data: ' + JSON.stringify({ type: 'hello', conn, me: usersLib.publicUser(identity.user), tier: identity.tier, users: publicUsers(), people: presenceFor(identity, conn) }) + '\n\n');
       // Seed the working-agent set right away: the periodic diff below only
       // broadcasts on change, so a fresh client would otherwise start blind.
       // boot + runs let a reconnecting client drop stale run cards and notice
       // a server replacement.
-      try {
-        res.write('data: ' + JSON.stringify({
-          type: 'agents', keys: runningAgentKeys(), boot: BOOT_ID,
-          runs: [...agentRunJobs.values()].filter(j => j.status === 'running').map(j => j.id),
-        }) + '\n\n');
-      } catch {}
-      // A named event, not a comment: the browser cannot see comment lines,
-      // and the page uses this beat to notice a stream that died quietly
-      // (a phone that slept, a network that changed) and reconnect.
-      const beat = setInterval(() => { try { res.write('event: ping\ndata: {}\n\n'); } catch {} }, 25000);
+      writeSseFrame(sseEntry, 'data: ' + JSON.stringify({
+        type: 'agents', keys: runningAgentKeys(), boot: BOOT_ID,
+        runs: [...agentRunJobs.values()].filter(j => j.status === 'running').map(j => j.id),
+      }) + '\n\n');
       req.on('close', () => { clearInterval(beat); sseByConn.delete(conn);
         voiceSessions.connClosed(conn); // a voice session's grace starts (voice-session.js)
         docFollowDetach(conn); programLiveUnfollow(conn); if (pushState) pushState.here.remove(conn); if (presence.remove(conn)) broadcastPresence(); });
@@ -34849,11 +34907,15 @@ async function handleRequest(req, res) {
       // androidApp) and where to get it: the page offers it to an older app.
       json(res, 200, { version: ANDROID_APP_VERSION, url: anywhereLib.ANDROID_APK_URL });
     } else if (u.pathname === '/api/app/status' && req.method === 'GET') {
-      // For the launcher: which install and version answers on this port,
-      // and whether work is running (an update or stop waits for it).
+      // For the launcher & SRE monitoring: which install and version answers on this port,
+      // active runs (Classic + v2), draining state, SSE count, memory, and event-loop delay stats.
+      const elStats = readEventLoopPerf({ reset: u.searchParams.get('resetPerf') === '1' });
+      const mem = process.memoryUsage();
       json(res, 200, { app: 'chattering', version: APP_VERSION, pid: process.pid, appDir: __dirname,
         node: process.version, nodePath: process.execPath, pi: runtimeLib.piVersion(), piSource: (runtimeLib.locatePi() || {}).source || null,
-        activeRuns: headlessRuns.size, startedAt: BOOT_AT,
+        activeRuns: activeRunsCount(), draining: Boolean(shuttingDown), sseClients: sseByConn.size,
+        memoryMB: { rss: Math.round((mem.rss / 1048576) * 10) / 10, heapUsed: Math.round((mem.heapUsed / 1048576) * 10) / 10 },
+        eventLoop: elStats, startedAt: BOOT_AT,
         rat: (() => { const r = ratBinary(); return r.path ? { path: r.path, source: r.source, version: r.version || null, outdated: !!r.outdated } : null; })() });
     } else if (u.pathname === '/api/app/update' && req.method === 'GET') {
       // Is this process running the code on disk (design/107)? ?check=1 looks now.
@@ -34871,7 +34933,8 @@ async function handleRequest(req, res) {
       for await (const chunk of req) { body += chunk; if (body.length > 1024) return json(res, 413, { error: 'too large' }); }
       let p = {};
       try { p = JSON.parse(body || '{}'); } catch {}
-      if (headlessRuns.size && !p.force) return json(res, 409, { error: headlessRuns.size + ' run(s) are working; stop them first, or stop with force', activeRuns: headlessRuns.size });
+      const active = activeRunsCount();
+      if (active && !p.force) return json(res, 409, { error: active + ' run(s) are working; stop them first, or stop with force', activeRuns: active });
       json(res, 200, { ok: true, stopping: true });
       setImmediate(() => shutdownGracefully());
     } else if (u.pathname === '/api/rescan' && req.method === 'POST') {
@@ -35776,11 +35839,24 @@ function getTeamAdminRoutes() {
     isUnprivilegedHub: () => isUnprivilegedHub(),
     unprivilegedHubEnvLocked: UNPRIVILEGED_HUB_ENV,
     getAiReadiness: async identity => {
-      let modelProviders = [];
+      const providerSet = new Set();
       try {
         const sum = await aiAccounts.summary();
-        modelProviders = (sum && Array.isArray(sum.providers) ? sum.providers : []).filter(p => p && p.configured).map(p => p.id);
+        for (const p of (sum && Array.isArray(sum.providers) ? sum.providers : [])) {
+          if (p && p.configured && p.id) providerSet.add(p.id);
+        }
       } catch {}
+      // Include pooled Company AI Gateway providers (design/125) in setup readiness!
+      try {
+        const gwProviders = (appSettings && appSettings.aiGateway && appSettings.aiGateway.providers) || {};
+        const gwVault = aiGatewaySystemInstance ? aiGatewaySystemInstance.vault : null;
+        for (const p of Object.values(gwProviders)) {
+          if (!p || !p.enabled || !p.id) continue;
+          const hasCred = p.authMode === 'none' || !gwVault || Boolean(gwVault.getProviderSecretMeta(p.id)?.configured);
+          if (hasCred) providerSet.add('gateway:' + p.id);
+        }
+      } catch {}
+      const modelProviders = [...providerSet];
       const servicesPayload = aiServicesRoutes.buildPayload(identity);
       const services = {};
       let activeServices = 0;
@@ -35797,9 +35873,11 @@ function getTeamAdminRoutes() {
       };
     },
     getProjectEnvDrivers: async identity => {
-      if (!projectEnvSystemInstance) return null;
+      const pe = getProjectEnvSystem();
+      const u = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
+      const cacheKey = ownAccountOf(u) || 'local';
       const executor = (op, args = [], opts = {}) => getV2Bridge().callHands(identity, op, args, { timeoutMs: opts && opts.timeoutMs });
-      return projectEnvSystemInstance.manager.probeDrivers({ executor });
+      return pe.manager.probeDrivers({ executor, cacheKey });
     },
     onSettingsChanged: () => {
       reapplyGuestLimits();
@@ -36115,14 +36193,14 @@ function getTeamSignalsSystem() {
           };
           const checkNode = node => {
             if (!node || !targetNodeIds.has(node.id)) return;
-            if (node.status === 'completed') done({ text: node.text || '' });
+            if (node.status === 'completed' || node.status === 'incomplete') done({ text: node.text || '' });
             else if (node.status === 'failed' || node.status === 'cancelled' || node.status === 'error') {
               done({ error: node.errorText || node.status });
             }
           };
           const unsub = bridge.notebook.onEvent(ev => {
             if (!ev || ev.conversationId !== convId) return;
-            if (ev.type === 'node_updated' || ev.type === 'node_finished') {
+            if (ev.type === 'node_status' || ev.type === 'node_updated' || ev.type === 'node_finished') {
               checkNode(ev.payload && ev.payload.node);
             }
           });
@@ -36706,10 +36784,30 @@ function getV2Bridge() {
   return v2BridgeInstance;
 }
 
+function activeRunsCount() {
+  let classic = 0;
+  let v2Tracked = 0;
+  for (const k of headlessRuns.keys()) {
+    if (String(k).startsWith('v2:')) v2Tracked++;
+    else classic++;
+  }
+  const v2Actual = (v2BridgeInstance && typeof v2BridgeInstance.getActiveRunCount === 'function')
+    ? v2BridgeInstance.getActiveRunCount()
+    : 0;
+  return classic + Math.max(v2Tracked, v2Actual);
+}
+
 let shuttingDown = false;
 async function shutdownGracefully() {
   if (shuttingDown) return;
   shuttingDown = true;
+  // Optional drain grace period so load balancers observe 503 on GET /ready before sockets close.
+  const drainGraceMs = Math.max(0, Math.min(30000, Number(process.env.CHATTERING_DRAIN_GRACE_MS) || 0));
+  const hardExit = setTimeout(() => process.exit(0), 8000 + drainGraceMs);
+  if (hardExit.unref) hardExit.unref();
+  if (drainGraceMs > 0) {
+    await sleep(drainGraceMs);
+  }
   // Shared documents: typing not yet on disk is written, histories saved.
   try { collab.flushAll(); } catch {}
   const sharedSaves = Promise.race([Promise.allSettled([...collabSaving, inkLive.flushAll()]), sleep(3000)]);
@@ -36721,8 +36819,8 @@ async function shutdownGracefully() {
   clearInterval(recoveryTimer);
   delegationCoordinator.stop();
   try { if (typeof systemsEngine !== 'undefined' && systemsEngine) systemsEngine.stop(); } catch {}
-  try { if (teamSignalsSystemInstance) { teamSignalsSystemInstance.engine.stop(); teamSignalsSystemInstance.store.close(); } } catch {}
-  const hardExit = setTimeout(() => process.exit(0), 8000);
+  // Stop team-signals background polling early, but keep its SQLite store open until active runs finish!
+  try { if (teamSignalsSystemInstance) teamSignalsSystemInstance.engine.stop(); } catch {}
   try {
     const active = [...headlessRuns.values()];
     for (const record of active) record.yielded = 'chattering restarted';
@@ -36743,11 +36841,35 @@ async function shutdownGracefully() {
       captureInterruptedRun(job, job.key);
     }
   } catch {}
+  // Cleanly close SSE listeners and stop accepting new HTTP/HTTPS connections before tearing down stores.
+  const hadSse = sseByConn.size > 0;
+  try { closeAllSseForShutdown(); } catch {}
+  if (hadSse) await sleep(20);
+  const listeners = [
+    typeof server !== 'undefined' ? server : null,
+    typeof tlsServer !== 'undefined' ? tlsServer : null,
+    typeof previewServer !== 'undefined' ? previewServer : null,
+    typeof previewTlsServer !== 'undefined' ? previewTlsServer : null,
+  ].filter(s => s && s.listening);
+  await Promise.race([
+    Promise.allSettled(listeners.map(srv => new Promise(resolve => {
+      try {
+        srv.close(() => resolve());
+        if (typeof srv.closeIdleConnections === 'function') srv.closeIdleConnections();
+      } catch { resolve(); }
+    }))),
+    sleep(1500),
+  ]);
+  for (const srv of listeners) {
+    try { if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections(); } catch {}
+  }
   try { if (artifactGalleryInst) { await artifactGalleryInst.thumbs.close(); artifactGalleryInst.idx.close(); } } catch {}
   try { if (v2BridgeInstance) await v2BridgeInstance.shutdown(); } catch {}
+  try { if (teamSignalsSystemInstance) teamSignalsSystemInstance.store.close(); } catch {}
   try { if (projectEnvSystemInstance) projectEnvSystemInstance.manager.close(); } catch {}
   try { if (aiGatewaySystemInstance) await aiGatewaySystemInstance.proxy.close(); } catch {}
   try { if (remoteHandsRegistryInstance) remoteHandsRegistryInstance.close(); } catch {}
+  try { if (semanticVecs && typeof semanticVecs.close === 'function') semanticVecs.close(); } catch {}
   try { stopAllEngineSessions(); } catch {}
   saveAgentRunsNow();
   // Flush debounced sidebar marks, project assignments, and index cache so
@@ -36774,11 +36896,29 @@ async function shutdownGracefully() {
 }
 process.on('SIGTERM', () => { shutdownGracefully(); });
 
-// Lightweight event-loop stall watchdog: surfaces any future synchronous
-// main-thread block (>400 ms) in journal logs before it degrades UI responsiveness.
+// Lightweight event-loop stall watchdog + continuous telemetry histogram:
+// surfaces any main-thread block (>400 ms) in journal logs and exposes exact
+// p50/p95/p99/max event-loop delay on GET /api/app/status (owner-only).
+let perfElMonitor = null;
+function readEventLoopPerf({ reset = false } = {}) {
+  if (!perfElMonitor) return null;
+  const toMs = ns => Math.round((Number(ns || 0) / 1e6) * 100) / 100;
+  const snap = {
+    minMs: toMs(perfElMonitor.min),
+    meanMs: toMs(perfElMonitor.mean),
+    p50Ms: toMs(perfElMonitor.percentile(50)),
+    p95Ms: toMs(perfElMonitor.percentile(95)),
+    p99Ms: toMs(perfElMonitor.percentile(99)),
+    maxMs: toMs(perfElMonitor.max),
+  };
+  if (reset) perfElMonitor.reset();
+  return snap;
+}
 if (process.env.CHATTERING_EVENT_LOOP_WATCHDOG !== '0') {
   try {
     const { monitorEventLoopDelay } = require('node:perf_hooks');
+    perfElMonitor = monitorEventLoopDelay({ resolution: 10 });
+    perfElMonitor.enable();
     const elMonitor = monitorEventLoopDelay({ resolution: 20 });
     elMonitor.enable();
     let lastStallLogAt = 0;
@@ -36817,7 +36957,7 @@ function thisSupervisor() {
 }
 const appUpdateView = () => {
   const sup = thisSupervisor();
-  return { ...appUpdate.state(), canRestart: sup.kind !== 'manual', how: sup.kind, waiting: restartPending ? headlessRuns.size : 0, pending: !!restartPending, startedAt: BOOT_AT };
+  return { ...appUpdate.state(), canRestart: sup.kind !== 'manual', how: sup.kind, waiting: restartPending ? activeRunsCount() : 0, pending: !!restartPending, startedAt: BOOT_AT };
 };
 appUpdate.onChange(() => broadcast({ type: 'app-update', update: appUpdateView() }));
 setTimeout(() => appUpdate.check().catch(() => {}), 20000).unref();
@@ -36828,19 +36968,20 @@ setInterval(() => appUpdate.check().catch(() => {}), Number(process.env.CHATTERI
 async function restartChattering({ when = 'idle', by = null } = {}) {
   const sup = thisSupervisor();
   if (sup.kind === 'manual') throw Object.assign(new Error('This Chattering was started by hand: restart it where you started it.'), { status: 409 });
-  if (when !== 'now' && headlessRuns.size) {
+  const runningNow = activeRunsCount();
+  if (when !== 'now' && runningNow) {
     if (!restartPending) {
       restartPending = { at: Date.now(), by };
       const wait = setInterval(() => {
         if (!restartPending) return clearInterval(wait);
-        if (headlessRuns.size) return;
+        if (activeRunsCount()) return;
         clearInterval(wait);
         restartChattering({ when: 'now', by }).catch(e => console.error('restart: ' + e.message));
       }, 3000);
       wait.unref();
       broadcast({ type: 'app-update', update: appUpdateView() });
     }
-    return { restarting: false, waiting: headlessRuns.size };
+    return { restarting: false, waiting: runningNow };
   }
   restartPending = null;
   console.error(`[restart] by ${by || 'someone'}, through ${sup.kind}${sup.unit ? ' ' + sup.unit : ''}`);

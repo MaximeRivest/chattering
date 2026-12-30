@@ -1657,7 +1657,17 @@ function frogBargeQuiet() {
   frogBargeClear();
   ScreenSound.resume();
 }
+function canUseFrogApi() {
+  if (typeof settingsState !== 'undefined' && settingsState) {
+    return settingsState.canEditSettings !== false;
+  }
+  if (typeof peopleState !== 'undefined' && peopleState && peopleState.tier) {
+    return ['console', 'owner', 'admin'].includes(peopleState.tier);
+  }
+  return false;
+}
 async function frogKnowKey() {
+  if (!canUseFrogApi()) return null;
   if (frogTalk.key) { window._frogKey = frogTalk.key; return frogTalk.key; }
   try { const d = await (await fetch('/api/frog/home')).json(); frogTalk.key = d && d.key || null; window._frogKey = frogTalk.key; } catch {}
   return frogTalk.key;
@@ -1737,6 +1747,8 @@ function frogTalkRefused(r) {
 // (the sounds that waited come now); otherwise, a session held elsewhere
 // is learned, so this screen does not listen meanwhile.
 async function frogVoiceConnected() {
+  if (!canUseFrogApi()) return;
+  if (!frogTalk.key) frogKnowKey().then(() => frogTalkPaint());
   if (voice.mode === 'walkie') return frogTalkKeep();
   let st = {};
   try { st = await (await fetch('/api/frog/talk')).json(); } catch { return; }

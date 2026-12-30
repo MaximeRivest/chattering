@@ -10,7 +10,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="apple-mobile-web-app-title" content="Chattering">
 <title>Chattering</title>
-<link id="appManifest" rel="manifest" href="/manifest.webmanifest">
+<link id="appManifest" rel="manifest" crossorigin="use-credentials" href="/manifest.webmanifest">
 <link rel="icon" href="/favicon.svg?v=frog" type="image/svg+xml">
 <link rel="icon" href="/favicon-32.png?v=frog" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=frog">
@@ -21732,6 +21732,7 @@ async function loadSettings() {
   // An install's first open: the welcome takes home once settings say so;
   // a home that waited for them (homeWelcome) paints now.
   if (window.Welcome && viewKind === 'home' && (Welcome.wanted() || document.querySelector('.home-loading'))) render();
+  if (window.AppUpdateUI && settingsState && settingsState.canManageUsers) AppUpdateUI.load();
   maybeAskBackgroundAi();
 }
 

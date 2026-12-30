@@ -157,6 +157,8 @@ function createAiGatewayVault({ dataDir, masterKeyHex = null, env = process.env 
     }
   }
 
+  const jsonReadCache = new Map(); // file -> { sig, data }
+
   // hub-own: atomically persist hub-owned 0600 encrypted JSON vault file under DATA_DIR/ai-gateway
   function writeJsonAtomic0600(file, payloadObj) {
     ensureVaultDir();
@@ -164,16 +166,27 @@ function createAiGatewayVault({ dataDir, masterKeyHex = null, env = process.env 
     fs.writeFileSync(tmp, JSON.stringify(payloadObj, null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, file);
     try { fs.chmodSync(file, 0o600); } catch {}
+    jsonReadCache.delete(file);
   }
 
   // hub-own: read hub-owned encrypted JSON vault store from DATA_DIR/ai-gateway
   function readJsonFile(file, fallback) {
     try {
+      const st = fs.statSync(file);
+      const sig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+      const hit = jsonReadCache.get(file);
+      if (hit && hit.sig === sig) {
+        return structuredClone(hit.data);
+      }
       const raw = fs.readFileSync(file, 'utf8');
       const parsed = raw.trim() ? JSON.parse(raw) : null;
-      if (parsed && typeof parsed === 'object') return parsed;
+      if (parsed && typeof parsed === 'object') {
+        jsonReadCache.set(file, { sig, data: parsed });
+        return structuredClone(parsed);
+      }
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
+      jsonReadCache.delete(file);
     }
     return fallback;
   }
