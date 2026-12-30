@@ -20909,7 +20909,7 @@ function bindDelegationFavorites(root) {
 }
 
 function stepRibbonSectionHtml() {
-  const s = settingsOf(), p = s.stepRibbon || {};
+  const s = settingsOf(), p = s.stepRibbon || { on: true };
   const own = Boolean((p.harness && p.harness !== 'pi' && p.model) || (p.provider && p.model));
   const resolved = (settingsState && settingsState.resolved) || {};
   const thinkVal = p.thinking || 'low';
@@ -20924,8 +20924,8 @@ function stepRibbonSectionHtml() {
       </select>
     </div>`;
   return `<h3>step ribbon (AI story &amp; checkup)</h3>
-    <label class="set-check"><input id="setStepRibbon" type="checkbox"${p.on ? ' checked' : ''}> use Step Ribbon by default and auto-narrate finished turns</label>
-    <div class="set-help">Shows each turn’s tool steps as a minimalist 1-to-1 colored ribbon that unfolds into a calm plain-English story, a quiet AI health checkup (smooth / bumpy / struggling), and line-anchored margin notes on diffs. Pass 1 writes live notes while an agent works; Pass 2 rewrites the whole turn once it finishes. Saved per turn in SQLite. Off by default on fresh installs; anyone can still flip between Step Ribbon and the previous step list in Settings → Appearance or a conversation’s ⋯ menu.</div>
+    <label class="set-check"><input id="setStepRibbon" type="checkbox"${p.on !== false ? ' checked' : ''}> use Step Ribbon by default and auto-narrate finished turns</label>
+    <div class="set-help">Shows each turn’s tool steps as a minimalist 1-to-1 colored ribbon that unfolds into a calm plain-English story, a quiet AI health checkup (smooth / bumpy / struggling), and line-anchored margin notes on diffs. Pass 1 writes live notes while an agent works; Pass 2 rewrites the whole turn once it finishes. Saved per turn in SQLite. On by default; anyone can still flip between Step Ribbon and the previous step list in Settings → Appearance or a conversation’s ⋯ menu.</div>
     <div class="set-field">
       <label>harness &amp; model that writes the story</label>
       ${setOptionsHtml('setStepRibbonSource', [
@@ -20936,7 +20936,7 @@ function stepRibbonSectionHtml() {
 }
 
 function bindStepRibbon(root) {
-  const p = () => settingsOf().stepRibbon || { on: false, provider: '', model: '', thinking: 'low' };
+  const p = () => settingsOf().stepRibbon || { on: true, provider: '', model: '', thinking: 'low' };
   const pickFor = anchor => openHarnessModelPicker(anchor, { harnesses: ['claude', 'agy', 'codex', 'pi'], selected: p() }, m => {
     if (!m) return;
     const next = m.harness === 'pi'
@@ -21536,7 +21536,8 @@ function paneAppearance() {
     ${(() => {
       let cur = '';
       try { cur = localStorage.getItem('ch2_step_display') || ''; } catch {}
-      const defOn = Boolean(settingsOf().stepRibbon && settingsOf().stepRibbon.on);
+      const sr = settingsOf().stepRibbon;
+      const defOn = sr ? sr.on !== false : true;
       const effective = cur === 'ribbon' || cur === 'classic' ? cur : (defOn ? 'ribbon' : 'classic');
       return setOptionsHtml('setStepDisplay', [
         { value: 'classic', name: 'previous step list', desc: 'The compact expandable list of raw tool calls and reasoning.' },

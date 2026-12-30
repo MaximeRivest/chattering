@@ -165,3 +165,60 @@ test('chattering-as: protocol, refusals, and the environment it gives', { skip: 
   assert.match(text, /refusing to run anything as root/);
   assert.match(text, /unset SUDO_USER/);
 });
+
+test('runtime-publish appFilter includes every module required by account helpers and v2 hands', () => {
+  const { appFilter } = require('../runtime-publish.js');
+  const root = path.join(__dirname, '..');
+  const seeds = ['account-host.js', 'person-ops.js', 'account-setup.js'];
+  const walk = dir => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== 'test' && e.name !== 'node_modules') walk(p); }
+      else if (/\.(?:js|cjs|mjs)$/.test(e.name)) seeds.push(path.relative(root, p));
+    }
+  };
+  walk(path.join(root, 'v2', 'hands'));
+  walk(path.join(root, 'v2', 'protocol'));
+  const seen = new Set();
+  const missing = [];
+  const scan = rel => {
+    if (seen.has(rel)) return;
+    seen.add(rel);
+    const full = path.join(root, rel);
+    if (!fs.existsSync(full)) return;
+    const src = fs.readFileSync(full, 'utf8');
+    const re = /require\(\s*['"](\.[^'"]+)['"]\s*\)/g;
+    let m;
+    while ((m = re.exec(src))) {
+      let target = path.normalize(path.join(path.dirname(rel), m[1]));
+      if (!fs.existsSync(path.join(root, target)) && fs.existsSync(path.join(root, target + '.js'))) target += '.js';
+      else if (fs.existsSync(path.join(root, target)) && fs.statSync(path.join(root, target)).isDirectory() && fs.existsSync(path.join(root, target, 'index.js'))) target = path.join(target, 'index.js');
+      const norm = target.split(path.sep).join('/');
+      if (!norm.startsWith('runtime/') && !appFilter(norm)) missing.push({ from: rel, target: norm });
+      if (fs.existsSync(path.join(root, norm)) && !norm.startsWith('runtime/') && !norm.includes('node_modules')) scan(norm);
+    }
+  };
+  for (const s of [...new Set(seeds)]) scan(s);
+  assert.deepEqual(missing, [], 'every relative require from account helpers / v2 hands must pass runtime-publish appFilter');
+});
+
+test('account-manager lastStderrReason skips trailing Node.js version line and surfaces real error', () => {
+  const { lastStderrReason } = require('../account-manager.js');
+  const sample = [
+    'node:internal/modules/cjs/loader:1433',
+    '  throw err;',
+    '  ^',
+    '',
+    "Error: Cannot find module '../../compute-graph/schema.js'",
+    'Require stack:',
+    '- /var/lib/chattering/runtime/app-abc/v2/hands/compute-graph-ops.js',
+    '    at Module._compile (node:internal/modules/cjs/loader:1781:14) {',
+    "  code: 'MODULE_NOT_FOUND'",
+    '}',
+    '',
+    'Node.js v22.23.4',
+  ].join('\n');
+  assert.equal(lastStderrReason(sample), "Error: Cannot find module '../../compute-graph/schema.js'");
+  assert.equal(lastStderrReason('plain error line\nNode.js v22.23.4\n'), 'plain error line');
+  assert.equal(lastStderrReason(''), '');
+});

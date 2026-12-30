@@ -20,6 +20,17 @@ const publishLib = require('./runtime-publish.js');
 const SETUP_TIMEOUT_MS = 45000;
 const AGENT_NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', muse: 'Muse Code', pi: 'Pi' };
 
+// Extract the most useful single error line from a crashed Node child's
+// stderr, skipping trailing `Node.js vX.Y.Z` footers and stack/object tails.
+function lastStderrReason(stderr) {
+  const lines = String(stderr || '').trim().split('\n').map(l => l.trim()).filter(Boolean);
+  while (lines.length > 1 && /^Node\.js v\d+/i.test(lines[lines.length - 1])) lines.pop();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^(?:[A-Z]\w*Error|Error):/.test(lines[i])) return lines[i];
+  }
+  return lines[lines.length - 1] || '';
+}
+
 // Start `file args` behind `walls`, write `input` as JSON, read one JSON
 // line back. Used for the setup run and the host's one-shot jobs.
 function runJson(walls, file, args, input, { timeout = SETUP_TIMEOUT_MS, cwd } = {}) {
@@ -35,7 +46,7 @@ function runJson(walls, file, args, input, { timeout = SETUP_TIMEOUT_MS, cwd } =
       clearTimeout(timer);
       const last = out.trim().split('\n').pop() || '';
       try { const v = JSON.parse(last); if (code !== 0 && v && v.ok !== false) v.ok = false; return resolve(v); }
-      catch { reject(new Error((err.trim().split('\n').filter(Boolean).pop()) || 'no answer (exit ' + code + ')')); }
+      catch { reject(new Error(lastStderrReason(err) || 'no answer (exit ' + code + ')')); }
     });
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify(input));
@@ -89,7 +100,7 @@ function createHost(walls, { appDir, script = 'account-host.js', nodePath, log =
         if (typeof onExit === 'function') { try { onExit(e); } catch {} }
       };
       c.on('error', e => gone(e.message));
-      c.on('exit', code => gone(tail.trim().split('\n').filter(Boolean).pop() || 'exit ' + code));
+      c.on('exit', code => gone(lastStderrReason(tail) || 'exit ' + code));
     });
     ready.catch(e => log('[accounts] host: ' + e.message));
     return ready;
@@ -260,4 +271,4 @@ function createAccountManager(deps) {
   };
 }
 
-module.exports = { createAccountManager, runJson, blockedWalls, createHost };
+module.exports = { createAccountManager, runJson, blockedWalls, createHost, lastStderrReason };

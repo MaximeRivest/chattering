@@ -340,7 +340,7 @@ export class Store {
     this.nodes = new Map();       // nodeId -> node
     this.liveActivityByNode = new Map(); // nodeId -> ephemeral activity hint (transient)
     this.stepNarrations = new Map(); // nodeId -> Step Ribbon narration (Pass 1 / Pass 2)
-    this.stepRibbonConfig = { enabled: false, modelLabel: '', available: false };
+    this.stepRibbonConfig = { enabled: true, modelLabel: '', available: false };
     this._stepRibbonReqKeys = new Set();
     this.approvals = new Map();   // approvalId -> approval
     this.queue = [];
