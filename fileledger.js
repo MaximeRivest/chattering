@@ -201,15 +201,29 @@ class FileLedger {
       this.db.exec("ALTER TABLE file_events ADD COLUMN repo_rel TEXT NOT NULL DEFAULT ''");
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS file_events_repo_rel_ts ON file_events(repo_id, repo_rel, ts)');
+    // Track processed conversation versions (including conversations with 0 file edits)
+    // so restarts never re-parse thousands of unchanged zero-edit transcripts.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS conv_versions (
+      conv_key TEXT PRIMARY KEY,
+      src_version TEXT NOT NULL
+    )`);
+    this._closed = false;
     this._groupCache = new Map();
     this._projectVersion = new Map();
     this.stmts = {
+      begin: this.db.prepare('BEGIN'),
+      commit: this.db.prepare('COMMIT'),
+      rollback: this.db.prepare('ROLLBACK'),
       put: this.db.prepare(`INSERT INTO file_events (id, ts, path, repo_root, repo_id, repo_rel, project, producer, actor, outcome, added, removed, chars, sha_after, conv_key, call_id, commit_hash, input, src_version, user_id)
         VALUES (@id, @ts, @path, @repo_root, @repo_id, @repo_rel, @project, @producer, @actor, @outcome, @added, @removed, @chars, @sha_after, @conv_key, @call_id, @commit_hash, @input, @src_version, @user_id)
         ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, path=excluded.path, repo_root=excluded.repo_root, repo_id=CASE WHEN excluded.repo_id != '' THEN excluded.repo_id ELSE file_events.repo_id END, repo_rel=CASE WHEN excluded.repo_rel != '' THEN excluded.repo_rel ELSE file_events.repo_rel END, project=excluded.project, producer=excluded.producer, actor=excluded.actor, outcome=excluded.outcome, added=excluded.added, removed=excluded.removed, chars=excluded.chars, sha_after=excluded.sha_after, conv_key=excluded.conv_key, call_id=excluded.call_id, commit_hash=excluded.commit_hash, input=excluded.input, src_version=excluded.src_version, user_id=excluded.user_id`),
       near: this.db.prepare(`SELECT id FROM file_events WHERE path = ? AND ts BETWEEN ? AND ? AND actor IN ('ai','human') LIMIT 1`),
       dropWatchNear: this.db.prepare(`DELETE FROM file_events WHERE path = ? AND producer = 'watch' AND ts BETWEEN ? AND ?`),
       convVersion: this.db.prepare('SELECT src_version FROM file_events WHERE conv_key = ? LIMIT 1'),
+      convVerGet: this.db.prepare('SELECT src_version FROM conv_versions WHERE conv_key = ?'),
+      convVerAll: this.db.prepare('SELECT conv_key, src_version FROM conv_versions'),
+      convVerSet: this.db.prepare('INSERT INTO conv_versions (conv_key, src_version) VALUES (?, ?) ON CONFLICT(conv_key) DO UPDATE SET src_version = excluded.src_version'),
+      convVerDel: this.db.prepare('DELETE FROM conv_versions WHERE conv_key = ?'),
       dropConvStale: this.db.prepare('DELETE FROM file_events WHERE conv_key = ? AND src_version <> ?'),
       dropConv: this.db.prepare('DELETE FROM file_events WHERE conv_key = ?'),
       metaGet: this.db.prepare('SELECT v FROM meta WHERE k = ?'),
@@ -232,23 +246,18 @@ class FileLedger {
     };
   }
 
-  close() { try { this.db.close(); } catch {} }
+  close() { this._closed = true; try { this.db.close(); } catch {} }
 
   // Bumps on every write: response caches key on it.
   get version() { return this._version || 0; }
   _bumpProject(name) { this._projectVersion.set(name || '', (this._projectVersion.get(name || '') || 0) + 1); }
 
-  // Normalise and store. Returns the number of rows written (watch rows
-  // explained by a nearby agent or editor event are dropped, so it can be
-  // less than events.length).
-  put(events) {
+  _putBatch(list, start, end) {
     let n = 0;
-    const list = Array.isArray(events) ? events : [events];
-    const tx = this.db.prepare('BEGIN'); const end = this.db.prepare('COMMIT');
-    tx.run();
+    this.stmts.begin.run();
     try {
-      for (const raw of list) {
-        const ev = normalizeEvent(raw);
+      for (let i = start; i < end; i++) {
+        const ev = normalizeEvent(list[i]);
         if (!ev) continue;
         if (ev.producer === 'watch' || ev.producer === 'working') {
           const hit = this.stmts.near.get(ev.path, ev.ts - DEDUPE_AFTER_MS, ev.ts + DEDUPE_BEFORE_MS);
@@ -262,23 +271,96 @@ class FileLedger {
         n++;
         this._bumpProject(ev.project);
       }
-    } finally { end.run(); }
+      this.stmts.commit.run();
+    } catch (e) {
+      try { this.stmts.rollback.run(); } catch {}
+      throw e;
+    }
+    return n;
+  }
+
+  // Normalise and store. Returns the number of rows written (watch rows
+  // explained by a nearby agent or editor event are dropped, so it can be
+  // less than events.length).
+  put(events) {
+    const list = Array.isArray(events) ? events : [events];
+    if (!list.length) return 0;
+    const n = this._putBatch(list, 0, list.length);
     if (n) this._version = (this._version || 0) + 1;
     return n;
   }
 
+  // Event-loop-friendly bulk insert: commits in small transactions yielding via
+  // setImmediate between batches so ingesting 10k-70k repository commit rows
+  // never blocks the Node.js main thread for >50 ms.
+  async putAsync(events, { chunkSize = 200 } = {}) {
+    const list = Array.isArray(events) ? events : [events];
+    if (!list.length || this._closed) return 0;
+    const step = Math.max(25, Number(chunkSize) || 200);
+    let total = 0;
+    for (let i = 0; i < list.length; i += step) {
+      if (this._closed) break;
+      const end = Math.min(list.length, i + step);
+      total += this._putBatch(list, i, end);
+      if (end < list.length) await new Promise(r => setImmediate(r));
+    }
+    if (total) this._version = (this._version || 0) + 1;
+    return total;
+  }
+
   // Transcript producer: idempotent per conversation version.
+  // Checks conv_versions first (covers 0-edit conversations too), falling back
+  // to file_events for rows recorded before conv_versions existed.
   conversationVersion(convKey) {
+    const tracked = this.stmts.convVerGet.get(convKey);
+    if (tracked) return tracked.src_version;
     const row = this.stmts.convVersion.get(convKey);
-    return row ? row.src_version : null;
+    if (row) {
+      try { this.stmts.convVerSet.run(convKey, row.src_version); } catch {}
+      return row.src_version;
+    }
+    return null;
+  }
+  knownConversationVersions() {
+    const map = new Map();
+    for (const r of this.stmts.convVerAll.all()) map.set(r.conv_key, r.src_version);
+    return map;
+  }
+  recordConversationVersions(pairs) {
+    if (!Array.isArray(pairs) || !pairs.length || this._closed) return;
+    this.stmts.begin.run();
+    try {
+      for (const [k, v] of pairs) this.stmts.convVerSet.run(k, String(v));
+      this.stmts.commit.run();
+    } catch (e) {
+      try { this.stmts.rollback.run(); } catch {}
+      throw e;
+    }
   }
   putConversation(convKey, version, events) {
     const stale = this.stmts.dropConvStale.run(convKey, version);
     if (stale && stale.changes) this._groupCache.clear();
     this._version = (this._version || 0) + 1;
-    return this.put(events.map(e => ({ ...e, conv_key: convKey, src_version: version })));
+    const n = this.put(events.map(e => ({ ...e, conv_key: convKey, src_version: version })));
+    this.stmts.convVerSet.run(convKey, String(version));
+    return n;
   }
-  dropConversation(convKey) { this.stmts.dropConv.run(convKey); this._groupCache.clear(); this._version = (this._version || 0) + 1; }
+  async putConversationAsync(convKey, version, events, { chunkSize = 200 } = {}) {
+    if (this._closed) return 0;
+    const stale = this.stmts.dropConvStale.run(convKey, version);
+    if (stale && stale.changes) this._groupCache.clear();
+    this._version = (this._version || 0) + 1;
+    const mapped = events.map(e => ({ ...e, conv_key: convKey, src_version: version }));
+    const n = mapped.length ? await this.putAsync(mapped, { chunkSize }) : 0;
+    if (!this._closed) this.stmts.convVerSet.run(convKey, String(version));
+    return n;
+  }
+  dropConversation(convKey) {
+    this.stmts.dropConv.run(convKey);
+    this.stmts.convVerDel.run(convKey);
+    this._groupCache.clear();
+    this._version = (this._version || 0) + 1;
+  }
   conversationPaths(convKey) { return this.stmts.convPaths.all(convKey).map(r => r.path); }
 
   meta(k) { const r = this.stmts.metaGet.get(k); return r ? r.v : null; }

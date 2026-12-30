@@ -61,23 +61,44 @@
     return data;
   }
 
-  async function loadAll() {
-    const qrPromise = fetchJson('/api/team/mobile-qr').catch(e => ({ _error: e.message }));
-    if (!canAdmin()) {
-      mobileQrData = await qrPromise;
-      if (activeRoot) paintInto(activeRoot);
+  let lastLoadedAt = 0;
+  let loadInflight = null;
+  const WARM_TTL_MS = 15 * 1000;
+
+  async function loadAll({ force = false, refresh = false } = {}) {
+    if (!force && loadInflight) return loadInflight;
+    const isWarm = !force && !refresh && lastLoadedAt > 0 && (Date.now() - lastLoadedAt) < WARM_TTL_MS && (canAdmin() ? Boolean(setupData) : Boolean(mobileQrData));
+    if (isWarm) {
+      if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
       return;
     }
-    const [setupRes, relayRes, qrRes] = await Promise.all([
-      fetchJson('/api/team/setup-status').catch(e => ({ _error: e.message })),
-      fetchJson('/api/team/relay').catch(e => ({ _error: e.message })),
-      qrPromise,
-    ]);
-    setupData = setupRes;
-    relayData = relayRes && !relayRes._error ? relayRes : (setupRes && setupRes.relay) || relayRes;
-    mobileQrData = qrRes;
-    await loadAudit();
-    if (activeRoot) paintInto(activeRoot);
+    const run = (async () => {
+      const qrPromise = fetchJson('/api/team/mobile-qr').catch(e => ({ _error: e.message }));
+      if (!canAdmin()) {
+        mobileQrData = await qrPromise;
+        lastLoadedAt = Date.now();
+        if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+        return;
+      }
+      // Run setup-status (which already includes relay status), mobile-qr, and
+      // audit in parallel — avoiding a redundant /api/team/relay roundtrip and
+      // serial waterfall before first paint.
+      const setupUrl = refresh ? '/api/team/setup-status?refresh=1' : '/api/team/setup-status';
+      const setupPromise = fetchJson(setupUrl).catch(e => ({ _error: e.message }));
+      const auditPromise = loadAudit();
+      const [setupRes, qrRes] = await Promise.all([setupPromise, qrPromise]);
+      setupData = setupRes;
+      relayData = (setupRes && !setupRes._error && setupRes.relay) ? setupRes.relay : relayData;
+      mobileQrData = qrRes;
+      if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+      await auditPromise;
+      lastLoadedAt = Date.now();
+      if (activeRoot && activeRoot.isConnected) paintInto(activeRoot);
+    })().finally(() => {
+      if (loadInflight === run) loadInflight = null;
+    });
+    loadInflight = run;
+    return run;
   }
 
   async function loadAudit() {
@@ -670,10 +691,10 @@
   function bindEvents(root) {
     const q = sel => root.querySelector(sel);
     const reload = q('#tswReload');
-    if (reload) reload.onclick = () => loadAll();
+    if (reload) reload.onclick = () => loadAll({ force: true, refresh: true });
 
     const refreshBtn = q('#tswRefreshStatus');
-    if (refreshBtn) refreshBtn.onclick = () => loadAll();
+    if (refreshBtn) refreshBtn.onclick = () => loadAll({ force: true, refresh: true });
 
     // Unified Phone & Laptop QR card handlers
     const toggleApkBtn = q('#tswQrToggleApk');
@@ -768,7 +789,7 @@
         relayStatus = { cls: 'ok', text: `✓ Claimed ${relayData.publicUrl}` };
         if (typeof toast === 'function') toast(`Claimed ${relayData.publicUrl}`);
         relayBusy = false;
-        await loadAll();
+        await loadAll({ force: true });
       } catch (e) {
         relayBusy = false;
         relayStatus = { cls: 'error', text: '✗ ' + e.message };
@@ -959,7 +980,7 @@
             body: JSON.stringify({ userId: uid }),
           });
           if (typeof toast === 'function') toast(`Revoked ${r.credentialsRevoked} session(s)`);
-          await loadAll();
+          await loadAll({ force: true });
         } catch (e) {
           if (typeof errToast === 'function') errToast(e.message);
           btn.disabled = false;
@@ -1007,7 +1028,7 @@
             lastReceipt = receipt;
             offboardTarget = null;
             if (typeof toast === 'function') toast(`${receipt.user.name} offboarded`);
-            await loadAll();
+            await loadAll({ force: true });
           } catch (e) {
             if (errEl) errEl.textContent = e.message;
             confirmBtn.disabled = false;

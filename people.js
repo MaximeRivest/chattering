@@ -781,8 +781,27 @@ function participantsHtml(s) {
 
 /* ---- sharing: how a conversation or a project is shared ---- */
 let shareState = null;
+const SHARE_CONTROL_CACHE_MS = 15 * 1000;
+const shareControlCache = new Map();    // targetKey -> { at, d }
+const shareControlInflight = new Map(); // targetKey -> Promise
+function invalidateShareControlCache(targetKey = null) {
+  if (targetKey) shareControlCache.delete(targetKey);
+  else shareControlCache.clear();
+}
 function shareLabel(summary) { return summary === 'everyone on this machine' ? 'shared with everyone here' : 'hidden: ' + summary.replace(/^only /, 'only '); }
-async function refreshShareControl() {
+function applyShareControlButtons(btns, d, key, project) {
+  shareState = { ...d, key, project };
+  const glyph = d.object ? '⊘' : '◎';
+  const title = (d.object ? 'Hidden — ' + d.summary : 'Shared with everyone on this machine') + (d.own ? ' · change' : '');
+  for (const b of btns) {
+    b.hidden = false;
+    b.textContent = glyph;
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.classList.toggle('restricted', !!d.object);
+  }
+}
+async function refreshShareControl({ force = false } = {}) {
   const classicBtn = $('shareBtn');
   const v2Btn = document.querySelector('[data-v2="shareBtn"]');
   const btns = [classicBtn, v2Btn].filter(Boolean);
@@ -794,19 +813,31 @@ async function refreshShareControl() {
   const m = viewKind === 'project' ? /project=([^&]+)/.exec(currentHash || '') : null;
   const project = m ? decodeURIComponent(m[1]) : null;
   if (!key && !project) { hideAll(); return; }
+  const targetKey = key ? 'id:' + key : 'project:' + project;
+  const cached = !force ? shareControlCache.get(targetKey) : null;
+  if (cached && (Date.now() - cached.at) < SHARE_CONTROL_CACHE_MS) {
+    applyShareControlButtons(btns, cached.d, key, project);
+    return;
+  }
   try {
-    const d = await (await fetch('/api/access?' + (key ? 'id=' + encodeURIComponent(key) : 'project=' + encodeURIComponent(project)))).json();
-    if (d.error) { hideAll(); return; }
-    shareState = { ...d, key, project };
-    const glyph = d.object ? '⊘' : '◎';
-    const title = (d.object ? 'Hidden — ' + d.summary : 'Shared with everyone on this machine') + (d.own ? ' · change' : '');
-    for (const b of btns) {
-      b.hidden = false;
-      b.textContent = glyph;
-      b.title = title;
-      b.setAttribute('aria-label', title);
-      b.classList.toggle('restricted', !!d.object);
+    let req = !force ? shareControlInflight.get(targetKey) : null;
+    if (!req) {
+      const url = '/api/access?' + (key ? 'id=' + encodeURIComponent(key) : 'project=' + encodeURIComponent(project));
+      req = fetch(url).then(r => r.json()).finally(() => {
+        if (shareControlInflight.get(targetKey) === req) shareControlInflight.delete(targetKey);
+      });
+      shareControlInflight.set(targetKey, req);
     }
+    const d = await req;
+    if (d.error) { hideAll(); return; }
+    shareControlCache.set(targetKey, { at: Date.now(), d });
+    if (shareControlCache.size > 64) shareControlCache.delete(shareControlCache.keys().next().value);
+    // Ensure we are still viewing the same conversation/project before painting buttons.
+    const curKey = typeof activeRel !== 'undefined' && (viewKind === 'conversation' || viewKind === 'v2') && activeRel !== 'v2:draft' ? activeRel : null;
+    const curM = viewKind === 'project' ? /project=([^&]+)/.exec(currentHash || '') : null;
+    const curProject = curM ? decodeURIComponent(curM[1]) : null;
+    if (curKey !== key || curProject !== project) return;
+    applyShareControlButtons(btns, d, key, project);
   } catch { hideAll(); }
 }
 window.peopleSyncV2 = function () {
@@ -875,7 +906,8 @@ function openShareDialog() {
     if (out.error) return errToast(out.error);
     toast(mode === 'everyone' ? 'shared with everyone on this machine' : 'hidden — ' + out.summary);
     close();
-    refreshShareControl();
+    invalidateShareControlCache(d.key ? 'id:' + d.key : 'project:' + d.project);
+    refreshShareControl({ force: true });
   };
 }
 

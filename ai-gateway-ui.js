@@ -641,11 +641,12 @@
 
   async function bindGatewayPane(root) {
     gwStatusMsg = '';
+    if (gwAdminData || gwMemberData) renderGatewayInto(root);
     try {
       await reloadGatewayPane(root);
     } catch (e) {
-      const host = root.querySelector('#aiGatewayRoot');
-      if (host) host.innerHTML = `<div class="agw-msg error">Could not load Company AI Gateway (${esc(e.message)}).</div>`;
+      const host = root && root.isConnected ? root.querySelector('#aiGatewayRoot') : null;
+      if (host && !gwAdminData && !gwMemberData) host.innerHTML = `<div class="agw-msg error">Could not load Company AI Gateway (${esc(e.message)}).</div>`;
     }
   }
 

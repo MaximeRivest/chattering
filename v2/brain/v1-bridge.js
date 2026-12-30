@@ -1398,8 +1398,35 @@ function createV2Bridge({
           return sendJson(res, 200, { projects: sharedOnly });
         }
         const pool = await getPool(identity);
+        const PROJECTS_FRESH_MS = 30 * 1000;
+        const PROJECTS_SWR_MS = 5 * 60 * 1000;
+        const refreshOwnProjects = () => {
+          if (pool._projectsInflight) return pool._projectsInflight;
+          const p = pool.hands.call('projectsList', [])
+            .then(res => {
+              const list = Array.isArray(res) ? res : [];
+              pool._projectsCache = { at: Date.now(), list };
+              return list;
+            })
+            .catch(() => (pool._projectsCache ? pool._projectsCache.list : []))
+            .finally(() => { if (pool._projectsInflight === p) pool._projectsInflight = null; });
+          pool._projectsInflight = p;
+          return p;
+        };
+        const getOwnProjects = () => {
+          const refresh = u.searchParams.get('refresh') === '1';
+          if (!refresh && pool._projectsCache) {
+            const age = Date.now() - pool._projectsCache.at;
+            if (age < PROJECTS_FRESH_MS) return Promise.resolve(pool._projectsCache.list);
+            if (age < PROJECTS_SWR_MS) {
+              refreshOwnProjects().catch(() => {});
+              return Promise.resolve(pool._projectsCache.list);
+            }
+          }
+          return refreshOwnProjects();
+        };
         const [ownProjects, sharedProjects] = await Promise.all([
-          pool.hands.call('projectsList', []).catch(() => []),
+          getOwnProjects(),
           typeof listSharedProjects === 'function'
             ? Promise.resolve(listSharedProjects(identity)).catch(() => [])
             : [],
@@ -3280,8 +3307,13 @@ function createV2Bridge({
     const acct = accountName ? String(accountName) : '';
     for (const p of pools.values()) {
       if (acct && p.accountName !== acct) continue;
-      if (p.coordinator) p.coordinator.catalogCache = null;
-      try { p.hands.call('discover', [{ refresh: true }], 15000).catch(() => {}); } catch {}
+      if (p.coordinator) {
+        if (typeof p.coordinator.invalidateCatalog === 'function') p.coordinator.invalidateCatalog();
+        else p.coordinator.catalogCache = null;
+        try { p.coordinator.discover({ refresh: true }).catch(() => {}); } catch {}
+      } else {
+        try { p.hands.call('discover', [{ refresh: true }], 15000).catch(() => {}); } catch {}
+      }
     }
   }
 
@@ -3290,8 +3322,13 @@ function createV2Bridge({
     if (!uid) return;
     const pool = pools.get(`local:${uid}`);
     if (!pool) return;
-    if (pool.coordinator) pool.coordinator.catalogCache = null;
-    try { pool.hands.call('discover', [{ refresh: true }], 15000).catch(() => {}); } catch {}
+    if (pool.coordinator) {
+      if (typeof pool.coordinator.invalidateCatalog === 'function') pool.coordinator.invalidateCatalog();
+      else pool.coordinator.catalogCache = null;
+      try { pool.coordinator.discover({ refresh: true }).catch(() => {}); } catch {}
+    } else {
+      try { pool.hands.call('discover', [{ refresh: true }], 15000).catch(() => {}); } catch {}
+    }
   }
 
   function hasActiveClaudeAccountRun(accountId) {

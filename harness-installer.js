@@ -197,14 +197,14 @@ function extraSystemCandidates(id, env) {
   return [];
 }
 
-function resolveHarnessBinary(id, dataDir, env = process.env) {
+function resolveHarnessBinary(id, dataDir, env = process.env, { fresh = false } = {}) {
   const e = env || process.env;
   if (id === 'pi') {
     const home = e.HOME || os.homedir();
-    const located = runtime.locatePi({ env: e, home, fresh: true });
+    const located = runtime.locatePi({ env: e, home, fresh });
     if (located) {
       let version = null;
-      try { version = runtime.piVersion({ env: e, home, fresh: true }); } catch {}
+      try { version = runtime.piVersion({ env: e, home, fresh }); } catch {}
       return {
         installed: true,
         source: located.source || 'bundled',
@@ -343,7 +343,25 @@ function createHarnessInstaller({
   if (!dataDir) throw new Error('harness-installer requires dataDir');
   const jobs = new Map();         // harnessId -> latest job object
   const versionCache = new Map(); // harnessId -> { binPath, mtimeMs, version }
+  const CATALOG_FRESH_MS = 60 * 1000;
+  const CATALOG_SWR_MS = 10 * 60 * 1000;
+  let catalogCache = null;        // { at, data }
+  let catalogInflight = null;
   let installChain = Promise.resolve();
+
+  function invalidateCatalog() {
+    catalogCache = null;
+  }
+
+  function withLiveJobs(data) {
+    return {
+      ...data,
+      harnesses: (data.harnesses || []).map(h => ({
+        ...h,
+        job: publicJob(jobs.get(h.id) || null),
+      })),
+    };
+  }
 
   function emitProgress(job, force = false) {
     const now = Date.now();
@@ -383,7 +401,7 @@ function createHarnessInstaller({
   async function detectOne(id, { refresh = false } = {}) {
     const entry = HARNESS_CATALOG[id];
     const env = getEnv();
-    const detected = resolveHarnessBinary(id, dataDir, env);
+    const detected = resolveHarnessBinary(id, dataDir, env, { fresh: refresh });
     let version = detected.version || null;
 
     if (detected.installed && !version && id !== 'pi') {
@@ -418,16 +436,38 @@ function createHarnessInstaller({
     };
   }
 
+  function computeCatalog({ refresh = false } = {}) {
+    if (!refresh && catalogInflight) return catalogInflight;
+    const p = (async () => {
+      const env = getEnv();
+      const npmCmd = resolveNpmCommand(env, nodePath);
+      const harnesses = await Promise.all(HARNESS_ORDER.map(id => detectOne(id, { refresh })));
+      const data = {
+        managedPrefix: managedPrefixDir(dataDir),
+        managedBinDir: managedBinDir(dataDir),
+        npmAvailable: Boolean(npmCmd),
+        harnesses,
+      };
+      catalogCache = { at: Date.now(), data };
+      return withLiveJobs(data);
+    })().finally(() => {
+      if (catalogInflight === p) catalogInflight = null;
+    });
+    catalogInflight = p;
+    return p;
+  }
+
   async function catalog({ refresh = false } = {}) {
-    const env = getEnv();
-    const npmCmd = resolveNpmCommand(env, nodePath);
-    const harnesses = await Promise.all(HARNESS_ORDER.map(id => detectOne(id, { refresh })));
-    return {
-      managedPrefix: managedPrefixDir(dataDir),
-      managedBinDir: managedBinDir(dataDir),
-      npmAvailable: Boolean(npmCmd),
-      harnesses,
-    };
+    const now = Date.now();
+    if (!refresh && catalogCache) {
+      const age = now - catalogCache.at;
+      if (age < CATALOG_FRESH_MS) return withLiveJobs(catalogCache.data);
+      if (age < CATALOG_SWR_MS) {
+        computeCatalog({ refresh: false }).catch(() => {});
+        return withLiveJobs(catalogCache.data);
+      }
+    }
+    return computeCatalog({ refresh });
   }
 
   // hub-own: executes npm install strictly for an allowlisted harness inside hub DATA_DIR/harnesses
@@ -572,6 +612,9 @@ function createHarnessInstaller({
         if (!version) version = readManagedPackageVersion(dataDir, entry.packageName);
         versionCache.set(id, { binPath: bin, mtimeMs: safeMtimeMs(bin), version });
 
+        // Invalidate catalog BEFORE marking job done so the next poll immediately
+        // discovers the newly installed binary with zero stale-cache race.
+        invalidateCatalog();
         job.status = 'done';
         job.phase = 'done';
         job.percent = 100;
@@ -582,6 +625,7 @@ function createHarnessInstaller({
         log(`[harness-installer] installed ${id} (${entry.packageName}${version ? ', ' + version : ''}) at ${bin}`);
         try { await Promise.resolve(onInstalled({ harness: id, binPath: bin, version, packageName: entry.packageName })); } catch {}
       } catch (err) {
+        invalidateCatalog();
         job.status = 'error';
         job.phase = 'error';
         job.error = String((err && err.message) || err || 'Installation failed.');
@@ -611,6 +655,7 @@ function createHarnessInstaller({
   return {
     catalog,
     install,
+    invalidateCatalog,
     managedPrefixDir: () => managedPrefixDir(dataDir),
     managedBinDir: () => managedBinDir(dataDir),
     managedBinDirIfExists,

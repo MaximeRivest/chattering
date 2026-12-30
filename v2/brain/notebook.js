@@ -770,7 +770,8 @@ class MasterNotebook {
   }
 
   getConversation(id) {
-    const row = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+    if (!this._stmtGetConv) this._stmtGetConv = this.db.prepare('SELECT * FROM conversations WHERE id = ?');
+    const row = this._stmtGetConv.get(id);
     return this._hydrateConversation(row);
   }
 
@@ -1288,7 +1289,10 @@ class MasterNotebook {
   }
 
   getConversationNodes(conversationId) {
-    const rows = this.db.prepare('SELECT * FROM nodes WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC').all(conversationId);
+    if (!this._stmtGetConvNodes) {
+      this._stmtGetConvNodes = this.db.prepare('SELECT * FROM nodes WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC');
+    }
+    const rows = this._stmtGetConvNodes.all(conversationId);
     return rows.map(r => this._hydrateNode(r));
   }
 

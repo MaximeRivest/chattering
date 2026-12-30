@@ -366,15 +366,16 @@
   }
 
   async function bindPane(root) {
+    if (state) renderInto(root);
     try {
       const r = await fetch('/api/ai-services');
       if (!r.ok) throw new Error('HTTP ' + r.status);
       state = await r.json();
       for (const k of KINDS) initDraft(k.id);
-      renderInto(root);
+      if (root && root.isConnected) renderInto(root);
     } catch (e) {
-      const host = root.querySelector('#aiServicesRoot');
-      if (host) host.innerHTML = `<div class="ais-probe error">Could not load AI services (${escHtml(e.message)}).</div>`;
+      const host = root && root.isConnected ? root.querySelector('#aiServicesRoot') : null;
+      if (host && !state) host.innerHTML = `<div class="ais-probe error">Could not load AI services (${escHtml(e.message)}).</div>`;
     }
   }
 

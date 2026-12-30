@@ -1021,6 +1021,24 @@ class UsageIndex {
       WHERE e.ts>=? AND e.ts<=? ORDER BY e.ts`).all(fromMs, toMs);
   }
 
+  // Slimmer query for plan-limits calibration: skips the usage_files join and
+  // only looks up sessionKey for Claude rows (needed for claudeAccountOf).
+  factsForLimits(fromMs, toMs) {
+    return this.db.prepare(`
+      SELECT e.ts,e.source,e.provider,e.model,e.estimated_cost AS estimatedCost,e.person,
+        CASE WHEN e.source LIKE 'claude%' THEN (SELECT MIN(o.session_key) FROM usage_owners o WHERE o.event_key = e.event_key) ELSE NULL END AS sessionKey
+      FROM usage_events e
+      WHERE e.ts>=? AND e.ts<=? ORDER BY e.ts`).all(fromMs, toMs);
+  }
+
+  personCostSince(person, fromMs, toMs) {
+    const row = this.db.prepare(`
+      SELECT COALESCE(SUM(estimated_cost), 0) AS total
+      FROM usage_events
+      WHERE ts>=? AND ts<=? AND person=? AND estimated_cost IS NOT NULL`).get(fromMs, toMs, person);
+    return Number(row && row.total) || 0;
+  }
+
   // Reply-speed samples in the range, as speedStatistics() reads them.
   speedSamples(fromMs, toMs) {
     return this.db.prepare(`

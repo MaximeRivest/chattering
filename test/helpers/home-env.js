@@ -14,7 +14,12 @@ function homeEnv(home) {
     XDG_CACHE_HOME: path.join(home, '.cache'), XDG_STATE_HOME: path.join(home, '.local', 'state'),
     // The FunctAI call log Chattering's AI programs write to (design/74). The
     // default follows XDG_DATA_HOME, which a test inherits from the machine.
-    FUNCTAI_LOG_CALLS: path.join(home, 'functai', 'calls') };
+    FUNCTAI_LOG_CALLS: path.join(home, 'functai', 'calls'),
+    // Clear any inherited Chattering directory/mode overrides so an isolated test
+    // server can never open the live host's production data or v2-notebook.db.
+    CHATTERING_DATA_DIR: '', CHATTERING_CONFIG_DIR: '', CHATTERING_CACHE_DIR: '',
+    CHATTERING_NOTES_DIR: '', CHATTERING_HUB_DIR: '', CHATTERING_UNPRIVILEGED_HUB: '',
+    CHATTERING_V2_DB: '', CHATTERING_HOSTED_APP: '' };
 }
 // What any program needs to start on this system, for tests that give a
 // child an otherwise minimal environment: nothing on Unix; on Windows the

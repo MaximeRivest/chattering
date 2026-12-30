@@ -18,6 +18,7 @@
 // empty list is "unknown", not "nothing is running" (callers that decide
 // ownership check `reliable`).
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const { execFileSync, execFile, spawnSync } = require('child_process');
 
@@ -37,6 +38,31 @@ function linuxList() {
     let ppid = null;
     try { const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8'); ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) || null; } catch {}
     out.push({ pid, ppid, argv });
+  }
+  return out;
+}
+// hub-own: non-blocking /proc scan for hub's own ambient live-agent presence signal
+async function linuxListAsync() {
+  let pids = [];
+  try { pids = (await fsp.readdir('/proc')).filter(d => /^\d+$/.test(d)); } catch { return []; }
+  const out = [];
+  const BATCH = 32;
+  for (let i = 0; i < pids.length; i += BATCH) {
+    const slice = pids.slice(i, i + BATCH);
+    const items = await Promise.all(slice.map(async p => {
+      const pid = Number(p);
+      let rawCmd;
+      try { rawCmd = await fsp.readFile('/proc/' + pid + '/cmdline', 'utf8'); } catch { return null; }
+      const argv = rawCmd.split('\0').map(a => a.trim()).filter(Boolean);
+      if (!argv.length) return null;
+      let ppid = null;
+      try {
+        const stat = await fsp.readFile('/proc/' + pid + '/stat', 'utf8');
+        ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) || null;
+      } catch {}
+      return { pid, ppid, argv };
+    }));
+    for (const item of items) if (item) out.push(item);
   }
   return out;
 }
@@ -188,6 +214,10 @@ function list() {
   if (PLATFORM === 'win32') return winList();
   return [];
 }
+async function listAsync() {
+  if (PLATFORM === 'linux') return linuxListAsync();
+  return list();
+}
 function identity(pid) {
   lastIdentityProblem = '';
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
@@ -289,4 +319,4 @@ function usage(pid) {
 }
 
 function identityProblem() { return lastIdentityProblem; }
-module.exports = { reliable, list, warm, identity, identityProblem, cwd, stopTree, descendantsOf, usage, psDurationMs, splitWindowsCommandLine, parseWinList };
+module.exports = { reliable, list, listAsync, warm, identity, identityProblem, cwd, stopTree, descendantsOf, usage, psDurationMs, splitWindowsCommandLine, parseWinList };

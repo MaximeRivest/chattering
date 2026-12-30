@@ -170,6 +170,7 @@ class AgentCoordinator {
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
     this.catalogCacheByTarget = new Map(); // executionTargetKey -> connections[]
+    this.catalogCacheAtByTarget = new Map(); // executionTargetKey -> timestamp ms
     this._discoverInflight = new Map();    // `${key}:${refresh?1:0}` -> Promise<connections[]>
   }
 
@@ -232,27 +233,64 @@ class AgentCoordinator {
     return this.catalogCacheByTarget.get(key) || null;
   }
 
+  invalidateCatalog(executionTarget = null) {
+    if (executionTarget) {
+      const norm = normalizeExecutionTarget(executionTarget, { strict: false });
+      const key = executionTargetKey(norm);
+      this.catalogCacheByTarget.delete(key);
+      this.catalogCacheAtByTarget.delete(key);
+      if (key === 'local') this.catalogCache = null;
+      return;
+    }
+    this.catalogCache = null;
+    this.catalogCacheByTarget.clear();
+    this.catalogCacheAtByTarget.clear();
+  }
+
   async discover({ cwd = null, refresh = false, executionTarget = null, identity = null } = {}) {
     const norm = normalizeExecutionTarget(executionTarget, { strict: false });
     const key = executionTargetKey(norm);
-    const flightKey = `${key}:${refresh ? '1' : '0'}`;
-    if (this._discoverInflight.has(flightKey)) {
-      return this._discoverInflight.get(flightKey);
-    }
-    const activeHands = this._handsFor(norm, { identity });
-    const effectiveCwd = (norm.kind === 'remote-node' && norm.cwd) ? norm.cwd : cwd;
-    const promise = (async () => {
-      const connections = await activeHands.call('discover', [{ cwd: effectiveCwd, refresh }], 30000);
-      this.catalogCacheByTarget.set(key, connections);
-      if (key === 'local') this.catalogCache = connections;
-      return connections;
-    })().finally(() => {
-      if (this._discoverInflight.get(flightKey) === promise) {
-        this._discoverInflight.delete(flightKey);
+    const CATALOG_FRESH_MS = 60 * 1000;
+    const CATALOG_SWR_MS = 10 * 60 * 1000;
+
+    const runFetch = forceRefresh => {
+      const flightKey = `${key}:${forceRefresh ? '1' : '0'}`;
+      if (this._discoverInflight.has(flightKey)) {
+        return this._discoverInflight.get(flightKey);
       }
-    });
-    this._discoverInflight.set(flightKey, promise);
-    return promise;
+      const activeHands = this._handsFor(norm, { identity });
+      const effectiveCwd = (norm.kind === 'remote-node' && norm.cwd) ? norm.cwd : cwd;
+      const promise = (async () => {
+        const connections = await activeHands.call('discover', [{ cwd: effectiveCwd, refresh: forceRefresh }], 30000);
+        if (Array.isArray(connections) && connections.length) {
+          this.catalogCacheByTarget.set(key, connections);
+          this.catalogCacheAtByTarget.set(key, Date.now());
+          if (key === 'local') this.catalogCache = connections;
+        }
+        return connections;
+      })().finally(() => {
+        if (this._discoverInflight.get(flightKey) === promise) {
+          this._discoverInflight.delete(flightKey);
+        }
+      });
+      this._discoverInflight.set(flightKey, promise);
+      return promise;
+    };
+
+    if (!refresh) {
+      const cached = this.catalogCacheByTarget.get(key) || (key === 'local' ? this.catalogCache : null);
+      const cachedAt = this.catalogCacheAtByTarget.get(key) || 0;
+      if (Array.isArray(cached) && cached.length && cachedAt > 0) {
+        const age = Date.now() - cachedAt;
+        if (age < CATALOG_FRESH_MS) return cached;
+        if (age < CATALOG_SWR_MS) {
+          runFetch(false).catch(() => {});
+          return cached;
+        }
+      }
+    }
+
+    return runFetch(refresh);
   }
 
   _connectionFor(agentId, accountId = 'default', executionTarget = null) {

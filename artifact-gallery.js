@@ -1060,6 +1060,23 @@
       if (this.deepTimer) clearTimeout(this.deepTimer);
       if (this.thumbObs) this.thumbObs.disconnect();
       if (this._onKey) document.removeEventListener('keydown', this._onKey, true);
+      // Cancel in-flight thumbnail <img> requests when leaving Gallery so they
+      // cannot occupy HTTP/1.1 connection slots during subsequent tab switches.
+      if (this.hostEl) {
+        try {
+          this.hostEl.querySelectorAll('img').forEach(img => {
+            if (!img.complete) {
+              img.removeAttribute('src');
+              img.src = '';
+            }
+          });
+        } catch {}
+      }
+      if (thumbBatchTimer && activeControllers.size === 0) {
+        clearTimeout(thumbBatchTimer);
+        thumbBatchTimer = 0;
+        thumbBatchPending.clear();
+      }
     }
   }
 
