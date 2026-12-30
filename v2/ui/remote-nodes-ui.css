@@ -37,6 +37,94 @@
   color: var(--text);
   word-break: break-all;
 }
+
+/* Native Companion one-click download block (design/135) */
+.rn-pair-section .cdl-wrap {
+  display: grid;
+  gap: 10px;
+  margin-bottom: var(--sp-3, 12px);
+}
+.rn-pair-section .cdl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rn-dl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 6px 13px;
+  border-radius: var(--r, 6px);
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: var(--fs-meta, 12.5px);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.rn-dl-btn:hover {
+  border-color: var(--accent, var(--border-strong));
+}
+.rn-dl-btn.primary {
+  background: var(--accent-strong);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+.rn-dl-btn.sm {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: var(--fs-micro, 11.5px);
+}
+.rn-pair-section .cdl-others {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: var(--fs-micro, 11.5px);
+  color: var(--text-dim);
+}
+.rn-pair-section .cdl-others-label { font-weight: 600; }
+.rn-pair-section .cdl-os-link {
+  color: var(--accent, var(--text));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.rn-pair-section .cdl-sep { color: var(--text-dim); }
+.rn-cli-details {
+  font-size: var(--fs-meta, 12px);
+  color: var(--text-dim);
+}
+.rn-cli-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+}
+.rn-cli-details .cdl-cli-body {
+  margin-top: 8px;
+  display: grid;
+  gap: 8px;
+}
+.rn-code-copy-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: var(--r-sm, 4px);
+  background: var(--bg);
+}
+.rn-code-copy-box code {
+  flex: 1 1 200px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro, 11.5px);
+  color: var(--text);
+  word-break: break-all;
+}
 .rn-code-row { display: flex; gap: var(--sp-2, 8px); align-items: center; }
 .rn-code-row input {
   width: 170px;
@@ -175,3 +263,23 @@
 [data-theme-mode="binary"] .rn-online { font-weight: 700; }
 [data-theme-mode="binary"] .rn-paused { border-style: dashed; }
 [data-theme-mode="binary"] .rn-offline { border-style: dotted; }
+[data-theme-mode="binary"] .rn-dl-btn,
+:root[data-theme="eink"] .rn-dl-btn {
+  background: var(--bg);
+  color: var(--text);
+  border: 2px solid var(--text);
+}
+[data-theme-mode="binary"] .rn-dl-btn.primary,
+:root[data-theme="eink"] .rn-dl-btn.primary {
+  background: var(--text);
+  color: var(--bg);
+  border: 2px solid var(--text);
+}
+[data-theme-mode="binary"] .rn-pair-section .cdl-others,
+:root[data-theme="eink"] .rn-pair-section .cdl-others,
+[data-theme-mode="binary"] .rn-pair-section .cdl-os-link,
+:root[data-theme="eink"] .rn-pair-section .cdl-os-link,
+[data-theme-mode="binary"] .rn-cli-details,
+:root[data-theme="eink"] .rn-cli-details {
+  color: var(--text);
+}

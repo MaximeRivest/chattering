@@ -43,6 +43,8 @@ const { normalizeAccessLevel, NODE_MODES } = require('../v2/protocol/hands-trans
 const { runMeetingsDoctor } = require('../meeting-capture-platform.js');
 
 const DEFAULT_PORT = 17433;
+const DEFAULT_HOSTED_HUB_URL = 'https://chattering.rockfrog.ai';
+const COMPANION_SCHEME = 'chattering-companion';
 const MAX_BODY_BYTES = 64 * 1024;
 const UI_HTML_PATH = path.join(__dirname, 'ui.html');
 
@@ -149,6 +151,12 @@ function normalizeHubUrl(rawInput, { insecureWs = false } = {}) {
       code: 'INVALID_HUB_URL',
     });
   }
+  if (/^[/\\]/.test(raw)) {
+    throw Object.assign(new Error('Hub URL must start with https:// (or http:// for localhost).'), {
+      status: 400,
+      code: 'INVALID_HUB_URL',
+    });
+  }
   let candidate = raw;
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
     // Reject non-URL schemes without slashes (e.g. javascript:alert(1), data:..., mailto:...)
@@ -192,7 +200,12 @@ function normalizeHubUrl(rawInput, { insecureWs = false } = {}) {
       code: 'BLOCKED_HOST',
     });
   }
-  assertSecureHubUrl(parsed.origin, { insecureWs });
+  try {
+    assertSecureHubUrl(parsed.origin, { insecureWs });
+  } catch (err) {
+    if (err && typeof err === 'object' && !err.status) err.status = 400;
+    throw err;
+  }
   const stripped = (parsed.pathname && parsed.pathname !== '/') || Boolean(parsed.search) || Boolean(parsed.hash);
   return {
     origin: parsed.origin,
@@ -201,6 +214,288 @@ function normalizeHubUrl(rawInput, { insecureWs = false } = {}) {
     isLoopback: isLoopbackHost(parsed.hostname),
     strippedInviteOrPath: stripped,
   };
+}
+
+// ============================================================================
+// Deep-Link Parsing (`chattering-companion://connect?hub=...`) & Defaults
+// ============================================================================
+
+/**
+ * Parses and strictly validates a `chattering-companion://` deep-link URI.
+ * Security invariant: deep links NEVER trigger pairing or auto-approve;
+ * they ONLY extract a strictly validated Hub origin to pre-fill the local UI.
+ */
+function parseCompanionDeepLink(rawUrl, { insecureWs = false } = {}) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw Object.assign(new Error('Invalid chattering-companion:// link.'), {
+      status: 400,
+      code: 'INVALID_DEEP_LINK',
+    });
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw Object.assign(new Error(`Malformed chattering-companion:// link: "${raw}"`), {
+      status: 400,
+      code: 'INVALID_DEEP_LINK',
+    });
+  }
+  if (parsed.protocol.toLowerCase() !== `${COMPANION_SCHEME}:`) {
+    throw Object.assign(new Error(`Expected ${COMPANION_SCHEME}:// link.`), {
+      status: 400,
+      code: 'INVALID_DEEP_LINK',
+    });
+  }
+  if (parsed.username || parsed.password) {
+    throw Object.assign(new Error('Deep link must not contain embedded credentials.'), {
+      status: 400,
+      code: 'INVALID_DEEP_LINK',
+    });
+  }
+  const pathAction = parsed.pathname.replace(/^\/+/, '').split('/')[0] || '';
+  const action = (parsed.hostname || pathAction || 'open').toLowerCase();
+  if (action !== 'connect' && action !== 'open') {
+    throw Object.assign(new Error(`Unsupported companion link action "${action}".`), {
+      status: 400,
+      code: 'INVALID_DEEP_LINK',
+    });
+  }
+
+  const rawHub = parsed.searchParams.get('hub');
+  if (rawHub === null || rawHub === '') {
+    return {
+      action,
+      hubOrigin: '',
+      hubProvided: false,
+      strippedInviteOrPath: false,
+      rawDeepLink: raw,
+    };
+  }
+
+  // Strictly validate through normalizeHubUrl (blocks javascript:, http://evil.com,
+  // embedded credentials, cloud metadata IPs, protocol-relative paths, etc.)
+  const hub = normalizeHubUrl(rawHub, { insecureWs });
+  return {
+    action,
+    hubOrigin: hub.origin,
+    hubProvided: true,
+    strippedInviteOrPath: hub.strippedInviteOrPath,
+    rawDeepLink: raw,
+  };
+}
+
+/**
+ * Loads optional `companion-defaults.json` placed beside the packaged binary or
+ * bundle root (defaulting to `https://chattering.rockfrog.ai` when unpaired).
+ * Self-hosted IT deployments can pre-seed `{"hubUrl":"https://chattering.acme.com"}`.
+ */
+function readCompanionDefaults({
+  defaultsPath = '',
+  execDir = path.dirname(process.execPath),
+  appRoot = path.resolve(__dirname, '..'),
+  env = process.env,
+} = {}) {
+  const candidates = [];
+  if (defaultsPath) candidates.push(path.resolve(String(defaultsPath)));
+  if (env && env.CHATTERING_COMPANION_DEFAULTS) {
+    candidates.push(path.resolve(String(env.CHATTERING_COMPANION_DEFAULTS)));
+  }
+  if (execDir) candidates.push(path.join(execDir, 'companion-defaults.json'));
+  if (appRoot) candidates.push(path.join(appRoot, 'companion-defaults.json'));
+  candidates.push(path.join(__dirname, 'companion-defaults.json'));
+
+  const seen = new Set();
+  for (const filePath of candidates) {
+    if (!filePath || seen.has(filePath)) continue;
+    seen.add(filePath);
+    let parsed = null;
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object') continue;
+    let hubUrl = DEFAULT_HOSTED_HUB_URL;
+    if (typeof parsed.hubUrl === 'string' && parsed.hubUrl.trim()) {
+      try {
+        hubUrl = normalizeHubUrl(parsed.hubUrl).origin;
+      } catch {
+        hubUrl = DEFAULT_HOSTED_HUB_URL;
+      }
+    }
+    const openBrowser = parsed.openBrowser !== undefined ? Boolean(parsed.openBrowser) : true;
+    return {
+      hubUrl,
+      openBrowser,
+      source: 'file',
+      filePath,
+    };
+  }
+
+  return {
+    hubUrl: DEFAULT_HOSTED_HUB_URL,
+    openBrowser: true,
+    source: 'builtin',
+    filePath: null,
+  };
+}
+
+// ============================================================================
+// Single-Instance Lock & Live Loopback Focus Hand-Off (design/135)
+// ============================================================================
+
+function defaultLockPath(configPath = defaultConfigPath()) {
+  const dir = path.dirname(path.resolve(String(configPath || defaultConfigPath())));
+  return path.join(dir, 'companion-instance.json');
+}
+
+function isProcessAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function readInstanceLock(lockPath) {
+  if (!lockPath) return null;
+  try {
+    if (!fs.existsSync(lockPath)) return null;
+    const data = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (!data || typeof data !== 'object') return null;
+    const pid = Number(data.pid);
+    const port = Number(data.port);
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      return null;
+    }
+    return {
+      pid,
+      port,
+      url: `http://127.0.0.1:${port}`,
+      focusToken: typeof data.focusToken === 'string' ? data.focusToken : '',
+      configPath: typeof data.configPath === 'string' ? data.configPath : '',
+      version: typeof data.version === 'string' ? data.version : '',
+      startedAt: typeof data.startedAt === 'string' ? data.startedAt : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeInstanceLock(lockPath, info) {
+  if (!lockPath) return;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+  const tmp = `${lockPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(info, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, lockPath);
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(lockPath, 0o600); } catch {}
+  }
+}
+
+function removeInstanceLock(lockPath, expectedPid = process.pid) {
+  if (!lockPath) return false;
+  try {
+    const cur = readInstanceLock(lockPath);
+    if (cur && expectedPid != null && cur.pid !== Number(expectedPid)) return false;
+    if (fs.existsSync(lockPath)) {
+      fs.unlinkSync(lockPath);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function loopbackRequest({ port, method = 'GET', reqPath = '/api/ping', headers = {}, body = null, timeoutMs = 1500 }) {
+  return new Promise(resolve => {
+    let settled = false;
+    const done = val => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const payload = body !== null && body !== undefined ? JSON.stringify(body) : null;
+    const reqHeaders = {
+      Host: `127.0.0.1:${port}`,
+      Connection: 'close',
+      ...headers,
+    };
+    if (payload !== null) {
+      reqHeaders['Content-Type'] = 'application/json';
+      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method,
+      path: reqPath,
+      headers: reqHeaders,
+      timeout: timeoutMs,
+    }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => {
+        if (text.length < 32768) text += chunk;
+      });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        done({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json, text });
+      });
+    });
+    req.on('timeout', () => {
+      try { req.destroy(); } catch {}
+      done({ ok: false, status: 0, json: null, text: '' });
+    });
+    req.on('error', () => done({ ok: false, status: 0, json: null, text: '' }));
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function probeRunningInstance(lockPath, { timeoutMs = 1500 } = {}) {
+  const lock = readInstanceLock(lockPath);
+  if (!lock) return null;
+  if (!isProcessAlive(lock.pid)) {
+    removeInstanceLock(lockPath, lock.pid);
+    return null;
+  }
+  const ping = await loopbackRequest({ port: lock.port, method: 'GET', reqPath: '/api/ping', timeoutMs });
+  if (
+    ping.ok
+    && ping.json
+    && ping.json.ok === true
+    && ping.json.app === 'chattering-companion'
+    && Number(ping.json.pid) === lock.pid
+    && Number(ping.json.port) === lock.port
+  ) {
+    return {
+      running: true,
+      ...lock,
+    };
+  }
+  removeInstanceLock(lockPath, lock.pid);
+  return null;
+}
+
+async function notifyRunningInstance(instance, { hubUrl = '', timeoutMs = 1500 } = {}) {
+  if (!instance || !instance.port || !instance.focusToken) {
+    return { ok: false, status: 0, json: null };
+  }
+  return loopbackRequest({
+    port: instance.port,
+    method: 'POST',
+    reqPath: '/api/focus',
+    headers: { 'X-Companion-Focus-Token': instance.focusToken },
+    body: hubUrl ? { hubUrl } : {},
+    timeoutMs,
+  });
 }
 
 // ============================================================================
@@ -542,7 +837,11 @@ function sendJson(res, status, payload) {
 function createDesktopCompanion({
   port = 0,
   initialHubUrl = '',
+  defaultHubUrl = DEFAULT_HOSTED_HUB_URL,
+  prefillSource: initialPrefillSource = '',
   configPath = defaultConfigPath(),
+  lockPath = null,
+  focusToken: suppliedFocusToken = '',
   controlSocketPath = null,
   workerPath = undefined,
   workerEnv = process.env,
@@ -559,9 +858,13 @@ function createDesktopCompanion({
   log = () => {},
 } = {}) {
   const csrfToken = crypto.randomBytes(24).toString('base64url');
+  const focusToken = String(suppliedFocusToken || '').trim() || crypto.randomBytes(24).toString('base64url');
   const defaultProjectsDir = path.join(homeDir, 'Projects');
 
   let actualPort = Number(port) || 0;
+  let prefillHubUrl = String(initialHubUrl || '').trim() || String(defaultHubUrl || DEFAULT_HOSTED_HUB_URL);
+  let prefillSource = initialPrefillSource || (initialHubUrl ? 'cli' : 'defaults');
+  let focusSeq = 0;
   let agent = null;
   let agentState = {
     running: false,
@@ -645,7 +948,10 @@ function createDesktopCompanion({
       homeDir,
       defaultProjectsDir,
       defaultProjectsExists: (() => { try { return fs.existsSync(defaultProjectsDir); } catch { return false; } })(),
-      initialHubUrl: String(initialHubUrl || ''),
+      initialHubUrl: String(prefillHubUrl || ''),
+      defaultHubUrl: String(defaultHubUrl || DEFAULT_HOSTED_HUB_URL),
+      prefillSource,
+      focusSeq,
       configPath,
       port: actualPort,
       paired: Boolean(cfg && cfg.hubUrl && cfg.token),
@@ -951,6 +1257,40 @@ function createDesktopCompanion({
       if (req.headers.origin && !isAllowedLoopbackOrigin(req.headers.origin)) {
         return sendJson(res, 403, { error: 'Cross-origin requests to Desktop Companion are refused.' });
       }
+
+      // Single-instance loopback liveness probe & local-user-only focus IPC (design/135)
+      if (method === 'GET' && pathname === '/api/ping') {
+        return sendJson(res, 200, {
+          ok: true,
+          app: 'chattering-companion',
+          version: COMPANION_VERSION,
+          pid: process.pid,
+          port: actualPort,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/focus') {
+        const suppliedFocus = req.headers['x-companion-focus-token'];
+        if (!safeEqual(suppliedFocus, focusToken)) {
+          return sendJson(res, 403, { error: 'Missing or invalid companion focus token.' });
+        }
+        const body = await readJsonBody(req);
+        if (body && typeof body.hubUrl === 'string' && body.hubUrl.trim()) {
+          // Strict validation only: NEVER auto-pairs or auto-approves!
+          const validated = normalizeHubUrl(body.hubUrl, { insecureWs: Boolean(body.insecureWs) });
+          prefillHubUrl = validated.origin;
+          prefillSource = 'deep-link';
+        }
+        focusSeq += 1;
+        return sendJson(res, 200, {
+          ok: true,
+          port: actualPort,
+          url: `http://127.0.0.1:${actualPort}`,
+          initialHubUrl: prefillHubUrl,
+          focusSeq,
+        });
+      }
+
       if (method !== 'GET' && method !== 'HEAD') {
         const supplied = req.headers['x-companion-token'];
         if (!safeEqual(supplied, csrfToken)) {
@@ -1106,6 +1446,19 @@ function createDesktopCompanion({
       });
     });
 
+    // Write single-instance lock (0600) so subsequent launches reuse this daemon.
+    if (lockPath) {
+      writeInstanceLock(lockPath, {
+        pid: process.pid,
+        port: actualPort,
+        url: `http://127.0.0.1:${actualPort}`,
+        focusToken,
+        configPath,
+        version: COMPANION_VERSION,
+        startedAt: new Date().toISOString(),
+      });
+    }
+
     // If this laptop is already paired, auto-connect cleanly in the background.
     if (autoStartAgent) {
       const saved = readNodeConfig(configPath);
@@ -1118,6 +1471,8 @@ function createDesktopCompanion({
       port: actualPort,
       url: `http://127.0.0.1:${actualPort}`,
       csrfToken,
+      focusToken,
+      lockPath: lockPath || null,
     };
   }
 
@@ -1125,6 +1480,9 @@ function createDesktopCompanion({
     closing = true;
     cancelPairing();
     await stopAgent();
+    if (lockPath) {
+      removeInstanceLock(lockPath, process.pid);
+    }
     if (typeof server.closeAllConnections === 'function') {
       try { server.closeAllConnections(); } catch {}
     }
@@ -1138,6 +1496,8 @@ function createDesktopCompanion({
     get port() { return actualPort; },
     get url() { return actualPort ? `http://127.0.0.1:${actualPort}` : ''; },
     get csrfToken() { return csrfToken; },
+    get focusToken() { return focusToken; },
+    get lockPath() { return lockPath; },
     getStatus: buildStatus,
     get agent() { return agent; },
   };
@@ -1148,43 +1508,68 @@ function createDesktopCompanion({
 // ============================================================================
 
 function printHelp() {
-  console.log(`chattering companion — Zero-CLI Desktop Companion (design/133)
+  console.log(`chattering companion — Zero-CLI Desktop Companion (design/133, design/135)
 
 Opens a local loopback web UI (http://127.0.0.1:${DEFAULT_PORT}) so you can pair
 your laptop with a Chattering Hub, pick allowed local folders, toggle Pause/Resume,
 check bot-free meeting capture readiness, and enable Start on Login — no CLI flags needed.
 
 Usage:
-  chattering companion [options]
+  chattering companion [options] [chattering-companion://connect?hub=<url>]
   node companion/desktop-companion.js [options]
 
 Options:
-  --hub <url>          Pre-fill the Hub URL in the local setup UI
-  --port <port>        Local loopback port (default: ${DEFAULT_PORT}; falls back to free port if busy)
-  --config <path>      Path to remote-node.json credentials file
-  --socket <path>      Path to local Remote Hands control socket
-  --no-browser         Do not auto-open the companion UI in your browser
-  --headless           Alias for --no-browser (used by Start on Login services)
-  --help, -h           Show this help message
+  --hub <url>             Pre-fill the Hub URL in the local setup UI (validated HTTPS)
+  --deep-link <uri>       Handle a chattering-companion://connect?hub=<url> URI
+  --port <port>           Local loopback port (default: ${DEFAULT_PORT}; falls back to free port if busy)
+  --config <path>         Path to remote-node.json credentials file
+  --socket <path>         Path to local Remote Hands control socket
+  --defaults <path>       Path to companion-defaults.json (default Hub URL when unpaired)
+  --lock <path>           Path to single-instance lock file
+  --open                  Open the companion UI in your default browser (default)
+  --no-browser            Do not auto-open the companion UI in your browser
+  --headless              Alias for --no-browser (used by Start on Login services)
+  --no-single-instance    Do not check or hand off to an already-running companion
+  --help, -h              Show this help message
 `);
 }
 
-function parseCompanionArgs(argv) {
+function parseCompanionLaunchArgs(argv, { strictHub = true, insecureWs = false } = {}) {
+  const args = Array.isArray(argv) ? argv : [];
   const opts = {
     hub: '',
+    hubSource: '',
+    deepLink: null,
     port: null,
     config: '',
     socket: '',
+    defaultsPath: '',
+    lockPath: '',
+    openBrowser: true,
     noBrowser: false,
+    browserFlagSet: false,
+    singleInstance: true,
     help: false,
   };
-  const valued = new Set(['hub', 'port', 'config', 'socket']);
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
+  const valued = new Set(['hub', 'deep-link', 'port', 'config', 'socket', 'defaults', 'lock']);
+  let rawHub = '';
+  let rawHubSource = '';
+  let rawDeepLink = '';
+
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i] ?? '');
+    if (!a) continue;
     if (a === '-h' || a === '--help') { opts.help = true; continue; }
-    if (a === '--no-browser' || a === '--headless') { opts.noBrowser = true; continue; }
+    if (a === '--open') { opts.openBrowser = true; opts.noBrowser = false; opts.browserFlagSet = true; continue; }
+    if (a === '--no-browser' || a === '--headless') { opts.openBrowser = false; opts.noBrowser = true; opts.browserFlagSet = true; continue; }
+    if (a === '--no-single-instance') { opts.singleInstance = false; continue; }
     if (!a.startsWith('--')) {
-      if (!opts.hub && /^https?:\/\//i.test(a)) opts.hub = a;
+      if (/^chattering-companion:/i.test(a)) {
+        rawDeepLink = a;
+      } else if (!rawHub) {
+        rawHub = a;
+        rawHubSource = 'positional';
+      }
       continue;
     }
     const eq = a.indexOf('=');
@@ -1192,28 +1577,92 @@ function parseCompanionArgs(argv) {
     let val = eq > 0 ? a.slice(eq + 1) : undefined;
     if (valued.has(key)) {
       if (val === undefined) {
-        if (i + 1 >= argv.length) throw new Error(`Option --${key} requires a value.`);
-        val = argv[++i];
+        if (i + 1 >= args.length) throw new Error(`Option --${key} requires a value.`);
+        val = String(args[++i] ?? '');
       }
       if (key === 'port') opts.port = Number(val);
+      else if (key === 'hub') { rawHub = val; rawHubSource = 'flag'; }
+      else if (key === 'deep-link') rawDeepLink = val;
+      else if (key === 'defaults') opts.defaultsPath = val;
+      else if (key === 'lock') opts.lockPath = val;
       else opts[key] = val;
     }
   }
+
+  if (rawDeepLink) {
+    const parsedLink = parseCompanionDeepLink(rawDeepLink, { insecureWs });
+    opts.deepLink = parsedLink;
+    if (parsedLink.hubProvided) {
+      opts.hub = parsedLink.hubOrigin;
+      opts.hubSource = 'deep-link';
+    }
+  }
+
+  if (rawHub && !opts.hub) {
+    if (strictHub) {
+      opts.hub = normalizeHubUrl(rawHub, { insecureWs }).origin;
+    } else {
+      try { opts.hub = normalizeHubUrl(rawHub, { insecureWs }).origin; }
+      catch { opts.hub = rawHub; }
+    }
+    opts.hubSource = rawHubSource || 'flag';
+  }
+
   return opts;
 }
 
-async function runCli(argv = process.argv.slice(2)) {
-  const opts = parseCompanionArgs(argv);
+function parseCompanionArgs(argv, options) {
+  return parseCompanionLaunchArgs(argv, options);
+}
+
+async function runCli(argv = process.argv.slice(2), deps = {}) {
+  const env = deps.env || process.env;
+  const openBrowserFn = deps.openBrowserFn || openInBrowser;
+  const logFn = deps.log || ((...a) => console.error('[companion]', ...a));
+  const outLog = deps.outLog || ((...a) => console.log(...a));
+  const stayAlive = deps.stayAlive !== undefined ? Boolean(deps.stayAlive) : true;
+
+  const opts = parseCompanionLaunchArgs(argv, { strictHub: true });
   if (opts.help) {
     printHelp();
     return 0;
   }
 
-  let initialHub = '';
-  if (opts.hub) {
-    try { initialHub = normalizeHubUrl(opts.hub).origin; }
-    catch { initialHub = opts.hub; }
+  const defaults = readCompanionDefaults({
+    defaultsPath: opts.defaultsPath || deps.defaultsPath || '',
+    execDir: deps.execDir !== undefined ? deps.execDir : path.dirname(process.execPath),
+    appRoot: deps.appRoot !== undefined ? deps.appRoot : path.resolve(__dirname, '..'),
+    env,
+  });
+
+  const configPath = opts.config || deps.configPath || defaultConfigPath();
+  const lockPath = opts.singleInstance
+    ? (opts.lockPath || deps.lockPath || defaultLockPath(configPath))
+    : null;
+
+  const envNoBrowser = env && (env.CHATTERING_NO_BROWSER === '1' || env.CHATTERING_NO_BROWSER === 'true');
+  const shouldOpenBrowser = opts.browserFlagSet
+    ? opts.openBrowser
+    : (!envNoBrowser && defaults.openBrowser !== false);
+
+  // Single-instance check: if an instance is already alive for this config,
+  // hand off any validated deep-link Hub URL and bring the existing UI up.
+  if (opts.singleInstance && lockPath) {
+    const existing = await probeRunningInstance(lockPath);
+    if (existing) {
+      if (opts.hub) {
+        await notifyRunningInstance(existing, { hubUrl: opts.hub });
+      }
+      if (shouldOpenBrowser) {
+        openBrowserFn(existing.url);
+      }
+      outLog(`Chattering Desktop Companion is already running at ${existing.url}`);
+      return { reused: true, port: existing.port, url: existing.url, pid: existing.pid };
+    }
   }
+
+  const initialHub = opts.hub || defaults.hubUrl || DEFAULT_HOSTED_HUB_URL;
+  const prefillSource = opts.hub ? (opts.hubSource || 'cli') : defaults.source;
 
   const explicitPort = Number.isInteger(opts.port) && opts.port >= 0;
   const requestedPort = explicitPort ? opts.port : DEFAULT_PORT;
@@ -1221,9 +1670,14 @@ async function runCli(argv = process.argv.slice(2)) {
   const createOpts = {
     port: requestedPort,
     initialHubUrl: initialHub,
-    configPath: opts.config || defaultConfigPath(),
-    controlSocketPath: opts.socket || defaultControlSocketPath(),
-    log: (...a) => console.error('[companion]', ...a),
+    defaultHubUrl: defaults.hubUrl || DEFAULT_HOSTED_HUB_URL,
+    prefillSource,
+    configPath,
+    lockPath,
+    controlSocketPath: opts.socket || deps.controlSocketPath || defaultControlSocketPath(),
+    openBrowserFn,
+    autoStartAgent: deps.autoStartAgent !== undefined ? deps.autoStartAgent : true,
+    log: logFn,
   };
 
   let companion = createDesktopCompanion(createOpts);
@@ -1232,6 +1686,16 @@ async function runCli(argv = process.argv.slice(2)) {
     info = await companion.start();
   } catch (err) {
     if (err && err.code === 'EADDRINUSE' && !explicitPort) {
+      // Re-check single-instance lock in case two launches raced on DEFAULT_PORT.
+      if (opts.singleInstance && lockPath) {
+        const raced = await probeRunningInstance(lockPath);
+        if (raced) {
+          if (opts.hub) await notifyRunningInstance(raced, { hubUrl: opts.hub });
+          if (shouldOpenBrowser) openBrowserFn(raced.url);
+          outLog(`Chattering Desktop Companion is already running at ${raced.url}`);
+          return { reused: true, port: raced.port, url: raced.url, pid: raced.pid };
+        }
+      }
       companion = createDesktopCompanion({ ...createOpts, port: 0 });
       info = await companion.start();
     } else {
@@ -1239,16 +1703,20 @@ async function runCli(argv = process.argv.slice(2)) {
     }
   }
 
-  console.log(`\nChattering Desktop Companion running at ${info.url}`);
-  console.log(`  Loopback-only (127.0.0.1) · Config: ${createOpts.configPath}`);
-  if (!opts.noBrowser) {
-    if (openInBrowser(info.url)) {
-      console.log('  Opening setup UI in your browser…');
+  outLog(`\nChattering Desktop Companion running at ${info.url}`);
+  outLog(`  Loopback-only (127.0.0.1) · Config: ${createOpts.configPath}`);
+  if (shouldOpenBrowser) {
+    if (openBrowserFn(info.url)) {
+      outLog('  Opening setup UI in your browser…');
     } else {
-      console.log(`  Open ${info.url} in your browser to continue.`);
+      outLog(`  Open ${info.url} in your browser to continue.`);
     }
   }
-  console.log('  Press Ctrl+C to stop.\n');
+  outLog('  Press Ctrl+C to stop.\n');
+
+  if (!stayAlive) {
+    return { reused: false, port: info.port, url: info.url, companion };
+  }
 
   const shutdown = async () => {
     await companion.close();
@@ -1263,15 +1731,29 @@ async function runCli(argv = process.argv.slice(2)) {
 
 if (require.main === module) {
   runCli().then(
-    code => { if (typeof code === 'number' && code !== 0) process.exit(code); },
+    res => {
+      if (typeof res === 'number' && res !== 0) process.exit(res);
+      if (res && res.reused) process.exit(0);
+    },
     err => { console.error('chattering-companion:', err && err.message ? err.message : err); process.exit(1); }
   );
 }
 
 module.exports = {
   DEFAULT_PORT,
+  DEFAULT_HOSTED_HUB_URL,
+  COMPANION_SCHEME,
   COMPANION_VERSION,
   normalizeHubUrl,
+  parseCompanionDeepLink,
+  readCompanionDefaults,
+  defaultLockPath,
+  isProcessAlive,
+  readInstanceLock,
+  writeInstanceLock,
+  removeInstanceLock,
+  probeRunningInstance,
+  notifyRunningInstance,
   normalizeFolderList,
   expandHomePath,
   maskTokenHint,
@@ -1281,6 +1763,7 @@ module.exports = {
   removeAutostart,
   browseLocalFolders,
   createDesktopCompanion,
+  parseCompanionLaunchArgs,
   parseCompanionArgs,
   runCli,
 };

@@ -1,0 +1,214 @@
+# Build and publish zero-terminal Chattering Companion native installers
+# for macOS (arm64 + x64 .dmg), Windows (x64 .exe), and Linux (x64 + arm64 .tar.gz).
+#
+# Triggers:
+#   - Push tag `companion-v*` -> builds all targets, smoke-tests each staged bundle,
+#     publishes the immutable `companion-v*` release AND refreshes the rolling
+#     `companion-latest` release (`--latest=false` so main Chattering `v*` releases
+#     remain GitHub's primary `releases/latest`).
+#   - Manual `workflow_dispatch` -> builds & uploads workflow artifacts (set
+#     `publish_release: true` to refresh `companion-latest` manually).
+name: companion-release
+
+on:
+  push:
+    tags: ['companion-v*']
+  workflow_dispatch:
+    inputs:
+      default_hub:
+        description: Default Hub URL written into companion-defaults.json
+        type: string
+        default: 'https://chattering.rockfrog.ai'
+      publish_release:
+        description: Also publish artifacts to the rolling companion-latest GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: companion · ${{ matrix.os_label }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            os_label: macOS Apple Silicon
+            target: macos
+            arch: arm64
+          - runner: macos-15-intel
+            os_label: macOS Intel
+            target: macos
+            arch: x64
+          - runner: windows-latest
+            os_label: Windows
+            target: win
+            arch: x64
+          - runner: ubuntu-latest
+            os_label: Linux
+            target: linux
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            os_label: Linux ARM64
+            target: linux
+            arch: arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+
+      - name: Install Inno Setup 6 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) { choco install innosetup -y --no-progress }
+
+      - name: Build native Chattering Companion installer
+        id: build
+        env:
+          CHATTERING_COMPANION_DEFAULT_HUB: ${{ inputs.default_hub || 'https://chattering.rockfrog.ai' }}
+        run: |
+          node scripts/build-companion.js --target "${{ matrix.target }}" --arch "${{ matrix.arch }}"
+          echo "artifact=$(node -p "require('./dist/companion-build-result.json').artifact")" >> "$GITHUB_OUTPUT"
+          echo "stageDir=$(node -p "require('./dist/companion-build-result.json').stageDir")" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test staged companion bundle (zero missing requires + defaults + single-instance)
+        run: |
+          node -e '
+            const assert = require("node:assert/strict");
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const res = require("./dist/companion-build-result.json");
+            const stage = res.stageDir;
+            const bundledNode = process.platform === "win32"
+              ? path.join(stage, "runtime", "node", "node.exe")
+              : path.join(stage, "runtime", "node", "bin", "node");
+            assert.ok(fs.existsSync(bundledNode), "bundled Node runtime missing: " + bundledNode);
+            assert.ok(fs.existsSync(path.join(stage, "companion-defaults.json")), "companion-defaults.json missing");
+            assert.equal(fs.existsSync(path.join(stage, "server.js")), false, "server.js must not be bundled");
+            const comp = require(path.join(stage, "companion", "desktop-companion.js"));
+            const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "comp-ci-smoke-"));
+            (async () => {
+              const cfg = path.join(tmp, "remote-node.json");
+              const lock = path.join(tmp, "companion-instance.json");
+              const defaults = comp.readCompanionDefaults({ defaultsPath: path.join(stage, "companion-defaults.json") });
+              assert.equal(defaults.hubUrl, res.defaultHubUrl);
+              const srv = comp.createDesktopCompanion({
+                port: 0,
+                initialHubUrl: defaults.hubUrl,
+                configPath: cfg,
+                lockPath: lock,
+                autoStartAgent: false,
+              });
+              const info = await srv.start();
+              try {
+                const st = await (await fetch(info.url + "/api/status")).json();
+                assert.equal(st.ok, true);
+                assert.equal(st.initialHubUrl, res.defaultHubUrl);
+                const probe = await comp.probeRunningInstance(lock);
+                assert.ok(probe && probe.port === info.port, "single-instance lock probe failed");
+              } finally {
+                await srv.close();
+                fs.rmSync(tmp, { recursive: true, force: true });
+              }
+              console.log("Companion CI smoke passed:", res.assetName, res.bytes, "bytes");
+            })().catch(err => { console.error(err); process.exit(1); });
+          '
+
+      - name: Upload companion artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: companion-${{ matrix.target }}-${{ matrix.arch }}
+          path: |
+            dist/Chattering-Companion-*.dmg
+            dist/Chattering-Companion-*.exe
+            dist/Chattering-Companion-*.tar.gz
+            dist/Chattering-Companion-*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/companion-v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          pattern: companion-*
+          merge-multiple: true
+
+      - name: Verify deterministic asset names and generate SHA256SUMS
+        run: |
+          cd out
+          for f in \
+            Chattering-Companion-mac-arm64.dmg \
+            Chattering-Companion-mac-x64.dmg \
+            Chattering-Companion-win-x64.exe \
+            Chattering-Companion-linux-x64.tar.gz \
+            Chattering-Companion-linux-arm64.tar.gz; do
+            test -f "$f" || { echo "Missing expected asset: $f" >&2; exit 1; }
+          done
+          cat *.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish versioned companion release (tag push)
+        if: startsWith(github.ref, 'refs/tags/companion-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Zero-terminal native desktop installers for Chattering Companion (${GITHUB_REF_NAME}). Double-click to connect your laptop to https://chattering.rockfrog.ai or any self-hosted Chattering Hub."
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber \
+              out/Chattering-Companion-*.dmg \
+              out/Chattering-Companion-*.exe \
+              out/Chattering-Companion-*.tar.gz \
+              out/Chattering-Companion-*.sha256 \
+              out/SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Chattering Companion ${GITHUB_REF_NAME#companion-v}" \
+              --notes "$NOTES" \
+              --latest=false \
+              out/Chattering-Companion-*.dmg \
+              out/Chattering-Companion-*.exe \
+              out/Chattering-Companion-*.tar.gz \
+              out/Chattering-Companion-*.sha256 \
+              out/SHA256SUMS
+          fi
+
+      - name: Refresh rolling companion-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          NOTES="Latest zero-terminal native installers for Chattering Companion (v${VERSION}). Deterministic download URLs used by chattering.rockfrog.ai and Settings -> Compute Nodes."
+          git tag -f companion-latest HEAD
+          git push -f origin companion-latest
+          if gh release view companion-latest >/dev/null 2>&1; then
+            gh release edit companion-latest --title "Chattering Companion (Latest · v${VERSION})" --notes "$NOTES" --latest=false
+            gh release upload companion-latest --clobber \
+              out/Chattering-Companion-*.dmg \
+              out/Chattering-Companion-*.exe \
+              out/Chattering-Companion-*.tar.gz \
+              out/Chattering-Companion-*.sha256 \
+              out/SHA256SUMS
+          else
+            gh release create companion-latest \
+              --title "Chattering Companion (Latest · v${VERSION})" \
+              --notes "$NOTES" \
+              --latest=false \
+              out/Chattering-Companion-*.dmg \
+              out/Chattering-Companion-*.exe \
+              out/Chattering-Companion-*.tar.gz \
+              out/Chattering-Companion-*.sha256 \
+              out/SHA256SUMS
+          fi

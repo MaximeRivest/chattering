@@ -448,6 +448,51 @@
   font-size: 11px;
 }
 
+/* Native Companion one-click download block (design/135) */
+.hh-bridge-card .cdl-wrap {
+  display: grid;
+  gap: 8px;
+}
+.hh-bridge-card .cdl-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.hh-bridge-card .cdl-others {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.hh-bridge-card .cdl-others-label {
+  font-weight: 600;
+}
+.hh-bridge-card .cdl-os-link {
+  color: var(--accent, var(--text));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.hh-bridge-card .cdl-sep {
+  color: var(--text-dim);
+}
+.hh-cli-details {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.hh-cli-details summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+}
+.hh-cli-details .cdl-cli-body {
+  margin-top: 6px;
+  display: grid;
+  gap: 6px;
+}
+
 .hh-hub-list {
   display: grid;
   gap: 6px;
@@ -556,4 +601,13 @@
 :root[data-theme-mode="binary"] .hh-qr-box {
   background: #ffffff;
   border: 2px solid #000000;
+}
+
+:root[data-theme="eink"] .hh-bridge-card .cdl-others,
+:root[data-theme-mode="binary"] .hh-bridge-card .cdl-others,
+:root[data-theme="eink"] .hh-bridge-card .cdl-os-link,
+:root[data-theme-mode="binary"] .hh-bridge-card .cdl-os-link,
+:root[data-theme="eink"] .hh-cli-details,
+:root[data-theme-mode="binary"] .hh-cli-details {
+  color: var(--text);
 }
