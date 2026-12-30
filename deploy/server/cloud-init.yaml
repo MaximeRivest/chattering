@@ -23,6 +23,10 @@ packages:
   - sudo
   - sqlite3
   - bubblewrap
+  - podman
+  - uidmap
+  - slirp4netns
+  - fuse-overlayfs
   - ripgrep
   - ufw
   - openssl
@@ -39,6 +43,8 @@ write_files:
       CHATTERING_HUB_DIR="/var/lib/chattering"
       CHATTERING_APP_DIR="/opt/chattering"
       BACKUP_DIR="/var/backups/chattering"
+      # Set to "1" to also install optional global Claude Code & Codex CLIs (`pi` is always bundled):
+      CHATTERING_WITH_AGENT_CLIS="0"
 
   - path: /etc/systemd/system/chattering-backup.service
     permissions: "0644"
@@ -79,18 +85,24 @@ runcmd:
   - ufw --force enable
 
   # 2. Fetch Chattering repository and run the idempotent production server installer
+  #    (also configures /etc/apparmor.d/bwrap on Ubuntu 24.04+, rootless Podman,
+  #    and CHATTERING_DRAIN_GRACE_MS=3000 in /etc/chattering/env).
   - |
-    set -euo pipefail
+    set -eu
     . /etc/chattering/bootstrap.conf
     if [ ! -d "$CHATTERING_APP_DIR/.git" ]; then
       git clone --depth 1 --branch "$CHATTERING_BRANCH" "$CHATTERING_REPO" "$CHATTERING_APP_DIR"
     fi
-    bash "$CHATTERING_APP_DIR/deploy/server/install-server.sh" \
+    set -- \
       --app-dir "$CHATTERING_APP_DIR" \
       --hub-dir "$CHATTERING_HUB_DIR" \
       --domain "$CHATTERING_DOMAIN" \
       --email "$CADDY_EMAIL" \
       --with-caddy
+    if [ "${CHATTERING_WITH_AGENT_CLIS:-0}" = "1" ]; then
+      set -- "$@" --with-agent-clis
+    fi
+    bash "$CHATTERING_APP_DIR/deploy/server/install-server.sh" "$@"
 
   # 3. Enable daily verified backups
   - install -d -o root -g root -m 0700 /var/backups/chattering
