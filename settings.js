@@ -91,6 +91,9 @@ const DEFAULT_SETTINGS = {
   voiceModel: '',
   backgroundAi: { ...BACKGROUND_AI_UNDECIDED },
   welcome: { ...WELCOME_UNDONE },
+  // 60-second solo first-run wizard completion flag (design/131).
+  // False on brand-new solo installs; true once completed/dismissed or migrated from prior installs.
+  soloOnboardingDone: false,
   // Engine for web sends: 'sdk' embeds pi in-process (fast forks, full
   // extension UI); 'rpc' spawns pi child processes (isolation fallback).
   piEngine: 'sdk',
@@ -272,7 +275,10 @@ function migrateSettings(raw, { priorInstall = false } = {}) {
   if (version >= SETTINGS_VERSION) return { settings: src, migrated: false };
   // Version 3: a file at version 2 was written by a run of Chattering, and
   // an older one counts when the machine ran before. Either had its first open.
-  if (version === 2 || priorInstall) src.welcome = { doneAt: 'before-welcome' };
+  if (version === 2 || priorInstall) {
+    src.welcome = { doneAt: 'before-welcome' };
+    src.soloOnboardingDone = true;
+  }
   if (version < 2 && priorInstall) {
     // Mirror the old normalizer exactly: only `usePiDefault === true` meant
     // Pi's default, and an empty provider, model or URL meant the default.
@@ -618,6 +624,7 @@ function normalizeSettings(input) {
   const voiceModel = MODEL_NAME.test(String(src.voiceModel || '').trim()) ? String(src.voiceModel).trim() : '';
   const backgroundAi = normalizeBackgroundAi(src.backgroundAi);
   const welcome = normalizeWelcome(src.welcome);
+  const soloOnboardingDone = src.soloOnboardingDone === true;
   const semanticNs = String(src.semanticNs || DEFAULT_SETTINGS.semanticNs).trim().replace(/[^\w.-]+/g, '-') || 'default';
   const piEngine = src.piEngine === 'rpc' ? 'rpc' : 'sdk';
   const artifactNetwork = src.artifactNetwork === 'libraries' ? 'libraries' : 'open';
@@ -687,6 +694,7 @@ function normalizeSettings(input) {
     voiceModel,
     backgroundAi,
     welcome,
+    soloOnboardingDone,
     piEngine,
     artifactNetwork,
     previewBase,

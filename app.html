@@ -2967,6 +2967,8 @@ if (document.documentElement.dataset.layout === 'side' && matchMedia('(min-width
 <link rel="stylesheet" href="/team-setup.css">
 <script src="/ai-gateway-ui.js"></script>
 <script src="/welcome.js"></script>
+<link rel="stylesheet" href="/solo-onboarding.css">
+<script src="/solo-onboarding-ui.js"></script>
 <script src="/file-completion-ui.js"></script>
 <script src="/app-update-ui.js"></script>
 <script src="/harness/compose-commands.js"></script>
@@ -6573,6 +6575,7 @@ let sessionsEtag = '';
 // The fold map arrives on its own. The timeline never waits for it: the
 // first paint uses the sessions alone, and a changed map redraws once.
 let projectFoldsSig = '';
+let projectFoldsLoaded = false;
 function applyProjectFolds(folds) {
   if (!folds || !folds.map) return false;
   projectFolds = folds;
@@ -6668,9 +6671,15 @@ async function load() {
   if (!agentReadLoaded) await readReq;
   saveListedBootCache();
   // Folds: apply now if they already landed, else when they do.
-  if (foldsDone) applyProjectFolds(foldsResult);
-  else foldsReq.then(f => {
-    if (!applyProjectFolds(f)) return;
+  if (foldsDone) {
+    applyProjectFolds(foldsResult);
+    projectFoldsLoaded = true;
+    if (window.SoloOnboardingUI) SoloOnboardingUI.maybeAutoOpen();
+  } else foldsReq.then(f => {
+    const changedFolds = applyProjectFolds(f);
+    projectFoldsLoaded = true;
+    if (window.SoloOnboardingUI) SoloOnboardingUI.maybeAutoOpen();
+    if (!changedFolds) return;
     refreshFilterOptions();
     if (tab === 'conv') applyFilter();
   });
@@ -20710,6 +20719,7 @@ function paneAi() {
   return `<h2>AI accounts</h2>
     <p class="hint">Which AI Chattering talks to on this computer: a plan you already pay for, a key, or a model you run yourself. New conversations use the model chosen here; each conversation can pick another.</p>
     <div id="aiAccountsHost"></div>
+    <div id="harnessInstallerHost" class="set-group"></div>
     <div id="claudeAccountsHost" class="set-group"></div>
     <div id="agentAccountsHost" class="set-group"></div>
     <p class="hint">New here, or showing Chattering to someone? <button type="button" class="ghost" id="replayWelcome">Show the welcome again</button></p>`;
@@ -20717,6 +20727,8 @@ function paneAi() {
 function bindPaneAi(root) {
   const host = root.querySelector('#aiAccountsHost');
   if (host && window.AiConnect) { AiConnect.mount(host); AiConnect.refresh().catch(() => {}); }
+  const harnessHost = root.querySelector('#harnessInstallerHost');
+  if (harnessHost && window.SoloOnboardingUI) SoloOnboardingUI.mountHarnesses(harnessHost, { showWizardButton: true });
   const claude = root.querySelector('#claudeAccountsHost');
   if (claude && window.ClaudeAccountsUI) ClaudeAccountsUI.mount(claude);
   const agentsHost = root.querySelector('#agentAccountsHost');
@@ -21683,7 +21695,14 @@ const SETTINGS_PANE_RENDER = {
   gateway: [() => window.AiGatewayUI ? AiGatewayUI.gatewayPaneHtml() : '', root => window.AiGatewayUI && AiGatewayUI.bindGatewayPane(root)],
   'tool-creds': [() => window.AiGatewayUI ? AiGatewayUI.toolCredsPaneHtml() : '', root => window.AiGatewayUI && AiGatewayUI.bindToolCredsPane(root)],
   plans: [() => window.PlanLimits ? PlanLimits.paneHtml() : '', root => window.PlanLimits && PlanLimits.bindPane(root)],
-  agents: [() => window.LiveTerminal ? LiveTerminal.settingsHtml(settingsState && settingsState.canEditSettings !== false) : '', root => window.LiveTerminal && LiveTerminal.bindSettings(root)],
+  agents: [
+    () => `${settingsState && settingsState.canEditSettings !== false ? '<div id="harnessInstallerAgentsHost" class="set-group"></div>' : ''}${window.LiveTerminal ? LiveTerminal.settingsHtml(settingsState && settingsState.canEditSettings !== false) : ''}`,
+    root => {
+      const hh = root.querySelector('#harnessInstallerAgentsHost');
+      if (hh && window.SoloOnboardingUI) SoloOnboardingUI.mountHarnesses(hh, { showWizardButton: true });
+      if (window.LiveTerminal) LiveTerminal.bindSettings(root);
+    },
+  ],
   machines: [paneMachines, bindPaneMachines],
   people: [panePeople, bindPanePeople],
   appearance: [paneAppearance, bindPaneAppearance],
@@ -21732,6 +21751,7 @@ async function loadSettings() {
   // An install's first open: the welcome takes home once settings say so;
   // a home that waited for them (homeWelcome) paints now.
   if (window.Welcome && viewKind === 'home' && (Welcome.wanted() || document.querySelector('.home-loading'))) render();
+  if (window.SoloOnboardingUI) SoloOnboardingUI.maybeAutoOpen();
   if (window.AppUpdateUI && settingsState && settingsState.canManageUsers) AppUpdateUI.load();
   maybeAskBackgroundAi();
 }
@@ -24389,7 +24409,11 @@ live.onmessage = ev => {
     return;
   }
   if (d.type === 'program-live') { if (window.Programs) Programs.live(d); return; }
-  if (d.type === 'anywhere') { if (window.AnywhereUI) AnywhereUI.changed(); return; }
+  if (d.type === 'anywhere') {
+    if (window.AnywhereUI) AnywhereUI.changed();
+    if (window.SoloOnboardingUI) SoloOnboardingUI.onAnywhereChanged();
+    return;
+  }
   if (d.type === 'remote-nodes') { if (window.RemoteNodesUI) RemoteNodesUI.onServerEvent(d); return; }
   if (d.type === 'app-update') { if (window.AppUpdateUI) AppUpdateUI.changed(d.update); return; }
   if (d.type === 'chattering-open') {
@@ -24496,6 +24520,18 @@ live.onmessage = ev => {
     if (current && activeRel === d.key) { current.project = d.project; convHead(current); }
     if (viewKind === 'home' && tab === 'conv') render();
     else if (projectOverviewName === LOOSE_PROJECT) showLooseConversations();
+    return;
+  }
+  if (d.type === 'harnesses') {
+    if (window.SoloOnboardingUI) SoloOnboardingUI.onEvent(d);
+    if (d.status === 'done') {
+      try { localStorage.removeItem('ch2_boot_cache_v1'); } catch {}
+      if (window._v2ChatHandle && window._v2ChatHandle.store) {
+        window._v2ChatHandle.store.refreshAgents(true).catch(() => {});
+      }
+      _modelCatalogAt = 0;
+      if (window.LiveTerminal && typeof LiveTerminal.loadConfig === 'function') LiveTerminal.loadConfig().catch(() => {});
+    }
     return;
   }
   if (d.type === 'ai-accounts') {

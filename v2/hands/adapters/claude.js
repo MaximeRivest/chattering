@@ -23,7 +23,7 @@ const {
   normalizeUsage,
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
-const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
+const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir, managedHarnessBinCandidates } = require('../sandbox.js');
 const { createClaudeAccounts } = require('../../../claude-accounts.js');
 const {
   summarizeArgs,
@@ -135,6 +135,7 @@ function findClaude(env = process.env) {
   const override = env.CHATTERING_CLAUDE || process.env.CHATTERING_CLAUDE;
   if (override && fs.existsSync(override)) return override;
   return findBin('claude', env, [
+    ...managedHarnessBinCandidates('claude', env),
     path.join(homeDir(env), '.local', 'bin', 'claude'),
     '/run/current-system/sw/bin/claude',
     '/usr/local/bin/claude',

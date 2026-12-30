@@ -22,7 +22,7 @@ const {
   normalizeUsage,
 } = require('../../protocol/schema.js');
 const { renderPromptWithHistory } = require('../../protocol/handoff.js');
-const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir } = require('../sandbox.js');
+const { findBin, findBwrap, wrapCommand, cleanChildEnv, homeDir, managedHarnessBinCandidates } = require('../sandbox.js');
 const {
   resolveRealAndAlt,
   chatteringMcpScript,
@@ -82,6 +82,7 @@ function findCodex(env = process.env) {
   const override = env.CHATTERING_CODEX || process.env.CHATTERING_CODEX;
   if (override && fs.existsSync(override)) return override;
   return findBin('codex', env, [
+    ...managedHarnessBinCandidates('codex', env),
     path.join(homeDir(env), '.nix-profile', 'bin', 'codex'),
     '/run/current-system/sw/bin/codex',
     '/usr/local/bin/codex',
