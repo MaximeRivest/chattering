@@ -41,8 +41,9 @@ const ROUTES = {
   'GET /api/users': 'guest',
   'POST /api/users/*': 'guest', // a person edits their own profile; roster changes are checked in the handler
   '/api/users/avatar': 'guest',
-  // People's own computer accounts (design/105): machine administration.
+  // People's own computer accounts (design/105, design/120): machine administration.
   'GET /api/accounts': 'owner',
+  'GET /api/accounts/hub-status': 'owner',
   'POST /api/accounts/folder-move': 'owner',
   // Sharing a project's folder: the folder's owner or an administrator (checked in the handler).
   'POST /api/project/share': 'member',
@@ -739,10 +740,21 @@ function levelAllows(identity, level) {
 
 // The gate: { ok, entry, status, error }. `canSeeConversation(key, right)`
 // answers for the conversation named in the query, when the entry declares one.
-function checkRoute(identity, method, pathname, searchParams, canSeeConversation) {
+// When `unprivilegedHub` is true (design/106, design/120), the hub owns no
+// person's files and has no user desktop session: even the owner/admin tier
+// is refused desktop-only routes and any non-admin route not yet in
+// ACCOUNT_ROUTES (fail closed). Admin-tier hub routes (level === 'owner')
+// remain reachable by administrators.
+function checkRoute(identity, method, pathname, searchParams, canSeeConversation, { unprivilegedHub = false } = {}) {
   const entry = routeEntry(method, pathname) || { level: 'owner', unlisted: true };
   if (!levelAllows(identity, entry.level)) {
     return { ok: false, entry, status: 403, error: entry.level === 'owner' ? 'Only the owner of this machine can do this.' : 'This is not available to guests.' };
+  }
+  if (unprivilegedHub && ACCOUNT_DESKTOP[pathname]) {
+    return { ok: false, entry, status: 403, error: ACCOUNT_DESKTOP[pathname] };
+  }
+  if (unprivilegedHub && entry.level !== 'owner' && !accountRouteEntry(method, pathname)) {
+    return { ok: false, entry, status: 403, error: 'This route is not available under an unprivileged hub because it has not been converted to act through a person\u2019s OS account.' };
   }
   // Below the owner tier, a person on their own account reaches only the
   // routes that act for them as them (ACCOUNT_ROUTES).
@@ -891,4 +903,4 @@ function eventView(ev, can) {
   return r || null;
 }
 
-module.exports = { LEVELS, ROUTES, ACCOUNT_ROUTES, BEFORE_SIGN_IN, EVENTS, routeEntry, accountRouteEntry, levelAllows, checkRoute, eventView, isOwnerTier };
+module.exports = { LEVELS, ROUTES, ACCOUNT_ROUTES, ACCOUNT_DESKTOP, BEFORE_SIGN_IN, EVENTS, routeEntry, accountRouteEntry, levelAllows, checkRoute, eventView, isOwnerTier };

@@ -154,6 +154,7 @@ class PricingCatalog {
   }
 }
 
+// hub-own: reads mtime of hub pricing catalog files (bundled Pi data / aimo cache)
 function fileMtime(file) {
   try { return fs.statSync(file).mtimeMs; } catch { return null; }
 }
@@ -161,6 +162,7 @@ function fileMtime(file) {
 // Pi's provider price tables, from the Pi the app runs (runtime.js). The
 // pi-ai package sits inside Pi's own node_modules, or beside it when npm
 // hoisted it (the locked runtime): look in each node_modules up the tree.
+// hub-own: locates bundled Pi provider pricing JSON directory in hub runtime
 function findPiDataDir() {
   let dir;
   try { dir = require('./runtime.js').piPackageDir(); } catch { return null; }
@@ -174,6 +176,7 @@ function findPiDataDir() {
   return null;
 }
 
+// hub-own: loads static model pricing catalogs from hub Pi package and hub cache
 function loadPricingCatalog(options = {}) {
   const catalog = new PricingCatalog();
   const piDir = options.piDataDir || findPiDataDir();
@@ -192,7 +195,9 @@ function loadPricingCatalog(options = {}) {
     catalog.sources.push({ source: 'pi', updatedAt: fileMtime(piDir), path: piDir });
   }
 
-  const aimoDir = options.aimoCacheDir || path.join(os.homedir(), '.cache', 'aimo');
+  const plat = require('./platform.js');
+  const hubEnv = plat.hubModeEnv();
+  const aimoDir = options.aimoCacheDir || (hubEnv.unprivileged || hubEnv.hubDir ? path.join(plat.appDirs().cache, 'aimo') : path.join(os.homedir(), '.cache', 'aimo'));
   const liteFile = path.join(aimoDir, 'litellm_models.json');
   if (fs.existsSync(liteFile)) {
     let payload; try { payload = JSON.parse(fs.readFileSync(liteFile, 'utf8')); } catch { payload = {}; }

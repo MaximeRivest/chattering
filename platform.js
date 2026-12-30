@@ -121,17 +121,33 @@ function isAbsolutePath(p) { return typeof p === 'string' && !!p && path.isAbsol
 
 // ---- Chattering's own folders ---------------------------------------------
 
+const DEFAULT_HUB_DIR = '/var/lib/chattering';
+
+// Unprivileged hub deployment mode (design/106, design/120): the hub runs as a
+// dedicated system service account whose state lives under one hub root
+// (CHATTERING_HUB_DIR, default /var/lib/chattering when CHATTERING_UNPRIVILEGED_HUB=1),
+// completely decoupled from any person's $HOME.
+function hubModeEnv(env = process.env) {
+  const flag = String(env.CHATTERING_UNPRIVILEGED_HUB || '').trim().toLowerCase();
+  const unprivileged = flag === '1' || flag === 'true' || flag === 'yes';
+  const rawDir = String(env.CHATTERING_HUB_DIR || '').trim();
+  const hubDir = rawDir ? path.resolve(rawDir) : (unprivileged ? DEFAULT_HUB_DIR : null);
+  return { unprivileged, hubDir };
+}
+
 // Where Chattering keeps what it makes.
 //   config: settings, people, peers (small, precious)
 //   data:   reading heads, guests' homes, preview secrets (precious)
 //   cache:  indexes and derived files (rebuildable)
 //   notes:  notes and memory (the person's; visible on purpose)
-// Each folder that already exists where Chattering has always kept it
-// (~/.config, ~/.local/share, ~/.cache) stays there, on every system: an
-// update never moves anyone's files. A new install on macOS or Windows
-// uses that system's per-user application folders instead. Environment
-// overrides win over both.
+// Precedence:
+//   1. Explicit per-folder env override (CHATTERING_CONFIG_DIR, …)
+//   2. Dedicated hub state root (CHATTERING_HUB_DIR, or /var/lib/chattering
+//      when CHATTERING_UNPRIVILEGED_HUB=1) — decoupled from $HOME
+//   3. Existing per-user legacy (~/.config, ~/.local/share, ~/.cache) or
+//      native macOS/Windows folders (household mode, unchanged).
 function appDirs(env = process.env, home = os.homedir(), exists = fs.existsSync) {
+  const { hubDir } = hubModeEnv(env);
   const legacy = {
     config: path.join(home, '.config', 'chattering'),
     data: path.join(home, '.local', 'share', 'chattering'),
@@ -149,12 +165,26 @@ function appDirs(env = process.env, home = os.homedir(), exists = fs.existsSync)
   const choose = k => {
     const override = env['CHATTERING_' + k.toUpperCase() + '_DIR'];
     if (override && String(override).trim()) return String(override).trim();
+    if (hubDir) return path.join(hubDir, k);
     return exists(legacy[k]) ? legacy[k] : native[k];
   };
   return {
     config: choose('config'), data: choose('data'), cache: choose('cache'),
-    notes: (env.CHATTERING_NOTES_DIR && String(env.CHATTERING_NOTES_DIR).trim()) || path.join(home, 'notes', 'chattering'),
+    notes: (env.CHATTERING_NOTES_DIR && String(env.CHATTERING_NOTES_DIR).trim())
+      || (hubDir ? path.join(hubDir, 'notes') : path.join(home, 'notes', 'chattering')),
   };
+}
+
+// Hub-owned Pi/key-proxy credential store (design/106 #5, design/120):
+// independent of any person's ~/.pi/agent. Null in household mode unless
+// explicitly configured via CHATTERING_HUB_AGENT_DIR.
+function hubAgentDir(env = process.env, dirs = null) {
+  const explicit = String(env.CHATTERING_HUB_AGENT_DIR || '').trim();
+  if (explicit) return path.resolve(explicit);
+  const { unprivileged, hubDir } = hubModeEnv(env);
+  if (!unprivileged && !hubDir) return null;
+  const resolved = dirs || appDirs(env);
+  return path.join(resolved.config, 'pi-agent');
 }
 
 // The FunctAI call log (design/74): the folder every FunctAI, in any
@@ -165,6 +195,8 @@ const FUNCTAI_SWITCH_WORDS = new Set(['', '0', 'false', 'no', 'off', '1', 'true'
 function functaiCallsDir(env = process.env, home = os.homedir()) {
   const raw = String(env.FUNCTAI_LOG_CALLS || '').trim();
   if (!FUNCTAI_SWITCH_WORDS.has(raw.toLowerCase())) return path.resolve(raw === '~' || raw.startsWith('~/') ? home + raw.slice(1) : raw);
+  const { unprivileged, hubDir } = hubModeEnv(env);
+  if (unprivileged || hubDir) return path.join(appDirs(env, home).data, 'functai', 'calls');
   let base;
   if (IS_MAC) base = path.join(home, 'Library', 'Application Support');
   else if (IS_WIN) base = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
@@ -283,5 +315,5 @@ module.exports = {
   PLATFORM, IS_WIN, IS_MAC, IS_LINUX, IS_WSL, hostKind,
   pathKey, pathEntries, withPath, findOnPath, isExecutable,
   CASE_INSENSITIVE, isInside, comparablePath, isInsideComparable, samePath, realFolder, toPortable, fromPortable, isAbsolutePath,
-  appDirs, openCommand, functaiCallsDir,
+  appDirs, hubModeEnv, hubAgentDir, DEFAULT_HUB_DIR, openCommand, functaiCallsDir,
 };

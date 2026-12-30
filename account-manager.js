@@ -120,7 +120,7 @@ function createAccountManager(deps) {
   const {
     appDir, serviceUser, group = accountsLib.DEFAULT_GROUP, peopleDir = accountsLib.DEFAULT_PEOPLE_DIR, runtimeRoot = accountsLib.DEFAULT_RUNTIME_DIR,
     nodePath = () => process.execPath, piPackageDir, ownerExtensions = () => [], principalEnv, sharedModels, cgroupFor = async () => null,
-    log = () => {}, onChange = () => {}, exec, proxyPort = null,
+    log = () => {}, onChange = () => {}, onHostEvent = null, onHostExit = null, exec, proxyPort = null,
   } = deps;
   const states = new Map(); // person id -> state
   let published = null;
@@ -242,14 +242,20 @@ function createAccountManager(deps) {
     const have = hosts.get(user.id);
     if (have && have.walls === walls) return have.host;
     if (have) have.host.stop();
-    const host = createHost(walls, { appDir, nodePath, log });
+    const host = createHost(walls, {
+      appDir, nodePath, log,
+      onEvent: typeof onHostEvent === 'function' ? m => onHostEvent(user, walls.account.name, m) : null,
+      onExit: typeof onHostExit === 'function' ? e => onHostExit(user, walls.account.name, e) : null,
+    });
     hosts.set(user.id, { walls, host });
     return host;
   }
   function stopHost(id) { const h = hosts.get(id); if (h) { h.host.stop(); hosts.delete(id); } }
+  function stopAllHosts() { for (const id of [...hosts.keys()]) stopHost(id); }
 
   return {
-    refresh, wallsFor, publicState, ensurePublished, hostFor, stopHost,
+    refresh, wallsFor, publicState, ensurePublished, hostFor, stopHost, stopAllHosts,
+    hasRunningHost: id => !!(hosts.get(id) && hosts.get(id).host.running),
     refreshAll: users => Promise.all(users.filter(u => u.account).map(refresh)),
     stateOf: id => states.get(id) || null,
     forget: id => { states.delete(id); stopHost(id); },

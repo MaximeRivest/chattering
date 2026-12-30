@@ -166,34 +166,16 @@ denied" instead of reading someone's file: the operating system enforces
 what today is enforced by review and the gate. `ACCOUNT_ROUTES` then
 disappears; the owner tier keeps administration, not file rights.
 
-What the cutover needs, in order (none of it done yet):
+What the cutover needs, in order (implemented in [design/120-unprivileged-hub-cutover.md](120-unprivileged-hub-cutover.md), except desktop-session passthrough #6 which is deliberately refused on multi-tenant unprivileged servers and NixOS staging deployment #7–#8):
 
-1. The remaining routes above, made actor-aware.
-2. Background work by path owner (watchers, ledger, folder index) through
-   host operations.
-3. The owner's conversation sources read like a person's: Pi sessions
-   move to `/var/lib/chattering/people/maxime/sessions` (his
-   `~/.pi/agent/sessions` links there, as Lilly's does); Claude Code,
-   Codex, Muse and Antigravity transcripts read through his host (they
-   stay where those programs write them).
-4. The hub's own data moves from `~/.local/share/chattering`,
-   `~/.config/chattering`, `~/.cache/chattering` and `~/notes/chattering`
-   to `/var/lib/chattering/{data,config,cache,notes}`; agents read notes
-   through the records tools (they already may), the owner's
-   `~/notes/chattering` becomes a link for his own tools.
-5. The key proxy's keys: today it reads the owner's Pi `auth.json`. Under
-   the hub it needs its own copy kept fresh by a refresh operation run as
-   the owner (sign-ins rotate: never two holders of one refresh token).
-6. Desktop actions on the owner's screen (opening a terminal window,
-   sounds, the clipboard): through his walls with his session's
-   `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`, allowed by `chattering-as` only
-   for the person whose session it is.
-7. NixOS: `users.users.chattering` (system), the service unit as it, the
-   sudo rule from `chattering` to `%chattering-people` (maxime joins the
-   group), tmpfiles for the new folders.
-8. A staging instance as `chattering` on another port, the whole e2e
-   suite against it, then the cutover with a written rollback (the old
-   unit and data stay until the new one has run a week).
+1. **Done (design/120):** Remaining routes made actor-aware and fail-closed (`blockedActor`), including multiplayer `collab.js` + `shares.js` (`noFollow`, `lastEditor` deletion attribution, active-viewer handoff, POSIX ACL preservation).
+2. **Done (design/120):** Background work by path owner — host-pushed project file watchers (`watch.start`/`watch.stop`/`watch-change`), `watch.snapshot`, `project.walkFiles` (ledger backfill), `shares.inspect`, `folder.describe`, `agent.findNew`.
+3. **Done (design/120):** Owner conversation sources run through `PEOPLE_DIR/<account>` + `asDeclared`/`openOwned` when `CHATTERING_UNPRIVILEGED_HUB=1`; personal `$HOME` sources are not mounted.
+4. **Done (design/120):** Hub state root decoupled under `CHATTERING_HUB_DIR` (`/var/lib/chattering/{config,data,cache,notes,people,runtime}` + `config/pi-agent`), writing zero files to `$HOME`.
+5. **Done (design/120):** Key proxy reads hub-owned `HUB_AGENT_DIR` and optionally delegates rotating OAuth refresh to a single account host (`keyProxyDelegateAccount` -> `auth.proxyProviders`/`auth.proxyToken`) with short-lived tokens in memory only.
+6. **Deferred / refused in unprivileged mode:** Desktop actions on the owner's screen (`ACCOUNT_DESKTOP`, `sendGitFileFeedback`) are refused (`403`) in unprivileged-hub mode; see [design/120](120-unprivileged-hub-cutover.md) § 8.
+7. **Operator deployment (documented in design/120 § 7):** NixOS/systemd unit as `chattering`, sudoers rule to `%chattering-people`, tmpfiles, verified via `GET /api/accounts/hub-status` / `node scripts/hub-status.js`.
+8. **Operator rollout (documented in design/120 § 7):** Staging instance on another port, E2E suite against it, reversible cutover with rollback plan.
 
 Each step keeps the household mode working; the last switch is one
-deployment setting, reversible.
+deployment setting (`CHATTERING_UNPRIVILEGED_HUB=1`), reversible.

@@ -41,14 +41,33 @@ const EXTENSION_RESOLVERS = {
   },
 };
 const extensionProviders = new Map(); // id -> { baseUrl, api, getKey }
+const delegatedBase = new Map(); // provider id -> { baseUrl, api }
+const UNPRIVILEGED_HUB = process.env.CHATTERING_UNPRIVILEGED_HUB === '1';
+let parentSeq = 0;
+const parentWaiting = new Map();
+function askParent(msg, timeoutMs = 15000) {
+  if (!process.connected) return Promise.resolve(null);
+  const id = ++parentSeq;
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { parentWaiting.delete(id); resolve(null); }, timeoutMs);
+    timer.unref?.();
+    parentWaiting.set(id, { resolve, timer });
+    try { process.send({ ...msg, id }); } catch { parentWaiting.delete(id); clearTimeout(timer); resolve(null); }
+  });
+}
 
 async function boot() {
   const { SDK } = await loadSdk();
   const agentDir = SDK.getAgentDir();
   const runtime = await SDK.ModelRuntime.create({ authPath: path.join(agentDir, 'auth.json'), modelsPath: path.join(agentDir, 'models.json'), allowModelNetwork: false });
   registry = new SDK.ModelRegistry(runtime);
-  for (const [id, load] of Object.entries(EXTENSION_RESOLVERS)) {
-    try { const r = await load(agentDir); if (r) extensionProviders.set(id, r); } catch (e) { process.send({ type: 'log', text: `key proxy: ${id}: ${e.message}` }); }
+  // Under an unprivileged hub, never read ~/.claude via the local claude-code
+  // extension resolver: hub credentials come strictly from hub agentDir or
+  // explicit host-backed OAuth delegation (design/106 #5, design/120).
+  if (!UNPRIVILEGED_HUB) {
+    for (const [id, load] of Object.entries(EXTENSION_RESOLVERS)) {
+      try { const r = await load(agentDir); if (r) extensionProviders.set(id, r); } catch (e) { process.send({ type: 'log', text: `key proxy: ${id}: ${e.message}` }); }
+    }
   }
   refreshCatalog();
   return { SDK, agentDir };
@@ -56,9 +75,18 @@ async function boot() {
 async function credentialFor(provider) {
   const ext = extensionProviders.get(provider);
   if (ext) return ext.getKey();
-  return registry.getApiKeyForProvider(provider);
+  const local = await registry.getApiKeyForProvider(provider).catch(() => null);
+  if (local) return local;
+  if (delegatedBase.has(provider)) {
+    const ans = await askParent({ type: 'delegate-credential', provider });
+    if (ans && ans.credential && ans.credential.key) {
+      if (ans.credential.baseUrl) delegatedBase.set(provider, { baseUrl: String(ans.credential.baseUrl).replace(/\/+$/, ''), api: ans.credential.api || null });
+      return ans.credential.key;
+    }
+  }
+  return null;
 }
-function baseFor(provider) { return extensionProviders.get(provider) || providerBase.get(provider) || null; }
+function baseFor(provider) { return extensionProviders.get(provider) || providerBase.get(provider) || delegatedBase.get(provider) || null; }
 function refreshCatalog() {
   const next = new Map();
   for (const m of registry.getAll ? registry.getAll() : registry.getAvailable()) {
@@ -114,6 +142,17 @@ async function guestProviders() {
     if (isOAuth && id !== 'anthropic') continue;
     // Providers pi knows only from the owner's models.json need their model list inside the guest too.
     out.push({ id, api: info.api, models: info.models });
+  }
+  // Host-backed delegated providers (design/106 #5): fill in any providers
+  // served via a designated account's host when not already in hub's own store.
+  const seenIds = new Set(out.map(p => p.id));
+  const delegated = await askParent({ type: 'delegate-providers' });
+  delegatedBase.clear();
+  for (const p of (delegated && Array.isArray(delegated.providers) ? delegated.providers : [])) {
+    if (!p || !p.id || seenIds.has(p.id) || !p.baseUrl) continue;
+    seenIds.add(p.id);
+    delegatedBase.set(p.id, { baseUrl: String(p.baseUrl).replace(/\/+$/, ''), api: p.api || null });
+    out.push({ id: p.id, api: p.api || null, models: p.models || [], ...(p.codexAccountId ? { codexAccountId: p.codexAccountId } : {}) });
   }
   return out;
 }
@@ -233,6 +272,11 @@ server.on('upgrade', async (req, socket, head) => {
 
 process.on('message', async msg => {
   if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'delegate-providers-reply' || msg.type === 'delegate-credential-reply') {
+    const w = parentWaiting.get(msg.id);
+    if (w) { parentWaiting.delete(msg.id); clearTimeout(w.timer); w.resolve(msg); }
+    return;
+  }
   if (msg.type === 'grant') grants.set(String(msg.token), { guest: msg.guest || null, providers: Array.isArray(msg.providers) ? new Set(msg.providers) : null, since: Date.now() });
   else if (msg.type === 'revoke') grants.delete(String(msg.token));
   else if (msg.type === 'providers') {

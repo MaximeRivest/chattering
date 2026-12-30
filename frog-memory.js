@@ -97,6 +97,7 @@ function parseBlockId(s) {
 }
 
 // ---- the store ----
+// hub-own: reads hub's frog memory JSONL log under DATA_DIR
 function readJsonl(file) {
   let raw = '';
   try { raw = fs.readFileSync(file, 'utf8'); } catch { return []; }
@@ -107,6 +108,7 @@ function readJsonl(file) {
   }
   return out;
 }
+// hub-own: atomically writes hub's frog memory summary tree and state under DATA_DIR
 function writeJsonAtomic(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + '.' + process.pid + '.tmp';
@@ -114,6 +116,7 @@ function writeJsonAtomic(file, data) {
   fs.renameSync(tmp, file);
 }
 
+// hub-own: initializes and persists hub's frog memory store under DATA_DIR
 function createMemory({ dir, now = Date.now } = {}) {
   if (!dir) throw new Error('frog memory: dir is required');
   const LOG = path.join(dir, 'log.jsonl');     // every memory, one per line, append-only, never edited
@@ -135,6 +138,7 @@ function createMemory({ dir, now = Date.now } = {}) {
   const slice = (lo, hi) => lines.slice(Math.max(0, lo), Math.max(0, hi));
 
   // Record one memory. Returns it. The only way the log changes.
+  // hub-own: appends one memory entry to hub's frog memory JSONL log under DATA_DIR
   function note(text, { src = null, date = null, by = 'frog' } = {}) {
     const t = clipBytes(text);
     if (!t) throw new Error('A memory is one line of text.');

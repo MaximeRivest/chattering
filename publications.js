@@ -63,6 +63,7 @@ function checkManifest(m) {
 }
 
 class PublicationStore {
+  // hub-own: creates hub's content-addressed publication store directories under DATA_DIR
   constructor({ dir }) {
     this.dir = dir;
     this.blobs = path.join(dir, 'blobs');
@@ -75,6 +76,7 @@ class PublicationStore {
     return path.join(this.blobs, hash);
   }
   // Keep bytes; returns their hash. Written once: same content, same file.
+  // hub-own: writes immutable content-addressed blob under DATA_DIR/publications/blobs
   async putBlob(bytes) {
     const hash = sha256(bytes);
     const file = this.blobPath(hash);
@@ -86,6 +88,7 @@ class PublicationStore {
     return hash;
   }
   // A version from files: [{ path, bytes, type }]. Returns { root, manifest }.
+  // hub-own: writes immutable publication manifest under DATA_DIR/publications/manifests
   async put({ kind, entry, files }) {
     if (!KINDS.includes(kind)) throw new Error('unknown kind');
     if (!files.length) throw new Error('nothing to publish');
@@ -107,6 +110,7 @@ class PublicationStore {
     if (!fs.existsSync(file)) await fsp.writeFile(file, canonical(manifest), { mode: 0o600 });
     return { root, manifest };
   }
+  // hub-own: reads verified publication manifest from DATA_DIR/publications/manifests
   manifest(root) {
     if (!HEX64.test(String(root))) return null;
     try {
@@ -116,6 +120,7 @@ class PublicationStore {
   }
   // Remove every version no live publication names, then every file no
   // remaining version holds.
+  // hub-own: garbage-collects unreferenced hub publication blobs and manifests under DATA_DIR
   async gc(keepRoots) {
     const keep = new Set(keepRoots);
     const used = new Set();

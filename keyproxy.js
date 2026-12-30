@@ -6,7 +6,15 @@
 const path = require('path');
 const { fork } = require('child_process');
 
-function createKeyProxy({ log = () => {}, onUsage = () => {}, forkWorker = (file, opts) => fork(file, [], opts) } = {}) {
+function createKeyProxy({
+  log = () => {},
+  onUsage = () => {},
+  agentDir = null,
+  unprivilegedHub = false,
+  listDelegatedProviders = null,
+  resolveDelegatedCredential = null,
+  forkWorker = (file, opts) => fork(file, [], opts),
+} = {}) {
   let child = null, port = 0, ready = null;
   const grants = new Map(); // token -> { guest, providers }
   let seq = 0;
@@ -15,15 +23,35 @@ function createKeyProxy({ log = () => {}, onUsage = () => {}, forkWorker = (file
   function start() {
     if (ready) return ready;
     ready = new Promise((resolve, reject) => {
-      const c = child = forkWorker(path.join(__dirname, 'keyproxy-worker.js'), { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], execArgv: [] });
+      const workerEnv = {
+        ...process.env,
+        ...(agentDir ? { PI_CODING_AGENT_DIR: agentDir, PI_AGENT_DIR: agentDir } : {}),
+        ...(unprivilegedHub ? { CHATTERING_UNPRIVILEGED_HUB: '1' } : {}),
+      };
+      const c = child = forkWorker(path.join(__dirname, 'keyproxy-worker.js'), { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], execArgv: [], env: workerEnv });
       c.stderr?.on('data', d => { const t = String(d).trim(); if (t && !/differs from the tested/.test(t)) log('[key proxy] ' + t); });
-      c.on('message', m => {
+      c.on('message', async m => {
         if (!m || typeof m !== 'object') return;
         if (m.type === 'ready') { port = m.port; for (const [token, g] of grants) c.send({ type: 'grant', token, ...g }); resolve(port); }
         else if (m.type === 'fatal') { reject(new Error(m.error)); }
         else if (m.type === 'usage') onUsage(m);
         else if (m.type === 'log') log(m.text);
         else if (m.type === 'providers') { const w = waiting.get(m.id); if (w) { waiting.delete(m.id); m.error ? w.reject(new Error(m.error)) : w.resolve(m.providers); } }
+        else if (m.type === 'delegate-providers') {
+          try {
+            const providers = typeof listDelegatedProviders === 'function' ? (await listDelegatedProviders()) || [] : [];
+            if (child === c && c.connected) c.send({ type: 'delegate-providers-reply', id: m.id, providers });
+          } catch (e) {
+            if (child === c && c.connected) c.send({ type: 'delegate-providers-reply', id: m.id, providers: [], error: e.message });
+          }
+        } else if (m.type === 'delegate-credential') {
+          try {
+            const credential = typeof resolveDelegatedCredential === 'function' ? await resolveDelegatedCredential(m.provider) : null;
+            if (child === c && c.connected) c.send({ type: 'delegate-credential-reply', id: m.id, credential });
+          } catch (e) {
+            if (child === c && c.connected) c.send({ type: 'delegate-credential-reply', id: m.id, credential: null, error: e.message });
+          }
+        }
       });
       c.on('exit', (code, signal) => {
         // A proxy replaced by reload() leaves the new one alone.

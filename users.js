@@ -175,12 +175,14 @@ function normalizeInvite(inv) {
   };
 }
 
+// hub-own: loads hub user roster from CONFIG_DIR/users.json
 function loadRoster(file, { ownerName }) {
   let raw = null;
   try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
   if (!raw) return { roster: createRoster({ ownerName }), created: true };
   return { roster: normalizeRoster(raw, { ownerName }), created: false };
 }
+// hub-own: persists hub user roster atomically to CONFIG_DIR/users.json
 function saveRoster(file, roster) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + '.tmp';
@@ -435,6 +437,7 @@ const isOwnerTier = identity => !!identity && (identity.tier === 'console' || id
 // so a signed-in person lands on the other install already signed in, as
 // themselves, without a paste. The trust is the trust pairing already
 // grants: a paired install holds our token and we hold theirs.
+// hub-own: loads/generates hub Ed25519 handoff keypair in CONFIG_DIR/install-key.json
 function loadInstallKey(file) {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
