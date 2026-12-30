@@ -30,9 +30,11 @@ function buildEmbeddedHtml() {
           <div class="v2-top-reveal-zone" data-v2="topRevealZone" title="Tap to show header"></div>
           <header class="conv-header v2-quiet-head" data-v2="convHeader">
             <div class="hdr-left">
+              <button type="button" class="v2-portal-back-btn" data-v2="portalBackBtn" hidden title="Back to Project Portal">← Portal</button>
               <button type="button" class="folder-badge folder-picker-btn" data-v2="folderBadge" title="Choose workspace folder, area, or worktree"></button>
               <button type="button" class="v2-scope-pill" data-v2="scopePill" hidden title="Focus area &amp; git worktree (click to switch)"></button>
               <input type="text" class="conv-title-input" data-v2="convTitleInput" value="new conversation" aria-label="Conversation title" />
+              <button type="button" class="v2-watch-btn" data-v2="watchBtn" hidden aria-pressed="false" title="Watch this conversation for new replies and artifacts">Watch</button>
               <button type="button" class="v2-share-btn" data-v2="shareBtn" hidden title="Who can see this" aria-label="Who can see this">◎</button>
               <span class="v2-conv-presence" data-v2="convPresence" hidden></span>
               <button type="button" class="v2-changes-btn" data-v2="changesBtn" hidden title="Review every change this conversation and its sub-agents made">± changes</button>
@@ -50,7 +52,8 @@ function buildEmbeddedHtml() {
                   <button type="button" data-action="open-cg-studio">❖ Compute Graph Studio</button>
                   <button type="button" data-action="open-cg">❖ New Compute Graph…</button>
                   <button type="button" data-action="pick-folder">Change folder / project…</button>
-                  <button type="button" data-action="fork-conv">Fork conversation</button>
+                  <button type="button" data-action="toggle-watch">Watch conversation</button>
+                  <button type="button" data-action="fork-conv">⤔ Fork into my own branch</button>
                   <button type="button" data-action="open-trace">Trace &amp; wire inspector (Shift+X)</button>
                   <button type="button" data-action="toggle-step-display">Tool steps: Step Ribbon</button>
                   <button type="button" data-action="open-tree">Conversation tree (Shift+T)</button>
@@ -190,7 +193,9 @@ export function mountV2Chat(rootEl, {
     importedList: q('importedList'),
     rescanImportedBtn: q('rescanImportedBtn'),
     connStatus: q('connStatus'),
+    portalBackBtn: q('portalBackBtn'),
     convTitleInput: q('convTitleInput'),
+    watchBtn: q('watchBtn'),
     shareBtn: q('shareBtn'),
     convPresence: q('convPresence'),
     folderBadge: q('folderBadge'),
@@ -1763,21 +1768,148 @@ export function mountV2Chat(rootEl, {
     }
   }
 
+  const watchState = {
+    convId: null,
+    watching: false,
+    notifyOnReply: true,
+    notifyOnArtifact: true,
+    watcherCount: 0,
+    busy: false,
+    reqSeq: 0,
+  };
+
+  function isGuestPortalViewer() {
+    const me = typeof window !== 'undefined' ? (window.chatteringMe || (window.peopleState && window.peopleState.me) || null) : null;
+    return Boolean(me && (me.scope === 'guest' || me.role === 'guest'));
+  }
+
+  function renderWatchControl() {
+    const conv = store.conversation;
+    const hasConv = Boolean(conv && conv.id);
+    if (els.watchBtn) {
+      els.watchBtn.hidden = !hasConv;
+      if (hasConv) {
+        const watching = Boolean(watchState.watching && watchState.convId === conv.id);
+        const count = watchState.convId === conv.id ? Number(watchState.watcherCount || 0) : 0;
+        els.watchBtn.classList.toggle('is-watching', watching);
+        els.watchBtn.setAttribute('aria-pressed', String(watching));
+        els.watchBtn.disabled = Boolean(watchState.busy);
+        const countHtml = count > 1 ? `<span class="v2-watch-count">${count}</span>` : '';
+        els.watchBtn.innerHTML = `<span class="v2-watch-ico" aria-hidden="true">${watching ? '★' : '☆'}</span><span>${watching ? 'Watching' : 'Watch'}</span>${countHtml}`;
+        const countNote = count > 1 ? ` · ${count} people watching` : (count === 1 ? ' · 1 person watching' : '');
+        els.watchBtn.title = watching
+          ? `Watching this conversation${countNote} — click to stop notifications on new replies and artifacts`
+          : `Watch this conversation${countNote} — get notified on new replies and artifacts`;
+        els.watchBtn.setAttribute('aria-label', watching ? 'Watching conversation — click to stop watching' : 'Watch conversation');
+      }
+    }
+    if (els.moreMenu) {
+      const item = els.moreMenu.querySelector('[data-action="toggle-watch"]');
+      if (item) {
+        item.hidden = !hasConv;
+        const watching = Boolean(hasConv && watchState.watching && watchState.convId === conv.id);
+        item.textContent = watching ? '★ Watching (stop watching)' : '☆ Watch conversation';
+      }
+    }
+  }
+
+  async function refreshWatchState(convId) {
+    if (!convId) {
+      watchState.convId = null;
+      watchState.watching = false;
+      watchState.watcherCount = 0;
+      renderWatchControl();
+      return;
+    }
+    const seq = ++watchState.reqSeq;
+    watchState.convId = convId;
+    watchState.watching = false;
+    watchState.watcherCount = 0;
+    renderWatchControl();
+    try {
+      const data = await api(`/api/v2/conversations/${encodeURIComponent(convId)}/watch`);
+      if (seq !== watchState.reqSeq || store.activeConvId !== convId) return;
+      watchState.watching = Boolean(data && data.watching);
+      watchState.notifyOnReply = data ? data.notifyOnReply !== false : true;
+      watchState.notifyOnArtifact = data ? data.notifyOnArtifact !== false : true;
+      watchState.watcherCount = Number((data && data.watcherCount) || 0);
+      renderWatchControl();
+    } catch {
+      if (seq !== watchState.reqSeq) return;
+      renderWatchControl();
+    }
+  }
+
+  async function toggleWatch() {
+    const convId = store.activeConvId;
+    if (!convId || watchState.busy) return;
+    const nextWatching = !(watchState.convId === convId && watchState.watching);
+    watchState.busy = true;
+    renderWatchControl();
+    try {
+      const data = await api(`/api/v2/conversations/${encodeURIComponent(convId)}/watch`, {
+        method: 'PUT',
+        body: {
+          watching: nextWatching,
+          notifyOnReply: true,
+          notifyOnArtifact: true,
+        },
+      });
+      if (store.activeConvId !== convId) return;
+      watchState.convId = convId;
+      watchState.watching = Boolean(data && data.watching);
+      watchState.notifyOnReply = data ? data.notifyOnReply !== false : true;
+      watchState.notifyOnArtifact = data ? data.notifyOnArtifact !== false : true;
+      watchState.watcherCount = Number((data && data.watcherCount) || 0);
+      toast(watchState.watching
+        ? 'Watching — you’ll be notified on new replies and artifacts'
+        : 'Stopped watching this conversation');
+    } catch (err) {
+      toast((err && err.message) || 'Could not update watch setting.');
+    } finally {
+      watchState.busy = false;
+      renderWatchControl();
+    }
+  }
+
   function renderHeader() {
     const conv = store.conversation;
     const readOnly = Boolean(conv) && store.canAct === false;
+    const guestPortal = isGuestPortalViewer();
     els.convTitleInput.value = conv ? conv.title : (embedded ? 'new conversation' : 'New conversation');
     els.convTitleInput.disabled = !conv || readOnly;
-    if (els.shareBtn && !conv) els.shareBtn.hidden = true;
+    if (els.shareBtn && (!conv || guestPortal)) els.shareBtn.hidden = true;
+    if (conv && conv.id) {
+      if (watchState.convId !== conv.id) refreshWatchState(conv.id);
+      else renderWatchControl();
+    } else {
+      if (watchState.convId !== null) refreshWatchState(null);
+      else renderWatchControl();
+    }
     if (els.moreMenu) {
       for (const act of ['pick-folder', 'v1-move-project', 'compact-conv', 'live-terminal', 'delete-conv']) {
         const item = els.moreMenu.querySelector(`[data-action="${act}"]`);
-        if (item) item.hidden = readOnly;
+        if (item) item.hidden = readOnly || guestPortal;
+      }
+      if (guestPortal) {
+        for (const act of ['open-goal', 'open-cg-studio', 'open-cg', 'open-trace', 'v1-share', 'v1-open-project', 'v1-retitle', 'refresh-agents', 'raw-terminal', 'git-diff']) {
+          const item = els.moreMenu.querySelector(`[data-action="${act}"]`);
+          if (item) item.hidden = true;
+        }
+        const forkItem = els.moreMenu.querySelector('[data-action="fork-conv"]');
+        if (forkItem) forkItem.hidden = readOnly;
       }
     }
     const cwd = (conv && conv.cwd) || store.draftCwd || '';
     const shortCwd = cwd ? cwd.replace(/^\/home\/[^/]+/, '~') : '';
     const projLabel = (conv && conv.projectId) || store.draftProjectId || store.selectedProjectId || (cwd ? cwd.split('/').filter(Boolean).pop() : '');
+    if (els.portalBackBtn) {
+      els.portalBackBtn.hidden = !guestPortal;
+      if (guestPortal) {
+        els.portalBackBtn.textContent = projLabel ? `← ${projLabel}` : '← Project Portal';
+        els.portalBackBtn.title = projLabel ? `Back to ${projLabel} portal` : 'Back to Project Portal';
+      }
+    }
     const focusArea = (conv && conv.meta && conv.meta.focusArea) || store.draftArea || (resolvedWorkspace && resolvedWorkspaceCwd === cwd ? resolvedWorkspace.area : '') || '';
     const branch = resolvedWorkspace && resolvedWorkspaceCwd === cwd ? resolvedWorkspace.branch : null;
     if (cwd && resolvedWorkspaceCwd !== cwd) {
@@ -1786,8 +1918,8 @@ export function mountV2Chat(rootEl, {
     if (els.folderBadge) {
       // In embedded mode, match Classic #floatHead: active conversations show only
       // the calm title + `± changes` (sidebar already names the project), while blank
-      // drafts keep the clickable `+ folder` badge.
-      els.folderBadge.hidden = embedded && Boolean(conv);
+      // drafts keep the clickable `+ folder` badge. Guests never see raw disk paths.
+      els.folderBadge.hidden = guestPortal || (embedded && Boolean(conv));
       els.folderBadge.textContent = embedded ? (projLabel || (conv ? 'loose' : '+ folder')) : (shortCwd || (conv ? 'loose' : '+ folder'));
       els.folderBadge.title = shortCwd
         ? `Folder: ${cwd} (click to change)`
@@ -1824,7 +1956,7 @@ export function mountV2Chat(rootEl, {
       els.changesBtn.hidden = !hasToolCalls;
     }
     if (els.traceBtn) {
-      els.traceBtn.hidden = !conv;
+      els.traceBtn.hidden = !conv || guestPortal;
       els.traceBtn.classList.toggle('active', Boolean(traceStudio && traceStudio.isOpen()));
     }
     if (els.draftTitle) {
@@ -3018,6 +3150,23 @@ export function mountV2Chat(rootEl, {
     openRightPanel(tab.dataset.tab);
   });
 
+  if (els.portalBackBtn) {
+    els.portalBackBtn.addEventListener('click', () => {
+      const proj = (store.conversation && store.conversation.projectId) || store.draftProjectId || store.selectedProjectId || '';
+      if (typeof window !== 'undefined' && window.GuestPortal && typeof window.GuestPortal.open === 'function') {
+        window.GuestPortal.open({ project: proj || undefined });
+      } else if (v1Bridge && typeof v1Bridge.openProject === 'function' && proj) {
+        v1Bridge.openProject(proj);
+      }
+    });
+  }
+
+  if (els.watchBtn) {
+    els.watchBtn.addEventListener('click', () => {
+      void toggleWatch();
+    });
+  }
+
   if (els.shareBtn) {
     els.shareBtn.addEventListener('click', () => {
       if (!store.activeConvId) return;
@@ -3056,6 +3205,12 @@ export function mountV2Chat(rootEl, {
   };
   document.addEventListener('click', onDocClick);
 
+  const onIdentityChanged = () => {
+    renderHeader();
+    if (mainComposer && typeof mainComposer.sync === 'function') mainComposer.sync();
+  };
+  window.addEventListener('chattering:identity', onIdentityChanged);
+
   if (els.artifactsBtn) {
     els.artifactsBtn.hidden = !(v1Bridge && typeof v1Bridge.openArtifacts === 'function');
     els.artifactsBtn.addEventListener('click', () => {
@@ -3081,6 +3236,8 @@ export function mountV2Chat(rootEl, {
       openCgModal('');
     } else if (action === 'pick-folder') {
       await openFolderPickerModal();
+    } else if (action === 'toggle-watch') {
+      await toggleWatch();
     } else if (action === 'fork-conv') {
       await forkConversationAt(null);
     } else if (action === 'open-trace') {
@@ -3555,6 +3712,7 @@ export function mountV2Chat(rootEl, {
       closeEmbeddedLiveTerminal();
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('chattering:identity', onIdentityChanged);
       mainComposer.dispose();
       store.destroy();
       if (v1Bridge && typeof v1Bridge.renderMarkdown === 'function') {

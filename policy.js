@@ -108,6 +108,8 @@ const ROUTES = {
   'GET /api/agent-read': 'guest', // filtered per person
   'POST /api/agent-read': 'guest', // each person's own list (2026-10-26); a guest marks only what they may see
   'POST /api/agent-read/group-name': 'member', // a model call naming a group of the list (design/96)
+  // Per-person conversation Watch / Subscribe list (design/132): everyone may list their own permitted watches.
+  'GET /api/watches': 'guest',
   'GET /api/recent-files': 'guest', // filtered per person
   // The household's open files (design/77); a guest keeps theirs in the browser.
   'GET /api/open-files': 'member',
@@ -664,6 +666,7 @@ const ACCOUNT_ROUTES = {
   // Their plans are read by their own process (person-ops.js plan.read); what a run of theirs saw is kept by the hub.
   'GET /api/plan-limits': 'theirs', 'GET /api/plan-limits/history': 'index', 'POST /api/plan-limits/observe': 'index',
   'GET /api/agent-read': 'index', 'POST /api/agent-read': 'index', 'POST /api/agent-read/group-name': 'index',
+  'GET /api/watches': 'index',
   'GET /api/recent-files': 'index', 'GET /api/open-files': 'index', 'POST /api/open-files': 'index', 'POST /api/recent-files': 'index',
   '/api/sessions': 'index', '/api/session': 'index', '/api/session/parts': 'index', '/api/tree': 'index', '/api/search': 'index',
   '/api/search/semantic': 'index', '/api/search/semantic-status': 'index', '/api/related': 'index', '/api/note': 'index',
@@ -1033,6 +1036,9 @@ const EVENTS = {
     return items.length ? { ...ev, items } : null;
   },
   'artifacts-changed': ev => can => !ev.project || can.project(ev.project),
+  // Conversation Watch / Subscribe notifications (design/132): sent via broadcastToPerson
+  // to authorized watchers only, and gated again here against live conversation/project visibility.
+  'watch-activity': ev => can => !!ev.key && can.key(ev.key) && (!ev.project || can.project(ev.project)),
   'project-env': ev => can => can.member && (!ev.project || can.project(ev.project)),
   // Company AI Gateway config pings & budget/circuit-breaker alerts (design/125):
   // user-specific alerts are dispatched via broadcastToPerson to that user + admins.

@@ -12,7 +12,7 @@ const policy = require('./push-policy.js');
 
 // Which event wins when several arrive for one conversation within the
 // wait: the more important, else the later.
-const RANK = { quiet: 0, plan: 0, reply: 1, failed: 2, question: 3, ask: 4, call: 5 };
+const RANK = { quiet: 0, plan: 0, watch: 1, reply: 1, failed: 2, question: 3, ask: 4, call: 5 };
 
 function createPushNotifier({
   service,                       // push.js
@@ -44,17 +44,23 @@ function createPushNotifier({
     if (policy.KIND_PREF[kind] === undefined) return;
     const key = ev && ev.key;
     if (!key) return;
-    const cur = pending.get(key);
+    const slotKey = kind === 'watch' ? 'watch:' + key : key;
+    const cur = pending.get(slotKey);
     if (cur && RANK[cur.kind] > RANK[kind]) return; // a question is not replaced by a reply
     if (cur) clearTimeout(cur.timer);
-    const timer = setTimeout(() => { pending.delete(key); deliver(kind, ev).catch(e => log('push: ' + e.message)); }, wait);
+    let nextEv = ev;
+    if (cur && kind === 'watch' && Array.isArray(cur.ev && cur.ev.to) && Array.isArray(ev.to)) {
+      nextEv = { ...ev, to: [...new Set([...cur.ev.to, ...ev.to].filter(Boolean))] };
+    }
+    const timer = setTimeout(() => { pending.delete(slotKey); deliver(kind, nextEv).catch(e => log('push: ' + e.message)); }, wait);
     if (timer.unref) timer.unref();
-    pending.set(key, { timer, kind, ev });
+    pending.set(slotKey, { timer, kind, ev: nextEv });
   }
   // The thing announced stopped being true (a live program resumed work).
   function cancel(key, kind = null) {
-    const cur = pending.get(key);
-    if (cur && (!kind || cur.kind === kind)) { clearTimeout(cur.timer); pending.delete(key); }
+    const slotKey = kind === 'watch' ? 'watch:' + key : key;
+    const cur = pending.get(slotKey);
+    if (cur && (!kind || cur.kind === kind)) { clearTimeout(cur.timer); pending.delete(slotKey); }
   }
 
   async function deliver(kind, raw) {
@@ -71,7 +77,7 @@ function createPushNotifier({
     const h = await home();
     const t = now();
     for (const userId of who) {
-      if (!Array.isArray(ev.to) && !canSee(userId, key)) continue;
+      if ((!Array.isArray(ev.to) || (key && kind !== 'plan')) && !canSee(userId, key)) continue;
       const rows = here.forUser(userId, live);
       if (onDesktop) {
         const focusedHere = key && rows.some(r => r.visible && r.focused && t - r.at < 150000 && r.route === 'conversation:' + key && t - r.activeAt < 15 * 60 * 1000);

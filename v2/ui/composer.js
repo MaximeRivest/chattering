@@ -3123,9 +3123,13 @@ export class ComposerController {
 
   sync() {
     const readOnly = !this.compact && !!this.store.activeConvId && this.store.canAct === false;
+    const me = typeof window !== 'undefined' ? (window.chatteringMe || (window.peopleState && window.peopleState.me) || null) : null;
+    const isGuestViewer = Boolean(me && (me.scope === 'guest' || me.role === 'guest'));
     if (this.el.box) this.el.box.hidden = readOnly;
     let roBar = this.hostEl.querySelector('[data-v2-readonly-bar]');
+    let collabBar = this.hostEl.querySelector('[data-v2-collab-bar]');
     if (readOnly) {
+      if (collabBar) collabBar.hidden = true;
       if (!roBar) {
         roBar = document.createElement('div');
         roBar.className = 'v2-readonly-bar';
@@ -3133,16 +3137,97 @@ export class ComposerController {
         this.hostEl.appendChild(roBar);
       }
       const owner = (this.store.conversation && this.store.conversation.ownerAccount) || '';
-      const who = owner ? ` (${owner}'s account)` : '';
-      roBar.innerHTML = `<span>Read only${esc(who)} — you can read this conversation, but not write in it.</span>${this.onFork ? ` <button type="button" class="ghost-btn" data-v2-ro-fork>Fork to continue</button>` : ''}`;
+      const who = owner && !isGuestViewer ? ` (${owner}'s account)` : '';
+      const canForkRo = Boolean(this.onFork) && !isGuestViewer;
+      const msg = isGuestViewer
+        ? 'Read only — you can watch this conversation for updates and view project artifacts.'
+        : `Read only${who} — you can read this conversation, or fork it into your own branch to continue.`;
+      roBar.innerHTML = `<span>${esc(msg)}</span>${canForkRo ? ` <button type="button" class="ghost-btn" data-v2-ro-fork>⤔ Fork into my own branch</button>` : ''}`;
       const fBtn = roBar.querySelector('[data-v2-ro-fork]');
-      if (fBtn && this.onFork) fBtn.onclick = () => this.onFork();
+      if (fBtn && canForkRo) fBtn.onclick = () => this.onFork();
       roBar.hidden = false;
       this.el.input.disabled = true;
       return;
     }
     if (roBar) roBar.hidden = true;
     this.el.input.disabled = false;
+
+    // Multiplayer collaboration strip: shown ONLY in shared conversations involving another person
+    // so solo chats stay completely quiet and uncluttered.
+    if (!this.compact && this.store.activeConvId && this.el.box) {
+      const canonicalId = id => {
+        if (!id) return '';
+        try { if (typeof window !== 'undefined' && typeof window.chatteringPersonId === 'function') return String(window.chatteringPersonId(id) || id); } catch {}
+        return String(id);
+      };
+      const isSelfId = id => {
+        if (!id) return false;
+        try { if (typeof window !== 'undefined' && typeof window.chatteringIsSelf === 'function') return Boolean(window.chatteringIsSelf(id)); } catch {}
+        return Boolean(me && canonicalId(me.id) === canonicalId(id));
+      };
+      const otherNames = new Map();
+      const parts = (this.store.conversation && this.store.conversation.meta && Array.isArray(this.store.conversation.meta.participants))
+        ? this.store.conversation.meta.participants
+        : [];
+      for (const p of parts) {
+        if (!p || !p.id || isSelfId(p.id)) continue;
+        otherNames.set(canonicalId(p.id), p.name || 'teammate');
+      }
+      if (this.store.nodes) {
+        for (const n of this.store.nodes.values()) {
+          if (!n || n.kind !== 'user' || typeof n.author !== 'string' || !n.author.startsWith('user:')) continue;
+          const aid = canonicalId(n.author.slice(5));
+          if (!aid || isSelfId(aid) || otherNames.has(aid)) continue;
+          const u = (n.authorUser && n.authorUser.name)
+            || ((typeof window !== 'undefined' && window.peopleState && Array.isArray(window.peopleState.users))
+              ? (window.peopleState.users.find(x => x && canonicalId(x.id) === aid) || {}).name
+              : '')
+            || 'teammate';
+          otherNames.set(aid, u);
+        }
+      }
+      const route = 'conversation:v2:' + this.store.activeConvId;
+      const livePeople = (typeof window !== 'undefined' && window.peopleState && Array.isArray(window.peopleState.people))
+        ? window.peopleState.people.filter(p => p && p.user && p.route === route && !isSelfId(p.user.id))
+        : [];
+      for (const lp of livePeople) {
+        otherNames.set(canonicalId(lp.user.id), lp.user.name || 'teammate');
+      }
+      const showCollab = otherNames.size > 0;
+      if (showCollab) {
+        if (!collabBar) {
+          collabBar = document.createElement('div');
+          collabBar.className = 'v2-collab-bar';
+          collabBar.dataset.v2CollabBar = '1';
+          this.el.box.before(collabBar);
+        }
+        const names = [...otherNames.values()];
+        const withText = names.length === 1
+          ? `with ${names[0]}`
+          : names.length === 2
+            ? `with ${names[0]} & ${names[1]}`
+            : `with ${names[0]} +${names.length - 1} others`;
+        const sig = `${this.store.activeConvId}|${withText}|${this.onFork ? 1 : 0}`;
+        if (collabBar.dataset.sig !== sig) {
+          collabBar.dataset.sig = sig;
+          collabBar.innerHTML = `
+            <span class="v2-collab-label" title="Your next message appends to this shared conversation for everyone">
+              <span class="v2-collab-dot" aria-hidden="true">●</span>
+              <strong>Continue here (shared)</strong>
+              <span class="v2-collab-who">${esc(withText)}</span>
+            </span>
+            ${this.onFork ? `<button type="button" class="v2-collab-fork-btn" data-v2-collab-fork title="Create a separate copy of this conversation through the latest turn">⤔ Fork into my own branch</button>` : ''}
+          `;
+          const fb = collabBar.querySelector('[data-v2-collab-fork]');
+          if (fb && this.onFork) fb.onclick = () => this.onFork();
+        }
+        collabBar.hidden = false;
+      } else if (collabBar) {
+        collabBar.hidden = true;
+      }
+    } else if (collabBar) {
+      collabBar.hidden = true;
+    }
 
     this._renderChips();
 

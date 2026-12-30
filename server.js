@@ -75,6 +75,7 @@ const agentReadLib = require('./agentread.js');
 const pushLib = require('./push.js');
 const pushPolicy = require('./push-policy.js');
 const { createPushNotifier } = require('./push-notify.js');
+const conversationWatchLib = require('./conversation-watch.js');
 const { createModelHealth } = require('./modelhealth.js');
 const delegationLib = require('./delegation.js');
 const { createDelegationCoordinator, inspectDeliverySession, TERMINAL: DELEGATION_TERMINAL } = require('./server-delegations.js');
@@ -2033,9 +2034,22 @@ function receiverFor(identity) {
   const member = all || (!!identity && !!identity.user && !usersLib.isWalled(identity.user));
   return {
     all, member,
-    // A key not indexed yet (a run's first moments): the household sees it,
-    // a guest waits until it is known to be theirs.
-    key: k => all || (!!k && index[k] ? keyVisible(identity, k) : member),
+    // A key not indexed yet (a run's first moments): v2 keys check v2Bridge directly
+    // so both guests and listed-rule members see exact live visibility; classic keys
+    // follow the household-default / guest-waits rule.
+    key: k => {
+      if (all) return true;
+      if (!k) return false;
+      if (index[k]) return keyVisible(identity, k);
+      if (typeof k === 'string' && k.startsWith('v2:')) {
+        try {
+          const b = getV2Bridge();
+          const conv = b.notebook.getConversation(k.slice(3));
+          return conv ? b.canSeeConversation(identity, conv) : false;
+        } catch { return false; }
+      }
+      return member;
+    },
     project: name => all || projectVisible(identity, name || null),
     // folders: projectFolders(), once for a whole list of paths.
     path: (abs, folders) => {
@@ -2096,7 +2110,12 @@ function pushing() {
     live: conn => sseByConn.has(conn),
     home: pushHome,
     recipients: pushRecipients,
-    canSee: (userId, key) => { const who = identityOfUserId(userId); return !!who && (!index[key] || keyVisible(who, key)); },
+    canSee: (userId, key) => {
+      const who = identityOfUserId(userId);
+      if (!who) return false;
+      if (typeof key === 'string' && key.startsWith('v2:')) return canUserSeeWatchTarget(who, key);
+      return !index[key] || keyVisible(who, key);
+    },
     // In that person's own list (a conversation they have open).
     listed: (key, userId) => { const s = agentReadOf(userId || null); return agentReadLib.isListed(s, key, liveNotify.entryActivityAt(index[key])); },
     unread: pushUnreadFor,
@@ -2181,6 +2200,283 @@ function pushQuestion(key, detail, askedBy) {
   if (!key) return;
   try { pushing().notifier.notify('question', { key, title: () => pushTitle(key), detail, askedBy }); } catch (e) { console.error('[push] ' + e.message); }
 }
+
+// ---- Per-person conversation Watch / Subscribe (design/132) ----------------
+let watchStoreInst = null;
+const recentWatchArtifacts = new Map(); // `${key}\0${sig}` -> ts (dedupe declare + index sync)
+
+function getWatchStore() {
+  if (!watchStoreInst) {
+    watchStoreInst = conversationWatchLib.createWatchStore({
+      filePath: path.join(DATA_DIR, 'conversation-watches.json'),
+    });
+  }
+  return watchStoreInst;
+}
+
+function canonicalWatchUserId(identityOrId) {
+  const raw = typeof identityOrId === 'string'
+    ? identityOrId
+    : (identityOrId && identityOrId.user && identityOrId.user.id ? String(identityOrId.user.id) : '');
+  if (!raw) return null;
+  return usersLib.resolveId(roster, raw);
+}
+
+function canUserSeeWatchTarget(identity, convKey) {
+  if (!identity || !identity.user || !convKey) return false;
+  if (typeof convKey === 'string' && convKey.startsWith('v2:')) {
+    try {
+      const b = getV2Bridge();
+      const conv = b.notebook.getConversation(convKey.slice(3));
+      if (!conv || conv.archived) return false;
+      return b.canSeeConversation(identity, conv);
+    } catch { return false; }
+  }
+  if (!index[convKey]) return false;
+  return keyVisible(identity, convKey);
+}
+
+function watchConversationMeta(convKey) {
+  const e = convKey && index[convKey];
+  if (e) {
+    const rawProj = projectNameOf(e.cwd || '', convKey);
+    const project = rawProj && rawProj !== '?' && rawProj !== LOOSE_PROJECT ? rawProj : null;
+    return {
+      convId: convKey.startsWith('v2:') ? convKey.slice(3) : convKey,
+      key: convKey,
+      title: String(e.title || e.timelineTitle || 'Conversation'),
+      project,
+      activityAt: liveNotify.entryActivityAt(e) || Number(e.mtimeMs || 0) || 0,
+      participants: Array.isArray(e.participants) ? e.participants : [],
+    };
+  }
+  if (typeof convKey === 'string' && convKey.startsWith('v2:')) {
+    try {
+      const b = getV2Bridge();
+      const conv = b.notebook.getConversation(convKey.slice(3));
+      if (conv) {
+        const rawProj = projectNameOf(conv.cwd || '', convKey);
+        const fallbackProj = conv.projectId ? canonicalProjectName(conv.projectId) : '';
+        const project = (rawProj && rawProj !== '?' && rawProj !== LOOSE_PROJECT)
+          ? rawProj
+          : (fallbackProj && fallbackProj !== '?' && fallbackProj !== LOOSE_PROJECT ? fallbackProj : null);
+        const updatedMs = Date.parse(conv.updatedAt || conv.createdAt || '') || 0;
+        return {
+          convId: conv.id,
+          key: convKey,
+          title: String(conv.title || 'New conversation'),
+          project,
+          activityAt: updatedMs,
+          participants: Array.isArray(conv.meta && conv.meta.participants) ? conv.meta.participants : [],
+        };
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function countAuthorizedWatchers(convKey) {
+  const store = getWatchStore();
+  let count = 0;
+  const seen = new Set();
+  for (const w of store.watchersOf(convKey)) {
+    const uid = usersLib.resolveId(roster, w.userId);
+    if (!uid || seen.has(uid)) continue;
+    const who = identityOfUserId(uid);
+    if (!who || !who.user || who.user.disabled) continue;
+    if (!canUserSeeWatchTarget(who, convKey)) continue;
+    seen.add(uid);
+    count++;
+  }
+  return count;
+}
+
+function watchStatusFor(identity, convKey, convId) {
+  const uid = canonicalWatchUserId(identity);
+  const store = getWatchStore();
+  const rec = uid ? store.getWatch(uid, convKey) : { watching: false, notifyOnReply: true, notifyOnArtifact: true, watchedAt: null, lastSeenAt: null };
+  return {
+    convId: convId || (convKey.startsWith('v2:') ? convKey.slice(3) : convKey),
+    key: convKey,
+    watching: !!rec.watching,
+    notifyOnReply: rec.notifyOnReply !== false,
+    notifyOnArtifact: rec.notifyOnArtifact !== false,
+    ...(rec.watchedAt ? { watchedAt: rec.watchedAt } : {}),
+    ...(rec.lastSeenAt ? { lastSeenAt: rec.lastSeenAt } : {}),
+    watcherCount: countAuthorizedWatchers(convKey),
+  };
+}
+
+function setWatchFor(identity, convKey, convId, body = {}) {
+  const uid = canonicalWatchUserId(identity);
+  if (!uid) throw Object.assign(new Error('Sign in required to watch conversations.'), { status: 401 });
+  const store = getWatchStore();
+  const wantWatch = body.watching === undefined ? true : Boolean(body.watching);
+  if (!wantWatch) {
+    store.unwatch(uid, convKey);
+  } else {
+    store.watch(uid, convKey, {
+      ...(body.notifyOnReply !== undefined ? { notifyOnReply: Boolean(body.notifyOnReply) } : {}),
+      ...(body.notifyOnArtifact !== undefined ? { notifyOnArtifact: Boolean(body.notifyOnArtifact) } : {}),
+      ...(body.markSeen ? { markSeen: true } : {}),
+    });
+  }
+  return watchStatusFor(identity, convKey, convId);
+}
+
+function listWatchesFor(identity, { project = '' } = {}) {
+  const uid = canonicalWatchUserId(identity);
+  if (!uid) return [];
+  const filterProject = String(project || '').trim();
+  if (filterProject && !projectVisible(identity, filterProject)) {
+    throw Object.assign(new Error('This project is not shared with you.'), { status: 403 });
+  }
+  const store = getWatchStore();
+  const raw = store.listWatched(uid);
+  const out = [];
+  for (const item of raw) {
+    const key = item.convId;
+    if (!canUserSeeWatchTarget(identity, key)) continue;
+    const meta = watchConversationMeta(key);
+    if (!meta) continue;
+    if (filterProject && meta.project !== filterProject) continue;
+    const seenBoundary = Math.max(item.watchedAt || 0, item.lastSeenAt || 0);
+    const lastActivityAt = Math.max(item.lastActivityAt || 0, meta.activityAt || 0);
+    const unread = item.unread || (
+      lastActivityAt > seenBoundary
+      && (!item.lastActivityAuthorId || item.lastActivityAuthorId !== uid)
+      && item.notifyOnReply !== false
+      && Boolean(meta.activityAt && meta.activityAt > seenBoundary)
+    );
+    out.push({
+      convId: meta.convId,
+      key,
+      title: meta.title,
+      project: meta.project,
+      notifyOnReply: item.notifyOnReply,
+      notifyOnArtifact: item.notifyOnArtifact,
+      watchedAt: item.watchedAt,
+      lastSeenAt: item.lastSeenAt,
+      lastActivityAt: lastActivityAt || null,
+      lastActivityKind: item.lastActivityKind || (lastActivityAt ? 'reply' : null),
+      lastActivitySummary: item.lastActivitySummary || '',
+      unread: Boolean(unread),
+      watcherCount: countAuthorizedWatchers(key),
+    });
+  }
+  out.sort((a, b) => (Number(b.unread) - Number(a.unread))
+    || ((b.lastActivityAt || b.watchedAt || 0) - (a.lastActivityAt || a.watchedAt || 0))
+    || a.title.localeCompare(b.title));
+  return out;
+}
+
+function notifyWatchersOfActivity(convKey, {
+  kind = 'reply',
+  authorId = null,
+  title = '',
+  summary = '',
+  artifactPath = null,
+  artifactKind = null,
+  artifactTitle = null,
+  artifactDedupeId = null,
+  nodeId = null,
+  at = Date.now(),
+} = {}) {
+  if (!convKey) return { notified: [] };
+  const store = getWatchStore();
+  const normKind = kind === 'artifact' ? 'artifact' : 'reply';
+  const ts = Number.isFinite(Number(at)) && Number(at) > 0 ? Math.floor(Number(at)) : Date.now();
+
+  if (normKind === 'artifact' && artifactDedupeId) {
+    const dk = convKey + '\0' + String(artifactDedupeId);
+    const prevAt = recentWatchArtifacts.get(dk) || 0;
+    if (prevAt && ts - prevAt < 30_000) return { notified: [], deduped: true };
+    recentWatchArtifacts.set(dk, ts);
+    if (recentWatchArtifacts.size > 400) {
+      for (const [k, v] of recentWatchArtifacts) if (ts - v > 60_000) recentWatchArtifacts.delete(k);
+    }
+  }
+
+  const authorCanonical = authorId ? usersLib.resolveId(roster, authorId) : null;
+  const meta = watchConversationMeta(convKey);
+  const convId = (meta && meta.convId) || (convKey.startsWith('v2:') ? convKey.slice(3) : convKey);
+  const convTitle = String(title || (meta && meta.title) || pushTitle(convKey) || 'Conversation').trim();
+  const projName = (meta && meta.project) || null;
+  const cleanSummary = String(summary || (normKind === 'artifact' && artifactTitle ? `New artifact: ${artifactTitle}` : '') || '').slice(0, 240);
+
+  store.recordActivity(convKey, {
+    kind: normKind,
+    at: ts,
+    authorId: authorCanonical,
+    summary: cleanSummary,
+  });
+
+  const watchers = store.watchersOf(convKey, { kind: normKind });
+  if (!watchers.length) return { notified: [] };
+
+  const authorRec = authorCanonical ? usersLib.findUser(roster, authorCanonical) : null;
+  const authorPublic = authorRec ? {
+    id: authorRec.id,
+    name: authorRec.name,
+    glyph: authorRec.glyph,
+    color: authorRec.color,
+    scope: authorRec.scope || 'household',
+  } : null;
+
+  const notified = [];
+  const seen = new Set();
+  for (const w of watchers) {
+    const uid = usersLib.resolveId(roster, w.userId);
+    if (!uid || seen.has(uid)) continue;
+    if (authorCanonical && uid === authorCanonical) continue;
+    const who = identityOfUserId(uid);
+    if (!who || !who.user || who.user.disabled) continue;
+    if (!canUserSeeWatchTarget(who, convKey)) continue;
+    seen.add(uid);
+    notified.push(uid);
+
+    const isGuestWatcher = usersLib.isWalled(who.user);
+    const artifactPayload = (normKind === 'artifact' && (artifactTitle || artifactPath))
+      ? {
+          title: String(artifactTitle || (artifactPath ? path.basename(artifactPath) : 'Artifact')),
+          kind: String(artifactKind || 'file'),
+          ...(artifactPath ? { name: path.basename(artifactPath) } : {}),
+          ...(!isGuestWatcher && artifactPath ? { path: artifactPath } : {}),
+        }
+      : undefined;
+
+    broadcastToPerson(uid, {
+      type: 'watch-activity',
+      key: convKey,
+      convId,
+      kind: normKind,
+      title: convTitle,
+      project: projName,
+      summary: cleanSummary,
+      ...(authorPublic ? { author: authorPublic } : {}),
+      ...(nodeId ? { nodeId } : {}),
+      ...(artifactPayload ? { artifact: artifactPayload } : {}),
+      at: ts,
+    });
+  }
+
+  if (notified.length) {
+    try {
+      const pushBody = normKind === 'artifact'
+        ? `New artifact: ${artifactTitle || (artifactPath ? path.basename(artifactPath) : cleanSummary || 'updated')}`
+        : (cleanSummary || 'New reply in a watched conversation');
+      pushing().notifier.notify('watch', {
+        key: convKey,
+        title: convTitle,
+        excerpt: pushBody,
+        detail: pushBody,
+        to: notified,
+      }, { wait: 200 });
+    } catch (e) { console.error('[watch-push] ' + e.message); }
+  }
+
+  return { notified };
+}
 // An agent's own program (design/91): "working" ending becomes a reply
 // notification and finished-run chime only after it stays idle for 4 s and
 // the conversation has a genuinely new assistant reply (not startup, silent
@@ -2251,6 +2547,7 @@ async function finishLiveReplyCheck(key, startedAt) {
   if ((liveReadAt.get(key) || 0) < startedAt) {
     pushing().notifier.notify('reply', { key, title: () => pushTitle(key), excerpt: decision.text, askedBy }, { wait: 0 });
   }
+  try { notifyWatchersOfActivity(key, { kind: 'reply', authorId: askedBy, title: pushTitle(key), summary: replyExcerpt(decision.text || '', 200) || '' }); } catch {}
   announceDone({ key, askedBy, text: decision.text }).catch(e => console.log('speak-done failed: ' + e.message));
 }
 function notifyLiveState(key, prev, st) {
@@ -2787,6 +3084,18 @@ async function artifactDeclare(identity, body) {
   // Eagerly refresh gallery catalog and warm the thumbnail in the background.
   artifactIndexRevision++;
   scheduleArtifactGalleryRefresh(projectNameOf(index[key].cwd, key), { eagerPath: abs, force: true });
+  try {
+    const artTitle = String(body.title || path.basename(abs)).slice(0, 140);
+    notifyWatchersOfActivity(key, {
+      kind: 'artifact',
+      authorId: identity && identity.user ? identity.user.id : null,
+      artifactPath: abs,
+      artifactKind: kind,
+      artifactTitle: artTitle,
+      artifactDedupeId: 'f:' + abs,
+      summary: `New artifact: ${artTitle}`,
+    });
+  } catch {}
   return { key, path: abs, kind, isDir, versioned: !!saved, scopeError, versionNote, urls };
 }
 
@@ -3120,6 +3429,9 @@ const UNLISTED_VISUAL_EXT = new Set(['.html', '.htm', '.pdf', '.png', '.jpg', '.
 async function artifactGalleryApi(identity, params) {
   const { idx, thumbs } = getArtifactGallery();
   const project = String(params.project || '').trim();
+  if (project && !projectVisible(identity, project)) {
+    throw Object.assign(new Error('This project is not shared with you.'), { status: 403 });
+  }
   const includeHidden = params.includeHidden === '1' || params.includeHidden === 'true';
   const includeUnlisted = params.includeUnlisted === '1' || params.includeUnlisted === 'true';
   const hadSynced = idx.lastSyncRev >= 0;
@@ -5501,6 +5813,17 @@ function broadcastRunFinal(job, key) {
     fanoutId: job.fanoutId, fanoutRootKey: job.fanoutRootKey, fanoutNode: job.fanoutNode,
     fanoutIndex: job.fanoutIndex, fanoutCount: job.fanoutCount, final: true, finishedAt, title, excerpt });
   pushRunFinal(job, key);
+  if (job.status === 'done' && !/^stopped\b/.test(String(job.statusText || ''))) {
+    try {
+      notifyWatchersOfActivity(job.fanoutRootKey || key, {
+        kind: 'reply',
+        authorId: job.askedBy || null,
+        title: title || job.title || '',
+        summary: excerpt || '',
+        at: finishedAt,
+      });
+    } catch {}
+  }
   try { frogRunEnded({ key: job.fanoutRootKey || key, status: job.status, statusText: job.statusText, error: job.error, excerpt: replyExcerpt(job.lastAssistantText || '', 600) }); }
   catch (e) { console.error('[frog] ' + e.message); }
 }
@@ -29506,6 +29829,8 @@ const APP_FILES = {
     '/collab-client.js': { file: 'collab-client.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/people.js': { file: 'people.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/people.css': { file: 'people.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/guest-portal-ui.js': { file: 'guest-portal-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/guest-portal.css': { file: 'guest-portal.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/anywhere-ui.js': { file: 'anywhere-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/anywhere-ui.css': { file: 'anywhere-ui.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/file-viewers.js': { file: 'file-viewers.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
@@ -30125,7 +30450,13 @@ async function handleRequest(req, res) {
           applyInviteGrants(claimed.invite, claimed.user);
           saveRoster();
           broadcast({ type: 'users', users: publicUsers(), groups: roster.groups });
-          return setSignInCookie(claimed.secret, '/', claimed.user);
+          const firstProj = claimed.invite && Array.isArray(claimed.invite.projects) && claimed.invite.projects[0]
+            ? ((localProjectForId(claimed.invite.projects[0].id) || {}).name || claimed.invite.projects[0].name || '')
+            : '';
+          const claimDest = (claimed.user && claimed.user.scope === 'guest' && firstProj)
+            ? '/#portal=' + encodeURIComponent(firstProj)
+            : '/';
+          return setSignInCookie(claimed.secret, claimDest, claimed.user);
         } catch (e) {
           noteSignIn('fail', { via: 'invite' }, secret);
           const invite = usersLib.findInvite(roster, secret);
@@ -32759,6 +33090,7 @@ async function handleRequest(req, res) {
           guestApiSecrets.delete(p.id);
           out = { removed: usersLib.removeUser(roster, p.id).id };
           hotkeyStore.forgetPerson(out.removed);
+          try { getWatchStore().removeUser(out.removed); } catch {}
           // Their grants go with them; a peer install that acted as them
           // loses its credential here and its pulls stop. Copies already
           // on their machine are theirs: nothing here can recall them.
@@ -32774,6 +33106,7 @@ async function handleRequest(req, res) {
           if (!manages) throw Object.assign(new Error('only the owner or an admin can merge people'), { status: 403 });
           const kept = usersLib.mergeUsers(roster, p.keep, p.drop);
           accessLib.rewriteUser(accessRules, p.drop, kept.id); saveAccessRules();
+          try { getWatchStore().rewriteUser(p.drop, kept.id); } catch {}
           recordAuditEvent({ action: 'user.merged', actor: identity.user, targetType: 'user', targetId: kept.id, ip: clientIp, ok: true, detail: { keep: kept.id, drop: p.drop } });
           out = { user: usersLib.publicUser(kept) };
         } else if (op === 'group') {
@@ -34027,6 +34360,12 @@ async function handleRequest(req, res) {
         const p = JSON.parse(body || '{}');
         json(res, 200, await suggestGroupName((Array.isArray(p.keys) ? p.keys : []).map(String), identity));
       } catch (e) { json(res, e.status || 502, { error: e.message }); }
+    } else if (u.pathname === '/api/watches' && req.method === 'GET') {
+      try {
+        const project = u.searchParams.get('project') || '';
+        const watches = listWatchesFor(identity, { project });
+        json(res, 200, { watches });
+      } catch (e) { json(res, e.status || 400, { error: e.message }); }
     } else if (u.pathname === '/api/agent-read' && req.method === 'GET') {
       // This person's own list (one per person since 2026-10-26).
       const receiver = receiverFor(identity), agentRead = agentReadOf(identity);
@@ -34044,7 +34383,15 @@ async function handleRequest(req, res) {
       try {
         const p = JSON.parse(body || '{}');
         if (p.import && typeof p.import === 'object') agentReadApply(me, agentReadLib.importState(agentRead, p.import));
-        if (p.read && typeof p.read === 'object') agentReadMark(mine(Object.keys(p.read)), identity);
+        if (p.read && typeof p.read === 'object') {
+          const readKeys = mine(Object.keys(p.read));
+          agentReadMark(readKeys, identity);
+          const uid = canonicalWatchUserId(identity);
+          if (uid && readKeys.length) {
+            const ws = getWatchStore();
+            for (const rk of readKeys) ws.markSeen(uid, rk, Date.now());
+          }
+        }
         // { unread: [keys] } marks by hand; { dismiss: [keys] } removes from the
         // inbox; { pin: { key: true|false } } pins and unpins.
         if (Array.isArray(p.unread)) agentReadMarkUnread(mine(p.unread), identity);
@@ -35470,6 +35817,31 @@ function syncV2ConversationToIndex(convId, snapshot, { silent = false } = {}) {
   if (nextArtSig !== prevArtSig || artProjChanged) {
     artifactIndexRevision++;
     if (artifactGalleryInst) scheduleArtifactGalleryRefresh(projectNameOf(entry.cwd, key));
+    if (!silent && Array.isArray(entry.artifacts) && entry.artifacts.length) {
+      const artIdOf = a => (a && a.widget ? 'w:' + (a.call || a.title || '') : 'f:' + (a && a.path ? path.resolve(a.path) : ''));
+      const prevIds = new Set(((prevEntry && prevEntry.artifacts) || []).filter(Boolean).map(artIdOf));
+      const newArts = entry.artifacts.filter(a => a && !prevIds.has(artIdOf(a)));
+      if (newArts.length) {
+        const lastUser = [...userMsgs].reverse().find(m => m && m.author && m.author.id);
+        const artAuthorId = (lastUser && lastUser.author && lastUser.author.id) || createdBy || null;
+        for (const a of newArts) {
+          const dedupeId = artIdOf(a);
+          const artTitle = String(a.title || (a.path ? path.basename(a.path) : 'Widget')).slice(0, 140);
+          try {
+            notifyWatchersOfActivity(key, {
+              kind: 'artifact',
+              authorId: artAuthorId,
+              title: entry.title,
+              artifactPath: a.path || null,
+              artifactKind: a.widget ? 'widget' : (a.type || 'file'),
+              artifactTitle: artTitle,
+              artifactDedupeId: dedupeId,
+              summary: `New artifact: ${artTitle}`,
+            });
+          } catch {}
+        }
+      }
+    }
   }
   saveIndexSoon();
   // hub-own: mirror unified v2 conversation into the hub's transcript cache for search and records
@@ -35657,6 +36029,22 @@ function reconcileV2Index({ emitIndexOnBulk = true } = {}) {
   return v2ReconcilePromise;
 }
 
+function notifyV2RunCompletedWatchers(key, info, job, entry, title, askedBy) {
+  if (!info || info.status !== 'completed') return;
+  try {
+    const finalText = String(info.lastAssistantText || (entry && entry.last && entry.last.role === 'assistant' ? entry.last.text : '') || '');
+    const turnAuthor = (info.authorUser && info.authorUser.id) || (job && job.askedBy) || askedBy;
+    notifyWatchersOfActivity(key, {
+      kind: 'reply',
+      authorId: turnAuthor,
+      title: (job && job.title) || title,
+      summary: replyExcerpt(finalText) || 'New reply ready',
+      nodeId: info.nodeId || null,
+      at: (job && job.finishedAt) || Date.now(),
+    });
+  } catch {}
+}
+
 function handleV2RunStateChange(identity, info) {
   if (!info || !info.runId || !info.conversationId) return;
   const jobId = 'v2run:' + info.runId;
@@ -35664,7 +36052,8 @@ function handleV2RunStateChange(identity, info) {
   const key = 'v2:' + info.conversationId;
   const entry = index[key] || null;
   const title = info.title || (entry && entry.title) || 'Conversation';
-  const askedBy = (identity && identity.user && identity.user.id)
+  const askedBy = (info.authorUser && info.authorUser.id)
+    || (identity && identity.user && identity.user.id)
     || (usersLib.ownerOf(roster) && usersLib.ownerOf(roster).id)
     || null;
 
@@ -35711,6 +36100,7 @@ function handleV2RunStateChange(identity, info) {
         if (agentRunJobs.get(jobId) === job) agentRunJobs.delete(jobId);
       }, 60 * 60 * 1000).unref?.();
     }
+    notifyV2RunCompletedWatchers(key, info, job, entry, title, askedBy);
     return;
   }
 
@@ -36619,6 +37009,8 @@ function getV2Bridge() {
       } catch {}
       const out = [];
       const seen = new Set();
+      const seenNames = new Set();
+      const canActProj = name => canDo(identity, 'act', { project: name, creator: projectCreatorOf(name) });
       const catalog = projectMemoryIndex();
       for (const p of catalog) {
         if (!p || !p.cwd) continue;
@@ -36626,6 +37018,7 @@ function getV2Bridge() {
         const sharedWithMe = !!(sharing && (sharing.mine || (sharing.with || []).some(w => w.me)));
         if (!sharedWithMe && !projectVisible(identity, p.name)) continue;
         seen.add(p.cwd);
+        seenNames.add(p.name);
         out.push({
           id: p.name,
           name: p.name,
@@ -36633,6 +37026,7 @@ function getV2Bridge() {
           path: p.cwd,
           hasMemory: !!(p.docs && Object.values(p.docs).some(Boolean)),
           sharing: sharing || p.sharing || null,
+          canAct: canActProj(p.name),
           conversations: Number(p.conversations || 0),
         });
       }
@@ -36642,6 +37036,7 @@ function getV2Bridge() {
         const sharedWithMe = !!(sharing && (sharing.mine || (sharing.with || []).some(w => w.me)));
         if (!sharedWithMe && !projectVisible(identity, rec.name)) continue;
         seen.add(rec.cwd);
+        seenNames.add(rec.name);
         out.push({
           id: rec.name,
           name: rec.name,
@@ -36649,9 +37044,38 @@ function getV2Bridge() {
           path: rec.cwd,
           hasMemory: false,
           sharing: sharing || null,
+          canAct: canActProj(rec.name),
           conversations: 0,
           mtimeMs: Number(rec.createdAt || 0),
         });
+      }
+      // Ensure explicitly granted projects (e.g., fresh guest invite to a project
+      // without indexed sessions yet) always appear in the guest's portal list.
+      if (identity && identity.user && identity.user.id) {
+        const subjects = accessLib.subjectsOf(identity.user);
+        for (const subj of subjects) {
+          for (const g of accessLib.objectsListing(accessRules, subj)) {
+            if (!g || !g.object || !g.object.startsWith('project:')) continue;
+            const pname = g.object.slice('project:'.length);
+            if (!pname || seenNames.has(pname) || !projectVisible(identity, pname)) continue;
+            const meta = projectMetaFor(pname);
+            const pcwd = (meta && meta.cwd) || '';
+            if (pcwd && seen.has(pcwd)) continue;
+            seenNames.add(pname);
+            if (pcwd) seen.add(pcwd);
+            out.push({
+              id: pname,
+              name: pname,
+              title: (projectTitles[pname] && projectTitles[pname].title) || null,
+              path: pcwd,
+              hasMemory: false,
+              sharing: pcwd ? projectSharingFor(pcwd, identity) : null,
+              canAct: canActProj(pname),
+              conversations: meta && Array.isArray(meta.entries) ? meta.entries.length : 0,
+              mtimeMs: Number((meta && meta.latestMs) || 0),
+            });
+          }
+        }
       }
       return out;
     },
@@ -36907,6 +37331,16 @@ function getV2Bridge() {
         else if (agentId === 'agy') sessionPath = path.join(pend.root, `${sid}.db`);
       }
       return { ok: true, key: temp, harness: agentId, sessionId: sid, sessionPath, name: profile.name || agentId, resumed: !isNew };
+    },
+    resolveUser: userId => {
+      const uid = usersLib.resolveId(roster, userId);
+      const u = uid ? usersLib.findUser(roster, uid) : null;
+      return u ? usersLib.publicUser(u) : null;
+    },
+    watchHooks: {
+      getWatch: (identity, convKey, convId) => watchStatusFor(identity, convKey, convId),
+      setWatch: (identity, convKey, convId, body) => setWatchFor(identity, convKey, convId, body),
+      onDeleted: convKey => { try { getWatchStore().removeConversation(convKey); } catch {} },
     },
     onConversationSynced: (convId, snap, opts) => syncV2ConversationToIndex(convId, snap, opts),
     onConversationDeleted: convId => removeV2ConversationFromIndex(convId),

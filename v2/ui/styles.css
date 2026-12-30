@@ -421,6 +421,163 @@ html:has(> body.v2-standalone), body.v2-standalone {
 .v2-share-btn.restricted { color: var(--accent); }
 .v2-share-btn[hidden] { display: none; }
 
+/* Quiet Watch / Watching toggle & Guest Portal back button (design/132) */
+.v2-portal-back-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1, var(--surface));
+  color: var(--text);
+  font-size: var(--fs-meta, 12px);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.v2-portal-back-btn:hover { background: var(--surface-2); border-color: var(--border-strong); }
+.v2-portal-back-btn[hidden] { display: none; }
+
+.v2-watch-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--text-dim, var(--text-muted));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.v2-watch-btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface-2); }
+.v2-watch-btn.is-watching {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  font-weight: 600;
+}
+.v2-watch-btn .v2-watch-ico { font-size: 12px; line-height: 1; }
+.v2-watch-btn .v2-watch-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-dim, var(--text-muted));
+  font-size: 10px;
+  font-weight: 600;
+}
+.v2-watch-btn.is-watching .v2-watch-count {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+.v2-watch-btn[hidden] { display: none; }
+:root[data-theme-mode="binary"] .v2-watch-btn,
+[data-theme="eink"] .v2-watch-btn {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
+}
+:root[data-theme-mode="binary"] .v2-watch-btn.is-watching,
+[data-theme="eink"] .v2-watch-btn.is-watching {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+}
+:root[data-theme-mode="binary"] .v2-watch-btn.is-watching .v2-watch-count,
+[data-theme="eink"] .v2-watch-btn.is-watching .v2-watch-count {
+  background: var(--bg);
+  color: var(--text);
+}
+:root[data-theme-mode="binary"] .v2-portal-back-btn,
+[data-theme="eink"] .v2-portal-back-btn {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.v2-collab-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 auto 6px;
+  max-width: var(--measure, 740px);
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 10px);
+  background: var(--surface-1, var(--surface));
+  color: var(--text-dim, var(--text-muted));
+  font-size: 12px;
+}
+.v2-collab-bar[hidden] { display: none; }
+.v2-collab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.v2-collab-label strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.v2-collab-dot {
+  color: var(--accent);
+  font-size: 9px;
+  line-height: 1;
+}
+.v2-collab-who {
+  color: var(--text-dim, var(--text-muted));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.v2-collab-fork-btn {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.v2-collab-fork-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+:root[data-theme-mode="binary"] .v2-collab-bar,
+[data-theme="eink"] .v2-collab-bar {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
+}
+:root[data-theme-mode="binary"] .v2-collab-dot,
+[data-theme="eink"] .v2-collab-dot { color: var(--text); }
+:root[data-theme-mode="binary"] .v2-collab-fork-btn,
+[data-theme="eink"] .v2-collab-fork-btn {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
+}
+
 .v2-conv-presence {
   flex: 0 0 auto;
   display: inline-flex;
@@ -6016,10 +6173,70 @@ body:not(.can-read-aloud) .v2-chat-root .v2-msg-read { display: none; }
 
 /* --- Cutover UX polish: authorship, speed, plan limits, picker keyboard focus --- */
 .v2-chat-root .turn-user-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 2px 8px 2px 3px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-1, var(--surface));
   font-size: 11px;
   font-weight: 600;
-  color: var(--text-muted);
-  margin-bottom: 4px;
+  color: var(--text);
+  line-height: 1.2;
+}
+.v2-chat-root .turn-user-author.is-self {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+.v2-chat-root .turn-author-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--who, #5d6d7e);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  overflow: hidden;
+  flex: none;
+}
+.v2-chat-root .turn-author-avatar img.user-avatar {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 999px;
+}
+.v2-chat-root .turn-author-role {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-dim, var(--text-muted));
+  font-size: 10px;
+  font-weight: 500;
+}
+:root[data-theme-mode="binary"] .v2-chat-root .turn-user-author,
+[data-theme="eink"] .v2-chat-root .turn-user-author {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
+}
+:root[data-theme-mode="binary"] .v2-chat-root .turn-author-avatar,
+[data-theme="eink"] .v2-chat-root .turn-author-avatar {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--text);
+}
+:root[data-theme-mode="binary"] .v2-chat-root .turn-author-role,
+[data-theme="eink"] .v2-chat-root .turn-author-role {
+  border: 1px solid var(--text);
+  background: var(--bg);
+  color: var(--text);
 }
 .v2-chat-root .turn-speed {
   font-size: 11px;

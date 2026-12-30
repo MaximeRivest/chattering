@@ -545,6 +545,29 @@ class AgentCoordinator {
       parts: storedParts,
       setHead: true,
     });
+    if (envelope.authorUser && envelope.authorUser.id) {
+      const aid = String(envelope.authorUser.id);
+      const aname = String(envelope.authorUser.name || '');
+      const aglyph = envelope.authorUser.glyph ? String(envelope.authorUser.glyph) : undefined;
+      const acolor = envelope.authorUser.color ? String(envelope.authorUser.color) : undefined;
+      const ascope = envelope.authorUser.scope ? String(envelope.authorUser.scope) : undefined;
+      const curMeta = (conv.meta && typeof conv.meta === 'object') ? conv.meta : {};
+      const prevParts = Array.isArray(curMeta.participants) ? curMeta.participants : [];
+      const idx = prevParts.findIndex(p => p && String(p.id) === aid);
+      const nextRec = {
+        id: aid,
+        name: aname,
+        ...(aglyph ? { glyph: aglyph } : {}),
+        ...(acolor ? { color: acolor } : {}),
+        ...(ascope ? { scope: ascope } : {}),
+      };
+      if (idx < 0 || prevParts[idx].name !== aname || (aglyph && prevParts[idx].glyph !== aglyph) || (acolor && prevParts[idx].color !== acolor)) {
+        const nextParts = idx < 0
+          ? [...prevParts, nextRec]
+          : prevParts.map((p, k) => (k === idx ? { ...p, ...nextRec } : p));
+        conv = this.notebook.updateConversation(conv.id, { meta: { ...curMeta, participants: nextParts } }) || conv;
+      }
+    }
     this._notifySynced(conv.id);
 
     const assistantNodes = [];
@@ -1093,6 +1116,7 @@ class AgentCoordinator {
       nodeId: node.id,
       agentId: target.agentId,
       modelLabel: node.modelLabel || node.modelId || target.agentId,
+      authorUser: authorUser || null,
       status: 'running',
       statusText: 'working',
       abort: () => this.abortRunById(runId),
@@ -1686,6 +1710,8 @@ class AgentCoordinator {
       this._notifyRunState({
         runId,
         conversationId: conv.id,
+        nodeId: node.id,
+        authorUser: authorUser || null,
         status: finalStatus,
         errorText: finalErrorText || undefined,
         lastAssistantText: finalCleanText,
@@ -1765,6 +1791,8 @@ class AgentCoordinator {
       this._notifyRunState({
         runId,
         conversationId: conv.id,
+        nodeId: node.id,
+        authorUser: authorUser || null,
         status: errStatus,
         errorText: errMsg,
         final: true,
