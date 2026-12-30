@@ -124,6 +124,7 @@
           <li>Close live SSE event streams &amp; collaborative editor WebSockets</li>
           <li>Abort active Classic &amp; v2 agent runs, goals, and live terminals</li>
           <li>Disconnect &amp; revoke personal Remote Hands laptop nodes</li>
+          <li>Revoke active Company AI Gateway grants (<code>cgw_…</code>)</li>
           <li>Revoke paired hotkeys helpers, browser extensions &amp; Anywhere phones</li>
           <li>Sleep cloud project-env workspaces (preserving uncommitted worktrees for handoff)</li>
         </ul>
@@ -134,6 +135,10 @@
         <label class="tsw-check-row">
           <input id="tswOffboardDestroyWs" type="checkbox">
           <span>Also permanently <strong>destroy</strong> their cloud project-env workspaces (uncommitted edits will be deleted)</span>
+        </label>
+        <label class="tsw-check-row">
+          <input id="tswOffboardPurgeCreds" type="checkbox">
+          <span>Also permanently <strong>purge</strong> their personal tool credentials from the vault (GitHub/GitLab/MCP tokens)</span>
         </label>
         <div id="tswOffboardErr" class="tsw-status error"></div>
         <div class="tsw-actions">
@@ -168,7 +173,7 @@
     const receiptHtml = lastReceipt ? `<div class="tsw-receipt">
       <strong>Offboarding receipt for ${esc(lastReceipt.user && lastReceipt.user.name || '')}</strong>
       <div>Audit ID: <code class="tsw-mono">${esc(lastReceipt.auditId || '—')}</code> · ${lastReceipt.idempotent ? 'Idempotent sweep' : 'Account disabled &amp; locked out'}</div>
-      <div>Revoked: ${lastReceipt.revoked.credentials} credential(s) · ${lastReceipt.revoked.sseConnections} SSE · ${lastReceipt.revoked.collabSockets} collab WS · ${lastReceipt.revoked.classicRuns + lastReceipt.revoked.v2Stopped} agent run(s) · ${lastReceipt.revoked.remoteNodes} remote node(s) · ${lastReceipt.revoked.hotkeysDevices} hotkey/browser device(s) · ${lastReceipt.revoked.anywhereDevices} phone(s) · ${(lastReceipt.revoked.workspaces || []).length} workspace(s)</div>
+      <div>Revoked: ${lastReceipt.revoked.credentials} credential(s) · ${lastReceipt.revoked.sseConnections} SSE · ${lastReceipt.revoked.collabSockets} collab WS · ${lastReceipt.revoked.classicRuns + lastReceipt.revoked.v2Stopped} agent run(s) · ${lastReceipt.revoked.remoteNodes} remote node(s) · ${lastReceipt.revoked.gatewayGrants || 0} gateway grant(s) · ${lastReceipt.revoked.toolCredentialsPurged || 0} tool cred(s) · ${lastReceipt.revoked.hotkeysDevices} hotkey/browser device(s) · ${lastReceipt.revoked.anywhereDevices} phone(s) · ${(lastReceipt.revoked.workspaces || []).length} workspace(s)</div>
       ${(lastReceipt.warnings && lastReceipt.warnings.length) ? `<div class="tsw-status warn">Warnings: ${esc(lastReceipt.warnings.join('; '))}</div>` : ''}
     </div>` : '';
 
@@ -370,7 +375,12 @@
             <option value="team."${auditFilters.actionPrefix === 'team.' ? ' selected' : ''}>Team setup (team.*)</option>
             <option value="remote_node."${auditFilters.actionPrefix === 'remote_node.' ? ' selected' : ''}>Remote nodes</option>
             <option value="project_env."${auditFilters.actionPrefix === 'project_env.' ? ' selected' : ''}>Project envs &amp; secrets</option>
+            <option value="ai_gateway."${auditFilters.actionPrefix === 'ai_gateway.' ? ' selected' : ''}>Company AI gateway</option>
+            <option value="tool_cred."${auditFilters.actionPrefix === 'tool_cred.' ? ' selected' : ''}>Tool credentials</option>
             <option value="ai_services."${auditFilters.actionPrefix === 'ai_services.' ? ' selected' : ''}>AI services</option>
+            <option value="team_connector."${auditFilters.actionPrefix === 'team_connector.' ? ' selected' : ''}>Company connectors</option>
+            <option value="team_system."${auditFilters.actionPrefix === 'team_system.' ? ' selected' : ''}>Team automations</option>
+            <option value="team_webhook."${auditFilters.actionPrefix === 'team_webhook.' ? ' selected' : ''}>Inbound webhooks</option>
             <option value="auth."${auditFilters.actionPrefix === 'auth.' ? ' selected' : ''}>Auth failures</option>
           </select>
           <select id="tswAuditOk">
@@ -584,6 +594,7 @@
                 userId: offboardTarget.id,
                 reason: (q('#tswOffboardReason') && q('#tswOffboardReason').value) || '',
                 destroyWorkspaces: Boolean(q('#tswOffboardDestroyWs') && q('#tswOffboardDestroyWs').checked),
+                purgeToolCredentials: Boolean(q('#tswOffboardPurgeCreds') && q('#tswOffboardPurgeCreds').checked),
               }),
             });
             lastReceipt = receipt;

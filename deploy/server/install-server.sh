@@ -362,9 +362,11 @@ EOF
     if [[ "$DRY_RUN" == "1" ]]; then
       log "[dry-run] Would generate ${ENV_FILE} with random vault/secrets keys"
     else
-      local vault_key secrets_key
+      local vault_key secrets_key gateway_key connectors_key
       vault_key="$(openssl rand -hex 32)"
       secrets_key="$(openssl rand -hex 32)"
+      gateway_key="$(openssl rand -hex 32)"
+      connectors_key="$(openssl rand -hex 32)"
       (
         umask 0077
         install -o root -g "${SERVICE_GROUP}" -m 0640 /dev/null "${ENV_FILE}"
@@ -372,6 +374,8 @@ EOF
 # Chattering Team Hub runtime secrets & overrides (mode 0640 root:${SERVICE_GROUP})
 CHATTERING_ENV_VAULT_KEY=${vault_key}
 CHATTERING_SECRETS_KEY=${secrets_key}
+CHATTERING_AI_GATEWAY_KEY=${gateway_key}
+CHATTERING_CONNECTORS_KEY=${connectors_key}
 ${DOMAIN:+CHATTERING_PUBLIC_URL=https://${DOMAIN}}
 ${DOMAIN:+CHATTERING_ALLOWED_HOSTS=${DOMAIN}}
 EOF

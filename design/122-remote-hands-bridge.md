@@ -31,7 +31,7 @@ Both run the **same standalone daemon** (`v2/hands/remote-agent.js` / `chatterin
          │                                            │
 ┌────────┴──────────────────────┐   ┌─────────────────┴───────────────────┐
 │ GPU / Build Server            │   │ Employee Laptop Companion           │
-│ chattering node start         │   │ chattering node start --mode laptop │
+│ chattering node run           │   │ chattering node run --mode laptop   │
 │   --mode server               │   │   --allow-dir ~/Projects/app        │
 │                               │   │   --max-access ask                  │
 │ RemoteHandsAgent              │   │ RemoteHandsAgent                    │

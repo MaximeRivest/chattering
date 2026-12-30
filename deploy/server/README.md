@@ -161,13 +161,23 @@ sudo systemctl start chattering
 curl -fsS http://127.0.0.1:7433/health
 ```
 
-> **Reminder:** Keep `/etc/chattering/env` (or your `.env` containing `CHATTERING_ENV_VAULT_KEY` and `CHATTERING_SECRETS_KEY`) backed up in your team password manager / KMS! If those keys live only in env vars, you need them to decrypt `secrets.enc.json` and `ai-services-secrets.json` after restoring onto a brand-new host.
+> **Reminder:** Keep `/etc/chattering/env` (or your `.env` containing `CHATTERING_ENV_VAULT_KEY`, `CHATTERING_SECRETS_KEY`, `CHATTERING_AI_GATEWAY_KEY`, and `CHATTERING_CONNECTORS_KEY`) backed up in your team password manager / KMS! If those keys live only in env vars, you need them to decrypt your vault files after restoring onto a brand-new host.
 
 ---
 
 ## Upgrades & Rollback
 
-### Bare-Metal / systemd Upgrade
+### Recommended: Drained Upgrade (`upgrade.sh`)
+```bash
+# Preview the upgrade plan without making changes:
+sudo bash /opt/chattering/deploy/server/upgrade.sh --dry-run
+
+# Run a verified pre-upgrade backup, wait for active runs to drain, update, and verify /health + /ready:
+sudo bash /opt/chattering/deploy/server/upgrade.sh \
+  --app-dir /opt/chattering --hub-dir /var/lib/chattering --wait-idle 300
+```
+
+### Manual Bare-Metal / systemd Upgrade
 ```bash
 # 1. Take a pre-upgrade backup
 sudo bash /opt/chattering/deploy/server/backup-restore.sh backup \

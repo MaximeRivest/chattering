@@ -220,7 +220,7 @@
       </div>
       <div class="sys-grid">
         <div class="sys-field"><label>Jira API Token</label><input id="tsConApiToken" type="password" value="${h(cfg.apiToken || '')}"></div>
-        <div class="sys-field"><label>Webhook Secret</label><input id="tsConWebhookSecret" type="password" value="${h(cfg.webhookSecret || '')}"></div>
+        <div class="sys-field"><label>Sync Mode</label><div class="ts-hint" style="padding-top:6px">Polls Jira REST API automatically (no inbound webhook needed).</div></div>
       </div>`;
     }
 
