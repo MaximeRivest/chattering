@@ -3874,6 +3874,11 @@ const recordProjects = require('./record-projects.js').createRecordProjects({
 });
 // Whether this person may read a record of the notes tree (notes-relative path).
 function recordVisibleTo(identity, rel) {
+  if (String(rel || '').startsWith('team-signals/')) {
+    const sigId = String(rel).slice('team-signals/'.length);
+    if (!sigId) return false;
+    try { return getTeamSignalsSystem().canSeeTeamSignalById(identity, sigId); } catch { return false; }
+  }
   if (String(rel || '').startsWith('meetings/') || String(rel || '').startsWith('signals/')) {
     const [, ownerId] = String(rel).split('/');
     if (!ownerId) return false;
@@ -29427,6 +29432,8 @@ const APP_FILES = {
     '/meetings.css': { file: 'meetings.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/signals-systems-ui.js': { file: 'signals-systems-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/signals-systems.css': { file: 'signals-systems.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
+    '/team-signals-ui.js': { file: 'team-signals-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
+    '/team-signals.css': { file: 'team-signals.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/project-env-ui.js': { file: 'project-env-ui.js', type: 'text/javascript; charset=utf-8', cache: 'no-cache' },
     '/project-env.css': { file: 'project-env.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
     '/programs.css': { file: 'programs.css', type: 'text/css; charset=utf-8', cache: 'no-cache' },
@@ -29897,6 +29904,9 @@ async function handleRequest(req, res) {
     if (u.pathname.startsWith('/api/webhooks/system/') && req.method === 'POST') {
       try { return await systemWebhookRoute(u, req, res); }
       catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    }
+    if ((u.pathname === '/api/webhooks/slack' || u.pathname.startsWith('/api/webhooks/slack/') || u.pathname === '/api/webhooks/github' || u.pathname.startsWith('/api/webhooks/github/') || u.pathname === '/api/webhooks/linear' || u.pathname.startsWith('/api/webhooks/linear/')) && req.method === 'POST') {
+      return getTeamSignalsSystem().routes.handleWebhookRequest(req, res, u);
     }
     // Company sign-in (OpenID Connect, design/72): before any credential,
     // like the invite and token doors below, and behind the same limiter.
@@ -34753,6 +34763,12 @@ async function handleRequest(req, res) {
     } else if (u.pathname === '/api/project-envs' || u.pathname.startsWith('/api/project-envs/')) {
       // Standardized Cloud Project Environments (design/121).
       return getProjectEnvSystem().routes.handleRequest(req, res, u, identity);
+    } else if (u.pathname === '/api/team-signals' || u.pathname.startsWith('/api/team-signals/')) {
+      return getTeamSignalsSystem().routes.handleRequest(req, res, u, identity);
+    } else if (u.pathname === '/api/team-connectors' || u.pathname.startsWith('/api/team-connectors/')) {
+      return getTeamSignalsSystem().routes.handleRequest(req, res, u, identity);
+    } else if (u.pathname === '/api/team-systems' || u.pathname.startsWith('/api/team-systems/')) {
+      return getTeamSignalsSystem().routes.handleRequest(req, res, u, identity);
     } else if (u.pathname.startsWith('/api/records/') && req.method === 'GET') {
       // The agent-facing read API: same text the CLI and the Pi tools print.
       // Failures are plain text too, so a shell or a tool call reads them as is.
@@ -35859,9 +35875,8 @@ function getAiGatewaySystem() {
   const { createAiGatewayRoutes } = require('./ai-gateway-routes.js');
 
   const emitAudit = ev => {
-    if (typeof aiGatewayAuditHook === 'function') {
-      try { aiGatewayAuditHook(ev); } catch {}
-    }
+    const fn = typeof aiGatewayAuditHook === 'function' ? aiGatewayAuditHook : recordAuditEvent;
+    try { fn(ev); } catch {}
   };
 
   const vault = createAiGatewayVault({ dataDir: DIRS.data });
@@ -35921,6 +35936,168 @@ function getAiGatewaySystem() {
 
   aiGatewaySystemInstance = { vault, proxy, routes, gwCore };
   return aiGatewaySystemInstance;
+}
+
+let teamSignalsSystemInstance = null;
+function getTeamSignalsSystem() {
+  if (teamSignalsSystemInstance) return teamSignalsSystemInstance;
+  const { createTeamSignalsStore } = require('./team-signals-store.js');
+  const { createTeamSystemsEngine } = require('./team-systems-engine.js');
+  const { createTeamSignalsRoutes } = require('./team-signals-routes.js');
+
+  const store = createTeamSignalsStore({ dataDir: DIRS.data });
+
+  const isProjectOwner = (identity, projectId) => {
+    if (policy.isOwnerTier(identity)) return true;
+    const u = identity && identity.user ? usersLib.findUser(roster, identity.user.id) : null;
+    if (!u || !projectId) return false;
+    const rule = accessRules && accessRules.rules && accessRules.rules['project:' + projectId];
+    if (rule && Array.isArray(rule.owners) && rule.owners.includes(u.id)) return true;
+    const creator = projectCreatorOf(projectId);
+    return Boolean(creator && creator === u.id);
+  };
+
+  const canSeeProject = (identity, projectId) => {
+    if (policy.isOwnerTier(identity)) return true;
+    if (!projectId) return true;
+    try { return Boolean(projectVisible(identity, projectId)); } catch { return false; }
+  };
+
+  const projectOwnersOf = projectId => {
+    if (!projectId) return [];
+    const out = new Set();
+    const rule = accessRules && accessRules.rules && accessRules.rules['project:' + projectId];
+    if (rule && Array.isArray(rule.owners)) for (const id of rule.owners) if (id) out.add(id);
+    const creator = projectCreatorOf(projectId);
+    if (creator) out.add(creator);
+    return [...out];
+  };
+
+  const engine = createTeamSystemsEngine({
+    store,
+    listUsers: () => (roster && Array.isArray(roster.users) ? roster.users : []),
+    projectOwnersOf,
+    projectNames: () => {
+      try {
+        const owner = usersLib.ownerOf(roster);
+        return readingProjects({ tier: 'owner', user: owner }).map(p => p.name).filter(Boolean);
+      } catch { return []; }
+    },
+    resolveProjectCwd: projectName => {
+      if (!projectName) return '';
+      try {
+        const meta = projectMetaFor(projectName);
+        if (meta && meta.cwd) return meta.cwd;
+      } catch {}
+      try {
+        const owner = usersLib.ownerOf(roster);
+        return resolveSystemProjectCwd({ tier: 'owner', user: owner }, projectName) || '';
+      } catch { return ''; }
+    },
+    defaultRunIdentity: () => {
+      const owner = usersLib.ownerOf(roster);
+      return { tier: 'owner', user: owner || { id: 'owner', name: 'Owner', role: 'owner', scope: 'household', groups: [] } };
+    },
+    indexTeamSignal: sig => {
+      if (searchIdx && typeof searchIdx.putTeamSignal === 'function') searchIdx.putTeamSignal(sig);
+    },
+    removeTeamSignalIndex: id => {
+      if (searchIdx && typeof searchIdx.removeTeamSignal === 'function') searchIdx.removeTeamSignal(id);
+    },
+    aiProgram,
+    launchV2Turn: async (identity, opts) => {
+      const bridge = getV2Bridge();
+      const res = await bridge.sendProgrammatic(identity, {
+        convId: opts.convId || opts.conversationId || null,
+        title: opts.title,
+        cwd: opts.cwd || '',
+        projectId: opts.projectId || '',
+        text: opts.text,
+        targets: opts.targets,
+        accessMode: opts.accessMode || 'ask',
+        projectMemory: opts.projectMemory || 'core',
+        executionTarget: opts.executionTarget,
+        meta: opts.meta || {},
+      });
+      const convId = res && res.conversation && res.conversation.id;
+      const targetNodeIds = new Set(
+        (Array.isArray(res && res.assistantNodes) ? res.assistantNodes : [])
+          .map(n => n && n.id).filter(Boolean)
+      );
+      let completion = null;
+      if (convId && targetNodeIds.size && bridge.notebook) {
+        completion = new Promise(resolve => {
+          let settled = false;
+          const done = out => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(guard);
+            if (unsub) try { unsub(); } catch {}
+            resolve(out);
+          };
+          const checkNode = node => {
+            if (!node || !targetNodeIds.has(node.id)) return;
+            if (node.status === 'completed') done({ text: node.text || '' });
+            else if (node.status === 'failed' || node.status === 'cancelled' || node.status === 'error') {
+              done({ error: node.errorText || node.status });
+            }
+          };
+          const unsub = bridge.notebook.onEvent(ev => {
+            if (!ev || ev.conversationId !== convId) return;
+            if (ev.type === 'node_updated' || ev.type === 'node_finished') {
+              checkNode(ev.payload && ev.payload.node);
+            }
+          });
+          for (const nid of targetNodeIds) checkNode(bridge.notebook.getNode(nid));
+          const guard = setTimeout(() => done({ error: 'Team system run timed out waiting for completion' }), 30 * 60 * 1000);
+          if (guard.unref) guard.unref();
+        });
+      }
+      return { ...res, completion };
+    },
+    notifyPerson: async (personId, msg) => {
+      try { desktopNotifyPush(personId, msg); } catch {}
+      try {
+        pushing().notifier.notify(msg.kind === 'attention' ? 'question' : 'plan', {
+          key: msg.key || msg.tag || ('team-system:' + Date.now()),
+          title: msg.title || 'Chattering Team System',
+          detail: msg.body || '',
+          to: [personId],
+        });
+      } catch {}
+    },
+    recordAuditEvent: ev => recordAuditEvent(ev),
+    broadcast: ev => broadcast(ev),
+    log: (...a) => console.error('[team-systems]', ...a),
+  });
+
+  const routes = createTeamSignalsRoutes({
+    store,
+    engine,
+    isOwnerTier: policy.isOwnerTier,
+    isProjectOwner,
+    canSeeProject,
+    listProjectsFor: identity => {
+      try { return readingProjects(identity).map(p => ({ name: p.name, title: p.title || p.name })); } catch { return []; }
+    },
+    listGroups: () => (roster && Array.isArray(roster.groups) ? roster.groups : []),
+    removeTeamSignalIndex: id => {
+      if (searchIdx && typeof searchIdx.removeTeamSignal === 'function') searchIdx.removeTeamSignal(id);
+    },
+    recordAuditEvent: ev => recordAuditEvent(ev),
+    broadcast: ev => broadcast(ev),
+  });
+
+  const canSeeTeamSignalById = (identity, id) => {
+    try {
+      const sig = store.getTeamSignal(id);
+      if (!sig) return false;
+      return store.canSeeTeamSignal(identity, sig, { isOwnerTier: policy.isOwnerTier, canSeeProject });
+    } catch { return false; }
+  };
+
+  teamSignalsSystemInstance = { store, engine, routes, canSeeTeamSignalById };
+  return teamSignalsSystemInstance;
 }
 
 function getV2Bridge() {
@@ -36466,6 +36643,7 @@ async function shutdownGracefully() {
   clearInterval(recoveryTimer);
   delegationCoordinator.stop();
   try { if (typeof systemsEngine !== 'undefined' && systemsEngine) systemsEngine.stop(); } catch {}
+  try { if (teamSignalsSystemInstance) { teamSignalsSystemInstance.engine.stop(); teamSignalsSystemInstance.store.close(); } } catch {}
   const hardExit = setTimeout(() => process.exit(0), 8000);
   try {
     const active = [...headlessRuns.values()];
@@ -37963,6 +38141,7 @@ server.on('error', e => {
 let recoveryReady = false;
 if (!NO_WATCH && process.env.CHATTERING_NO_SYNC !== '1' && process.env.CHATTERING_DISABLE_SYSTEMS !== '1') {
   try { systemsEngine.start(); } catch {}
+  try { getTeamSignalsSystem().engine.start(); } catch {}
 }
 const recoveryTimer = setInterval(() => {
   if (recoveryReady && !shuttingDown && process.env.CHATTERING_DISABLE_NETWORK_RECOVERY !== '1') agentRecovery.tick().catch(e => console.error('[agent recovery]', e.message));
