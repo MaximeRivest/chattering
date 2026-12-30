@@ -173,6 +173,14 @@ test('v2 bridge provisions project-env, auto-wakes sleeping workspace, pins runn
     isOwnerTier: id => id && (id.tier === 'owner' || id.tier === 'admin'),
     canAccessConversation: () => true,
     projectEnvManager: envMgr,
+    remoteHandsRegistry: {
+      getAuthorizedClient: (identity, nodeId) => {
+        if (nodeId !== 'dgx-spark-01') {
+          throw Object.assign(new Error('Remote node not found.'), { status: 404, code: 'REMOTE_NODE_NOT_FOUND' });
+        }
+        return { nodeId, isRemote: true };
+      },
+    },
   });
 
   const httpHelper = makeBridgeHttpHelper(bridge);

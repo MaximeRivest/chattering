@@ -1,6 +1,6 @@
 # 121 · Standardized Cloud Project Environments
 
-**Status:** Implemented (Wave 1 · Mission 4)  
+**Status:** Implemented (Wave 1 · Mission 4)
 **Scope:** Reproducible, isolated, team-standardized compute workspaces for Chattering conversations, runs, and delegations.
 
 ---
