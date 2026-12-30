@@ -13,6 +13,8 @@
 const files = require('./files.js');
 const goals = require('./goals.js');
 const cgOps = require('./compute-graph-ops.js');
+const projectEnvOps = require('./project-env-ops.js');
+const { FORBIDDEN_ENV_KEYS } = require('../../project-env.js');
 const registry = require('./adapters/registry.js');
 const externalSessions = require('./external-sessions.js');
 const contextInspector = require('./context-inspector.js');
@@ -173,6 +175,66 @@ const OPS = {
     return cgOps.cgSpillContextFile(spec);
   },
 
+  async projectEnvProbeDrivers() {
+    return projectEnvOps.probeDrivers(process.env);
+  },
+
+  async projectEnvReadRecipes(spec) {
+    return projectEnvOps.readProjectRecipeFiles(spec, process.env);
+  },
+
+  async projectEnvSnapshot(spec) {
+    return projectEnvOps.snapshotCheckout(spec, process.env);
+  },
+
+  async projectEnvBwrapCreate(spec) {
+    return projectEnvOps.bwrapCreate(spec, process.env);
+  },
+
+  async projectEnvBwrapExec(spec) {
+    return projectEnvOps.bwrapExec(spec, process.env);
+  },
+
+  async projectEnvBwrapSleep(spec) {
+    return projectEnvOps.bwrapSleep(spec, process.env);
+  },
+
+  async projectEnvBwrapWake(spec) {
+    return projectEnvOps.bwrapWake(spec, process.env);
+  },
+
+  async projectEnvBwrapDestroy(spec) {
+    return projectEnvOps.bwrapDestroy(spec, process.env);
+  },
+
+  async projectEnvContainerCreate(spec) {
+    return projectEnvOps.containerCreate(spec, process.env);
+  },
+
+  async projectEnvContainerExec(spec) {
+    return projectEnvOps.containerExec(spec, process.env);
+  },
+
+  async projectEnvContainerSleep(spec) {
+    return projectEnvOps.containerSleep(spec, process.env);
+  },
+
+  async projectEnvContainerWake(spec) {
+    return projectEnvOps.containerWake(spec, process.env);
+  },
+
+  async projectEnvContainerLogs(spec) {
+    return projectEnvOps.containerLogs(spec, process.env);
+  },
+
+  async projectEnvContainerDestroy(spec) {
+    return projectEnvOps.containerDestroy(spec, process.env);
+  },
+
+  async projectEnvContainerListManaged(spec) {
+    return projectEnvOps.containerListManaged(spec, process.env);
+  },
+
   async scanExternalSessions(opts = {}) {
     return externalSessions.scanExternalFiles(process.env, opts || {});
   },
@@ -208,9 +270,17 @@ const OPS = {
       throw Object.assign(new Error(`Unknown agent adapter: ${spec.agentId}`), { status: 400, code: 'UNKNOWN_AGENT' });
     }
     const runId = spec.runId;
-    const runEnv = (spec.chatteringPort || spec.chatteringToken)
+    const extraEnv = {};
+    if (spec.extraEnv && typeof spec.extraEnv === 'object') {
+      for (const [k, v] of Object.entries(spec.extraEnv)) {
+        if (!FORBIDDEN_ENV_KEYS.has(k) && typeof v === 'string') extraEnv[k] = v;
+      }
+    }
+    const hasExtraEnv = Object.keys(extraEnv).length > 0;
+    const runEnv = (spec.chatteringPort || spec.chatteringToken || hasExtraEnv)
       ? {
           ...process.env,
+          ...extraEnv,
           ...(!process.env.CHATTERING_PORT && spec.chatteringPort ? { CHATTERING_PORT: String(spec.chatteringPort) } : {}),
           ...(!process.env.CHATTERING_TOKEN && !process.env.CHATTERING_TOKEN_FILE && spec.chatteringToken ? { CHATTERING_TOKEN: String(spec.chatteringToken) } : {}),
         }

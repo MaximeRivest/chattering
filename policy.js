@@ -269,6 +269,11 @@ const ROUTES = {
   '/api/repo/worktrees/remove': 'member',
   '/api/repo/worktrees/prune': 'member',
   '/api/repo/settings': 'member',
+  // Standardized Cloud Project Environments (design/121): members list/launch
+  // environments for projects they can access; project owners/admins manage
+  // project secrets and privileged build approvals (checked in the handler).
+  '/api/project-envs': 'member',
+  '/api/project-envs/*': 'member',
   '/api/epics': 'member',
   '/api/epic': 'member',
   '/api/epic/evidence': 'member',
@@ -660,6 +665,7 @@ const ACCOUNT_ROUTES = {
   '/api/project/create': 'theirs', '/api/project/undo-setup': 'theirs', '/api/area/folders': 'theirs', '/api/area/create': 'theirs',
   '/api/area/update': 'index', '/api/area/suggestions': 'theirs', '/api/area/suggestions/dismiss': 'index',
   '/api/repo/worktrees': 'theirs', '/api/repo/worktrees/create': 'theirs', '/api/repo/worktrees/remove': 'theirs', '/api/repo/worktrees/prune': 'theirs', '/api/repo/settings': 'index',
+  '/api/project-envs': 'theirs', '/api/project-envs/*': 'theirs',
   '/api/fs/folders': 'theirs', '/api/files/readme': 'theirs',
   // The Files view's "ask about this file" and its event links: the run
   // starts as the requester (principalFor); the rest is the index and ledger.
@@ -871,6 +877,7 @@ const EVENTS = {
     return items.length ? { ...ev, items } : null;
   },
   'artifacts-changed': ev => can => !ev.project || can.project(ev.project),
+  'project-env': ev => can => can.member && (!ev.project || can.project(ev.project)),
   'voice-state': () => can => can.member,
 };
 function narrowKeyMaps(ev, can) {

@@ -18,7 +18,7 @@ const { DelegationManager } = require('./delegation-manager.js');
 const { GoalManager } = require('./goal-manager.js');
 const { ComputeGraphManager } = require('../../compute-graph/manager.js');
 const { createStepRibbonManager } = require('./step-ribbon.js');
-const { ACCESS_MODES, EFFORT_LEVELS } = require('../protocol/schema.js');
+const { ACCESS_MODES, EFFORT_LEVELS, normalizeExecutionTarget } = require('../protocol/schema.js');
 const {
   DEFAULT_MEMORY_BUDGET_CHARS,
   clampBudget,
@@ -207,6 +207,7 @@ function createV2Bridge({
   onConversationSynced = null,
   onConversationDeleted = null,
   onRunStateChange = null,
+  projectEnvManager = null,
   log = () => {},
 }) {
   const notebook = new MasterNotebook(dbPath);
@@ -410,12 +411,60 @@ function createV2Bridge({
       lastScanAt: 0,
       scanning: null,
     };
+    const handsExecutorForEntry = () => (op, args = [], opts = {}) =>
+      entry.hands.call(op, args, opts && opts.timeoutMs != null ? opts.timeoutMs : null);
     const coordinator = new AgentCoordinator({
       notebook,
       hands,
       osAccount: acctName,
       resolveMode,
       resolveDefaultCwd: conv => (conv && looseDirs.get(conv.id)) || '',
+      prepareExecutionTarget: projectEnvManager
+        ? async ({ conv, runId, executionTarget }) => {
+            if (!executionTarget || executionTarget.kind !== 'project-env') return null;
+            const activeIdentity = entry.latestIdentity || identity;
+            const resolved = await projectEnvManager.resolveExecutionTargetForRun({
+              executionTarget,
+              projectId: conv.projectId || syncProjectName(conv.cwd, conv.projectId, conv),
+              projectPath: (conv.meta && conv.meta.projectPath) || executionTarget.projectPath || conv.cwd || '',
+              ownerId: conv.ownerId || ownerIdOf(activeIdentity),
+              ownerAccount: entry.accountName,
+              executor: handsExecutorForEntry(),
+            });
+            if (resolved && resolved.workspace) {
+              const prevTarget = conv.meta && conv.meta.executionTarget;
+              const needPersist = conv.cwd !== resolved.cwd
+                || !prevTarget
+                || prevTarget.workspaceId !== resolved.executionTarget.workspaceId
+                || prevTarget.envId !== resolved.executionTarget.envId;
+              if (needPersist) {
+                notebook.updateConversation(conv.id, {
+                  cwd: resolved.cwd,
+                  meta: {
+                    ...(conv.meta || {}),
+                    executionTarget: resolved.executionTarget,
+                    projectPath: resolved.workspace.projectPath || (conv.meta && conv.meta.projectPath) || '',
+                  },
+                });
+              }
+              projectEnvManager.markWorkspaceRunning(resolved.workspace.id, runId);
+              return {
+                cwd: resolved.cwd,
+                executionTarget: resolved.executionTarget,
+                extraEnv: resolved.runtimeEnv || {},
+                lease: { workspaceId: resolved.workspace.id },
+              };
+            }
+            return null;
+          }
+        : null,
+      releaseExecutionTarget: projectEnvManager
+        ? ({ runId, lease }) => {
+            if (lease && lease.workspaceId) {
+              projectEnvManager.markWorkspaceIdle(lease.workspaceId, runId);
+            }
+          }
+        : null,
       resolvePiSessionDir: typeof resolvePiSessionDir === 'function'
         ? cwd => resolvePiSessionDir(entry.latestPrincipal || principal, cwd)
         : null,
@@ -964,6 +1013,57 @@ function createV2Bridge({
     };
   }
 
+  async function callHands(identity, op, args = [], { project = null, timeoutMs = null } = {}) {
+    const pool = await getPool(identity, { project: project || null });
+    return pool.hands.call(op, args, timeoutMs);
+  }
+
+  async function resolveConversationExecutionTarget(identity, pool, { cwd = '', projectId = '', executionTarget = undefined, meta = {} } = {}) {
+    const rawTarget = executionTarget !== undefined ? executionTarget : (meta && meta.executionTarget);
+    if (rawTarget === undefined || rawTarget === null) {
+      return { cwd, projectId, meta };
+    }
+    const normalized = normalizeExecutionTarget(rawTarget, { strict: true });
+    const nextMeta = { ...(meta || {}), executionTarget: normalized };
+    if (normalized.kind === 'project-env' && projectEnvManager) {
+      if (isGuest(identity)) {
+        throw Object.assign(new Error('Project environments are not available to guests.'), { status: 403 });
+      }
+      const uid = ownerIdOf(identity);
+      const ownerTier = isOwner(identity);
+      let basePath = normalized.projectPath || cwd || '';
+      if (normalized.workspaceId) {
+        const existingWs = projectEnvManager.getWorkspace(normalized.workspaceId);
+        if (!existingWs) throw Object.assign(new Error('Workspace not found.'), { status: 404 });
+        if (!ownerTier && existingWs.ownerId && existingWs.ownerId !== uid) {
+          throw Object.assign(new Error('Only the workspace owner or an administrator can attach a conversation to this workspace. Fork the workspace instead.'), { status: 403 });
+        }
+        basePath = existingWs.projectPath || basePath;
+      }
+      if (basePath) checkWorkspaceAccess(identity, basePath, '', 'act');
+      const executor = (op, args = [], opts = {}) =>
+        pool.hands.call(op, args, opts && opts.timeoutMs != null ? opts.timeoutMs : null);
+      const resolved = await projectEnvManager.resolveExecutionTargetForRun({
+        executionTarget: normalized,
+        projectId: projectId || syncProjectName(basePath, ''),
+        projectPath: basePath,
+        ownerId: uid,
+        ownerAccount: pool.accountName,
+        executor,
+      });
+      nextMeta.executionTarget = resolved.executionTarget;
+      if (resolved.workspace && resolved.workspace.projectPath) {
+        nextMeta.projectPath = resolved.workspace.projectPath;
+      }
+      return {
+        cwd: resolved.cwd || cwd,
+        projectId: (resolved.workspace && resolved.workspace.projectId) || projectId,
+        meta: nextMeta,
+      };
+    }
+    return { cwd, projectId, meta: nextMeta };
+  }
+
   async function forkConversationForUser(identity, convId, { nodeId = null, title = null } = {}) {
     const conv = assertCanSee(identity, convId);
     const guest = isGuest(identity);
@@ -972,7 +1072,39 @@ function createV2Bridge({
     }
     let forkCwd = conv.cwd || '';
     let forkProjectId = syncProjectName(conv.cwd, conv.projectId, conv);
-    if (forkCwd) {
+    const uid = ownerIdOf(identity);
+    const pool = await getPool(identity, { project: forkProjectId || null });
+    let forkedEnvMeta = null;
+    const srcTarget = conv.meta && conv.meta.executionTarget && conv.meta.executionTarget.kind === 'project-env'
+      ? conv.meta.executionTarget
+      : null;
+    if (srcTarget && srcTarget.workspaceId && projectEnvManager && !guest) {
+      const srcWs = projectEnvManager.getWorkspace(srcTarget.workspaceId);
+      if (srcWs && srcWs.state !== 'destroyed') {
+        if (srcWs.projectPath) checkWorkspaceAccess(identity, srcWs.projectPath, '', 'act');
+        const executor = (op, args = [], opts = {}) =>
+          pool.hands.call(op, args, opts && opts.timeoutMs != null ? opts.timeoutMs : null);
+        const forkedWsRes = await projectEnvManager.forkWorkspace(srcWs.id, {
+          ownerId: uid,
+          ownerAccount: pool.accountName,
+          executor,
+        });
+        if (forkedWsRes && forkedWsRes.workspace) {
+          const fw = forkedWsRes.workspace;
+          forkCwd = fw.worktreePath;
+          forkProjectId = fw.projectId || forkProjectId;
+          forkedEnvMeta = {
+            executionTarget: {
+              kind: 'project-env',
+              envId: fw.envId,
+              workspaceId: fw.id,
+              projectPath: fw.projectPath,
+            },
+            projectPath: fw.projectPath,
+          };
+        }
+      }
+    } else if (forkCwd) {
       try {
         checkWorkspaceAccess(identity, forkCwd, '', 'act');
       } catch (err) {
@@ -984,9 +1116,7 @@ function createV2Bridge({
         forkProjectId = '';
       }
     }
-    const uid = ownerIdOf(identity);
-    const pool = await getPool(identity, { project: forkProjectId || null });
-    const sameAccount = !guest && String(pool.accountName || '') === String(conv.ownerAccount || '');
+    const sameAccount = !guest && !forkedEnvMeta && String(pool.accountName || '') === String(conv.ownerAccount || '');
     const forked = notebook.forkConversation(convId, {
       nodeId: nodeId || null,
       title: title || null,
@@ -996,10 +1126,16 @@ function createV2Bridge({
       ownerAccount: pool.accountName,
       copyNativeBindings: sameAccount,
     });
-    notifySynced(forked.conversation.id);
+    let finalConv = forked.conversation;
+    if (forkedEnvMeta) {
+      finalConv = notebook.updateConversation(finalConv.id, {
+        meta: { ...(finalConv.meta || {}), ...forkedEnvMeta },
+      });
+    }
+    notifySynced(finalConv.id);
     return {
-      conversation: forked.conversation,
-      key: 'v2:' + forked.conversation.id,
+      conversation: finalConv,
+      key: 'v2:' + finalConv.id,
       headNodeId: forked.headNodeId,
       copiedNodes: forked.copiedNodes,
     };
@@ -1301,16 +1437,27 @@ function createV2Bridge({
 
       if (method === 'POST' && pathname === '/api/v2/conversations') {
         const body = await readJsonBody(req);
-        const cwd = String(body.cwd || '');
-        const projectId = syncProjectName(cwd, body.projectId || '');
+        let cwd = String(body.cwd || '');
+        let projectId = syncProjectName(cwd, body.projectId || '');
         if (cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
         if (isGuest(identity) && !cwd && !projectId) {
           return sendJson(res, 403, { error: 'Guests can only start conversations inside their shared project.' });
         }
         const pool = await getPool(identity, { project: projectId || null });
-        const initMeta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : {};
+        let initMeta = body.meta && typeof body.meta === 'object' ? { ...body.meta } : {};
         const focusArea = String(body.focusArea || body.area || initMeta.focusArea || '').trim();
         if (focusArea) initMeta.focusArea = focusArea;
+        if (body.executionTarget !== undefined || initMeta.executionTarget !== undefined) {
+          const resolved = await resolveConversationExecutionTarget(identity, pool, {
+            cwd,
+            projectId,
+            executionTarget: body.executionTarget !== undefined ? body.executionTarget : initMeta.executionTarget,
+            meta: initMeta,
+          });
+          cwd = resolved.cwd;
+          projectId = resolved.projectId;
+          initMeta = resolved.meta;
+        }
         const conv = notebook.createConversation({
           title: body.title || 'New conversation',
           cwd,
@@ -1528,6 +1675,11 @@ function createV2Bridge({
           memoryCwd,
           projectId: convProj,
           area: body.area || '',
+          ...(body.executionTarget !== undefined
+            ? { executionTarget: normalizeExecutionTarget(body.executionTarget, { strict: true }) }
+            : (parentConv.meta && parentConv.meta.executionTarget && parentConv.meta.executionTarget.kind !== 'local'
+                ? { executionTarget: normalizeExecutionTarget(parentConv.meta.executionTarget) }
+                : {})),
           ...(reqProjectMemory !== undefined ? { projectMemory: reqProjectMemory } : {}),
           modeKey: body.modeKey || '',
           favorite: body.favorite != null ? body.favorite : null,
@@ -2132,6 +2284,11 @@ function createV2Bridge({
             delete patch.focusArea;
             delete patch.area;
           }
+          if ('executionTarget' in body) {
+            const normTarget = normalizeExecutionTarget(body.executionTarget, { strict: true });
+            patch.meta = { ...(patch.meta || conv.meta || {}), ...(body.meta && typeof body.meta === 'object' ? body.meta : {}), executionTarget: normTarget };
+            delete patch.executionTarget;
+          }
           const updated = notebook.updateConversation(convId, patch);
           if (body.title !== undefined && typeof onConversationRenamed === 'function') {
             try { onConversationRenamed(convId, updated.title); } catch {}
@@ -2566,6 +2723,7 @@ function createV2Bridge({
     targetSpec = null,
     accessMode = 'full',
     modeKey = '',
+    executionTarget = undefined,
     meta = {},
   } = {}) {
     const uid = ownerIdOf(identity);
@@ -2601,13 +2759,26 @@ function createV2Bridge({
     }
     if (!conv) {
       if (cwd) checkWorkspaceAccess(identity, cwd, '', 'act');
-      const initMeta = meta && typeof meta === 'object' ? { ...meta } : {};
+      let effectiveCwd = cwd || '';
+      let effectiveProj = proj || '';
+      let initMeta = meta && typeof meta === 'object' ? { ...meta } : {};
       const cleanArea = String(area || initMeta.focusArea || '').trim();
       if (cleanArea) initMeta.focusArea = cleanArea;
+      if (executionTarget !== undefined || initMeta.executionTarget !== undefined) {
+        const resolved = await resolveConversationExecutionTarget(identity, pool, {
+          cwd: effectiveCwd,
+          projectId: effectiveProj,
+          executionTarget: executionTarget !== undefined ? executionTarget : initMeta.executionTarget,
+          meta: initMeta,
+        });
+        effectiveCwd = resolved.cwd;
+        effectiveProj = resolved.projectId;
+        initMeta = resolved.meta;
+      }
       conv = notebook.createConversation({
         title: title || (text ? String(text).replace(/\s+/g, ' ').trim().slice(0, 64) : 'New conversation'),
-        cwd: cwd || '',
-        projectId: proj || '',
+        cwd: effectiveCwd,
+        projectId: effectiveProj,
         ownerId: uid,
         ownerAccount: pool.accountName,
         modeKey: modeKey || '',
@@ -2623,6 +2794,7 @@ function createV2Bridge({
       try {
         const memPart = await loadProjectMemoryPart(identity, {
           cwd: conv.cwd,
+          memoryCwd: (conv.meta && conv.meta.projectPath) || conv.cwd,
           projectId: conv.projectId,
           area: String(area || (conv.meta && conv.meta.focusArea) || '').trim(),
           includeEvidence: memMode === 'full',
@@ -2854,6 +3026,7 @@ function createV2Bridge({
     getOwnedNativeRevision: () => ownedNativeRevision,
     handleRequest,
     handleUpgrade,
+    callHands,
     searchForUser,
     notifyExternalChange,
     stopUser,

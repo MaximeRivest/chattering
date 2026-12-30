@@ -11,7 +11,7 @@
 //   - Smooth delta coalescing (~35ms) into Master Notebook SQLite + WebSocket EventBus
 
 const crypto = require('node:crypto');
-const { ACCESS_IDS, normalizeTextForDisplay, normalizeUsage, inferModelContextWindow, providerErrorText } = require('../protocol/schema.js');
+const { ACCESS_IDS, normalizeTextForDisplay, normalizeUsage, inferModelContextWindow, providerErrorText, normalizeExecutionTarget } = require('../protocol/schema.js');
 const {
   buildHandoffContext,
   handoffBudgetForContextWindow,
@@ -130,6 +130,8 @@ class AgentCoordinator {
     resolveMode = null,
     resolvePiSessionDir = null,
     resolveDefaultCwd = null,
+    prepareExecutionTarget = null,
+    releaseExecutionTarget = null,
     onUsage = null,
     onPlanEvent = null,
     onConversationSynced = null,
@@ -144,6 +146,8 @@ class AgentCoordinator {
     this.resolveMode = resolveMode;
     this.resolvePiSessionDir = resolvePiSessionDir;
     this.resolveDefaultCwd = resolveDefaultCwd;
+    this.prepareExecutionTarget = prepareExecutionTarget;
+    this.releaseExecutionTarget = releaseExecutionTarget;
     this.onUsage = onUsage;
     this.onPlanEvent = onPlanEvent;
     this.onConversationSynced = onConversationSynced;
@@ -1444,10 +1448,20 @@ class AgentCoordinator {
       }
     };
 
+    let executionLease = null;
+    const releaseExecution = () => {
+      if (!executionLease || executionLease.released) return;
+      executionLease.released = true;
+      if (typeof this.releaseExecutionTarget === 'function') {
+        try { this.releaseExecutionTarget({ conv, runId, lease: executionLease }); } catch {}
+      }
+    };
+
     const onDone = outcome => {
       clearStallTimer();
       if (runFinished) return; // the first final report of a run wins
       runFinished = true;
+      releaseExecution();
       stopStreamTimers();
       this.notebook.unregisterLiveNode(node.id);
       this._untrackRun(runState);
@@ -1595,6 +1609,7 @@ class AgentCoordinator {
       clearStallTimer();
       if (runFinished) return; // the first final report of a run wins
       runFinished = true;
+      releaseExecution();
       stopStreamTimers();
       this.notebook.unregisterLiveNode(node.id);
       this._untrackRun(runState);
@@ -1663,9 +1678,20 @@ class AgentCoordinator {
     };
 
     try {
-      const effectiveCwd = conv.cwd
+      let executionTarget = normalizeExecutionTarget(conv.meta && conv.meta.executionTarget);
+      let extraEnv = null;
+      let effectiveCwd = conv.cwd
         || (typeof this.resolveDefaultCwd === 'function' ? this.resolveDefaultCwd(conv) : '')
         || '';
+      if (typeof this.prepareExecutionTarget === 'function' && executionTarget.kind !== 'local') {
+        const prepared = await this.prepareExecutionTarget({ conv, runId, executionTarget });
+        if (prepared) {
+          if (prepared.cwd) effectiveCwd = prepared.cwd;
+          if (prepared.executionTarget) executionTarget = normalizeExecutionTarget(prepared.executionTarget);
+          if (prepared.extraEnv && typeof prepared.extraEnv === 'object') extraEnv = prepared.extraEnv;
+          if (prepared.lease) executionLease = prepared.lease;
+        }
+      }
       const piSessionDir = target.agentId === 'pi' && typeof this.resolvePiSessionDir === 'function'
         ? this.resolvePiSessionDir(effectiveCwd)
         : null;
@@ -1687,6 +1713,8 @@ class AgentCoordinator {
         ...(cgRunId ? { cgRunId } : {}),
         ...(cgNodeId ? { cgNodeId } : {}),
         cwd: effectiveCwd,
+        executionTarget,
+        ...(extraEnv ? { extraEnv } : {}),
         promptText,
         ...(rawUserText != null ? { rawUserText } : {}),
         ...(Array.isArray(userParts) && userParts.length ? { userParts } : {}),

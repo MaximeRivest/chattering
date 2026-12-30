@@ -675,6 +675,7 @@ class DelegationManager {
     memoryCwd = '',
     projectId = '',
     area = '',
+    executionTarget = null,
     projectMemory = 'core',
     modeKey = '',
     favorite = null,
@@ -765,6 +766,7 @@ class DelegationManager {
           memoryCwd,
           projectId,
           area,
+          executionTarget,
           projectMemory: memMode,
           modeKey,
           favorite: fav.rank,
@@ -934,6 +936,7 @@ class DelegationManager {
     // Create first-class child conversation in MasterNotebook
     const childMeta = {
       ...(effectiveArea ? { focusArea: effectiveArea } : {}),
+      ...(executionTarget && typeof executionTarget === 'object' ? { executionTarget } : {}),
       delegation: {
         rootConversationId,
         parentConversationId: parentConv.id,
