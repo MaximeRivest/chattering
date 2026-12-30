@@ -497,8 +497,18 @@ body {
   justify-content: center;
   padding: 24px 16px;
 }
-main {
-  width: min(440px, 100%);
+.landing-grid {
+  width: min(860px, 100%);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: stretch;
+}
+@media (max-width: 720px) {
+  .landing-grid { grid-template-columns: 1fr; width: min(440px, 100%); }
+}
+main, .download-card {
+  width: 100%;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: calc(var(--r) * 1.4);
@@ -506,10 +516,47 @@ main {
   padding: 28px 26px 24px;
   display: grid;
   gap: 18px;
+  align-content: start;
 }
-:root[data-theme="eink"] main, :root[data-theme-mode="binary"] main {
+:root[data-theme="eink"] main, :root[data-theme-mode="binary"] main,
+:root[data-theme="eink"] .download-card, :root[data-theme-mode="binary"] .download-card {
   border: 2px solid #000;
 }
+.card-kicker {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.dl-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.dl-alt {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.dl-alt a {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.dl-alt a:hover { color: var(--accent); }
+.dl-foot {
+  margin: 4px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.dl-foot a { color: var(--text); }
 .brand {
   display: flex;
   align-items: center;
