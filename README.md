@@ -56,6 +56,10 @@ Details: design/71. What works on which system: design/70. For a team or a
 company (company sign-in, walls per person, spending limits): settings →
 team, design/72. Connecting an AI: settings → AI accounts, design/73.
 
+## Self-hosting for startups & teams
+
+Deploy a shared HTTPS Team Hub with OIDC SSO, pooled Company AI Gateway keys and mid-run budgets, standardized Cloud Project Environments, zero-SSH GPU/laptop bridges, official Slack/GitHub/email connectors, voice/meetings, instant offboarding, online backups, and drained upgrades: read **[Self-Hosting Chattering for Startups & Teams](docs/self-hosting-for-teams.md)** (or open the standalone web version at [docs/self-hosting-for-teams.html](docs/self-hosting-for-teams.html)).
+
 ## Start from a checkout
 
 ```bash
