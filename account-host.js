@@ -5,6 +5,7 @@
 // The server asks over the IPC channel; every operation runs with the
 // account's own rights, so Linux answers whether they may, as it would for
 // any program they run. Nothing here decides who may do what.
+const crypto = require('crypto');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
@@ -60,8 +61,8 @@ const OPS = {
     }
     const body = typeof data === 'string' ? data : Buffer.from(data);
     if (exclusive) { await fsp.writeFile(file, body, { flag: 'wx', ...(mode ? { mode } : {}) }); return true; }
-    const tmp = path.join(path.dirname(file), '.' + path.basename(file) + '.chattering-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6));
-    await fsp.writeFile(tmp, body, mode ? { mode } : {});
+    const tmp = path.join(path.dirname(file), '.' + path.basename(file) + '.chattering-' + process.pid + '-' + crypto.randomBytes(8).toString('hex'));
+    await fsp.writeFile(tmp, body, { flag: 'wx', ...(mode ? { mode } : {}) });
     try {
       if (!mode && existing && !existing.isSymbolicLink()) {
         if (existing.uid === process.getuid()) {

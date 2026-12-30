@@ -49,11 +49,14 @@ const DEFAULT_WORKER_PATH = path.join(__dirname, 'worker.js');
 
 const MUTATING_RPC_OPS = new Set([
   'filesWrite',
+  'rawTerminalCommand',
   'goalWorktreeCreate',
+  'goalWorktreeSnapshot',
   'goalWorktreeApply',
   'goalWorktreeCleanup',
   'goalVerifyCommand',
   'cgWorktreeCreate',
+  'cgWorktreeSnapshot',
   'cgWorktreeMerge',
   'cgWorktreeApply',
   'cgWorktreePrune',
@@ -113,9 +116,12 @@ function expandHome(p, env = process.env) {
 }
 
 // Resolve a path canonically even when the target file/subdirectory does not
-// exist yet (walks up to deepest existing ancestor, applies `fs.realpathSync`,
-// and rejoins trailing segments). Closes symlink-parent write escapes!
-function resolveCanonicalPath(rawPath, env = process.env) {
+// exist yet or passes through a dangling/broken symlink. Walks up with `lstatSync`,
+// follows symlinks recursively (bounded at 40 hops, fail-closed on loops), applies
+// `realpathSync` to the deepest existing non-symlink ancestor, and rejoins trailing
+// segments. Closes both symlink-parent and broken-symlink write escapes!
+function resolveCanonicalPath(rawPath, env = process.env, depth = 0) {
+  if (depth > 40) return null;
   const expanded = expandHome(rawPath, env);
   if (!expanded || expanded.includes('\0')) return null;
   if (!path.isAbsolute(expanded)) return null;
@@ -126,14 +132,24 @@ function resolveCanonicalPath(rawPath, env = process.env) {
     const tail = [];
     let cur = resolved;
     for (let i = 0; i < 64; i++) {
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      tail.unshift(path.basename(cur));
-      cur = parent;
       try {
-        const realParent = fs.realpathSync(cur);
-        return path.join(realParent, ...tail);
-      } catch {}
+        const lst = fs.lstatSync(cur);
+        if (lst.isSymbolicLink()) {
+          const linkTarget = fs.readlinkSync(cur);
+          const nextBase = path.isAbsolute(linkTarget)
+            ? linkTarget
+            : path.resolve(path.dirname(cur), linkTarget);
+          const nextFull = tail.length ? path.join(nextBase, ...tail) : nextBase;
+          return resolveCanonicalPath(nextFull, env, depth + 1);
+        }
+        const realCur = fs.realpathSync(cur);
+        return tail.length ? path.join(realCur, ...tail) : realCur;
+      } catch {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        tail.unshift(path.basename(cur));
+        cur = parent;
+      }
     }
     return resolved;
   }
@@ -253,19 +269,27 @@ class RemoteNodePolicyGuard {
     return real;
   }
 
-  assertWorkspaceTargetAllowed(cwd, relPath = '', opts = null) {
+  assertWorkspaceTargetAllowed(cwd, relPath = '', opts = null, { defaultScope = 'cwd' } = {}) {
     if (!this.enforceAllowDirs) return opts;
     const cwdReal = this.assertPathAllowed(cwd, 'Workspace directory');
-    let nextOpts = opts;
+    let nextOpts = opts && typeof opts === 'object' ? { ...opts } : opts;
     let baseReal = cwdReal;
-    if (opts && opts.scope === 'repo') {
+    const effectiveScope = (opts && typeof opts === 'object' && opts.scope) || defaultScope;
+    if (effectiveScope === 'repo') {
       const gitRoot = findEnclosingGitRootLocal(cwdReal);
       if (gitRoot && this.isPathAllowed(gitRoot)) {
         baseReal = gitRoot;
       } else {
-        // Never allow `scope: 'repo'` to escape outside the allowed directory!
-        nextOpts = { ...opts, scope: 'cwd' };
+        // Never allow `scope: 'repo'` (explicit or default) to escape outside allowed directories!
+        nextOpts = { ...(opts && typeof opts === 'object' ? opts : {}), scope: 'cwd' };
       }
+    }
+    if (opts && typeof opts === 'object' && opts.area !== undefined && opts.area !== null && String(opts.area) !== '') {
+      const areaStr = String(opts.area);
+      if (areaStr.includes('\0')) {
+        throw Object.assign(new Error('Invalid area path.'), { status: 403, code: 'DIR_NOT_ALLOWED' });
+      }
+      this.assertPathAllowed(path.resolve(baseReal, areaStr), 'Workspace area');
     }
     if (relPath !== undefined && relPath !== null && String(relPath) !== '') {
       const relStr = String(relPath);
@@ -367,18 +391,18 @@ class RemoteNodePolicyGuard {
 
     if (op === 'filesSearch') {
       const [cwd, query, opts = {}] = args;
-      const nextOpts = this.assertWorkspaceTargetAllowed(cwd, (opts && opts.dir) || '', opts);
+      const nextOpts = this.assertWorkspaceTargetAllowed(cwd, (opts && opts.dir) || '', opts, { defaultScope: 'repo' });
       args[2] = nextOpts;
       return { args };
     }
 
     if (op === 'filesReadBatch') {
       const [cwd, spec = {}, opts = {}] = args;
-      const nextOpts = this.assertWorkspaceTargetAllowed(cwd, (spec && spec.dir) || '', opts);
+      const nextOpts = this.assertWorkspaceTargetAllowed(cwd, (spec && spec.dir) || '', opts, { defaultScope: 'repo' });
       if (spec && Array.isArray(spec.paths)) {
         for (const p of spec.paths) {
           if (typeof p === 'string' && p.trim()) {
-            this.assertWorkspaceTargetAllowed(cwd, p.trim(), nextOpts);
+            this.assertWorkspaceTargetAllowed(cwd, p.trim(), nextOpts, { defaultScope: 'repo' });
           }
         }
       }
@@ -388,7 +412,19 @@ class RemoteNodePolicyGuard {
 
     if (op === 'gitDiff') {
       const [cwd, opts = {}] = args;
-      this.assertWorkspaceTargetAllowed(cwd, (opts && opts.file) || '', { scope: 'cwd' });
+      if (this.enforceAllowDirs) {
+        const cwdReal = this.assertPathAllowed(cwd, 'Workspace directory');
+        const gitRoot = findEnclosingGitRootLocal(cwdReal);
+        if (gitRoot && !this.isPathAllowed(gitRoot)) {
+          throw Object.assign(
+            new Error('Git repository root is outside this node\'s allowed directories.'),
+            { status: 403, code: 'DIR_NOT_ALLOWED' }
+          );
+        }
+        const base = gitRoot || cwdReal;
+        if (opts && opts.file) this.assertPathAllowed(path.resolve(base, String(opts.file)), 'Diff file path');
+        if (opts && opts.area) this.assertPathAllowed(path.resolve(base, String(opts.area)), 'Diff area path');
+      }
       return { args };
     }
 
@@ -478,8 +514,10 @@ class RemoteNodePolicyGuard {
     if (op === 'inspectConversationContext' || op === 'inspectConversationTrace' || op === 'inspectConversationTraceWire') {
       if (this.enforceAllowDirs && args[0] && typeof args[0] === 'object') {
         const spec = { ...args[0] };
-        if (spec.nativeSessionPath && !this.isPathAllowed(spec.nativeSessionPath)) {
-          spec.nativeSessionPath = '';
+        for (const pathKey of ['nativeSessionPath', 'cwd', 'projectPath', 'transcriptPath', 'sessionPath', 'piSessionDir']) {
+          if (spec[pathKey] && !this.isPathAllowed(spec[pathKey])) {
+            spec[pathKey] = '';
+          }
         }
         args[0] = spec;
       }
@@ -487,23 +525,54 @@ class RemoteNodePolicyGuard {
     }
 
     if (op === 'rawTerminalCommand') {
-      if (this.enforceAllowDirs && args[0] && typeof args[0] === 'object' && args[0].cwd) {
-        this.assertPathAllowed(args[0].cwd, 'Terminal directory');
+      if (this.enforceAllowDirs) {
+        const spec = args[0] && typeof args[0] === 'object' ? { ...args[0] } : null;
+        if (!spec || !spec.cwd) {
+          throw Object.assign(new Error('Terminal command requires an explicit cwd inside an allowed directory.'), { status: 403, code: 'DIR_NOT_ALLOWED' });
+        }
+        spec.cwd = this.assertPathAllowed(spec.cwd, 'Terminal directory');
+        args[0] = spec;
       }
       return { args };
     }
 
-    // Goal & Compute-Graph worktree/verifier ops: validate every path field!
+    // Goal & Compute-Graph worktree/verifier ops: validate every single AND array path field!
     if (op.startsWith('goal') || op.startsWith('cg')) {
       if (this.enforceAllowDirs) {
+        let checked = 0;
         if (typeof args[0] === 'string') {
           args[0] = this.assertPathAllowed(args[0], 'Directory');
+          checked++;
         } else if (args[0] && typeof args[0] === 'object') {
           const spec = { ...args[0] };
-          for (const key of ['cwd', 'repoRoot', 'worktreePath', 'baseDir', 'filePath', 'path', 'dir', 'outDir']) {
-            if (spec[key]) spec[key] = this.assertPathAllowed(spec[key], `Field ${key}`);
+          for (const key of ['cwd', 'repoRoot', 'worktreePath', 'baseDir', 'filePath', 'path', 'dir', 'outDir', 'sourcePath', 'targetPath']) {
+            if (spec[key]) {
+              spec[key] = this.assertPathAllowed(spec[key], `Field ${key}`);
+              checked++;
+            }
+          }
+          const baseCwd = spec.cwd || spec.repoRoot || spec.worktreePath || '';
+          for (const arrKey of ['worktreePaths', 'paths', 'files', 'targets']) {
+            if (Array.isArray(spec[arrKey])) {
+              spec[arrKey] = spec[arrKey].map(entry => {
+                if (typeof entry === 'string' && entry.trim()) {
+                  const candidate = path.isAbsolute(entry) ? entry : (baseCwd ? path.resolve(baseCwd, entry) : entry);
+                  checked++;
+                  return this.assertPathAllowed(candidate, `Field ${arrKey}`);
+                }
+                if (entry && typeof entry === 'object' && typeof entry.path === 'string') {
+                  const candidate = path.isAbsolute(entry.path) ? entry.path : (baseCwd ? path.resolve(baseCwd, entry.path) : entry.path);
+                  checked++;
+                  return { ...entry, path: this.assertPathAllowed(candidate, `Field ${arrKey}.path`) };
+                }
+                return entry;
+              });
+            }
           }
           args[0] = spec;
+        }
+        if (checked === 0) {
+          throw Object.assign(new Error(`Operation "${op}" requires a path inside this node's allowed directories.`), { status: 403, code: 'DIR_NOT_ALLOWED' });
         }
       }
       return { args };
@@ -669,9 +738,35 @@ function writeNodeConfig(config, configPath = defaultConfigPath()) {
   fs.renameSync(tmp, configPath);
 }
 
-function toWsUrl(hubUrl) {
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || h === '127.0.0.1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+// Per design/122 § 7: refuse plaintext ws:// or http:// to non-loopback hosts
+// unless the operator explicitly opts in with `insecureWs: true` (`--insecure-ws`).
+function assertSecureHubUrl(rawUrl, { insecureWs = false } = {}) {
+  let parsed;
+  try { parsed = new URL(String(rawUrl || '').trim()); } catch {
+    throw Object.assign(new Error(`Invalid Hub URL "${rawUrl}".`), { code: 'INVALID_HUB_URL' });
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(proto)) {
+    throw Object.assign(new Error(`Invalid Hub URL "${rawUrl}". Expected http://, https://, ws://, or wss://.`), { code: 'INVALID_HUB_URL' });
+  }
+  if ((proto === 'http:' || proto === 'ws:') && !isLoopbackHost(parsed.hostname) && !insecureWs) {
+    throw Object.assign(
+      new Error(`Refusing insecure plaintext ${proto} connection to non-loopback host "${parsed.hostname}". Use https:// / wss:// (TLS) or pass --insecure-ws to explicitly allow plaintext transport.`),
+      { code: 'INSECURE_TRANSPORT' }
+    );
+  }
+  return parsed;
+}
+
+function toWsUrl(hubUrl, { insecureWs = false } = {}) {
   const clean = String(hubUrl || '').trim().replace(/\/+$/, '');
   if (!clean) throw new Error('Hub URL is required (e.g. https://hub.example.com).');
+  assertSecureHubUrl(clean, { insecureWs });
   if (/^wss?:\/\//i.test(clean)) {
     return clean.endsWith('/api/v2/remote-hands/ws') ? clean : `${clean}/api/v2/remote-hands/ws`;
   }
@@ -694,6 +789,7 @@ async function pairWithHub({
   tags = [],
   allowedDirs = [],
   maxAccess = null,
+  insecureWs = false,
   configPath = defaultConfigPath(),
   pollIntervalMs = 1500,
   onCode = null,
@@ -703,6 +799,7 @@ async function pairWithHub({
   if (!/^https?:\/\//i.test(base)) {
     throw new Error(`Invalid Hub URL "${hubUrl}". Expected http:// or https://.`);
   }
+  assertSecureHubUrl(base, { insecureWs });
   const cleanMode = NODE_MODES.includes(mode) ? mode : 'server';
   const guard = new RemoteNodePolicyGuard({
     mode: cleanMode,
@@ -773,6 +870,7 @@ async function pairWithHub({
         tags: mergedTags,
         allowedDirs: guard.allowedDirsReal,
         maxAccess: guard.maxAccess,
+        ...(insecureWs ? { insecureWs: true } : {}),
         pairedAt: new Date().toISOString(),
       };
       if (configPath) writeNodeConfig(saved, configPath);
@@ -795,6 +893,7 @@ class RemoteHandsAgent extends EventEmitter {
     maxAccess = null,
     tags = [],
     paused = false,
+    insecureWs = false,
     workerPath = DEFAULT_WORKER_PATH,
     workerEnv = process.env,
     controlSocketPath = null,
@@ -807,7 +906,8 @@ class RemoteHandsAgent extends EventEmitter {
   } = {}) {
     super();
     this.hubUrl = String(hubUrl || '').trim();
-    this.wsUrl = toWsUrl(this.hubUrl);
+    this.insecureWs = Boolean(insecureWs);
+    this.wsUrl = toWsUrl(this.hubUrl, { insecureWs: this.insecureWs });
     this.token = String(token || '').trim();
     this.nodeId = String(nodeId || '');
     this.name = String(name || os.hostname());
@@ -1344,6 +1444,8 @@ module.exports = {
   startCompanionBridgeIfConfigured,
   resolveCanonicalPath,
   isWithinDir,
+  isLoopbackHost,
+  assertSecureHubUrl,
   toWsUrl,
   MUTATING_RPC_OPS,
   ALLOWED_RPC_OPS,

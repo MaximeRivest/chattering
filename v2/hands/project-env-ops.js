@@ -133,10 +133,35 @@ function spawnCaptured(file, args, { cwd = undefined, env = process.env, timeout
   });
 }
 
-// Always disable repo hooks on automated git operations so a cloned/untrusted
-// repository cannot execute arbitrary code on the host during checkout/snapshot.
+// Always disable repo hooks, fsmonitor, external protocols, credential helpers,
+// and custom ssh/askpass commands on automated git operations so a cloned/untrusted
+// repository `.git/config` cannot execute arbitrary code on the host during checkout/snapshot.
 function execGitSafe(args, cwd, opts = {}) {
-  return execProgram('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, ...opts });
+  const safeEnv = {
+    ...(opts.env || process.env),
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+  return execProgram('git', [
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.sshCommand=/bin/false',
+    '-c', 'core.askPass=',
+    '-c', 'core.pager=cat',
+    '-c', 'credential.helper=',
+    '-c', 'protocol.ext.allow=never',
+    ...args,
+  ], { cwd, ...opts, env: safeEnv });
+}
+
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@^~+-]{1,160}$/;
+function validateGitRef(ref) {
+  const s = String(ref || '').trim();
+  if (!s) return null;
+  if (s.startsWith('-') || s.includes('..') || s.includes('@{') || /[\0\r\n\\]/.test(s) || !SAFE_GIT_REF_RE.test(s)) {
+    throw Object.assign(new Error(`Invalid git ref / baseCommit: "${s.slice(0, 64)}"`), { status: 400, code: 'INVALID_GIT_REF' });
+  }
+  return s;
 }
 
 function allocateLoopbackPort() {
@@ -161,18 +186,27 @@ function isInsideRealDir(realRoot, candidatePath) {
   }
 }
 
-function readConfinedTextFile(realRoot, relPosixPath) {
+function readConfinedTextFile(realRoot, relPosixPath, { throwOnEscape = false } = {}) {
   const rel = normalizeRepoRelativePath(relPosixPath);
   if (!rel) return null;
   const full = path.join(realRoot, ...rel.split('/'));
   try {
     const lst = fs.lstatSync(full);
     if (!lst.isFile() && !lst.isSymbolicLink()) return null;
-    if (!isInsideRealDir(realRoot, full)) return null;
+    if (!isInsideRealDir(realRoot, full)) {
+      if (throwOnEscape && lst.isSymbolicLink()) {
+        throw Object.assign(
+          new Error(`Refusing to read symlinked recipe "${rel}" resolving outside repository root.`),
+          { status: 403, code: 'RECIPE_SYMLINK_ESCAPE' }
+        );
+      }
+      return null;
+    }
     const st = fs.statSync(full);
     if (!st.isFile() || st.size > MAX_RECIPE_FILE_BYTES) return null;
     return fs.readFileSync(full, 'utf8');
-  } catch {
+  } catch (err) {
+    if (err && err.code === 'RECIPE_SYMLINK_ESCAPE') throw err;
     return null;
   }
 }
@@ -268,7 +302,7 @@ async function readProjectRecipeFiles({ projectPath }, env = process.env) {
   const files = {};
 
   for (const rel of RECIPE_CANDIDATES) {
-    const text = readConfinedTextFile(realRoot, rel);
+    const text = readConfinedTextFile(realRoot, rel, { throwOnEscape: true });
     if (text != null) files[rel] = text;
   }
 
@@ -348,7 +382,7 @@ async function createCheckout({ projectPath, workspaceId, baseCommit = null }, e
   const branch = `chattering-env/${safeId.slice(0, 28)}`;
 
   if (git.isGit && git.hasCommits && git.repoRoot) {
-    const startRef = baseCommit || git.headCommit;
+    const startRef = baseCommit ? validateGitRef(baseCommit) : validateGitRef(git.headCommit);
     // Remove stale branch if reusing an ID
     await execGitSafe(['branch', '-D', branch], git.repoRoot, { env, timeoutMs: 10000 }).catch(() => {});
     const wt = await execGitSafe(
@@ -688,8 +722,26 @@ async function containerEnsureImage({ driver = 'docker', spec, repoRoot, imageTa
   }
 
   if (spec && spec.dockerfile) {
-    const built = buildContainerBuildArgs({ binary, spec, repoRoot, imageTag: targetImage });
-    const res = await spawnCaptured(built.file, built.args, { cwd: repoRoot, env, timeoutMs: 15 * 60 * 1000 });
+    // Re-verify realpath confinement of both Dockerfile and buildContext strictly
+    // inside realRepoRoot BEFORE invoking docker/podman build so a symlinked
+    // Dockerfile or buildContext can NEVER expose host files to the build context!
+    const realRepoRoot = fs.realpathSync(repoRoot);
+    const dfCandidate = path.resolve(realRepoRoot, spec.dockerfile);
+    const ctxCandidate = path.resolve(realRepoRoot, spec.buildContext || '.');
+    if (!isInsideRealDir(realRepoRoot, dfCandidate)) {
+      throw Object.assign(
+        new Error(`Refusing container build: Dockerfile "${spec.dockerfile}" resolves outside repository root.`),
+        { status: 403, code: 'DOCKERFILE_ESCAPE' }
+      );
+    }
+    if (!isInsideRealDir(realRepoRoot, ctxCandidate)) {
+      throw Object.assign(
+        new Error(`Refusing container build: buildContext "${spec.buildContext || '.'}" resolves outside repository root.`),
+        { status: 403, code: 'BUILD_CONTEXT_ESCAPE' }
+      );
+    }
+    const built = buildContainerBuildArgs({ binary, spec, repoRoot: realRepoRoot, imageTag: targetImage });
+    const res = await spawnCaptured(built.file, built.args, { cwd: realRepoRoot, env, timeoutMs: 15 * 60 * 1000 });
     if (!res.ok) {
       throw Object.assign(
         new Error(`Container image build failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).slice(-600)}`),

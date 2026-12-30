@@ -805,6 +805,13 @@ function createTeamSignalsStore({ dataDir, masterKeyHex = null } = {}) {
     return { total: items.length, bySource, byProject };
   }
 
+  function escapeProjectFence(text) {
+    return String(text || '').replace(
+      /[<\uFF1C\u27E8](\s*\/?\s*(?:untrusted_signal|signal|related_context|team_project_signals|untrusted_webhook)\b)/gi,
+      '&lt;$1'
+    );
+  }
+
   // Expose shared team signals cleanly for shared project memory (design/126).
   function getTeamSignalsForProject(project, {
     since = null,
@@ -813,6 +820,7 @@ function createTeamSignalsStore({ dataDir, masterKeyHex = null } = {}) {
     identity = null,
     isOwnerTier = undefined,
     canSeeProject = undefined,
+    maxGroups = null,
   } = {}) {
     const cleanProject = S.cleanStr(project || '', 120);
     if (!cleanProject) return { project: '', count: 0, items: [], summaryText: '' };
@@ -822,17 +830,31 @@ function createTeamSignalsStore({ dataDir, masterKeyHex = null } = {}) {
       since: since || undefined,
       limit: Math.max(1, Math.min(200, Number(limit) || 30)),
     }, visOpts);
+    // When invoked without a specific user identity (e.g., team automation related context),
+    // never leak group-restricted signals into a broader-audience automation!
+    if (!visOpts && Array.isArray(maxGroups)) {
+      const scopeGroups = CC.normalizeGroups(maxGroups);
+      items = items.filter(s => {
+        const sigGroups = CC.normalizeGroups(s.allowedGroups || []);
+        if (!sigGroups.length) return true;
+        if (!scopeGroups.length) return false;
+        const sigSet = new Set(sigGroups);
+        return scopeGroups.every(g => sigSet.has(g));
+      });
+    }
     if (Array.isArray(sources) && sources.length) {
       const set = new Set(sources.map(s => String(s).toLowerCase()));
       items = items.filter(s => set.has(s.source));
     }
     const summaryLines = items.map(s => {
       const when = String(s.ts || '').slice(0, 16).replace('T', ' ');
-      const snippet = String(s.body || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-      return `- [${when}] (${s.source} · ${s.channelOrRepo || s.account}; trust="${s.trust}") ${s.title}${snippet ? ' — ' + snippet : ''}`;
+      const snippet = escapeProjectFence(String(s.body || '')).replace(/\s+/g, ' ').trim().slice(0, 220);
+      const ch = escapeProjectFence(s.channelOrRepo || s.account || '');
+      const title = escapeProjectFence(s.title || '');
+      return `- [${when}] (${s.source} · ${ch}; trust="${s.trust}") ${title}${snippet ? ' — ' + snippet : ''}`;
     });
     const summaryText = summaryLines.length
-      ? `<team_project_signals project="${cleanProject.replace(/"/g, "'")}">\n${summaryLines.join('\n')}\n</team_project_signals>`
+      ? `<team_project_signals project="${escapeProjectFence(cleanProject).replace(/"/g, "'")}">\n${summaryLines.join('\n')}\n</team_project_signals>`
       : '';
     return { project: cleanProject, count: items.length, items, summaryText };
   }

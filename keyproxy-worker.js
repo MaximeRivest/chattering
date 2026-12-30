@@ -189,25 +189,76 @@ function grantOf(headers) {
   return null;
 }
 
+const MAX_PROXY_BODY = 32 * 1024 * 1024; // 32 MiB cap against memory exhaustion
+
+function resolveProxyTarget(baseUrl, rest) {
+  const pathPart = String(rest || '/');
+  if (/[\r\n\0]/.test(pathPart) || /(?:^|\/)\.\.?(?:\/|$|\?)/.test(pathPart) || /%2e%2e/i.test(pathPart)) {
+    return null;
+  }
+  try {
+    const base = new URL(baseUrl);
+    const target = new URL(baseUrl.replace(/\/+$/, '') + (pathPart.startsWith('/') ? pathPart : '/' + pathPart));
+    if (target.origin !== base.origin) return null;
+    if (target.protocol !== 'https:' && target.protocol !== 'http:' && target.protocol !== 'wss:' && target.protocol !== 'ws:') return null;
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+function stripHopByHop(headers, { keepUpgrade = false } = {}) {
+  const conn = String(headers.connection || '');
+  if (conn) {
+    for (const tok of conn.split(',')) {
+      const k = tok.trim().toLowerCase();
+      if (k && !(keepUpgrade && k === 'upgrade')) delete headers[k];
+    }
+  }
+  delete headers.host;
+  delete headers['transfer-encoding'];
+  delete headers['proxy-connection'];
+  delete headers['keep-alive'];
+  delete headers['proxy-authenticate'];
+  delete headers['proxy-authorization'];
+  delete headers.te;
+  delete headers.trailers;
+  if (!keepUpgrade) {
+    delete headers.connection;
+    delete headers.upgrade;
+    delete headers['content-length'];
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const m = /^\/([^/]+)(\/.*)?$/.exec(req.url || '/');
   if (!m) { res.writeHead(404); return res.end('no provider'); }
-  const provider = decodeURIComponent(m[1]);
+  let provider;
+  try { provider = decodeURIComponent(m[1]); } catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Chattering key proxy: malformed provider path' } })); }
   const rest = m[2] || '/';
   const grant = grantOf(req.headers);
   if (!grant) { res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'Chattering key proxy: no live grant for this credential' } })); }
   if (grant.providers && !grant.providers.has(provider)) { res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'permission_error', message: `Chattering key proxy: ${provider} is not available to guests` } })); }
   const base = baseFor(provider);
   if (!base) { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'not_found_error', message: 'Chattering key proxy: unknown provider ' + provider } })); }
+  const target = resolveProxyTarget(base.baseUrl, rest);
+  if (!target) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Chattering key proxy: invalid target path' } })); }
   let real;
   try { real = await credentialFor(provider); } catch (e) { real = null; }
   if (!real) { res.writeHead(502, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: { type: 'api_error', message: 'Chattering key proxy: the owner has no working credential for ' + provider } })); }
-  const target = new URL(base.baseUrl + rest);
   const { headers } = swapHeader(req.headers, () => real);
-  delete headers.host; delete headers.connection; delete headers['content-length'];
+  stripHopByHop(headers, { keepUpgrade: false });
   headers.host = target.host;
   const body = [];
-  for await (const chunk of req) body.push(chunk);
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_PROXY_BODY) {
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Chattering key proxy: request body too large' } }));
+    }
+    body.push(chunk);
+  }
   const payload = Buffer.concat(body);
   if (payload.length) headers['content-length'] = String(payload.length);
   const t0 = Date.now();
@@ -235,7 +286,8 @@ server.on('upgrade', async (req, socket, head) => {
   socket.on('error', () => {});
   const m = /^\/([^/]+)(\/.*)?$/.exec(req.url || '/');
   if (!m) return fail(404, 'Not Found');
-  const provider = decodeURIComponent(m[1]);
+  let provider;
+  try { provider = decodeURIComponent(m[1]); } catch { return fail(400, 'Bad Request'); }
   const grant = grantOf(req.headers);
   if (!grant) return fail(401, 'Unauthorized');
   if (grant.providers && !grant.providers.has(provider)) return fail(403, 'Forbidden');
@@ -243,9 +295,11 @@ server.on('upgrade', async (req, socket, head) => {
   let real = null;
   try { real = base ? await credentialFor(provider) : null; } catch {}
   if (!base || !real) return fail(502, 'Bad Gateway');
-  const target = new URL(base.baseUrl + (m[2] || '/'));
+  const target = resolveProxyTarget(base.baseUrl, m[2] || '/');
+  if (!target) return fail(400, 'Bad Request');
   const { headers } = swapHeader(req.headers, () => real);
-  delete headers.host; headers.host = target.host;
+  stripHopByHop(headers, { keepUpgrade: true });
+  headers.host = target.host;
   const t0 = Date.now();
   const up = (target.protocol === 'https:' || target.protocol === 'wss:' ? https : http).request(target, { method: req.method, headers });
   up.on('upgrade', (upRes, upSocket, upHead) => {

@@ -349,9 +349,23 @@ function createAiGatewayRoutes({
             ...(body.provider && typeof body.provider === 'object' ? body.provider : body),
             id: pathId || (body.provider && body.provider.id) || body.id || '',
           };
-          const result = await proxy.probeProvider(draft, {
-            apiKeyOverride: typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : null,
-          });
+          const apiKeyOverride = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : null;
+          // Prevent vault-key exfiltration: if a test draft changes the upstream
+          // baseUrl origin relative to the saved provider, NEVER send the stored
+          // company vault key to the new origin unless apiKey is explicitly provided!
+          if (!apiKeyOverride && existing && existing.baseUrl && draft.baseUrl) {
+            let savedOrigin = '';
+            let draftOrigin = '';
+            try { savedOrigin = new URL(existing.baseUrl).origin; } catch {}
+            try { draftOrigin = new URL(draft.baseUrl).origin; } catch {}
+            if (draftOrigin && savedOrigin && draftOrigin !== savedOrigin) {
+              return sendJson(res, 400, {
+                error: 'Testing a different baseUrl origin requires supplying apiKey explicitly (stored vault secrets are never sent to a different origin).',
+                code: 'ORIGIN_CHANGE_REQUIRES_KEY',
+              });
+            }
+          }
+          const result = await proxy.probeProvider(draft, { apiKeyOverride });
           audit('ai_gateway.provider_tested', identity, {
             providerId: draft.id,
             ok: result.ok,

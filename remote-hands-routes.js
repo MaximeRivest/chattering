@@ -9,6 +9,40 @@
 
 const MAX_PAIR_BODY_BYTES = 64 * 1024;
 const MAX_API_BODY_BYTES = 256 * 1024;
+const RATE_MAP_MAX_KEYS = 4096;
+
+function clientIpOf(req) {
+  const raw = (req && req.socket && req.socket.remoteAddress) || 'unknown';
+  return String(raw).replace(/^::ffff:/, '');
+}
+
+function createSlidingWindowLimiter({ max, windowMs }) {
+  const hits = new Map();
+  return function check(key, nowMs = Date.now()) {
+    const k = String(key || 'unknown');
+    if (hits.size > RATE_MAP_MAX_KEYS && !hits.has(k)) {
+      // Evict stale entries first to bound memory strictly.
+      for (const [hk, arr] of hits.entries()) {
+        const fresh = arr.filter(ts => nowMs - ts < windowMs);
+        if (fresh.length) hits.set(hk, fresh);
+        else hits.delete(hk);
+      }
+      if (hits.size > RATE_MAP_MAX_KEYS) {
+        const oldest = hits.keys().next().value;
+        if (oldest !== undefined) hits.delete(oldest);
+      }
+    }
+    const prev = hits.get(k) || [];
+    const recent = prev.filter(ts => nowMs - ts < windowMs);
+    if (recent.length >= max) {
+      hits.set(k, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    hits.set(k, recent);
+    return true;
+  };
+}
 
 function readJsonBody(req, maxBytes = MAX_API_BODY_BYTES) {
   return new Promise((resolve, reject) => {
@@ -50,21 +84,37 @@ function createRemoteHandsRoutes({
   isGuestUser = () => false,
   listRosterGroups = () => [],
   onAudit = () => {},
+  pairStartRateMax = 10,
+  pairPollRateMax = 180,
+  pairCodeLookupMax = 30,
 } = {}) {
+  const allowPairStart = createSlidingWindowLimiter({ max: pairStartRateMax, windowMs: 10 * 60 * 1000 });
+  const allowPairPoll = createSlidingWindowLimiter({ max: pairPollRateMax, windowMs: 5 * 60 * 1000 });
+  const allowCodeLookup = createSlidingWindowLimiter({ max: pairCodeLookupMax, windowMs: 10 * 60 * 1000 });
+
   async function handleBeforeSignIn(req, res, u) {
     const pathname = u.pathname;
     const method = req.method || 'GET';
     if (pathname !== '/api/v2/remote-hands/pair' && pathname !== '/api/v2/remote-hands/pair/poll') {
       return false;
     }
+    const ip = clientIpOf(req);
     try {
       if (pathname === '/api/v2/remote-hands/pair' && method === 'POST') {
+        if (!allowPairStart(ip)) {
+          sendJson(res, 429, { error: 'Too many pairing requests from this address; try again later.', code: 'PAIR_RATE_LIMITED' });
+          return true;
+        }
         const body = await readJsonBody(req, MAX_PAIR_BODY_BYTES);
-        const started = registry.startPairing(body);
+        const started = registry.startPairing(body, { clientIp: ip });
         sendJson(res, 200, started);
         return true;
       }
       if (pathname === '/api/v2/remote-hands/pair/poll' && method === 'POST') {
+        if (!allowPairPoll(ip)) {
+          sendJson(res, 429, { error: 'Too many pairing poll requests; slow down and retry.', code: 'PAIR_RATE_LIMITED' });
+          return true;
+        }
         const body = await readJsonBody(req, 4096);
         const state = registry.pollPairing(body && body.pairing);
         sendJson(res, 200, state);
@@ -109,6 +159,11 @@ function createRemoteHandsRoutes({
       }
 
       if (pathname === '/api/v2/remote-nodes/pair-code' && method === 'GET') {
+        const lookupKey = `${(identity && identity.user && identity.user.id) || ''}:${clientIpOf(req)}`;
+        if (!allowCodeLookup(lookupKey)) {
+          sendJson(res, 429, { error: 'Too many pairing code lookup attempts; wait a few minutes.', code: 'PAIR_RATE_LIMITED' });
+          return true;
+        }
         const code = u.searchParams.get('code') || '';
         const info = registry.describePairingCode(code, identity);
         if (!info) {
@@ -120,6 +175,11 @@ function createRemoteHandsRoutes({
       }
 
       if (pathname === '/api/v2/remote-nodes/pair/approve' && method === 'POST') {
+        const lookupKey = `approve:${(identity && identity.user && identity.user.id) || ''}:${clientIpOf(req)}`;
+        if (!allowCodeLookup(lookupKey)) {
+          sendJson(res, 429, { error: 'Too many pairing approval attempts; wait a few minutes.', code: 'PAIR_RATE_LIMITED' });
+          return true;
+        }
         const body = await readJsonBody(req, MAX_API_BODY_BYTES);
         const result = registry.approvePairing(identity, {
           code: body.code,

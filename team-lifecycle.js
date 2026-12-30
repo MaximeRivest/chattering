@@ -141,6 +141,8 @@ function createTeamLifecycle({
   stopUserProcesses = async () => ({ stopped: 0, v2Stopped: 0 }),
   forgetAccountHost = () => {},
   revokeRemoteNodesForUser = () => 0,
+  revokeGatewayGrantsForUser = () => 0,
+  purgeToolCredentialsForUser = () => 0,
   revokeHotkeysForUser = () => 0,
   revokeAnywhereForUser = () => 0,
   revokeSyncPeersForUser = () => 0,
@@ -388,6 +390,8 @@ function createTeamLifecycle({
 
     const sseClosed = Number(closeUserSse(user.id, reason) || 0);
     const collabSocketsClosed = Number(closeUserCollab(user.id, reason) || 0);
+    let gatewayGrants = 0;
+    try { gatewayGrants = Number(revokeGatewayGrantsForUser(user.id, reason) || 0); } catch {}
     let v2Stopped = 0;
     try {
       const proc = await stopUserProcesses(user.id, user.account || null, { sessionsOnly: true });
@@ -403,7 +407,7 @@ function createTeamLifecycle({
       targetId: user.id,
       ip,
       ok: true,
-      detail: { targetName: user.name, reason, credentialsRevoked, sseClosed, collabSocketsClosed, v2Stopped },
+      detail: { targetName: user.name, reason, credentialsRevoked, sseClosed, collabSocketsClosed, gatewayGrants, v2Stopped },
     });
 
     return {
@@ -412,6 +416,7 @@ function createTeamLifecycle({
       credentialsRevoked,
       sseClosed,
       collabSocketsClosed,
+      gatewayGrants,
       v2Stopped,
       auditId: audit ? audit.id : null,
     };
@@ -459,6 +464,7 @@ function createTeamLifecycle({
     reason = '',
     destroyWorkspaces = false,
     revokeSyncPeers = true,
+    purgeToolCredentials = false,
   } = {}) {
     const roster = getRoster();
     const user = usersLib.findUser(roster, userId);
@@ -532,10 +538,21 @@ function createTeamLifecycle({
     try { forgetAccountHost(user.id); }
     catch (e) { warnings.push('account-host: ' + e.message); }
 
-    // 4. Immediately disconnect & revoke all Mission 5 Remote Hands personal laptop nodes.
+    // 4. Immediately disconnect & revoke all Mission 5 Remote Hands personal laptop nodes
+    //    AND all live Mission 6 Company AI Gateway cgw_... run grants (and optionally personal tool creds).
     let remoteNodes = 0;
     try { remoteNodes = Number(revokeRemoteNodesForUser(user.id, cleanReason) || 0); }
     catch (e) { warnings.push('remote-nodes: ' + e.message); }
+
+    let gatewayGrants = 0;
+    try { gatewayGrants = Number(revokeGatewayGrantsForUser(user.id, cleanReason) || 0); }
+    catch (e) { warnings.push('ai-gateway: ' + e.message); }
+
+    let toolCredentialsPurged = 0;
+    if (purgeToolCredentials) {
+      try { toolCredentialsPurged = Number(purgeToolCredentialsForUser(user.id) || 0); }
+      catch (e) { warnings.push('tool-credentials: ' + e.message); }
+    }
 
     // 5. Revoke all paired hotkeys computers, browser extensions, Anywhere phones, push & sync peers.
     let hotkeysDevices = 0;
@@ -614,6 +631,8 @@ function createTeamLifecycle({
       processesStopped,
       v2Stopped,
       remoteNodes,
+      gatewayGrants,
+      toolCredentialsPurged,
       hotkeysDevices,
       anywhereDevices,
       pushDevices,

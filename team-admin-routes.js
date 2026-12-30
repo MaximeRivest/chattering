@@ -561,6 +561,7 @@ function createTeamAdminRoutes({
           reason: body.reason || '',
           destroyWorkspaces: body.destroyWorkspaces === true,
           revokeSyncPeers: body.revokeSyncPeers !== false,
+          purgeToolCredentials: body.purgeToolCredentials === true,
         });
         return sendJson(res, 200, receipt);
       }

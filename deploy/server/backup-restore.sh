@@ -239,8 +239,10 @@ cmd_backup() {
 EOF
   fi
 
-  # 5. Atomic tar.gz archive creation (0600)
-  local tmp_archive="${archive_path}.tmp.$$"
+  # 5. Atomic tar.gz archive creation (0600, unpredictable mktemp path)
+  local tmp_archive
+  tmp_archive="$(mktemp "${out_dir}/.chattering-backup.XXXXXX.tmp")"
+  chmod 0600 "${tmp_archive}"
   tar -C "${stage}" -czf "${tmp_archive}" .
   chmod 0600 "${tmp_archive}"
   mv -f "${tmp_archive}" "${archive_path}"
@@ -249,17 +251,34 @@ EOF
 
   # 6. Record last-backup.json inside HUB_DIR/data/ (best-effort) so /api/team/backup-info sees it
   if [[ -d "${HUB_DIR}/data" && -w "${HUB_DIR}/data" ]]; then
-    local meta_tmp="${HUB_DIR}/data/last-backup.json.tmp.$$"
-    cat > "${meta_tmp}" <<EOF
+    local meta_tmp
+    meta_tmp="$(mktemp "${HUB_DIR}/data/.last-backup.XXXXXX.tmp")"
+    chmod 0600 "${meta_tmp}"
+    if command -v node >/dev/null 2>&1; then
+      node -e '
+        const fs = require("node:fs");
+        const [outFile, createdAt, archivePath, sizeBytes, databasesCount, filesCount] = process.argv.slice(1);
+        fs.writeFileSync(outFile, JSON.stringify({
+          createdAt,
+          archivePath,
+          sizeBytes: Number(sizeBytes),
+          databasesCount: Number(databasesCount),
+          filesCount: Number(filesCount),
+          integrity: "ok",
+        }, null, 2) + "\n", { mode: 0o600 });
+      ' "${meta_tmp}" "$created_iso" "$archive_path" "$archive_bytes" "${#dbs[@]}" "$files_count"
+    else
+      cat > "${meta_tmp}" <<EOF
 {
   "createdAt": "${created_iso}",
-  "archivePath": "${archive_path}",
+  "archivePath": "${archive_path//\"/\\\"}",
   "sizeBytes": ${archive_bytes},
   "databasesCount": ${#dbs[@]},
   "filesCount": ${files_count},
   "integrity": "ok"
 }
 EOF
+    fi
     chmod 0600 "${meta_tmp}"
     mv -f "${meta_tmp}" "${HUB_DIR}/data/last-backup.json"
   fi
@@ -279,27 +298,73 @@ EOF
   log "Backup complete: ${archive_path} (${archive_bytes} bytes, ${files_count} files, ${#dbs[@]} SQLite DB(s), integrity=ok)"
 }
 
+# Pre-extraction Tar-Slip & Symlink/Special-File Guard:
+# Inspect archive entries BEFORE invoking `tar -x` so an untrusted archive
+# cannot write outside $stage via `../`, absolute paths, symlinks, hardlinks,
+# or device nodes.
+validate_tar_archive() {
+  local archive="$1"
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    local mode="${line%% *}"
+    local ftype="${mode:0:1}"
+    case "$ftype" in
+      -|d) ;;
+      *) die "Unsafe tar entry type '${ftype}' rejected (only regular files and directories are allowed): ${line}" ;;
+    esac
+  done < <(tar -tzvf "$archive")
+
+  local entry
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    case "$entry" in
+      /*|..|../*|*/..|*/../*) die "Unsafe tar path rejected: ${entry}" ;;
+    esac
+  done < <(tar -tzf "$archive")
+}
+
 verify_extracted_dir() {
   local dir="$1"
-  [[ -f "${dir}/backup-manifest.json" ]] || die "Archive is missing backup-manifest.json"
-  [[ -f "${dir}/SHA256SUMS" ]] || die "Archive is missing SHA256SUMS"
+  # 0. Reject ANY symlink, FIFO, socket, or device node inside extracted tree
+  local bad_entries
+  bad_entries="$(find "${dir}" \( -type l -o \( ! -type f -a ! -type d \) \) -print 2>/dev/null || true)"
+  if [[ -n "$bad_entries" ]]; then
+    die "Archive contains disallowed symlink or special file: ${bad_entries}"
+  fi
+
+  [[ -f "${dir}/backup-manifest.json" && ! -L "${dir}/backup-manifest.json" ]] || die "Archive is missing backup-manifest.json"
+  [[ -f "${dir}/SHA256SUMS" && ! -L "${dir}/SHA256SUMS" ]] || die "Archive is missing SHA256SUMS"
 
   # 1. Verify every file checksum
   local checked=0
+  declare -A verified_files=()
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     local expected="${line%%  *}"
     local rel="${line#*  }"
     # Guard against path traversal entries in untrusted archives
     case "$rel" in
-      /*|*../*|../*|..) die "Unsafe path in SHA256SUMS: ${rel}" ;;
+      /*|*../*|../*|..|*/..) die "Unsafe path in SHA256SUMS: ${rel}" ;;
     esac
-    [[ -f "${dir}/${rel}" ]] || die "Missing file listed in SHA256SUMS: ${rel}"
+    [[ -f "${dir}/${rel}" && ! -L "${dir}/${rel}" ]] || die "Missing or non-regular file listed in SHA256SUMS: ${rel}"
     local actual
     actual="$(hash_file "${dir}/${rel}")"
     [[ "$actual" == "$expected" ]] || die "Checksum mismatch for ${rel} (expected ${expected}, got ${actual})"
+    verified_files["${rel#./}"]=1
     checked=$((checked + 1))
   done < "${dir}/SHA256SUMS"
+
+  # Ensure no unverified extra files were smuggled inside config/, data/, or notes/
+  for scope in config data notes; do
+    [[ -d "${dir}/${scope}" ]] || continue
+    while IFS= read -r -d '' f; do
+      local rel="${f#"${dir}/"}"
+      if [[ -z "${verified_files[$rel]:-}" ]]; then
+        die "Unverified extra file present in archive: ${rel}"
+      fi
+    done < <(find "${dir}/${scope}" -type f -print0)
+  done
 
   # 2. Run PRAGMA integrity_check on every SQLite database in archive
   local db_checked=0
@@ -316,12 +381,14 @@ cmd_verify() {
   [[ -n "$archive" ]] || die "verify requires an archive path"
   [[ -f "$archive" ]] || die "Archive not found: ${archive}"
 
+  validate_tar_archive "$archive"
+
   local stage
   stage="$(mktemp -d)"
   chmod 0700 "$stage"
   trap 'rm -rf "${stage:-}"' EXIT
 
-  tar -xzf "$archive" -C "$stage"
+  tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$stage"
   verify_extracted_dir "$stage"
 }
 
@@ -330,13 +397,15 @@ cmd_restore() {
   [[ -n "$archive" ]] || die "restore requires an archive path"
   [[ -f "$archive" ]] || die "Archive not found: ${archive}"
 
+  validate_tar_archive "$archive"
+
   local stage
   stage="$(mktemp -d)"
   chmod 0700 "$stage"
   trap 'rm -rf "${stage:-}"' EXIT
 
   log "Extracting and verifying ${archive}..."
-  tar -xzf "$archive" -C "$stage"
+  tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$stage"
   verify_extracted_dir "$stage"
 
   local restore_scopes=()
@@ -391,11 +460,11 @@ cmd_restore() {
     find "${HUB_DIR}/${scope}" -type f \( -name '*.db-wal' -o -name '*.db-shm' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' \) -delete
   done
 
-  # Enforce strict 0600 permissions on sensitive hub files
-  for secret_name in users.json settings.json install-key.json lan-token audit-log.jsonl secrets.enc.json ai-services-secrets.json ai-services.key; do
+  # Enforce strict 0600 permissions on sensitive hub files (including Wave-2 vaults & stores)
+  for secret_name in users.json settings.json install-key.json lan-token audit-log.jsonl secrets.enc.json ai-services-secrets.json ai-services.key vault.key providers.enc.json tool-creds.enc.json connector-secrets.enc.json share-secret remote-nodes.json spend.db team-signals.db; do
     while IFS= read -r -d '' sf; do
       chmod 0600 "$sf"
-    done < <(find "${HUB_DIR}" -maxdepth 3 -type f -name "${secret_name}" -print0 2>/dev/null)
+    done < <(find "${HUB_DIR}" -maxdepth 4 -type f -name "${secret_name}" -print0 2>/dev/null)
   done
 
   # Post-restore integrity verification on restored SQLite DBs

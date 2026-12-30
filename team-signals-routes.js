@@ -18,6 +18,45 @@ const TSE = require('./team-systems-engine.js');
 
 const MAX_JSON_BYTES = 512 * 1024;
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
+const WEBHOOK_RATE_MAP_MAX = 4096;
+
+function clientIpOf(req) {
+  const raw = (req && req.socket && req.socket.remoteAddress) || 'unknown';
+  return String(raw).replace(/^::ffff:/, '');
+}
+
+function createWindowLimiter({ max, windowMs }) {
+  const buckets = new Map();
+  return function hit(key, nowMs = Date.now(), { peekOnly = false } = {}) {
+    const k = String(key || 'unknown');
+    if (buckets.size > WEBHOOK_RATE_MAP_MAX && !buckets.has(k)) {
+      for (const [bk, arr] of buckets.entries()) {
+        const fresh = arr.filter(ts => nowMs - ts < windowMs);
+        if (fresh.length) buckets.set(bk, fresh);
+        else buckets.delete(bk);
+      }
+      if (buckets.size > WEBHOOK_RATE_MAP_MAX) {
+        const oldest = buckets.keys().next().value;
+        if (oldest !== undefined) buckets.delete(oldest);
+      }
+    }
+    const prev = buckets.get(k) || [];
+    const recent = prev.filter(ts => nowMs - ts < windowMs);
+    if (recent.length >= max) {
+      buckets.set(k, recent);
+      return false;
+    }
+    if (!peekOnly) recent.push(nowMs);
+    buckets.set(k, recent);
+    return true;
+  };
+}
+
+function safeDecodeParam(raw) {
+  try { return decodeURIComponent(String(raw || '')); } catch {
+    throw Object.assign(new Error('Malformed URL parameter.'), { status: 400 });
+  }
+}
 
 function readRawBody(req, maxBytes = MAX_JSON_BYTES) {
   return new Promise((resolve, reject) => {
@@ -69,8 +108,13 @@ function createTeamSignalsRoutes({
   listGroups = () => [],
   removeTeamSignalIndex = null,
   broadcast = null,
+  webhookRateMaxPerMin = 120,
+  webhookAuthFailMaxPer5Min = 25,
 } = {}) {
   if (!store || !engine) throw new Error('createTeamSignalsRoutes requires store and engine.');
+
+  const allowWebhookReq = createWindowLimiter({ max: webhookRateMaxPerMin, windowMs: 60 * 1000 });
+  const allowWebhookFail = createWindowLimiter({ max: webhookAuthFailMaxPer5Min, windowMs: 5 * 60 * 1000 });
 
   function isGuestOrWalled(identity) {
     return !identity || !identity.user || Boolean(identity.user.disabled)
@@ -116,6 +160,16 @@ function createTeamSignalsRoutes({
     return Array.isArray(appr.approverGroups) && appr.approverGroups.some(g => ug.has(g));
   }
 
+  function canSeeApproval(identity, appr) {
+    if (!appr || isGuestOrWalled(identity)) return false;
+    if (isOwnerTier(identity)) return true;
+    if (canDecideApproval(identity, appr)) return true;
+    if (appr.project && !canSeeProject(identity, appr.project)) return false;
+    const sys = appr.systemSlug ? store.getTeamSystem(appr.systemSlug) : null;
+    if (sys) return canSeeSystem(identity, sys);
+    return !appr.approverGroups || appr.approverGroups.length === 0;
+  }
+
   // ---- Before-Sign-In Cryptographically Signed Inbound Webhooks ------------
 
   async function handleWebhookRequest(req, res, u) {
@@ -127,8 +181,15 @@ function createTeamSignalsRoutes({
     if (!m) {
       return sendJson(res, 404, { error: 'Unknown webhook provider.' });
     }
+    const ip = clientIpOf(req);
+    if (!allowWebhookReq(ip) || !allowWebhookFail(ip, Date.now(), { peekOnly: true })) {
+      return sendJson(res, 429, { error: 'Too many webhook requests from this address; slow down and retry.' });
+    }
     const provider = m[1];
-    const connectorId = m[2] ? decodeURIComponent(m[2]) : null;
+    let connectorId = null;
+    try { connectorId = m[2] ? safeDecodeParam(m[2]) : null; } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
     try {
       const rawBody = await readRawBody(req, MAX_WEBHOOK_BYTES);
       const out = await engine.handleWebhook(provider, {
@@ -136,6 +197,9 @@ function createTeamSignalsRoutes({
         headers: req.headers,
         rawBody,
       });
+      if (!out.ok && (out.status === 401 || !out.status)) {
+        allowWebhookFail(ip);
+      }
       return sendJson(res, out.status || (out.ok ? 200 : 401), out.body || { ok: out.ok });
     } catch (err) {
       return sendJson(res, err.status || 500, { error: (err && err.message) || 'Webhook error' });
@@ -364,11 +428,8 @@ function createTeamSignalsRoutes({
           ...s,
           canManage: canManageSystem(identity, s.project),
         }));
-        const allApprovals = store.listTeamApprovals({ limit: 50 }).filter(a => {
-          if (admin) return true;
-          if (a.project && !canSeeProject(identity, a.project)) return false;
-          return true;
-        }).map(a => ({ ...a, canDecide: canDecideApproval(identity, a) }));
+        const allApprovals = store.listTeamApprovals({ limit: 50 }).filter(a => canSeeApproval(identity, a))
+          .map(a => ({ ...a, canDecide: canDecideApproval(identity, a) }));
         return sendJson(res, 200, {
           scope: 'team',
           systems: allSystems,
@@ -381,17 +442,14 @@ function createTeamSignalsRoutes({
 
       if (pathname === '/api/team-systems/approvals' && method === 'GET') {
         const status = u.searchParams.get('status') || null;
-        const approvals = store.listTeamApprovals({ status, limit: 80 }).filter(a => {
-          if (admin) return true;
-          if (a.project && !canSeeProject(identity, a.project)) return false;
-          return true;
-        }).map(a => ({ ...a, canDecide: canDecideApproval(identity, a) }));
+        const approvals = store.listTeamApprovals({ status, limit: 80 }).filter(a => canSeeApproval(identity, a))
+          .map(a => ({ ...a, canDecide: canDecideApproval(identity, a) }));
         return sendJson(res, 200, { approvals });
       }
 
       const apprM = /^\/api\/team-systems\/approvals\/([^/]+)\/decide$/.exec(pathname);
       if (apprM && method === 'POST') {
-        const apprId = decodeURIComponent(apprM[1]);
+        const apprId = safeDecodeParam(apprM[1]);
         const appr = store.getTeamApproval(apprId);
         if (!appr) return sendJson(res, 404, { error: 'Approval request not found.' });
         const body = await readJsonBody(req);
@@ -409,7 +467,9 @@ function createTeamSignalsRoutes({
         const body = await readJsonBody(req);
         const existing = body.slug || body.id ? store.getTeamSystem(body.slug || body.id) : null;
         const targetProject = body.project !== undefined ? (body.project || null) : (existing && existing.project) || null;
-        if (!canManageSystem(identity, targetProject)) {
+        // Check management rights on BOTH existing.project (prevents cross-project takeover!)
+        // AND targetProject (prevents reassigning an automation onto another team's project!).
+        if ((existing && !canManageSystem(identity, existing.project)) || !canManageSystem(identity, targetProject)) {
           return sendJson(res, 403, { error: 'Only project owners or administrators can create or edit team automations.' });
         }
         const normalized = TSE.normalizeTeamSystem(body, existing, { isAdmin: admin });
@@ -482,6 +542,9 @@ function createTeamSignalsRoutes({
           return sendJson(res, 403, { error: 'Only project owners or administrators can trigger this team automation.' });
         }
         const sig = body.signalId ? store.getTeamSignal(String(body.signalId)) : null;
+        if (body.signalId && (!sig || !store.canSeeTeamSignal(identity, sig, visibilityOpts(identity)))) {
+          return sendJson(res, 403, { error: 'You do not have permission to trigger a run with that team signal.' });
+        }
         const run = await engine.fireTeamSystem(existing, {
           triggerKind: sig ? 'signal' : 'manual',
           signal: sig || null,
@@ -492,7 +555,7 @@ function createTeamSignalsRoutes({
 
       const sm = /^\/api\/team-systems\/([^/]+)(?:\/(toggle|run))?$/.exec(pathname);
       if (sm) {
-        const slug = decodeURIComponent(sm[1]);
+        const slug = safeDecodeParam(sm[1]);
         const action = sm[2] || '';
         const existing = store.getTeamSystem(slug);
         if (!existing) return sendJson(res, 404, { error: 'Team automation not found.' });
@@ -512,6 +575,10 @@ function createTeamSignalsRoutes({
 
         if (!action && (method === 'PUT' || method === 'POST')) {
           const body = await readJsonBody(req);
+          const nextProj = body.project !== undefined ? (body.project || null) : existing.project;
+          if (!canManageSystem(identity, nextProj)) {
+            return sendJson(res, 403, { error: 'Only project owners or administrators can assign this team automation to that project.' });
+          }
           const normalized = TSE.normalizeTeamSystem({ ...body, slug: existing.slug }, existing, { isAdmin: admin });
           if (normalized.execution.allowExternalFull && admin) {
             normalized.execution.allowExternalFullApprovedBy = uid;
@@ -560,6 +627,9 @@ function createTeamSignalsRoutes({
         if (action === 'run' && method === 'POST') {
           const body = await readJsonBody(req);
           const sig = body.signalId ? store.getTeamSignal(String(body.signalId)) : null;
+          if (body.signalId && (!sig || !store.canSeeTeamSignal(identity, sig, visibilityOpts(identity)))) {
+            return sendJson(res, 403, { error: 'You do not have permission to trigger a run with that team signal.' });
+          }
           const run = await engine.fireTeamSystem(existing, {
             triggerKind: sig ? 'signal' : 'manual',
             signal: sig || null,

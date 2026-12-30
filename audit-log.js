@@ -60,12 +60,19 @@ const SECRET_VALUE_PATTERNS = [
   { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*/gi, replace: '$1 [REDACTED]' },
   // JWTs (header.payload.signature)
   { re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replace: '[REDACTED_JWT]' },
-  // Chattering device/node/webhook credentials
-  { re: /\b(?:chn|chk|chwh)_[A-Za-z0-9_-]{12,}\b/g, replace: '[REDACTED_TOKEN]' },
-  // Common provider API keys (OpenAI, Anthropic, GitHub, Slack, Google, AWS, Stripe)
+  // Chattering device/node/webhook/gateway/pairing credentials
+  { re: /\b(?:chn|chk|chwh|cgw|rnp)_[A-Za-z0-9_-]{12,}\b/g, replace: '[REDACTED_TOKEN]' },
+  // PEM private keys (RSA/EC/PKCS8/OpenSSH)
+  { re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, replace: '[REDACTED_PRIVATE_KEY]' },
+  // Embedded URL credentials (https://user:pass@host)
+  { re: /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, replace: '$1[REDACTED]@' },
+  // Common provider API keys (OpenAI, Anthropic, GitHub, GitLab, Linear, Slack, Google, AWS, Stripe)
   { re: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, replace: '[REDACTED_KEY]' },
-  { re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g, replace: '[REDACTED_KEY]' },
+  { re: /\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, replace: '[REDACTED_KEY]' },
+  { re: /\bglpat-[A-Za-z0-9_-]{16,}\b/g, replace: '[REDACTED_KEY]' },
+  { re: /\blin_api_[A-Za-z0-9_-]{16,}\b/g, replace: '[REDACTED_KEY]' },
   { re: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g, replace: '[REDACTED_KEY]' },
+  { re: /\bxapp-[A-Za-z0-9-]{12,}\b/g, replace: '[REDACTED_KEY]' },
   { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replace: '[REDACTED_KEY]' },
   { re: /\bAKIA[0-9A-Z]{16}\b/g, replace: '[REDACTED_KEY]' },
   // Query-string secrets (?token=..., &client_secret=..., &code=..., &api_key=...)
@@ -157,9 +164,16 @@ function makeAuditId() {
   return 'aud_' + crypto.randomBytes(8).toString('hex');
 }
 
-// Strict RFC-4180 CSV field escaping.
+// Strict RFC-4180 CSV field escaping with Spreadsheet Formula Injection (CSV
+// injection / DDE) neutralization: any cell starting with `=`, `+`, `-`, `@`,
+// `\t`, or `\r` (including after leading whitespace) is prefixed with `'` so
+// Excel / LibreOffice / Google Sheets treat it strictly as literal text.
+const CSV_FORMULA_RE = /^(?:[ \t\r\n]*[=+\-@]|[\t\r])/;
 function csvCell(raw) {
-  const s = raw === undefined || raw === null ? '' : String(raw);
+  let s = raw === undefined || raw === null ? '' : String(raw);
+  if (s && CSV_FORMULA_RE.test(s)) {
+    s = "'" + s;
+  }
   if (/[",\r\n]/.test(s)) {
     return '"' + s.replace(/"/g, '""') + '"';
   }

@@ -289,6 +289,41 @@ function parseRetryAfterMs(headerVal, maxDelayMs = 5000) {
   return Math.min(1000, maxDelayMs);
 }
 
+function isBlockedMetadataHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if ([
+    '169.254.169.254', '169.254.170.2', '169.254.169.253',
+    '100.100.100.200', 'metadata.google.internal', 'metadata.goog',
+    'metadata.azure.internal', 'fd00:ec2::254',
+  ].includes(h)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h) || /^::ffff:169\.254\./.test(h) || /^::ffff:a9fe:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h)) return true;
+  return false;
+}
+
+function assertSafeConnectorUrl(rawUrl, { expectedOrigin = null } = {}) {
+  let u;
+  try { u = new URL(String(rawUrl || '').trim()); } catch {
+    throw Object.assign(new Error('Invalid connector API URL.'), { status: 400, code: 'INVALID_CONNECTOR_URL' });
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw Object.assign(new Error(`Disallowed connector URL scheme "${u.protocol}".`), { status: 400, code: 'SSRF_BLOCKED' });
+  }
+  if (u.username || u.password) {
+    throw Object.assign(new Error('Connector URL must not contain embedded credentials.'), { status: 400, code: 'INVALID_CONNECTOR_URL' });
+  }
+  if (isBlockedMetadataHost(u.hostname)) {
+    throw Object.assign(new Error(`Blocked connector target address "${u.hostname}" (cloud metadata / link-local).`), { status: 400, code: 'SSRF_BLOCKED' });
+  }
+  if (expectedOrigin && u.origin !== expectedOrigin) {
+    throw Object.assign(
+      new Error(`Refusing cross-origin pagination/API URL "${u.origin}" (expected "${expectedOrigin}").`),
+      { status: 403, code: 'CROSS_ORIGIN_BLOCKED' }
+    );
+  }
+  return u;
+}
+
 async function apiFetch(url, {
   method = 'GET',
   headers = {},
@@ -296,14 +331,17 @@ async function apiFetch(url, {
   timeoutMs = 20000,
   maxRetries = 2,
   maxRetryDelayMs = 5000,
+  expectedOrigin = null,
   fetchImpl = globalThis.fetch,
   sleepImpl = ms => new Promise(r => setTimeout(r, ms)),
 } = {}) {
+  assertSafeConnectorUrl(url, { expectedOrigin });
   let attempt = 0;
   let rateLimitedCount = 0;
   while (true) {
     const res = await fetchImpl(url, {
       method,
+      redirect: 'manual',
       headers: {
         'User-Agent': 'Chattering-Team-Connectors/1.0',
         Accept: 'application/json',
@@ -312,6 +350,14 @@ async function apiFetch(url, {
       body: body != null ? (typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body)) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
     });
+
+    if (res && (res.type === 'opaqueredirect' || (Number(res.status) >= 300 && Number(res.status) < 400))) {
+      const safeUrl = String(url).split('?')[0];
+      throw Object.assign(
+        new Error(`${safeUrl} answered HTTP ${res.status || 302} redirect; redirects are disabled to prevent token exfiltration and SSRF.`),
+        { status: 502, code: 'REDIRECT_BLOCKED' }
+      );
+    }
 
     if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
       rateLimitedCount++;
@@ -668,7 +714,7 @@ async function pollSlack(connector, secrets, cursor = {}, opts = {}) {
     const mapNames = (cursor.channelNames && typeof cursor.channelNames === 'object') ? cursor.channelNames : {};
     channels = cfg.channelIds
       .map(id => String(id || '').trim())
-      .filter(id => id && !id.startsWith('D')) // refuse DM channel IDs explicitly
+      .filter(id => id && !id.toUpperCase().startsWith('D')) // refuse DM channel IDs explicitly (case-insensitive)
       .map(id => ({ id, name: mapNames[id] || id }));
   } else {
     let pageCursor = '';
@@ -882,10 +928,10 @@ function handleSlackWebhook(connector, secrets, { headers, rawBody, nowMs = Date
   }
 
   const ev = payload.event;
-  // HARD PRIVACY WALL: Never ingest personal DMs (`im` / `mpim`) into shared team lane!
-  const chType = String(ev.channel_type || '').toLowerCase();
-  const chId = String(ev.channel || '');
-  if (chType === 'im' || chType === 'mpim' || chId.startsWith('D')) {
+  // HARD PRIVACY WALL: Never ingest personal DMs (`im` / `mpim` / `D*`) into shared team lane!
+  const chType = String(ev.channel_type || '').trim().toLowerCase();
+  const chId = String(ev.channel || (ev.message && ev.message.channel) || '').trim();
+  if (chType === 'im' || chType === 'mpim' || chType.includes('im') || chId.toUpperCase().startsWith('D')) {
     return { ok: true, status: 200, responseBody: { ok: true, ignored: 'private_dm_blocked' }, signals: [] };
   }
   if (!['message', 'app_mention'].includes(ev.type)) {
@@ -966,11 +1012,14 @@ function parseLinkNext(linkHeader) {
 
 async function githubCall(apiBase, endpoint, token, { fetchOpts = {} } = {}) {
   const base = String(apiBase || 'https://api.github.com').replace(/\/+$/, '');
-  const url = endpoint.startsWith('http://') || endpoint.startsWith('https://')
+  const baseOrigin = assertSafeConnectorUrl(base).origin;
+  const isFullUrl = endpoint.startsWith('http://') || endpoint.startsWith('https://');
+  const url = isFullUrl
     ? endpoint
     : `${base}/${endpoint.replace(/^\/+/, '')}`;
   return apiFetch(url, {
     ...fetchOpts,
+    expectedOrigin: isFullUrl ? baseOrigin : null,
     headers: {
       Authorization: `Bearer ${token}`,
       'X-GitHub-Api-Version': '2022-11-28',
@@ -1503,10 +1552,11 @@ async function pollMicrosoft365(connector, secrets, cursor = {}, opts = {}) {
   let rateLimitedCount = 0;
 
   if (cfg.watchMail !== false) {
+    const graphOrigin = assertSafeConnectorUrl(graphBase).origin;
     let nextUrl = `${graphBase}/${userPath}/mailFolders/inbox/messages?$top=25&$orderby=receivedDateTime%20desc`;
     const maxPages = Math.max(1, Math.min(4, Number(cfg.maxPages) || 2));
     for (let p = 0; p < maxPages && nextUrl; p++) {
-      const res = await apiFetch(nextUrl, { ...fetchOpts, headers: authHeader });
+      const res = await apiFetch(nextUrl, { ...fetchOpts, expectedOrigin: graphOrigin, headers: authHeader });
       rateLimitedCount += res.rateLimitedCount;
       for (const m of (Array.isArray(res.data && res.data.value) ? res.data.value : [])) {
         if (!m || !m.id) continue;

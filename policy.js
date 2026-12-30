@@ -554,10 +554,70 @@ function normalizeEntry(raw) {
 }
 const TABLE = new Map(Object.entries(ROUTES).map(([k, v]) => [k, normalizeEntry(v)]));
 
+// Canonicalize an API pathname before policy lookup so duplicate slashes
+// (`/api/v2//remote-nodes`), percent-encoded route characters (`/api/v2/%72emote-nodes`),
+// trailing slashes (`/api/v2/remote-nodes/`), backslashes, or dot-segments
+// (`/api/v2/%2e%2e/team/audit`) can NEVER bypass a stricter route rule or fall
+// through to a broader wildcard like `/api/v2/*`.
+// Encoded slashes (`%2f`) are preserved only inside known single-segment key
+// prefixes (`/api/collab/...`), never in routing segments.
+function normalizePolicyPath(rawPathname) {
+  if (typeof rawPathname !== 'string' || !rawPathname.startsWith('/')) {
+    return { ok: false, reason: 'missing-leading-slash' };
+  }
+  if (/[\x00-\x1f\x7f\\]/.test(rawPathname) || /%(?:00|5c)/i.test(rawPathname)) {
+    return { ok: false, reason: 'forbidden-char' };
+  }
+  if (rawPathname.includes('//')) {
+    return { ok: false, reason: 'duplicate-slash' };
+  }
+  const trimmed = rawPathname.length > 1 && rawPathname.endsWith('/')
+    ? rawPathname.slice(0, -1)
+    : rawPathname;
+  const rawSegs = trimmed.split('/').slice(1);
+  const outSegs = [];
+  for (let i = 0; i < rawSegs.length; i++) {
+    const seg = rawSegs[i];
+    if (!seg) return { ok: false, reason: 'empty-segment' };
+    const allowEncodedSlash = (i === 2 && outSegs[0] === 'api' && outSegs[1] === 'collab');
+    if (/%2f/i.test(seg) && !allowEncodedSlash) {
+      return { ok: false, reason: 'encoded-slash' };
+    }
+    let decoded;
+    try {
+      // For /api/collab/<encoded-key>, keep %2F literal so it stays one segment,
+      // while validating that the fully-decoded form contains no dot traversal.
+      const fullDecoded = decodeURIComponent(seg);
+      if (fullDecoded.includes('\0') || fullDecoded.includes('\\')) {
+        return { ok: false, reason: 'forbidden-decoded-char' };
+      }
+      if (fullDecoded === '.' || fullDecoded === '..') {
+        return { ok: false, reason: 'traversal-segment' };
+      }
+      if (allowEncodedSlash) {
+        if (/(?:^|\/)\.\.?(?:\/|$)/.test(fullDecoded)) {
+          return { ok: false, reason: 'traversal-segment' };
+        }
+        decoded = seg;
+      } else {
+        if (fullDecoded.includes('/')) return { ok: false, reason: 'decoded-slash' };
+        decoded = fullDecoded;
+      }
+    } catch {
+      return { ok: false, reason: 'bad-percent-encoding' };
+    }
+    outSegs.push(decoded);
+  }
+  return { ok: true, pathname: '/' + outSegs.join('/') };
+}
+
 // The entry for one request, or null when nobody classified the route.
 function routeEntry(method, pathname) {
+  const norm = normalizePolicyPath(pathname);
+  if (!norm.ok) return null;
+  const clean = norm.pathname;
   const m = String(method || 'GET').toUpperCase();
-  const tries = [m + ' ' + pathname, pathname];
+  const tries = [m + ' ' + clean, clean];
   for (const k of tries) if (TABLE.has(k)) return TABLE.get(k);
   // Prefix entries: the longest '/*' key that covers the path.
   let best = null, bestLen = -1;
@@ -567,7 +627,7 @@ function routeEntry(method, pathname) {
     const kp = sp > 0 ? k.slice(sp + 1) : k;
     if (!kp.endsWith('/*') || (km && km !== m)) continue;
     const base = kp.slice(0, -1);
-    if (pathname.startsWith(base) && base.length > bestLen) { best = e; bestLen = base.length; }
+    if (clean.startsWith(base) && base.length > bestLen) { best = e; bestLen = base.length; }
   }
   return best;
 }
@@ -765,8 +825,11 @@ const ACCOUNT_DESKTOP = {
 };
 const ACCOUNT_TABLE = new Map(Object.entries(ACCOUNT_ROUTES));
 function accountRouteEntry(method, pathname) {
+  const norm = normalizePolicyPath(pathname);
+  if (!norm.ok) return null;
+  const clean = norm.pathname;
   const m = String(method || 'GET').toUpperCase();
-  for (const k of [m + ' ' + pathname, pathname]) if (ACCOUNT_TABLE.has(k)) return ACCOUNT_TABLE.get(k);
+  for (const k of [m + ' ' + clean, clean]) if (ACCOUNT_TABLE.has(k)) return ACCOUNT_TABLE.get(k);
   let best = null, bestLen = -1;
   for (const [k, v] of ACCOUNT_TABLE) {
     const sp = k.indexOf(' ');
@@ -774,7 +837,7 @@ function accountRouteEntry(method, pathname) {
     const kp = sp > 0 ? k.slice(sp + 1) : k;
     if (!kp.endsWith('/*') || (km && km !== m)) continue;
     const base = kp.slice(0, -1);
-    if (pathname.startsWith(base) && base.length > bestLen) { best = v; bestLen = base.length; }
+    if (clean.startsWith(base) && base.length > bestLen) { best = v; bestLen = base.length; }
   }
   return best;
 }
@@ -803,20 +866,25 @@ function levelAllows(identity, level) {
 // ACCOUNT_ROUTES (fail closed). Admin-tier hub routes (level === 'owner')
 // remain reachable by administrators.
 function checkRoute(identity, method, pathname, searchParams, canSeeConversation, { unprivilegedHub = false } = {}) {
-  const entry = routeEntry(method, pathname) || { level: 'owner', unlisted: true };
+  const norm = normalizePolicyPath(pathname);
+  if (!norm.ok) {
+    return { ok: false, entry: { level: 'owner', malformed: true }, status: 400, error: 'Malformed request path.' };
+  }
+  const clean = norm.pathname;
+  const entry = routeEntry(method, clean) || { level: 'owner', unlisted: true };
   if (!levelAllows(identity, entry.level)) {
     return { ok: false, entry, status: 403, error: entry.level === 'owner' ? 'Only the owner of this machine can do this.' : 'This is not available to guests.' };
   }
-  if (unprivilegedHub && ACCOUNT_DESKTOP[pathname]) {
-    return { ok: false, entry, status: 403, error: ACCOUNT_DESKTOP[pathname] };
+  if (unprivilegedHub && ACCOUNT_DESKTOP[clean]) {
+    return { ok: false, entry, status: 403, error: ACCOUNT_DESKTOP[clean] };
   }
-  if (unprivilegedHub && entry.level !== 'owner' && !accountRouteEntry(method, pathname)) {
+  if (unprivilegedHub && entry.level !== 'owner' && !accountRouteEntry(method, clean)) {
     return { ok: false, entry, status: 403, error: 'This route is not available under an unprivileged hub because it has not been converted to act through a person\u2019s OS account.' };
   }
   // Below the owner tier, a person on their own account reaches only the
   // routes that act for them as them (ACCOUNT_ROUTES).
-  if (onOwnAccount(identity) && !isOwnerTier(identity) && !accountRouteEntry(method, pathname)) {
-    const desk = ACCOUNT_DESKTOP[pathname];
+  if (onOwnAccount(identity) && !isOwnerTier(identity) && !accountRouteEntry(method, clean)) {
+    const desk = ACCOUNT_DESKTOP[clean];
     return { ok: false, entry, status: 403, error: desk || 'This is not available yet when you run as your own computer account: it would touch files with this server\u2019s rights instead of yours.' };
   }
   if (entry.conversation && !isOwnerTier(identity)) {
@@ -971,4 +1039,4 @@ function eventView(ev, can) {
   return r || null;
 }
 
-module.exports = { LEVELS, ROUTES, ACCOUNT_ROUTES, ACCOUNT_DESKTOP, BEFORE_SIGN_IN, EVENTS, routeEntry, accountRouteEntry, levelAllows, checkRoute, eventView, isOwnerTier };
+module.exports = { LEVELS, ROUTES, ACCOUNT_ROUTES, ACCOUNT_DESKTOP, BEFORE_SIGN_IN, EVENTS, normalizePolicyPath, routeEntry, accountRouteEntry, levelAllows, checkRoute, eventView, isOwnerTier };
