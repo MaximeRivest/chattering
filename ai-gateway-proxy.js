@@ -56,7 +56,7 @@ function createSpendLedger(dbPath) {
 
   ensureDbDir();
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;');
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=10000;');
   db.exec(`
     CREATE TABLE IF NOT EXISTS spend_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -151,6 +151,126 @@ function createSpendLedger(dbPath) {
   const sumProjectMonth = db.prepare('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM spend_events WHERE month = ? AND project_id = ? AND blocked_reason IS NULL');
   const sumGroupDay = db.prepare('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM spend_group_links WHERE day = ? AND group_id = ?');
   const sumGroupMonth = db.prepare('SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM spend_group_links WHERE month = ? AND group_id = ?');
+
+  // Pre-prepared read statements for hot admin/spend summary queries.
+  const summaryTotalsStmt = db.prepare(`
+    SELECT
+      COUNT(*) AS requests,
+      SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN input_tokens ELSE 0 END), 0) AS inputTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN output_tokens ELSE 0 END), 0) AS outputTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cache_read_tokens ELSE 0 END), 0) AS cacheReadTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cache_write_tokens ELSE 0 END), 0) AS cacheWriteTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS costUsd
+    FROM spend_events
+    WHERE month = ?
+  `);
+  const summaryTodayStmt = db.prepare(`
+    SELECT
+      COUNT(*) AS requests,
+      SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS costUsd
+    FROM spend_events
+    WHERE day = ?
+  `);
+  const summaryByPersonStmt = db.prepare(`
+    SELECT
+      user_id AS userId,
+      MAX(user_name) AS userName,
+      COUNT(*) AS requests,
+      SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL AND day = ? THEN cost_usd ELSE 0 END), 0) AS dailyUsd
+    FROM spend_events
+    WHERE month = ?
+    GROUP BY user_id
+    ORDER BY monthlyUsd DESC, requests DESC
+  `);
+  const summaryByProjectStmt = db.prepare(`
+    SELECT
+      COALESCE(NULLIF(project_id, ''), '(unassigned)') AS projectId,
+      COUNT(*) AS requests,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL AND day = ? THEN cost_usd ELSE 0 END), 0) AS dailyUsd
+    FROM spend_events
+    WHERE month = ?
+    GROUP BY COALESCE(NULLIF(project_id, ''), '(unassigned)')
+    ORDER BY monthlyUsd DESC, requests DESC
+  `);
+  const summaryByGroupStmt = db.prepare(`
+    SELECT
+      group_id AS groupId,
+      COUNT(*) AS requests,
+      COALESCE(SUM(total_tokens), 0) AS totalTokens,
+      COALESCE(SUM(cost_usd), 0) AS monthlyUsd,
+      COALESCE(SUM(CASE WHEN day = ? THEN cost_usd ELSE 0 END), 0) AS dailyUsd
+    FROM spend_group_links
+    WHERE month = ?
+    GROUP BY group_id
+    ORDER BY monthlyUsd DESC, requests DESC
+  `);
+  const summaryByProviderStmt = db.prepare(`
+    SELECT
+      provider_id AS providerId,
+      MAX(provider_type) AS providerType,
+      COUNT(*) AS requests,
+      SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd
+    FROM spend_events
+    WHERE month = ?
+    GROUP BY provider_id
+    ORDER BY monthlyUsd DESC, requests DESC
+  `);
+  const summaryByModelStmt = db.prepare(`
+    SELECT
+      provider_id AS providerId,
+      COALESCE(NULLIF(model, ''), 'unknown') AS model,
+      COUNT(*) AS requests,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd
+    FROM spend_events
+    WHERE month = ? AND blocked_reason IS NULL
+    GROUP BY provider_id, COALESCE(NULLIF(model, ''), 'unknown')
+    ORDER BY monthlyUsd DESC, requests DESC
+  `);
+  const summaryDailyStmt = db.prepare(`
+    SELECT
+      day,
+      COUNT(*) AS requests,
+      SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
+      COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS costUsd
+    FROM spend_events
+    WHERE month = ?
+    GROUP BY day
+    ORDER BY day ASC
+  `);
+  const summaryRecentStmt = db.prepare(`
+    SELECT
+      id, ts, day, user_id AS userId, user_name AS userName, project_id AS projectId,
+      run_id AS runId, harness, provider_id AS providerId, model, endpoint,
+      status_code AS statusCode, input_tokens AS inputTokens, output_tokens AS outputTokens,
+      cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
+      total_tokens AS totalTokens, cost_usd AS costUsd, latency_ms AS latencyMs,
+      blocked_reason AS blockedReason
+    FROM spend_events
+    ORDER BY id DESC
+    LIMIT ?
+  `);
+  const recentBreakersStmt = db.prepare(`
+    SELECT
+      id, ts, severity, code, dimension, scope_id AS scopeId,
+      window_kind AS window, user_id AS userId, project_id AS projectId,
+      run_id AS runId, spent_usd AS spentUsd, limit_usd AS limitUsd, message
+    FROM circuit_breaker_events
+    ORDER BY id DESC
+    LIMIT ?
+  `);
 
   function recordSpendEvent(ev) {
     const ts = Number(ev.ts) || Date.now();
@@ -264,123 +384,15 @@ function createSpendLedger(dbPath) {
     const targetMonth = month || gw.utcMonthKey(now);
     const targetDay = day || gw.utcDayKey(now);
 
-    const totalsRow = db.prepare(`
-      SELECT
-        COUNT(*) AS requests,
-        SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN input_tokens ELSE 0 END), 0) AS inputTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN output_tokens ELSE 0 END), 0) AS outputTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cache_read_tokens ELSE 0 END), 0) AS cacheReadTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cache_write_tokens ELSE 0 END), 0) AS cacheWriteTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS costUsd
-      FROM spend_events
-      WHERE month = ?
-    `).get(targetMonth);
-
-    const todayRow = db.prepare(`
-      SELECT
-        COUNT(*) AS requests,
-        SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS costUsd
-      FROM spend_events
-      WHERE day = ?
-    `).get(targetDay);
-
-    const byPerson = db.prepare(`
-      SELECT
-        user_id AS userId,
-        MAX(user_name) AS userName,
-        COUNT(*) AS requests,
-        SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL AND day = ? THEN cost_usd ELSE 0 END), 0) AS dailyUsd
-      FROM spend_events
-      WHERE month = ?
-      GROUP BY user_id
-      ORDER BY monthlyUsd DESC, requests DESC
-    `).all(targetDay, targetMonth);
-
-    const byProject = db.prepare(`
-      SELECT
-        COALESCE(NULLIF(project_id, ''), '(unassigned)') AS projectId,
-        COUNT(*) AS requests,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL AND day = ? THEN cost_usd ELSE 0 END), 0) AS dailyUsd
-      FROM spend_events
-      WHERE month = ?
-      GROUP BY COALESCE(NULLIF(project_id, ''), '(unassigned)')
-      ORDER BY monthlyUsd DESC, requests DESC
-    `).all(targetDay, targetMonth);
-
-    const byGroup = db.prepare(`
-      SELECT
-        group_id AS groupId,
-        COUNT(*) AS requests,
-        COALESCE(SUM(total_tokens), 0) AS totalTokens,
-        COALESCE(SUM(cost_usd), 0) AS monthlyUsd,
-        COALESCE(SUM(CASE WHEN day = ? THEN cost_usd ELSE 0 END), 0) AS dailyUsd
-      FROM spend_group_links
-      WHERE month = ?
-      GROUP BY group_id
-      ORDER BY monthlyUsd DESC, requests DESC
-    `).all(targetDay, targetMonth);
-
-    const byProvider = db.prepare(`
-      SELECT
-        provider_id AS providerId,
-        MAX(provider_type) AS providerType,
-        COUNT(*) AS requests,
-        SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd
-      FROM spend_events
-      WHERE month = ?
-      GROUP BY provider_id
-      ORDER BY monthlyUsd DESC, requests DESC
-    `).all(targetMonth);
-
-    const byModel = db.prepare(`
-      SELECT
-        provider_id AS providerId,
-        COALESCE(NULLIF(model, ''), 'unknown') AS model,
-        COUNT(*) AS requests,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS monthlyUsd
-      FROM spend_events
-      WHERE month = ? AND blocked_reason IS NULL
-      GROUP BY provider_id, COALESCE(NULLIF(model, ''), 'unknown')
-      ORDER BY monthlyUsd DESC, requests DESC
-    `).all(targetMonth);
-
-    const daily = db.prepare(`
-      SELECT
-        day,
-        COUNT(*) AS requests,
-        SUM(CASE WHEN blocked_reason IS NOT NULL THEN 1 ELSE 0 END) AS blocked,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN total_tokens ELSE 0 END), 0) AS totalTokens,
-        COALESCE(SUM(CASE WHEN blocked_reason IS NULL THEN cost_usd ELSE 0 END), 0) AS costUsd
-      FROM spend_events
-      WHERE month = ?
-      GROUP BY day
-      ORDER BY day ASC
-    `).all(targetMonth);
-
-    const recentEvents = db.prepare(`
-      SELECT
-        id, ts, day, user_id AS userId, user_name AS userName, project_id AS projectId,
-        run_id AS runId, harness, provider_id AS providerId, model, endpoint,
-        status_code AS statusCode, input_tokens AS inputTokens, output_tokens AS outputTokens,
-        cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
-        total_tokens AS totalTokens, cost_usd AS costUsd, latency_ms AS latencyMs,
-        blocked_reason AS blockedReason
-      FROM spend_events
-      ORDER BY id DESC
-      LIMIT ?
-    `).all(Math.max(1, Math.min(200, Number(limitRecent) || 25)));
+    const totalsRow = summaryTotalsStmt.get(targetMonth);
+    const todayRow = summaryTodayStmt.get(targetDay);
+    const byPerson = summaryByPersonStmt.all(targetDay, targetMonth);
+    const byProject = summaryByProjectStmt.all(targetDay, targetMonth);
+    const byGroup = summaryByGroupStmt.all(targetDay, targetMonth);
+    const byProvider = summaryByProviderStmt.all(targetMonth);
+    const byModel = summaryByModelStmt.all(targetMonth);
+    const daily = summaryDailyStmt.all(targetMonth);
+    const recentEvents = summaryRecentStmt.all(Math.max(1, Math.min(200, Number(limitRecent) || 25)));
 
     return {
       month: targetMonth,
@@ -412,15 +424,7 @@ function createSpendLedger(dbPath) {
   }
 
   function getRecentBreakerEvents(limit = 50) {
-    return db.prepare(`
-      SELECT
-        id, ts, severity, code, dimension, scope_id AS scopeId,
-        window_kind AS window, user_id AS userId, project_id AS projectId,
-        run_id AS runId, spent_usd AS spentUsd, limit_usd AS limitUsd, message
-      FROM circuit_breaker_events
-      ORDER BY id DESC
-      LIMIT ?
-    `).all(Math.max(1, Math.min(200, Number(limit) || 50)));
+    return recentBreakersStmt.all(Math.max(1, Math.min(200, Number(limit) || 50)));
   }
 
   function close() {

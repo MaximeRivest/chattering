@@ -196,6 +196,8 @@ function createAuditLog({
   if (!file) throw new Error('createAuditLog requires a file path');
   const filePath = path.resolve(String(file));
   const recentCache = [];
+  let fileEnsured = false;
+  let diskCache = null; // { ino, size, mtimeMs, entries: [...] }
 
   // hub-own: ensures DATA_DIR exists and hub audit-log.jsonl is created with strict 0600 permissions
   function ensureFile() {
@@ -206,19 +208,31 @@ function createAuditLog({
       if (process.platform !== 'win32') {
         try { fs.chmodSync(filePath, 0o600); } catch {}
       }
+      fileEnsured = true;
     } catch {}
+  }
+
+  function parseJsonlChunk(text, out) {
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && typeof parsed === 'object') out.push(parsed);
+      } catch {}
+    }
   }
 
   // hub-own: loads recent tail from hub-owned DATA_DIR/audit-log.jsonl on startup
   function loadTail() {
     try {
+      const st = fs.statSync(filePath);
       const raw = fs.readFileSync(filePath, 'utf8');
-      const lines = raw.split('\n').filter(Boolean).slice(-MAX_MEMORY_TAIL);
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed && typeof parsed === 'object' && parsed.id) recentCache.push(parsed);
-        } catch {}
+      const all = [];
+      parseJsonlChunk(raw, all);
+      diskCache = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, entries: all };
+      fileEnsured = true;
+      for (const parsed of all.slice(-MAX_MEMORY_TAIL)) {
+        if (parsed && parsed.id) recentCache.push(parsed);
       }
     } catch {}
   }
@@ -227,8 +241,33 @@ function createAuditLog({
 
   // hub-own: appends a single sanitized audit event atomically to hub-owned DATA_DIR/audit-log.jsonl
   function appendRecordToDisk(rec) {
-    ensureFile();
-    fs.appendFileSync(filePath, JSON.stringify(rec) + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (!fileEnsured) ensureFile();
+    const line = JSON.stringify(rec) + '\n';
+    try {
+      fs.appendFileSync(filePath, line, { encoding: 'utf8', mode: 0o600 });
+    } catch (e) {
+      if (e && e.code === 'ENOENT') {
+        fileEnsured = false;
+        ensureFile();
+        fs.appendFileSync(filePath, line, { encoding: 'utf8', mode: 0o600 });
+      } else {
+        throw e;
+      }
+    }
+    if (diskCache) {
+      try {
+        const st = fs.statSync(filePath);
+        if (st.ino === diskCache.ino && st.size === diskCache.size + Buffer.byteLength(line, 'utf8')) {
+          diskCache.entries.push(rec);
+          diskCache.size = st.size;
+          diskCache.mtimeMs = st.mtimeMs;
+        } else {
+          diskCache = null;
+        }
+      } catch {
+        diskCache = null;
+      }
+    }
   }
 
   function record(entry = {}) {
@@ -266,18 +305,33 @@ function createAuditLog({
     return rec;
   }
 
-  // hub-own: reads hub-owned DATA_DIR/audit-log.jsonl for filtered admin audit queries and exports
+  // hub-own: reads hub-owned DATA_DIR/audit-log.jsonl incrementally for filtered admin audit queries and exports
   function readAllFromDisk() {
     try {
+      const st = fs.statSync(filePath);
+      if (diskCache && diskCache.ino === st.ino && diskCache.size === st.size && diskCache.mtimeMs === st.mtimeMs) {
+        return diskCache.entries;
+      }
+      if (diskCache && diskCache.ino === st.ino && st.size > diskCache.size) {
+        const delta = st.size - diskCache.size;
+        const fd = fs.openSync(filePath, 'r');
+        try {
+          const buf = Buffer.allocUnsafe(delta);
+          const bytesRead = fs.readSync(fd, buf, 0, delta, diskCache.size);
+          if (bytesRead > 0) {
+            parseJsonlChunk(buf.subarray(0, bytesRead).toString('utf8'), diskCache.entries);
+          }
+          diskCache.size += bytesRead;
+          diskCache.mtimeMs = st.mtimeMs;
+          return diskCache.entries;
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
       const text = fs.readFileSync(filePath, 'utf8');
       const out = [];
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed && typeof parsed === 'object') out.push(parsed);
-        } catch {}
-      }
+      parseJsonlChunk(text, out);
+      diskCache = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, entries: out };
       return out;
     } catch {
       return [...recentCache];

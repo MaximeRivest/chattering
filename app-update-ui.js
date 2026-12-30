@@ -91,9 +91,23 @@
       };
     });
   }
+  function canCheckServerUpdate() {
+    if (typeof settingsState !== 'undefined' && settingsState) {
+      return settingsState.canManageUsers !== false;
+    }
+    if (typeof peopleState !== 'undefined' && peopleState && peopleState.tier) {
+      return ['console', 'owner', 'admin'].includes(peopleState.tier);
+    }
+    return false;
+  }
   async function load({ check = false } = {}) {
     const q = check ? '?check=1' : '';
-    const [remote, here] = await Promise.all([json('/api/app/update' + q), json('/_chattering/update' + q)]);
+    const askRemote = canCheckServerUpdate();
+    const askHere = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && typeof wayBack !== 'undefined' && !!wayBack;
+    const [remote, here] = await Promise.all([
+      askRemote ? json('/api/app/update' + q) : Promise.resolve(null),
+      askHere ? json('/_chattering/update' + q) : Promise.resolve(null),
+    ]);
     state.remote = remote && !remote.error ? remote : null;
     state.here = here && !here.error ? here : null;
     render();
@@ -103,6 +117,9 @@
     // The 'app-update' event of the computer this page talks to.
     changed(update) { state.remote = update || null; render(); },
   };
-  const start = () => { load(); setInterval(() => { if (!document.hidden) load(); }, 10 * 60 * 1000); };
+  const start = () => {
+    if (canCheckServerUpdate()) load();
+    setInterval(() => { if (!document.hidden && canCheckServerUpdate()) load(); }, 10 * 60 * 1000);
+  };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();

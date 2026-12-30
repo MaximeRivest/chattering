@@ -153,6 +153,7 @@ class FileLedger {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode=WAL');
     this.db.exec('PRAGMA synchronous=NORMAL');
+    this.db.exec('PRAGMA busy_timeout=10000');
     const v = this.db.prepare('PRAGMA user_version').get().user_version;
     if (v !== SCHEMA_VERSION) {
       this.db.exec('DROP TABLE IF EXISTS file_events; DROP TABLE IF EXISTS meta;');

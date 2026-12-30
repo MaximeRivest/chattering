@@ -421,6 +421,8 @@ const OPS = {
     return fsp.readFile(abs(file));
   },
   'git.findRoot': dir => require('./gitmeta.js').findGitRoot(abs(dir)),
+  'git.gitDir': root => require('./gitmeta.js').gitDirOf(abs(root)),
+  'git.commonDirOf': gitDir => require('./gitmeta.js').commonDirOf(abs(gitDir)),
   'git.readHead': root => require('./gitmeta.js').readHead(abs(root)),
   'git.readRemoteUrl': (root, remote) => require('./gitmeta.js').readRemoteUrl(abs(root), remote),
   'git.listWorktrees': root => require('./gitmeta.js').listWorktrees(abs(root)),

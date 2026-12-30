@@ -202,57 +202,60 @@ async function probeGitRepo(projectPath, env = process.env) {
   };
 }
 
-// Probe installed & reachable runtime drivers on this host.
+// Probe installed & reachable runtime drivers on this host (concurrently).
 async function probeDrivers(env = process.env) {
-  const results = {};
-
-  // 1. Docker
-  const dockerBin = findBin('docker', env, ['/run/current-system/sw/bin/docker', '/usr/bin/docker', '/usr/local/bin/docker']);
-  if (!dockerBin) {
-    results.docker = { available: false, binary: null, version: null, reason: 'docker CLI not installed' };
-  } else {
+  const probeDocker = async () => {
+    const dockerBin = findBin('docker', env, ['/run/current-system/sw/bin/docker', '/usr/bin/docker', '/usr/local/bin/docker']);
+    if (!dockerBin) return { available: false, binary: null, version: null, reason: 'docker CLI not installed' };
     const info = await execProgram(dockerBin, ['info', '--format', '{{.ServerVersion}}'], { env, timeoutMs: 4000 });
-    results.docker = info.ok
+    return info.ok
       ? { available: true, binary: dockerBin, version: info.stdout.trim() || 'available', reason: null }
       : { available: false, binary: dockerBin, version: null, reason: (info.stderr || info.error || 'docker daemon unreachable').trim().slice(0, 200) };
-  }
+  };
 
-  // 2. Podman
-  const podmanBin = findBin('podman', env, ['/run/current-system/sw/bin/podman', '/usr/bin/podman', '/usr/local/bin/podman']);
-  if (!podmanBin) {
-    results.podman = { available: false, binary: null, version: null, reason: 'podman CLI not installed' };
-  } else {
+  const probePodman = async () => {
+    const podmanBin = findBin('podman', env, ['/run/current-system/sw/bin/podman', '/usr/bin/podman', '/usr/local/bin/podman']);
+    if (!podmanBin) return { available: false, binary: null, version: null, reason: 'podman CLI not installed' };
     const info = await execProgram(podmanBin, ['info', '--format', '{{.Version.Version}}'], { env, timeoutMs: 4000 });
-    results.podman = info.ok
+    return info.ok
       ? { available: true, binary: podmanBin, version: info.stdout.trim() || 'available', rootless: true, reason: null }
       : { available: false, binary: podmanBin, version: null, reason: (info.stderr || info.error || 'podman unavailable').trim().slice(0, 200) };
-  }
+  };
 
-  // 3. Worktree + Bubblewrap (lightweight Linux namespace/mount sandbox)
-  const gitBin = findBin('git', env, ['/run/current-system/sw/bin/git', '/usr/bin/git']);
-  const bwrapBin = findBwrap(env);
-  if (!gitBin) {
-    results['worktree-bwrap'] = { available: false, binary: null, version: null, reason: 'git is not installed' };
-  } else if (!bwrapBin) {
-    results['worktree-bwrap'] = { available: false, binary: null, version: null, reason: 'bubblewrap (bwrap) is not available on this host' };
-  } else {
-    const smoke = await execProgram(bwrapBin, ['--ro-bind', '/', '/', '--unshare-pid', '--die-with-parent', '--', 'true'], { env, timeoutMs: 3000 });
-    const ver = smoke.ok ? await execProgram(bwrapBin, ['--version'], { env, timeoutMs: 2000 }) : null;
-    results['worktree-bwrap'] = smoke.ok
-      ? { available: true, binary: bwrapBin, version: (ver && ver.stdout.trim()) || 'bwrap', reason: null }
+  const probeBwrap = async () => {
+    const gitBin = findBin('git', env, ['/run/current-system/sw/bin/git', '/usr/bin/git']);
+    const bwrapBin = findBwrap(env);
+    if (!gitBin) return { available: false, binary: null, version: null, reason: 'git is not installed' };
+    if (!bwrapBin) return { available: false, binary: null, version: null, reason: 'bubblewrap (bwrap) is not available on this host' };
+    const [smoke, ver] = await Promise.all([
+      execProgram(bwrapBin, ['--ro-bind', '/', '/', '--unshare-pid', '--die-with-parent', '--', 'true'], { env, timeoutMs: 3000 }),
+      execProgram(bwrapBin, ['--version'], { env, timeoutMs: 2000 }),
+    ]);
+    return smoke.ok
+      ? { available: true, binary: bwrapBin, version: (ver && ver.ok && ver.stdout.trim()) || 'bwrap', reason: null }
       : { available: false, binary: bwrapBin, version: null, reason: (smoke.stderr || smoke.error || 'bwrap user namespaces unavailable').trim().slice(0, 200) };
-  }
+  };
 
-  // 4. Nix (optional toolchain enhancer for flake.nix projects)
-  const nixBin = findBin('nix', env, ['/run/current-system/sw/bin/nix', '/nix/var/nix/profiles/default/bin/nix']);
-  if (nixBin) {
+  const probeNix = async () => {
+    const nixBin = findBin('nix', env, ['/run/current-system/sw/bin/nix', '/nix/var/nix/profiles/default/bin/nix']);
+    if (!nixBin) return { available: false, binary: null, version: null };
     const ver = await execProgram(nixBin, ['--version'], { env, timeoutMs: 3000 });
-    results.nix = { available: ver.ok, binary: nixBin, version: ver.ok ? ver.stdout.trim() : null };
-  } else {
-    results.nix = { available: false, binary: null, version: null };
-  }
+    return { available: ver.ok, binary: nixBin, version: ver.ok ? ver.stdout.trim() : null };
+  };
 
-  return results;
+  const [docker, podman, bwrap, nix] = await Promise.all([
+    probeDocker(),
+    probePodman(),
+    probeBwrap(),
+    probeNix(),
+  ]);
+
+  return {
+    docker,
+    podman,
+    'worktree-bwrap': bwrap,
+    nix,
+  };
 }
 
 // Safely read recipe files & lockfiles from a project directory (strictly

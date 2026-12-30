@@ -8,6 +8,7 @@
 // Every handler also enforces `canManageUsers(identity)` as defense-in-depth.
 
 const fs = require('node:fs');
+const fsp = fs.promises;
 const path = require('node:path');
 const settingsLib = require('./settings.js');
 const usersLib = require('./users.js');
@@ -15,6 +16,8 @@ const usersLib = require('./users.js');
 const MAX_BODY_BYTES = 128 * 1024;
 const WAL_WARN_BYTES = 128 * 1024 * 1024; // 128 MiB WAL warning threshold
 const MAX_SCAN_FILES = 4000;
+const BACKUP_INFO_CACHE_MS = 10 * 1000;
+const HUB_STATUS_CACHE_MS = 15 * 1000;
 
 function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
@@ -162,6 +165,128 @@ function inspectHubBackupInfo({ dirs = {}, hubDir = null } = {}) {
   };
 }
 
+// hub-own: asynchronously walks hub-owned state directory (config/data/notes/cache) without blocking the event loop
+async function scanHubDirAsync(rootDir, { findDatabases = false } = {}) {
+  const result = { path: rootDir || '', exists: false, bytes: 0, files: 0, truncated: false, databases: [] };
+  if (!rootDir) return result;
+  let rootStat;
+  try { rootStat = await fsp.stat(rootDir); } catch { return result; }
+  if (!rootStat.isDirectory()) return result;
+  result.exists = true;
+
+  const stack = [rootDir];
+  let visited = 0;
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    const fileBatch = [];
+    for (const ent of entries) {
+      if (visited >= MAX_SCAN_FILES) { result.truncated = true; break; }
+      visited++;
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name === 'objects.git' || ent.name === 'node_modules') continue;
+        stack.push(full);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      fileBatch.push({ full, name: ent.name });
+    }
+    for (let i = 0; i < fileBatch.length; i += 32) {
+      const slice = fileBatch.slice(i, i + 32);
+      await Promise.all(slice.map(async ({ full, name }) => {
+        let st;
+        try { st = await fsp.stat(full); } catch { return; }
+        result.files++;
+        result.bytes += st.size;
+        if (findDatabases && /\.(?:db|sqlite)$/i.test(name)) {
+          const [walRes, shmRes] = await Promise.all([
+            fsp.stat(full + '-wal').catch(() => null),
+            fsp.stat(full + '-shm').catch(() => null),
+          ]);
+          const walBytes = walRes ? walRes.size : 0;
+          const shmBytes = shmRes ? shmRes.size : 0;
+          result.databases.push({
+            relPath: path.relative(rootDir, full).split(path.sep).join('/'),
+            bytes: st.size,
+            walBytes,
+            shmBytes,
+            walActive: walBytes > 0 || shmBytes > 0,
+            walHealthy: walBytes <= WAL_WARN_BYTES,
+            mtime: st.mtime ? st.mtime.toISOString() : null,
+          });
+        }
+      }));
+    }
+    if (result.truncated) break;
+  }
+  result.databases.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return result;
+}
+
+// hub-own: asynchronously reads hub-owned backup metadata from DATA_DIR/last-backup.json
+async function readLastBackupMetaAsync(dataDir) {
+  if (!dataDir) return null;
+  const metaFile = path.join(dataDir, 'last-backup.json');
+  try {
+    const raw = JSON.parse(await fsp.readFile(metaFile, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    const createdMs = Date.parse(raw.createdAt || '');
+    const ageHours = Number.isFinite(createdMs) ? Math.max(0, Math.round(((Date.now() - createdMs) / 3600e3) * 10) / 10) : null;
+    return {
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : null,
+      archivePath: typeof raw.archivePath === 'string' ? raw.archivePath : null,
+      sizeBytes: Number.isFinite(Number(raw.sizeBytes)) ? Number(raw.sizeBytes) : null,
+      integrity: typeof raw.integrity === 'string' ? raw.integrity : null,
+      databasesCount: Number.isFinite(Number(raw.databasesCount)) ? Number(raw.databasesCount) : null,
+      filesCount: Number.isFinite(Number(raw.filesCount)) ? Number(raw.filesCount) : null,
+      ageHours,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function inspectHubBackupInfoAsync({ dirs = {}, hubDir = null } = {}) {
+  const [config, data, notes, cache, lastBackup] = await Promise.all([
+    scanHubDirAsync(dirs.config, { findDatabases: true }),
+    scanHubDirAsync(dirs.data, { findDatabases: true }),
+    scanHubDirAsync(dirs.notes, { findDatabases: false }),
+    scanHubDirAsync(dirs.cache, { findDatabases: true }),
+    readLastBackupMetaAsync(dirs.data),
+  ]);
+
+  const databases = [
+    ...config.databases.map(d => ({ ...d, scope: 'config', relPath: 'config/' + d.relPath })),
+    ...data.databases.map(d => ({ ...d, scope: 'data', relPath: 'data/' + d.relPath })),
+  ];
+  const walHealthy = databases.every(d => d.walHealthy);
+  const preciousBytes = config.bytes + data.bytes + notes.bytes;
+
+  return {
+    hubDir: hubDir || null,
+    paths: {
+      config: dirs.config || '',
+      data: dirs.data || '',
+      notes: dirs.notes || '',
+      cache: dirs.cache || '',
+    },
+    sizes: {
+      configBytes: config.bytes,
+      dataBytes: data.bytes,
+      notesBytes: notes.bytes,
+      cacheBytes: cache.bytes,
+      preciousBytes,
+    },
+    databases,
+    walHealthy,
+    lastBackup,
+    backupScript: 'deploy/server/backup-restore.sh',
+  };
+}
+
 function maskSsoForWizard(sso = {}, env = process.env) {
   const envHelper = String(env.CHATTERING_OS_PROVISION_HELPER || '').trim();
   return {
@@ -205,7 +330,60 @@ function createTeamAdminRoutes({
   if (!lifecycle) throw new Error('createTeamAdminRoutes requires lifecycle');
   if (!auditLog) throw new Error('createTeamAdminRoutes requires auditLog');
 
-  async function buildSetupStatus(identity, req = null) {
+  let backupInfoCache = null; // { at, value }
+  let backupInfoInflight = null;
+  let hubStatusCache = null; // { at, value }
+  let aiReadinessCache = null; // { at, value }
+  let aiReadinessInflight = null;
+
+  async function getCachedAiReadiness(identity, { refresh = false } = {}) {
+    if (!refresh && aiReadinessCache && (Date.now() - aiReadinessCache.at) < BACKUP_INFO_CACHE_MS) {
+      return aiReadinessCache.value;
+    }
+    if (!refresh && aiReadinessInflight) return aiReadinessInflight;
+    const p = Promise.resolve()
+      .then(() => getAiReadiness(identity))
+      .then(val => {
+        const normalized = val || { configured: false, modelProviders: [], services: {} };
+        aiReadinessCache = { at: Date.now(), value: normalized };
+        return normalized;
+      })
+      .catch(() => ({ configured: false, modelProviders: [], services: {} }))
+      .finally(() => {
+        if (aiReadinessInflight === p) aiReadinessInflight = null;
+      });
+    aiReadinessInflight = p;
+    return p;
+  }
+
+  async function getCachedBackupInfo({ refresh = false } = {}) {
+    if (!refresh && backupInfoCache && (Date.now() - backupInfoCache.at) < BACKUP_INFO_CACHE_MS) {
+      return backupInfoCache.value;
+    }
+    if (!refresh && backupInfoInflight) return backupInfoInflight;
+    const p = inspectHubBackupInfoAsync({ dirs: getDirs(), hubDir: getHubDir() })
+      .then(val => {
+        backupInfoCache = { at: Date.now(), value: val };
+        return val;
+      })
+      .finally(() => {
+        if (backupInfoInflight === p) backupInfoInflight = null;
+      });
+    backupInfoInflight = p;
+    return p;
+  }
+
+  function getCachedHubStatus({ refresh = false } = {}) {
+    if (!refresh && hubStatusCache && (Date.now() - hubStatusCache.at) < HUB_STATUS_CACHE_MS) {
+      return hubStatusCache.value;
+    }
+    let val = null;
+    try { val = getHubStatus(); } catch {}
+    hubStatusCache = { at: Date.now(), value: val };
+    return val;
+  }
+
+  async function buildSetupStatus(identity, req = null, { refresh = false } = {}) {
     const settings = getSettings() || {};
     const roster = getRoster() || { users: [], groups: [] };
     const envPublicUrl = String(getEnvPublicUrl() || '').trim();
@@ -220,24 +398,23 @@ function createTeamAdminRoutes({
     const ssoRedirectUri = redirectBase.replace(/\/+$/, '') + '/auth/sso/callback';
     const backchannelLogoutUri = redirectBase.replace(/\/+$/, '') + '/auth/sso/backchannel-logout';
 
-    let hub = null;
-    try { hub = getHubStatus(); } catch {}
+    const hub = getCachedHubStatus({ refresh });
 
-    let ai = { configured: false, modelProviders: [], services: {} };
-    try { ai = (await getAiReadiness(identity)) || ai; } catch {}
-
-    let drivers = null;
-    try {
-      drivers = await Promise.race([
-        Promise.resolve(getProjectEnvDrivers(identity)),
+    const [aiRes, driversRes, backup] = await Promise.all([
+      getCachedAiReadiness(identity, { refresh }),
+      Promise.race([
+        Promise.resolve().then(() => getProjectEnvDrivers(identity)).catch(() => null),
         new Promise(resolve => setTimeout(() => resolve(null), 4000)),
-      ]);
-    } catch {}
+      ]),
+      getCachedBackupInfo({ refresh }),
+    ]);
+
+    const ai = aiRes || { configured: false, modelProviders: [], services: {} };
+    const drivers = driversRes || null;
     const availableDrivers = drivers
       ? Object.entries(drivers).filter(([, v]) => v && v.available).map(([k]) => k)
       : [];
 
-    const backup = inspectHubBackupInfo({ dirs: getDirs(), hubDir: getHubDir() });
     const sso = maskSsoForWizard(settings.sso || {}, env);
 
     const allUsers = Array.isArray(roster.users) ? roster.users : [];
@@ -384,7 +561,8 @@ function createTeamAdminRoutes({
     try {
       // GET /api/team/setup-status
       if (method === 'GET' && pathname === '/api/team/setup-status') {
-        const status = await buildSetupStatus(identity, req);
+        const refresh = u.searchParams.get('refresh') === '1';
+        const status = await buildSetupStatus(identity, req, { refresh });
         return sendJson(res, 200, status);
       }
 
@@ -624,7 +802,9 @@ function createTeamAdminRoutes({
 
       // GET /api/team/backup-info — hub state paths, DB sizes, WAL health, last backup metadata
       if (method === 'GET' && pathname === '/api/team/backup-info') {
-        return sendJson(res, 200, inspectHubBackupInfo({ dirs: getDirs(), hubDir: getHubDir() }));
+        const refresh = u.searchParams.get('refresh') === '1';
+        const info = await getCachedBackupInfo({ refresh });
+        return sendJson(res, 200, info);
       }
 
       return sendJson(res, 404, { error: `Unknown team admin route: ${method} ${pathname}` });
@@ -646,7 +826,10 @@ function createTeamAdminRoutes({
 module.exports = {
   createTeamAdminRoutes,
   inspectHubBackupInfo,
+  inspectHubBackupInfoAsync,
   scanHubDir,
+  scanHubDirAsync,
   readLastBackupMeta,
+  readLastBackupMetaAsync,
   maskSsoForWizard,
 };

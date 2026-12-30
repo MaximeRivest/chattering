@@ -67,7 +67,7 @@ function createVectorStore({ dbPath } = {}) {
     db = new DatabaseSync(dbPath || ':memory:');
     db.exec('PRAGMA journal_mode=WAL');
     db.exec('PRAGMA synchronous=NORMAL');
-    db.exec('PRAGMA busy_timeout=5000');
+    db.exec('PRAGMA busy_timeout=10000');
     db.exec(`
       CREATE TABLE IF NOT EXISTS meta (
         k TEXT PRIMARY KEY,

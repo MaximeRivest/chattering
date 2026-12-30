@@ -526,9 +526,10 @@ const ROUTES = {
 };
 
 // Answered before sign-in, each with its own proof (an invite, a device
-// link, a capability in the path). Listed so that the completeness test
-// knows someone looked at them; the gate never sees them.
-const BEFORE_SIGN_IN = ['/api/sync/join', '/api/file/preview-assets/*',
+// link, a capability in the path) or a minimal load-balancer readiness probe.
+// Listed so that the completeness test knows someone looked at them; the gate
+// never sees them.
+const BEFORE_SIGN_IN = ['/ready', '/api/sync/join', '/api/file/preview-assets/*',
   // A computer's hotkey helper (design/93): asking for a code, then its own credential.
   '/api/hotkeys/pair', '/api/hotkeys/pair/poll', '/api/hotkeys/device', '/api/hotkeys/device/*', '/api/hotkeys/device/status', '/api/hotkeys/device/run',
   '/api/hotkeys/device/ask', '/api/hotkeys/device/rate', '/api/hotkeys/device/frog', '/api/hotkeys/device/notifications', '/api/hotkeys/device/open',

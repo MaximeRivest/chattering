@@ -135,7 +135,9 @@ function createProjectEnvRoutes({
       // GET /api/project-envs/drivers
       if (method === 'GET' && pathname === '/api/project-envs/drivers') {
         const executor = executorForIdentity(identity, {});
-        const drivers = await manager.probeDrivers({ executor });
+        const cacheKey = accountNameOf(identity) || 'local';
+        const refresh = u.searchParams.get('refresh') === '1';
+        const drivers = await manager.probeDrivers({ executor, cacheKey, refresh });
         return sendJson(res, 200, { drivers });
       }
 
@@ -149,7 +151,9 @@ function createProjectEnvRoutes({
           canControl: ownerTier || ws.ownerId === uid,
         }));
         const executor = executorForIdentity(identity, { project: filterProject || null });
-        const drivers = await manager.probeDrivers({ executor });
+        const cacheKey = accountNameOf(identity) || 'local';
+        const refresh = u.searchParams.get('refresh') === '1';
+        const drivers = await manager.probeDrivers({ executor, cacheKey, refresh });
         return sendJson(res, 200, { workspaces: visible, drivers });
       }
 
@@ -167,7 +171,9 @@ function createProjectEnvRoutes({
         }
         assertProjectAccess(identity, projectId, projectPath, 'see');
         const executor = executorForIdentity(identity, { project: projectId, projectPath });
-        const report = await manager.inspectProject({ projectId, projectPath, executor });
+        const cacheKey = accountNameOf(identity) || 'local';
+        const refresh = u.searchParams.get('refresh') === '1';
+        const report = await manager.inspectProject({ projectId, projectPath, executor, cacheKey, refresh });
         const filteredWorkspaces = (report.workspaces || [])
           .filter(ws => canSeeWorkspace(identity, ws))
           .map(ws => ({ ...ws, canControl: ownerTier || ws.ownerId === uid }));

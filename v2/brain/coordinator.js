@@ -170,6 +170,7 @@ class AgentCoordinator {
     this.activeByConv = new Map();     // conversationId -> Set<runId>
     this.catalogCache = null;
     this.catalogCacheByTarget = new Map(); // executionTargetKey -> connections[]
+    this._discoverInflight = new Map();    // `${key}:${refresh?1:0}` -> Promise<connections[]>
   }
 
   setServerEndpoint({ port = null, token = null } = {}) {
@@ -234,12 +235,24 @@ class AgentCoordinator {
   async discover({ cwd = null, refresh = false, executionTarget = null, identity = null } = {}) {
     const norm = normalizeExecutionTarget(executionTarget, { strict: false });
     const key = executionTargetKey(norm);
+    const flightKey = `${key}:${refresh ? '1' : '0'}`;
+    if (this._discoverInflight.has(flightKey)) {
+      return this._discoverInflight.get(flightKey);
+    }
     const activeHands = this._handsFor(norm, { identity });
     const effectiveCwd = (norm.kind === 'remote-node' && norm.cwd) ? norm.cwd : cwd;
-    const connections = await activeHands.call('discover', [{ cwd: effectiveCwd, refresh }], 30000);
-    this.catalogCacheByTarget.set(key, connections);
-    if (key === 'local') this.catalogCache = connections;
-    return connections;
+    const promise = (async () => {
+      const connections = await activeHands.call('discover', [{ cwd: effectiveCwd, refresh }], 30000);
+      this.catalogCacheByTarget.set(key, connections);
+      if (key === 'local') this.catalogCache = connections;
+      return connections;
+    })().finally(() => {
+      if (this._discoverInflight.get(flightKey) === promise) {
+        this._discoverInflight.delete(flightKey);
+      }
+    });
+    this._discoverInflight.set(flightKey, promise);
+    return promise;
   }
 
   _connectionFor(agentId, accountId = 'default', executionTarget = null) {

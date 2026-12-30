@@ -3173,6 +3173,16 @@ function createV2Bridge({
     return false;
   }
 
+  function getActiveRunCount() {
+    let total = 0;
+    for (const p of pools.values()) {
+      if (p && p.coordinator && p.coordinator.activeRuns) {
+        total += p.coordinator.activeRuns.size;
+      }
+    }
+    return total;
+  }
+
   function close() {
     stepRibbon.close();
     graphs.close();
@@ -3216,6 +3226,7 @@ function createV2Bridge({
     stopUser,
     invalidateDiscovery,
     hasActiveClaudeAccountRun,
+    getActiveRunCount,
     shutdown,
     close,
   };
